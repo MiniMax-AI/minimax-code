@@ -181,9 +181,19 @@ const SENSITIVE_AUTH_HEADERS = new Set([
   'proxy-authorization',
 ]);
 
+const CREDENTIAL_FINGERPRINT_CACHE_LIMIT = 32;
+const credentialFingerprintCache = new Map<string, string>();
+
 function credentialFingerprint(secret: string | undefined): string {
   if (!secret) return '';
-  return scryptSync(secret, 'mcode-remote-token-counter', 16, { N: 1024 }).toString('hex');
+  const cached = credentialFingerprintCache.get(secret);
+  if (cached !== undefined) return cached;
+  const derived = scryptSync(secret, 'mcode-remote-token-counter', 16, { N: 1024 }).toString('hex');
+  if (credentialFingerprintCache.size >= CREDENTIAL_FINGERPRINT_CACHE_LIMIT) {
+    credentialFingerprintCache.delete(credentialFingerprintCache.keys().next().value!);
+  }
+  credentialFingerprintCache.set(secret, derived);
+  return derived;
 }
 
 function fingerprintHeaders(

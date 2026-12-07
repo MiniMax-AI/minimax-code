@@ -3,11 +3,13 @@ import {
   type SessionSystemOwner,
 } from '../../session-system/index.js';
 import {
+  captureSemanticSnapshot,
   readCompactionCommitMetadata,
   SegmentPlanRefusedError,
   validateCanonicalHistoryMessages,
   type CanonicalHistoryChange,
   type CanonicalHistoryCompactionChange,
+  type CanonicalHistorySnapshot,
   type DurableCanonicalHistoryProvider,
 } from '@mavis/harness';
 
@@ -20,34 +22,63 @@ export function adaptCanonicalHistory(
   provider: SessionSystemOwner['canonicalHistory'],
   mutation: SessionSystemOwner['sessions']['historyMutation'],
 ): DurableCanonicalHistoryProvider {
+  // The default Session provider owns deeply immutable decoded rows. Transfer
+  // each message once; legacy and injected providers keep their original path.
+  const transformed = Boolean(provider.withSnapshotTransform);
+  if (provider.withSnapshotTransform) {
+    const messages = new WeakMap<object, unknown>();
+    provider = provider.withSnapshotTransform((snapshot) => {
+      const owned = snapshot.messages.map((message) => {
+        if (typeof message !== 'object' || message === null) return message;
+        const previous = messages.get(message);
+        if (previous !== undefined) return previous;
+        const value = captureSemanticSnapshot(message).value;
+        messages.set(message, value);
+        return value;
+      });
+      return captureSemanticSnapshot({
+        revision: snapshot.revision,
+        messages: captureSemanticSnapshot(owned).value,
+        identityVector: captureSemanticSnapshot(snapshot.identityVector).value,
+      }).value;
+    });
+  }
   return {
     read: async (sessionId) => {
       const snapshot = await provider.read(sessionId);
       validateCanonicalHistoryMessages(snapshot.messages);
-      return {
-        revision: snapshot.revision,
-        messages: snapshot.messages,
-        identityVector: snapshot.identityVector,
-      };
+      return transformed
+        ? (snapshot as CanonicalHistorySnapshot)
+        : {
+            revision: snapshot.revision,
+            messages: snapshot.messages,
+            identityVector: snapshot.identityVector,
+          };
     },
     readActive: async (sessionId) => {
       const snapshot = await provider.readActive(sessionId);
       validateCanonicalHistoryMessages(snapshot.messages);
-      return {
-        revision: snapshot.revision,
-        messages: snapshot.messages,
-        identityVector: snapshot.identityVector,
-      };
+      return transformed
+        ? (snapshot as CanonicalHistorySnapshot)
+        : {
+            revision: snapshot.revision,
+            messages: snapshot.messages,
+            identityVector: snapshot.identityVector,
+          };
     },
     append: async (change) => {
       const committed = await provider.append(requireHistoryOperation(change));
       validateCanonicalHistoryMessages(committed.messages);
-      return { ...committed, messages: committed.messages };
+      return transformed
+        ? (committed as CanonicalHistorySnapshot)
+        : { ...committed, messages: committed.messages };
     },
     replace: async (change) => {
       const committed = await provider.replace(requireHistoryOperation(change));
       validateCanonicalHistoryMessages(committed.messages);
-      return { ...committed, messages: committed.messages };
+      return transformed
+        ? (committed as CanonicalHistorySnapshot)
+        : { ...committed, messages: committed.messages };
     },
     compact: async (change: CanonicalHistoryCompactionChange) => {
       const operation = requireHistoryOperation(change);

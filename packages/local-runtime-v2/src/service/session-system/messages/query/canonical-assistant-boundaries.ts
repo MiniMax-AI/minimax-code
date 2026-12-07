@@ -30,6 +30,8 @@ const MAX_WAITING_TURNS = 256;
  */
 export class CanonicalAssistantBoundaryLinker {
   private readonly waiting = new Map<string, string[]>();
+  /** Turns verified to currently have zero unlinked canonical Assistant Display rows. */
+  private readonly knownNoOpenRows = new Set<string>();
 
   constructor(private readonly options: { readonly messages: BoundaryMessages }) {}
 
@@ -46,12 +48,52 @@ export class CanonicalAssistantBoundaryLinker {
     this.waiting.set(key, [...queue, ...ids]);
     if (this.waiting.size > MAX_WAITING_TURNS)
       this.waiting.delete(this.waiting.keys().next().value!);
-    await this.link(input.context);
+    if (!this.knownNoOpenRows.has(key)) await this.link(input.context);
   }
 
   /** A Display row of the Turn was written; a waiting identity may now take it. */
   async displayWritten(context: BoundaryTurn): Promise<void> {
-    if (this.waiting.get(turnKey(context))?.length) await this.link(context);
+    const key = turnKey(context);
+    if (this.waiting.get(key)?.length) {
+      await this.link(context);
+    } else {
+      this.knownNoOpenRows.delete(key);
+    }
+  }
+
+  /**
+   * Resolves the canonical identity to attach directly during a Display upsert:
+   * preserves an existing linked identity on rewrites, or claims the oldest
+   * waiting identity in O(1) when inserting a brand-new Assistant Display row
+   * into a Turn known to have no earlier unlinked rows.
+   */
+  async identityForWrite(
+    context: BoundaryTurn,
+    message: DisplayMessageRecord | AgentMessage,
+  ): Promise<{ readonly canonical_message_id?: string; readonly settled?: boolean }> {
+    if (!message.msg_id || !isCanonicalAssistantDisplayMessage(message)) return { settled: true };
+    const key = turnKey(context);
+    try {
+      const existing = await this.options.messages.get(context.sessionId, message.msg_id);
+      if (typeof existing?.canonical_message_id === 'string') {
+        return { canonical_message_id: existing.canonical_message_id, settled: true };
+      }
+      if (existing === undefined && this.knownNoOpenRows.has(key)) {
+        const queue = this.waiting.get(key);
+        if (queue && queue.length > 0) {
+          const id = queue.shift()!;
+          if (queue.length === 0) this.waiting.delete(key);
+          return { canonical_message_id: id, settled: true };
+        }
+        this.knownNoOpenRows.delete(key);
+        return { settled: true };
+      }
+      this.knownNoOpenRows.delete(key);
+      return {};
+    } catch {
+      this.knownNoOpenRows.delete(key);
+      return {};
+    }
   }
 
   /**
@@ -80,19 +122,31 @@ export class CanonicalAssistantBoundaryLinker {
    * row, so it must not take a row of the regenerated reply.
    */
   recalled(context: BoundaryTurn): void {
-    this.waiting.delete(turnKey(context));
+    const key = turnKey(context);
+    this.waiting.delete(key);
+    this.knownNoOpenRows.delete(key);
+  }
+
+  private markNoOpenRows(key: string): void {
+    this.knownNoOpenRows.delete(key);
+    this.knownNoOpenRows.add(key);
+    if (this.knownNoOpenRows.size > MAX_WAITING_TURNS) {
+      this.knownNoOpenRows.delete(this.knownNoOpenRows.values().next().value!);
+    }
   }
 
   private async link(context: BoundaryTurn): Promise<void> {
+    const key = turnKey(context);
     try {
       const rows = (await this.options.messages.listTurn(context.sessionId, context.turnId)).filter(
         isCanonicalAssistantDisplayMessage,
       );
       const open = rows.slice(afterLastLinked(rows));
-      const key = turnKey(context);
       const queue = this.waiting.get(key) ?? [];
       // At most one side is ahead: pair the waiting identities with the newest open rows.
       const count = Math.min(queue.length, open.length);
+      if (open.length - count === 0) this.markNoOpenRows(key);
+      else this.knownNoOpenRows.delete(key);
       if (count === 0) return;
       const ids = queue.splice(0, count);
       if (queue.length === 0) this.waiting.delete(key);
@@ -107,6 +161,7 @@ export class CanonicalAssistantBoundaryLinker {
         ),
       );
     } catch {
+      this.knownNoOpenRows.delete(key);
       // The canonical commit is authoritative. This Display-side Fork anchor is
       // best-effort and old rows retain the next-User compatibility boundary.
     }

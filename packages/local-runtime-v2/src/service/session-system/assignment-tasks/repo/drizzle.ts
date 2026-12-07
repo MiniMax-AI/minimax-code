@@ -313,6 +313,7 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
   }
 
   async appendEvent(sessionId: string, event: AssignmentTaskEventAppend): Promise<boolean> {
+    if (this.storeEmpty()) return false;
     const row = selectTask(this.options.db, sessionId);
     if (!row) return false;
     const append = (db: BunnyDbOrTx) => {
@@ -521,6 +522,7 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     { note = {}, link }: TransitionExtra = {},
   ): { ran: boolean; next: SessionAssignment | undefined } {
     const skipped = { ran: false, next: undefined };
+    if (kind !== 'open' && kind !== 'restore' && this.storeEmpty()) return skipped;
     if (!this.sessionExists(sessionId)) return skipped;
     const nowMs = this.nowMs();
     const written = this.options.db.transaction(

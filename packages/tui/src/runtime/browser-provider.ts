@@ -1,10 +1,6 @@
 import type { LocalBrowserAdapter } from '@mavis/agent-tools/desktop';
 import { resolveBrowserReadV2, type BrowserConfig, type Config } from '@mavis/config';
-import {
-  disposeHeadlessSessionStorage,
-  HeadlessChromeBrowserProvider,
-  type HeadlessChromeBrowserProviderOptions,
-} from './browser/headless-chrome-provider.js';
+import type { HeadlessChromeBrowserProviderOptions } from './browser/headless-chrome-provider.js';
 
 export type TuiBrowserProvider = LocalBrowserAdapter & {
   close(): Promise<void>;
@@ -49,17 +45,24 @@ export function resolveTuiBrowserProviderOptions(
   };
 }
 
-export function createTuiBrowserProvider(
+export async function createTuiBrowserProvider(
   dataDir: string,
   config: TuiBrowserProviderConfig,
   env: NodeJS.ProcessEnv = process.env,
-  factory: TuiBrowserProviderFactory = (options) => new HeadlessChromeBrowserProvider(options),
-): TuiBrowserProvider | undefined {
+  factory?: TuiBrowserProviderFactory,
+): Promise<TuiBrowserProvider | undefined> {
   const options = resolveTuiBrowserProviderOptions(dataDir, config, env);
-  return options ? factory(options) : undefined;
+  if (!options) return undefined;
+  if (factory) return factory(options);
+  const { HeadlessChromeBrowserProvider } = await import('./browser/headless-chrome-provider.js');
+  return new HeadlessChromeBrowserProvider(options);
 }
 
 /** Cleanup remains available after a restart where the Browser backend is not enabled. */
-export function disposeTuiBrowserSessionStorage(dataDir: string, sessionId: string): Promise<void> {
+export async function disposeTuiBrowserSessionStorage(
+  dataDir: string,
+  sessionId: string,
+): Promise<void> {
+  const { disposeHeadlessSessionStorage } = await import('./browser/headless-chrome-provider.js');
   return disposeHeadlessSessionStorage({ dataDir }, sessionId);
 }

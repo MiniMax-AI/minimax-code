@@ -4,7 +4,7 @@ import {
   type AssistantMessage,
   type AssistantMessageEvent,
 } from '@earendil-works/pi-ai';
-import { convertToLlm } from '@earendil-works/pi-coding-agent';
+import { convertToLlm } from '@earendil-works/pi-coding-agent/messages';
 import type { LocalModelResolverLike } from '../../model-system/index.js';
 import type {
   MemoryConsolidationAgentRequest,

@@ -114,10 +114,14 @@ export {
   type BackgroundCadenceReminderDetails,
 } from './agent-host/history/canonical-history-validation.js';
 export { inspectContinuationHistory } from './agent-host/history/continuation-history.js';
-export { adoptDetachedSemanticValue } from './agent-host/history/semantic-identity.js';
+export {
+  adoptDetachedSemanticValue,
+  captureSemanticSnapshot,
+} from './agent-host/history/semantic-identity.js';
 export {
   type CanonicalContinuationState,
   type CanonicalHistoryCompactionChange,
+  type CanonicalHistorySnapshot,
 } from './agent-host/history/contracts.js';
 export {
   resolveAgentPromptSurface,

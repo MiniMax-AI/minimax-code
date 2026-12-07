@@ -123,7 +123,10 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
             input.context.sessionId,
             message,
           );
-          const kept = await assistantBoundaries.keptIdentity(input.context.sessionId, merged);
+          const { settled, ...kept } = await assistantBoundaries.identityForWrite(
+            input.context,
+            merged,
+          );
           await options.messages.upsert(
             {
               sessionId: input.context.sessionId,
@@ -145,7 +148,7 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
               ? undefined
               : { signal: input.signal },
           );
-          if (merged.role === Role.Assistant)
+          if (merged.role === Role.Assistant && !settled)
             await assistantBoundaries.displayWritten(input.context);
         }
         await projectQueryCollapse(() => options.queryCollapse?.projectRuntimeEvent(input));

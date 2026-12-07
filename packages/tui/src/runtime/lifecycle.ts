@@ -122,7 +122,9 @@ export interface CreateTuiRuntimeDependencies {
   readAuthContext?: (dataDir: string, scope: CliAuthScope) => LocalRuntimeAuthContext | undefined;
   importSharedAuthContext?: typeof importSharedCliAuthContext;
   createLogging?: (dataDir: string) => TuiRuntimeLogging;
-  createBrowserProvider?: typeof createTuiBrowserProvider;
+  createBrowserProvider?: (
+    ...args: Parameters<typeof createTuiBrowserProvider>
+  ) => TuiBrowserProvider | undefined | Promise<TuiBrowserProvider | undefined>;
   readExplicitBetaFeature?: typeof readExplicitBetaFeatureFromFile;
   createObservability?: typeof createTuiObservability;
   renewAccessToken?: (client: TuiMatrixAccountClient) => Promise<string | undefined>;
@@ -580,7 +582,7 @@ export async function createTuiRuntime(
   }
   let browserProvider: TuiBrowserProvider | undefined;
   try {
-    browserProvider = (dependencies.createBrowserProvider ?? createTuiBrowserProvider)(
+    browserProvider = await (dependencies.createBrowserProvider ?? createTuiBrowserProvider)(
       options.dataDir,
       getConfig(),
     );
