@@ -233,6 +233,8 @@ export interface AutocompleteItem {
 	description?: string;
 	/** Query the next completion stage after this item is accepted. */
 	continueCompletion?: boolean;
+	/** Submit this command on Enter even when Tab continues to arguments. */
+	submitOnEnter?: boolean;
 }
 
 type Awaitable<T> = T | Promise<T>;
@@ -241,6 +243,8 @@ export interface SlashCommand {
 	name: string;
 	description?: string;
 	argumentHint?: string;
+	/** Submit the bare command on Enter while keeping Tab and space argument completion. */
+	submitOnEnter?: boolean;
 	// Function to get argument completions for this command
 	// Returns null if no argument completion is available
 	getArgumentCompletions?(argumentPrefix: string): Awaitable<AutocompleteItem[] | null>;
@@ -345,11 +349,14 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 					const hint = "argumentHint" in cmd && cmd.argumentHint ? cmd.argumentHint : undefined;
 					const desc = cmd.description ?? "";
 					const fullDesc = hint ? (desc ? `${hint} — ${desc}` : hint) : desc;
+					const continueCompletion = "getArgumentCompletions" in cmd && !!cmd.getArgumentCompletions;
+					const submitOnEnter = continueCompletion && "submitOnEnter" in cmd && cmd.submitOnEnter === true;
 					return {
 						name,
 						label: name,
 						description: fullDesc || undefined,
-						continueCompletion: "getArgumentCompletions" in cmd && !!cmd.getArgumentCompletions,
+						continueCompletion,
+						submitOnEnter,
 					};
 				});
 
@@ -358,6 +365,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 					label: item.label,
 					...(item.description && { description: item.description }),
 					...(item.continueCompletion && { continueCompletion: true }),
+					...(item.submitOnEnter && { submitOnEnter: true }),
 				}));
 
 				if (filtered.length === 0) return null;

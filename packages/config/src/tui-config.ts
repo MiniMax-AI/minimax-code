@@ -1,5 +1,3 @@
-// ── TUI presentation ─────────────────────────────────────────────
-
 /**
  * Settings for the `custom-command` status line item.
  *

@@ -32,7 +32,7 @@ export interface ExecResultV1 {
   readonly answer?: string | null;
   readonly model?: ExecResultModel;
   readonly error?: ExecResultError;
-  /** Present only when the main model called the advisor in this Turn. */
+  /** Present only when the main model called the advisor or the runtime reviewed in this Turn. */
   readonly advisor?: ExecAdvisorSummary;
   readonly durationMs: number;
 }
@@ -43,8 +43,7 @@ export function createExecResultV1(outcome: TuiTurnRunOutcome): ExecResultV1 {
     type: 'exec.result',
     sessionId: outcome.sessionId,
     turnId: outcome.turnId,
-    status:
-      outcome.status === 'awaiting-user-continuation' ? 'blocked' : outcome.status,
+    status: outcome.status === 'awaiting-user-continuation' ? 'blocked' : outcome.status,
     answer: outcome.answer ?? null,
     ...(outcome.model ? { model: { ...outcome.model } } : {}),
     ...(outcome.error ? { error: { ...outcome.error } } : {}),

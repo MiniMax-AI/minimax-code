@@ -76,6 +76,30 @@
     "./ptc-script": {
       "types": "./src/ptc-script/index.ts",
       "import": "./dist/ptc-script/index.js"
+    },
+    "./desktop/space-drive-backend": {
+      "types": "./src/desktop/space-drive-backend.ts",
+      "import": "./dist/desktop/space-drive-backend.js"
+    },
+    "./desktop/matrix-mcp-stdio": {
+      "types": "./src/desktop/matrix-mcp-stdio.ts",
+      "import": "./dist/desktop/matrix-mcp-stdio.js"
+    },
+    "./cron": {
+      "types": "./src/cron/tool-defs.ts",
+      "import": "./dist/cron/tool-defs.js"
+    },
+    "./space": {
+      "types": "./src/space/index.ts",
+      "import": "./dist/space/index.js"
+    },
+    "./send-to-user": {
+      "types": "./src/send-to-user/index.ts",
+      "import": "./dist/send-to-user/index.js"
+    },
+    "./namespaced-tools": {
+      "types": "./src/namespaced-tools/index.ts",
+      "import": "./dist/namespaced-tools/index.js"
     }
   },
   "dependencies": {

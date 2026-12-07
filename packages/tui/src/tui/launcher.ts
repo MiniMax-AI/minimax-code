@@ -85,6 +85,7 @@ import {
   writeTuiThemeSetting,
 } from '../host/tui-settings.js';
 import { schedulePendingMcodePrefixUpdate } from '../update/prefix-update.js';
+import { validateBunnyStartup } from '../cli/contract.js';
 import {
   systemPromptRestartArguments,
   type SystemPromptOverrides,
@@ -93,6 +94,7 @@ import { MCODE_TUI_RESULT_PATH_ENV } from './automation/result-writer.js';
 import {
   MINIMAX_CODE_DEFAULT_AGENT_NAME,
   createTuiProductContext,
+  BUNNY_TUI_AGENT_NAME,
 } from '../product-context.js';
 import { startTuiStartupStatus, type TuiStartupStatus } from './startup-status.js';
 import type { McodeContextMode } from '@mavis/protocol/local';
@@ -101,6 +103,7 @@ const MINIMAX_CODE_EXIT_SLOGAN = 'Intelligence with everyone, bye~';
 export interface LaunchTuiOptions {
   version: string;
   initialPrompt?: string;
+  bunny?: boolean;
   model?: string;
   /**
    * `--advisor`: provider/model or off for the startup Session only; the default is unchanged. A
@@ -145,6 +148,7 @@ interface RuntimeLifecycleModule {
       version: string;
       surface: 'tui';
       defaultAgentName: string;
+      ptcDefaultOn: true;
       ptcLaunchOverride?: boolean;
       observability: TuiObservability;
       diagnosticUploadsEnabled: boolean;
@@ -205,7 +209,11 @@ export async function launchTui(
   options: LaunchTuiOptions,
   dependencies: LaunchTuiDependencies = {},
 ): Promise<void> {
-  const { defaultAgentName } = createTuiProductContext('tui');
+  const { defaultAgentName } = createTuiProductContext(
+    'tui',
+    options.bunny ? { defaultAgentName: BUNNY_TUI_AGENT_NAME } : {},
+  );
+  validateBunnyStartup(options);
   if (options.model !== undefined) parseHeadlessModelOverride(options.model.trim());
   if (options.model !== undefined && options.showSessionPicker) {
     throw new Error(
@@ -402,7 +410,8 @@ export async function launchTui(
           version: options.version,
           surface: 'tui',
           defaultAgentName,
-          ...(options.ptc ? { ptcLaunchOverride: true } : {}),
+          ptcDefaultOn: true,
+          ...(options.ptc !== undefined ? { ptcLaunchOverride: options.ptc } : {}),
           observability,
           diagnosticUploadsEnabled,
           ...(options.contextMode ? { contextMode: options.contextMode } : {}),
@@ -956,6 +965,38 @@ export function resolveRestartEnvironment(
   return region ? markLoginRestartHandoff({ ...environment, MAVIS_REGION: region }) : environment;
 }
 
+const RESTART_OPTIONS_WITH_REQUIRED_VALUES = new Set([
+  '--env',
+  '--lane',
+  '--profile',
+  '--resume',
+  '--tui-mode',
+  '--mode',
+  '-m',
+  '--model',
+  '--advisor',
+  '--system-prompt',
+  '--system-prompt-file',
+  '--append-system-prompt',
+  '--append-system-prompt-file',
+]);
+
+function bunnyRestartArguments(argv: readonly string[]): string[] {
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === undefined || argument === '--') break;
+    if (argument === '--bunny') return ['--bunny'];
+    if (RESTART_OPTIONS_WITH_REQUIRED_VALUES.has(argument)) {
+      index += 1;
+      continue;
+    }
+    if (argument === '--session' && argv[index + 1] && !argv[index + 1]?.startsWith('-')) {
+      index += 1;
+    }
+  }
+  return [];
+}
+
 export function resolveRestartArguments(
   executable: string,
   argv: readonly string[],
@@ -966,17 +1007,25 @@ export function resolveRestartArguments(
   const userArgs = argv.slice(nodeExecutable ? 2 : 1);
   const startupEnvironment = resolveTuiStartupEnvironmentOption(userArgs, true);
   const environmentArgs = startupEnvironment ? ['--env', startupEnvironment] : [];
+  const bunnyArgs = bunnyRestartArguments(userArgs);
   const resumeArgs = sessionId ? ['--session', sessionId] : [];
   const systemPromptArgs = systemPromptRestartArguments(userArgs);
   const promptArgs = initialPrompt ? [initialPrompt] : [];
   if (!nodeExecutable) {
-    return [...environmentArgs, ...systemPromptArgs, ...resumeArgs, ...promptArgs];
+    return [...environmentArgs, ...bunnyArgs, ...systemPromptArgs, ...resumeArgs, ...promptArgs];
   }
   const entryFile = argv[1];
   if (!entryFile || !isExistingFile(entryFile)) {
     throw new Error('Unable to restart MCode because its Node.js entry file is unavailable.');
   }
-  return [entryFile, ...environmentArgs, ...systemPromptArgs, ...resumeArgs, ...promptArgs];
+  return [
+    entryFile,
+    ...environmentArgs,
+    ...bunnyArgs,
+    ...systemPromptArgs,
+    ...resumeArgs,
+    ...promptArgs,
+  ];
 }
 
 function isNodeExecutable(executable: string): boolean {

@@ -82,7 +82,7 @@ const result = await build({
     "image-preview-worker": "packages/tui/src/host/image-preview-worker.ts",
     // run_code resolves its Worker beside the bundled caller (ptcWorkerUrl).
     "quickjs-worker":
-      "packages/local-runtime-v2/src/service/turn-system/agent-host/runner/ptc/quickjs-worker.ts",
+      "packages/harness/src/agent-host/runner/ptc/quickjs-worker.ts",
     "browser-program-worker":
       "packages/local-runtime-v2/src/service/browser-use/program/browser-program-worker.ts",
     'mcode-tools': 'packages/tui/src/cli/mcode-tools-entry.ts',

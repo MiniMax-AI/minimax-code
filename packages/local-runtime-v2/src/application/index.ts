@@ -9,8 +9,9 @@ export {
   type RuntimeServicesLifecycleState,
 } from "./session/runtime-services-lifecycle.js";
 export {
-  configureRuntimePluginHooks,
-  type RuntimePluginHookCompositionInput,
+  createRuntimePluginHookAuthNotifier,
+  createRuntimePluginHookConfig,
+  type RuntimePluginHookConfigInput,
 } from "./session/runtime-plugin-hook-composition.js";
 export {
   AgentApplication,

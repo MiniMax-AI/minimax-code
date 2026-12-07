@@ -5,8 +5,8 @@ import { streamSimple, type Context, type Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { compactContext } from "../../src/service/turn-system/compaction/algorithm/compact-context.js";
-import { createCheckpointSession } from "../../src/service/turn-system/compaction/execution/checkpoint-provider.js";
+import { compactContext } from "../../../harness/src/compaction/algorithm/compact-context.js";
+import { createCheckpointSession } from "../../../harness/src/compaction/execution/checkpoint-provider.js";
 
 const summary =
   "The synthetic file was read. Continue with the pending user request.";

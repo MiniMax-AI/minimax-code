@@ -13,11 +13,10 @@ export const migration: MigrationEntry = {
 };
 
 /**
- * Establish only the physical contract for centralized Session storage.
+ * 只建立集中式 Session storage 的物理契约。
  *
- * Legacy-row backfills, projection rebuilding, and JSONL publication belong to later migrations.
- * This migration only applies reversible additive DDL and does not substitute legacy owner markers
- * for physical postconditions.
+ * 旧行的数据回填、投影重建和 JSONL 发布属于后续 migration；本 migration 只做可回滚的
+ * additive DDL，且不读取 legacy owner marker 来替代物理后置条件。
  */
 function createSessionStorage(database: Database): void {
   const adoptsLegacyProjects = matchesLegacyProjectSource(database);
@@ -798,8 +797,8 @@ const TURN_INGRESS_ADOPTION_COLUMNS: readonly AdoptionColumn[] = [
 ] as const;
 
 /**
- * The legacy Project table's project_kind requires a later data migration to distinguish
- * default/workspace. Leave it NULL here so m0005 does not rewrite historical Project identities.
+ * 旧 Project 表的 project_kind 需要后续数据迁移判定 default/workspace；这里保持 NULL，
+ * 避免 m0005 擅自改写历史 Project 身份。
  */
 const PROJECT_ADOPTION_COLUMNS: readonly AdoptionColumn[] = [
   { name: 'project_kind', definition: 'TEXT' },

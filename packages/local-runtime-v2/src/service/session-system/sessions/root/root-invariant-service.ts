@@ -1,8 +1,9 @@
+import type { AgentSurfacePolicy } from '../../contracts.js';
 import type { SessionRecord, SessionRepository } from '../repo/contract.js';
 import type { SessionRootCreationCapability } from '../lifecycle/record-service.js';
 import { SessionRootSwapError } from '../repo/contract.js';
 import { isSameSessionAgentName } from '../agent-name.js';
-import { buildArchivedRootTitle } from './archived-root-title.js';
+import { buildArchivedRootTitle, resolveArchiveTitleLocale } from './archived-root-title.js';
 
 export interface RootAgentRecord {
   readonly agentName: string;
@@ -35,6 +36,8 @@ export interface RootReplacementCommit {
 export interface RootSessionInvariantServiceOptions {
   readonly sessions: Pick<SessionRepository, 'get' | 'listRootPage' | 'swapRoot'>;
   readonly agents: RootAgentPort;
+  /** Which Agents keep their Root Sessions hidden, including a replacement Root. */
+  readonly agentSurfaces?: Pick<AgentSurfacePolicy, 'hidesRootSessions'>;
   readonly creation: SessionRootCreationCapability;
   readonly legacyRoot?: { adopt(agentName: string): Promise<SessionRecord | undefined> };
   readonly locale?: () => string;
@@ -96,7 +99,7 @@ export class RootSessionInvariantService {
       archivedRootTitle: buildArchivedRootTitle({
         oldTitle: previousRoots[0]?.title,
         fallbackName,
-        locale: this.options.locale?.(),
+        locale: this.options.locale?.() ?? resolveArchiveTitleLocale(),
       }),
     };
   }
@@ -105,9 +108,11 @@ export class RootSessionInvariantService {
     plan: RootReplacementPlan,
     options: { readonly linkPreviousRootsToNext?: boolean } = {},
   ): Promise<RootReplacementCommit> {
+    const hidden = await this.options.agentSurfaces?.hidesRootSessions(plan.agentName);
     try {
       const swapped = await this.options.sessions.swapRoot({
         agentName: plan.agentName,
+        ...(hidden ? { visibility: 'hidden' as const } : {}),
         nextRootSessionId: plan.nextRoot.sessionId,
         archivedRootTitle: plan.archivedRootTitle,
         ...(options.linkPreviousRootsToNext ? { linkPreviousRootsToNext: true } : {}),

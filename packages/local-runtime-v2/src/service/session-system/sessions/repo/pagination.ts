@@ -1,3 +1,6 @@
+import { and, asc, desc, eq, gt, lt, or, type SQL } from 'drizzle-orm';
+
+import { sessions as s } from '../../../../infra/db/schema/sessions.js';
 import type { SessionPage, SessionRecord } from './contract.js';
 
 export interface RecencyCursor {
@@ -44,6 +47,23 @@ export function sessionCreationPageFromRows(
     hasMore,
     ...(hasMore && last ? { nextCursor: encodeCreationCursor(last, originCronId) } : {}),
   };
+}
+
+export function recencyCursorPredicate(cursor: RecencyCursor | undefined): SQL | undefined {
+  if (!cursor) return undefined;
+  return or(
+    lt(s.updatedAtMs, cursor.updatedAtMs),
+    and(eq(s.updatedAtMs, cursor.updatedAtMs), lt(s.createdAtMs, cursor.createdAtMs)),
+    and(
+      eq(s.updatedAtMs, cursor.updatedAtMs),
+      eq(s.createdAtMs, cursor.createdAtMs),
+      gt(s.sessionId, cursor.sessionId),
+    ),
+  );
+}
+
+export function recencyOrder(): [SQL, SQL, SQL] {
+  return [desc(s.updatedAtMs), desc(s.createdAtMs), asc(s.sessionId)];
 }
 
 export function normalizePageLimit(value: number | undefined, maximum = 200): number {

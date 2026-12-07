@@ -25,17 +25,11 @@ Effort 逐档发出的请求共用它（与会话内切换档位时 ID 不变一
 name 大小写不敏感地覆盖静态配置，其他请求头保持原值。普通 Zen
 `/zen/v1`、`/inference/v1`、代理地址和其他 Provider 不自动应用这项策略。
 
-## 目录
+## 模块边界
 
-- `contracts.ts`：共享配置 read model、解析与 Provider capability contract；
-- `identity.ts`：Provider ID、来源与 API 协议的唯一身份定义；
-- `initialize.ts`：绑定 profile 配置端口并组装进程级 Model System owner；
-- `resolution/`：Provider、BYOK、model ref、thinking 与 credential 解析；
-- `catalog/`：模型列表、Provider view、缓存与选择；
-- `connectivity/`：Provider 请求规则、模型发现与连接测试；
-- `management/`：Provider 配置变更与 MiniMax Context 工作流；
-- `codex-oauth.ts`：Codex OAuth 登录状态；
-- `index.ts`：唯一公开入口，仅做 re-export。
+Provider ID、来源与 API 协议在 [identity.ts](./identity.ts) 统一定义。[initialize.ts](./initialize.ts) 绑定 profile 配置端口并组装进程内共享的 Model System。
+
+[common-config-store.ts](./common-config-store.ts) 在 Runtime 内缓存 Apollo 的 `common_config`。启动时读取，成功后每 27 到 30 分钟刷新。刷新失败时同步返回上次成功读取的值。首次读取成功前，以约 30 秒为起点，按倍数延长重试间隔。
 
 其他 service 的生产代码只从 `service/model-system/index.ts` 导入。当前 AgentHost
 preparation 消费 resolution capability，ModelProvider Controller 和 Session

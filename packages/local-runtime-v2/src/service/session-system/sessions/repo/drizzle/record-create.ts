@@ -4,6 +4,8 @@ import { normalizeSessionType } from './normalization.js';
 export function recordFromCreate(input: SessionCreateInput, nowMs: number): SessionRecord {
   const sessionType = normalizeSessionType(input.sessionType ?? 'branch');
   return {
+    ...(input.agentShell ? { agentShell: input.agentShell } : {}),
+    ...whenPresentAgentShellPreference(input.agentShellPreference),
     ...recordIdentityFields(input, sessionType),
     ...recordStateFields(input),
     ...recordErrorFields(input),
@@ -26,10 +28,13 @@ function recordIdentityFields(
   | 'sessionType'
   | 'sessionKind'
   | 'title'
+  | 'titleSource'
   | 'parentSessionId'
   | 'purpose'
   | 'originCronId'
+  | 'miniAppOrigin'
   | 'isDefaultWorkspace'
+  | 'projectWorkspaceDir'
   | 'runLocation'
   | 'appMode'
 > {
@@ -41,10 +46,13 @@ function recordIdentityFields(
     sessionType,
     sessionKind: input.sessionKind ?? 'conversation',
     title: input.title ?? null,
+    titleSource: input.titleSource ?? (input.title?.trim() ? 'manual' : 'default'),
     parentSessionId: input.parentSessionId ?? null,
     purpose: input.purpose,
     originCronId: input.originCronId,
+    miniAppOrigin: input.miniAppOrigin,
     isDefaultWorkspace: input.isDefaultWorkspace,
+    projectWorkspaceDir: input.projectWorkspaceDir,
     runLocation: input.runLocation,
     ...appModeFields(sessionType, input.appMode),
   };
@@ -100,17 +108,21 @@ function recordProvenanceFields(
   nowMs: number,
 ): Pick<
   SessionRecord,
+  | 'sideChatOrigin'
   | 'origin'
   | 'sessionOrigin'
   | 'sessionDataVersion'
+  | 'createdBySessionId'
   | 'scratchpadPath'
   | 'createdAtMs'
   | 'updatedAtMs'
 > {
   return {
     origin: input.origin,
+    sideChatOrigin: input.sideChatOrigin,
     sessionOrigin: input.sessionOrigin,
     sessionDataVersion: input.sessionDataVersion,
+    ...(input.createdBySessionId ? { createdBySessionId: input.createdBySessionId } : {}),
     scratchpadPath: input.scratchpadPath,
     createdAtMs: input.createdAtMs ?? nowMs,
     updatedAtMs: input.updatedAtMs ?? nowMs,
@@ -123,4 +135,10 @@ function appModeFields(
 ): Partial<Pick<SessionRecord, 'appMode'>> {
   if (sessionType === 'root' || appMode === undefined) return {};
   return { appMode };
+}
+
+function whenPresentAgentShellPreference(
+  preference: SessionRecord['agentShellPreference'],
+): Partial<Pick<SessionRecord, 'agentShellPreference'>> {
+  return preference ? { agentShellPreference: preference } : {};
 }

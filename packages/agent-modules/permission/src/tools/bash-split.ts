@@ -596,7 +596,6 @@ export function splitShellSourceSegments(input: string, preservePipes = false): 
         i++;
         continue;
       }
-      // Check for && or ||
       if ((ch === '&' && folded[i + 1] === '&') || (ch === '|' && folded[i + 1] === '|')) {
         flushSegment();
         i++; // skip second char of && or ||

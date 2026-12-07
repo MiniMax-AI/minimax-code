@@ -4,10 +4,6 @@
  * Based on permission_design.md sections 2 and 5.
  */
 
-// ---------------------------------------------------------------------------
-// Permission Behavior & Mode
-// ---------------------------------------------------------------------------
-
 export type PermissionBehavior = 'allow' | 'deny' | 'ask';
 
 export type PermissionMode =
@@ -17,10 +13,6 @@ export type PermissionMode =
   | 'auto'
   | 'dontAsk'
   | 'off';
-
-// ---------------------------------------------------------------------------
-// Permission Rule
-// ---------------------------------------------------------------------------
 
 export type PermissionRuleValue = {
   toolName: string;
@@ -52,10 +44,6 @@ export type ShellPermissionRule =
   | { type: 'prefix'; prefix: string }
   | { type: 'wildcard'; pattern: string }
   | { type: 'argvPrefix'; argv: string[] };
-
-// ---------------------------------------------------------------------------
-// Decision Reason
-// ---------------------------------------------------------------------------
 
 export type DecisionReason =
   | { type: 'rule'; rule: PermissionRule }
@@ -195,10 +183,6 @@ export type CandidateScopeGroup = {
   candidates: readonly CandidateScope[];
 };
 
-// ---------------------------------------------------------------------------
-// Path Check Context
-// ---------------------------------------------------------------------------
-
 export type PathCheckContext = {
   workingDirectory: string;
   allowedWorkingPaths?: string[];
@@ -224,10 +208,6 @@ export type PathCheckContext = {
    */
   sessionOwnedReadablePaths?: readonly string[];
 };
-
-// ---------------------------------------------------------------------------
-// Permission Update
-// ---------------------------------------------------------------------------
 
 export type PermissionUpdate =
   | {

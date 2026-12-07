@@ -30,6 +30,11 @@ export interface TuiCommandContext {
   readonly sideMode?: boolean;
   /** False in a package that does not ship the advisor (`beta.advisor`). */
   readonly advisorAvailable?: boolean;
+  /**
+   * True when Bunny is the default Agent: its one main conversation restarts in place with
+   * `/new-bunny`, so `/new` is not offered (typing it still gets a hint).
+   */
+  readonly bunnyContextReset?: boolean;
 }
 
 /**
@@ -85,6 +90,8 @@ export interface TuiCommand {
    * hint are exact-token commands.
    */
   argumentHint?: string;
+  /** Submit the bare command on Enter while keeping Tab and space argument completion. */
+  submitOnEnter?: boolean;
   /** Pi-compatible argument candidates, resolved when the Composer queries this command. */
   getArgumentCompletions?: SlashCommand['getArgumentCompletions'];
   shortcut?: string;
@@ -139,6 +146,7 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     aliases: ['clear'],
     category: 'Session',
     runAvailability: 'idle',
+    visibleWhen: (context) => context.bunnyContextReset !== true,
   },
   {
     name: 'update',
@@ -307,6 +315,7 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     description: 'Choose or inspect the Runtime permission mode',
     category: 'Runtime',
     argumentHint: '[status | ask | auto | full]',
+    submitOnEnter: true,
     getArgumentCompletions: argumentCompleter([
       ['status', 'Show the current permission mode'],
       ['ask', 'Use Ask mode'],
@@ -426,10 +435,12 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
   {
     ...TUI_COMMAND_DESCRIPTORS.advisor,
     category: 'Runtime',
-    argumentHint: '[on | off]',
+    argumentHint: '[model | on | off]',
+    submitOnEnter: true,
     visibleWhen: (context) => context.advisorAvailable !== false,
     unavailableReason: 'The advisor is turned off (beta.advisor: false in config.yaml).',
     getArgumentCompletions: argumentCompleter([
+      ['model', 'Choose an advisor model'],
       ['on', 'Turn the advisor on for all sessions'],
       ['off', 'Turn the advisor off for all sessions; their choices are kept'],
     ]),
@@ -651,10 +662,11 @@ export function createTuiCommandCatalog(
     },
     get slashCommands() {
       return resolveTuiCommandVisibility(commands, context(), 'default').map(
-        ({ name, description, argumentHint, getArgumentCompletions }) => ({
+        ({ name, description, argumentHint, submitOnEnter, getArgumentCompletions }) => ({
           name,
           description,
           ...(argumentHint ? { argumentHint } : {}),
+          ...(submitOnEnter ? { submitOnEnter } : {}),
           ...(getArgumentCompletions ? { getArgumentCompletions } : {}),
         }),
       );

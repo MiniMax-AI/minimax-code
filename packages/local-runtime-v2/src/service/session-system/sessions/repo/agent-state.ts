@@ -1,7 +1,29 @@
 import { sessionAgentState } from '../../../../infra/db/schema/sessions.js';
-import type { AgentSessionStateMutation, AgentSessionStateWriteResult } from './contract.js';
+import type {
+  AgentSessionStateMutation,
+  AgentSessionStateWriteResult,
+  AgentSessionTerminalOutcome,
+  AgentTurnTerminal,
+} from './contract.js';
 
 export type AgentStateRow = typeof sessionAgentState.$inferSelect;
+
+const AGENT_TERMINAL_OUTCOMES: readonly AgentSessionTerminalOutcome[] = [
+  'completed',
+  'failed',
+  'aborted',
+];
+
+/**
+ * Reads the durable Agent terminal fact, narrowing the free-form
+ * `terminal_outcome` column to the domain value. A row without a terminal
+ * write carries `null`, which is not one of the outcomes and yields undefined.
+ */
+export function agentTurnTerminal(row: AgentStateRow | undefined): AgentTurnTerminal | undefined {
+  if (!row) return undefined;
+  const outcome = AGENT_TERMINAL_OUTCOMES.find((candidate) => candidate === row.terminalOutcome);
+  return outcome ? { turnId: row.turnId, outcome } : undefined;
+}
 
 export function decideAgentState(
   current: AgentStateRow | undefined,

@@ -207,6 +207,7 @@ export const LEGACY_METRIC_NAMES = [
   'session_title_generation_total',
   'started_total',
   'subagent_finish_total',
+  'subagent_model_rule_total',
   'subagent_resolve_total',
   'subagent_tool_policy_total',
   'team_cycle_completed_total',

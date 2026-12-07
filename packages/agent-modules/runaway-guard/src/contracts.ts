@@ -52,6 +52,11 @@ export interface RunawayGuardPollingProgressControl {
   readonly mode: 'continuous' | 'reset';
   /** Only trusted, structured polling observations may consume the shared reminder allowance. */
   readonly reminderEligible?: boolean;
+  /**
+   * Optional monotonic output cursor (for example `next_offset` on PTC `task_output`
+   * receipts). Strictly advancing past the task's prior cursor resets its no-progress streak.
+   */
+  readonly cursor?: number;
 }
 
 /** Host-owned facts that are already structured and verified before StepView projection. */
@@ -129,6 +134,11 @@ export interface RunawayGuardChildStep {
    * family like a native call; without them it groups failures across tools.
    */
   readonly toolErrorCode?: string;
+  /**
+   * Structured progress projected from the parent's host-verified envelope
+   * (for example trusted PTC `task_output` receipts).
+   */
+  readonly progress?: RunawayGuardProgressProjection;
 }
 
 export interface RunawayGuardObservation {

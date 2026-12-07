@@ -156,7 +156,7 @@ export function classifyMcodeInstallPath(
     return 'bun-global';
   }
   if (
-    /\/lib\/node_modules\/@minimax(?:-ai)?\/code$/u.test(normalized) ||
+    /\/lib(?:64)?\/node_modules\/@minimax(?:-ai)?\/code$/u.test(normalized) ||
     /\/npm\/node_modules\/@minimax(?:-ai)?\/code$/u.test(normalized)
   ) {
     return 'npm-global';
@@ -212,6 +212,7 @@ export function classifyNpmGlobalInstall(
       ? [platformPath.join(globalPrefix, 'node_modules', packageName)]
       : [
           platformPath.join(globalPrefix, 'lib', 'node_modules', packageName),
+          platformPath.join(globalPrefix, 'lib64', 'node_modules', packageName),
           platformPath.join(globalPrefix, 'node_modules', packageName),
         ];
   return candidates.some(
@@ -360,6 +361,7 @@ export function bindMcodeNpmCommandToRuntime(
     ...(path.basename(npmExecutable) === 'npm-cli.js' ? [npmExecutable] : []),
     path.join(npmDirectory, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
     path.join(npmDirectory, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(npmDirectory, '..', 'lib64', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
   ];
   const npmCli =
     candidates.find((file) => existsSync(file) && statSync(file).isFile()) ??
@@ -388,6 +390,7 @@ function resolveRuntimeNpmForNativeShim(
   return [
     path.join(runtimeDirectory, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
     path.join(runtimeDirectory, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(runtimeDirectory, '..', 'lib64', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
   ].find((file) => existsSync(file) && statSync(file).isFile());
 }
 
@@ -524,8 +527,9 @@ export function resolveMcodeNpmPrefixInstall(
   const nodeModules = platformPath.dirname(platformPath.dirname(identity.packageRoot));
   if (platformPath.basename(nodeModules).toLocaleLowerCase() !== 'node_modules') return undefined;
   const nodeModulesParent = platformPath.dirname(nodeModules);
+  const parentName = platformPath.basename(nodeModulesParent);
   const packagePrefix =
-    platform !== 'win32' && platformPath.basename(nodeModulesParent) === 'lib'
+    platform !== 'win32' && (parentName === 'lib' || parentName === 'lib64')
       ? platformPath.dirname(nodeModulesParent)
       : nodeModulesParent;
   const receipt = findNpmPrefixReceipt(packagePrefix, identity.packageRoot, platform, platformPath);

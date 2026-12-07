@@ -5,7 +5,6 @@
  * package for convenient single-import usage.
  */
 
-// dangerous-patterns
 export {
   CROSS_PLATFORM_CODE_EXEC,
   DANGEROUS_BASH_PATTERNS,

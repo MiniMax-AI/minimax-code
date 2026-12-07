@@ -214,7 +214,6 @@ export class CronExecutor {
         }
         sessionId = sid;
       } else {
-        // mode === 'new'
         const newResult = await agentService.newSession(
           backgroundCtx(),
           state.agentName,
@@ -326,7 +325,6 @@ export class CronExecutor {
         return { executed: false, reason: 'enqueued', sessionId, queuedSend };
       }
 
-      // Send message
       logger.info(
         ctx,
         `[cron] Executing task: agent=${state.agentName} cron=${state.cronName} sessionId=${sessionId}`,

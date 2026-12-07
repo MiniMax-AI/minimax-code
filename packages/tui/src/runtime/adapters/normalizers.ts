@@ -1,4 +1,8 @@
-import type { CliService, SessionInfoView } from '@mavis/local-runtime-v2/cli-service';
+import type {
+  CliDispatchedTaskSession,
+  CliService,
+  SessionInfoView,
+} from '@mavis/local-runtime-v2/cli-service';
 import type {
   TuiAccountStatus,
   TuiEditMessageResult,
@@ -20,6 +24,29 @@ type CliEditSessionMessageResp = Awaited<ReturnType<CliService['editSessionMessa
 type CliSessionInputSummaryView = NonNullable<
   CliListSessionInputSummariesResp['summaries']
 >[number];
+
+/**
+ * A dispatched task's Session, read from the Runtime's task graph rather than from
+ * a Session list. Only the fields the delegation set renders are kept; the assigner
+ * link travels beside the Session, not on it.
+ */
+export function normalizeDispatchedTaskSession(task: CliDispatchedTaskSession): TuiSession {
+  return compact({
+    sessionId: task.sessionId,
+    assignmentCompletionState: task.assignmentCompletionState,
+    agentName: task.agentName,
+    title: task.title,
+    sessionType: task.sessionType,
+    sessionKind: task.sessionKind,
+    purpose: task.purpose,
+    archived: task.archived,
+    workspaceDir: task.workspaceDir,
+    createdAt: task.createdAtMs,
+    updatedAt: task.updatedAtMs,
+    status: task.status,
+    errorMessage: task.errorMessage,
+  });
+}
 
 export function normalizeSessionInfoView(session: SessionInfoView): TuiSession {
   if (!session.sessionId) throw new Error('Runtime returned a Session without sessionId.');
@@ -64,10 +91,15 @@ function normalizeSessionModelSelection(
 ): TuiSessionModelSelection | undefined {
   if (!model) return undefined;
   const effort = model.thinking?.effort?.trim();
+  const contextLimit =
+    model.contextLimit !== undefined && Number.isFinite(Number(model.contextLimit))
+      ? Number(model.contextLimit)
+      : undefined;
   const normalized: TuiSessionModelSelection = {
     ...(model.providerId ? { providerId: model.providerId } : {}),
     ...(model.modelId ? { modelId: model.modelId } : {}),
     ...(model.variant !== undefined ? { variant: model.variant } : {}),
+    ...(contextLimit !== undefined && contextLimit > 0 ? { contextLimit } : {}),
     ...(effort ? { thinking: { effort } } : {}),
   };
   return Object.keys(normalized).length > 0 ? normalized : undefined;

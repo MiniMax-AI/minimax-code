@@ -106,7 +106,7 @@ function setup(input: {
     thinkingLevel: 'high',
     streamFn: provider.streamFn,
   };
-  const recordUsage = vi.fn(async () => undefined);
+  const logger = { info: vi.fn() };
   const resolveModel = vi.fn(
     input.resolveModel ??
       (async () => (input.resolved === 'unavailable' ? undefined : { agentConfig: {}, llm })),
@@ -115,7 +115,7 @@ function setup(input: {
     captures: { read: () => input.material ?? MATERIAL },
     resolveModel,
     buildPayloadTransform: () => undefined,
-    recordUsage,
+    logger,
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.usageRecorder ? { usageRecorder: input.usageRecorder } : {}),
     nowMs: (() => {
@@ -132,12 +132,29 @@ function setup(input: {
     toolCallId: 'call-advisor',
   } as unknown as LocalRuntimeToolContext;
   const tool = createAdvisorTool(dependencies);
-  return { tool, ctx, provider, recordUsage, resolveModel };
+  return { tool, ctx, provider, logger, resolveModel };
+}
+
+/** The settlement log line of a consultation: the scope every call shares, plus `fields`. */
+function expectSettledLog(
+  logger: { info: ReturnType<typeof vi.fn> },
+  fields: Record<string, unknown>,
+): void {
+  expect(logger.info).toHaveBeenCalledWith(
+    {
+      session_id: 'session-main',
+      turn_id: 'turn-7',
+      advisor_model: 'provider-advisor/advisor-large',
+      duration_ms: expect.any(Number),
+      ...fields,
+    },
+    '[advisor] tool consultation settled',
+  );
 }
 
 describe('advisor tool execution', () => {
-  it('returns the advice and records its own usage row', async () => {
-    const { tool, ctx, provider, recordUsage } = setup({
+  it('returns the advice and logs its own usage, without writing a session usage row', async () => {
+    const { tool, ctx, provider, logger } = setup({
       response: final('stop', [
         { type: 'thinking', thinking: 'considering' },
         { type: 'text', text: 'Check the tokenizer callers first.' },
@@ -164,12 +181,17 @@ describe('advisor tool execution', () => {
     expect(request?.context.messages[0]?.role).toBe('user');
     expect(JSON.stringify(request?.context.messages[0])).toContain('Refactor the parser');
     expect(request?.options).toMatchObject({ apiKey: 'advisor-key', reasoning: 'high' });
-    expect(recordUsage).toHaveBeenCalledWith({
-      sessionId: 'session-main',
-      turnId: 'turn-7',
-      model: { provider: 'provider-advisor', id: 'advisor-large' },
-      messages: [expect.objectContaining({ role: 'assistant', usage: expect.any(Object) })],
+    // The consultation writes no usage row into the Session's table: the log line is its record.
+    expectSettledLog(logger, {
+      outcome: 'advice',
+      input_tokens: 900,
+      cache_read_tokens: 100,
+      cache_write_tokens: 0,
+      output_tokens: 120,
     });
+    const logged = JSON.stringify(logger.info.mock.calls);
+    expect(logged).not.toContain('Check the tokenizer callers first.');
+    expect(logged).not.toContain('advisor-key');
   });
 
   it('marks advice cut off at the advisor output limit', async () => {
@@ -190,7 +212,7 @@ describe('advisor tool execution', () => {
     ['Messages API', 'prompt is too long: 230000 tokens > 200000 maximum'],
     ['Zhipu', 'Prompt exceeds max length'],
   ])('reports a conversation larger than the advisor window (%s)', async (_label, errorMessage) => {
-    const { tool, ctx, recordUsage } = setup({ response: final('error', [], errorMessage) });
+    const { tool, ctx, logger } = setup({ response: final('error', [], errorMessage) });
 
     const result = await tool.impl.execute(ctx, {});
 
@@ -199,7 +221,8 @@ describe('advisor tool execution', () => {
     );
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ outcome: 'context_overflow' });
-    expect(recordUsage).toHaveBeenCalledOnce();
+    expect(logger.info).toHaveBeenCalledOnce();
+    expect(logger.info.mock.calls[0]?.[0]).toMatchObject({ outcome: 'context_overflow' });
   });
 
   it('leaves out the oldest messages after the task to fit the advisor input limit', async () => {
@@ -257,7 +280,7 @@ describe('advisor tool execution', () => {
   });
 
   it('never falls back to another model when the selected one is unavailable', async () => {
-    const { tool, ctx, provider, recordUsage } = setup({ resolved: 'unavailable' });
+    const { tool, ctx, provider, logger } = setup({ resolved: 'unavailable' });
 
     const result = await tool.impl.execute(ctx, {});
 
@@ -271,7 +294,8 @@ describe('advisor tool execution', () => {
       outcome: 'model_unavailable',
     });
     expect(provider.requests).toHaveLength(0);
-    expect(recordUsage).not.toHaveBeenCalled();
+    // No request was sent, so the settlement carries no usage to log.
+    expectSettledLog(logger, { outcome: 'model_unavailable' });
   });
 
   it('returns Cancelled when the user stops the Turn during the request', async () => {
@@ -289,6 +313,35 @@ describe('advisor tool execution', () => {
     expect(result.text).toBe('Cancelled.');
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ outcome: 'cancelled' });
+  });
+
+  it('asks with its own cache key and a breakpoint at the end of the conversation', async () => {
+    const { tool, ctx, provider } = setup({});
+
+    await tool.impl.execute(ctx, {});
+
+    const options = provider.requests[0]?.options as {
+      sessionId?: string;
+      onPayload?: (params: unknown, model: unknown) => unknown;
+    };
+    expect(options.sessionId).toBe('session-main:advisor');
+    const content = provider.requests[0]?.context.messages[0]?.content as { text: string }[];
+    const payload = {
+      messages: [
+        {
+          role: 'user',
+          content: content.map((block, index) => ({
+            type: 'text',
+            text: block.text,
+            ...(index === content.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
+          })),
+        },
+      ],
+    };
+    const sent = (await options.onPayload?.(payload, undefined)) as typeof payload;
+    expect(sent.messages[0]?.content.at(-2)).toMatchObject({
+      cache_control: { type: 'ephemeral' },
+    });
   });
 
   it('sends images only to an advisor model that accepts image input', async () => {
@@ -313,8 +366,14 @@ describe('advisor tool execution', () => {
 
     const sent = (provider: ReturnType<typeof setup>['provider']) =>
       provider.requests[0]?.context.messages[0]?.content as { type: string }[];
-    expect(sent(withImages.provider).map((part) => part.type)).toEqual(['text', 'image', 'text']);
-    expect(sent(textOnly.provider).map((part) => part.type)).toEqual(['text']);
+    // The closing lines are a block of their own (advisor-transcript.ts).
+    expect(sent(withImages.provider).map((part) => part.type)).toEqual([
+      'text',
+      'image',
+      'text',
+      'text',
+    ]);
+    expect(sent(textOnly.provider).map((part) => part.type)).toEqual(['text', 'text']);
     expect(JSON.stringify(sent(textOnly.provider))).toContain('[image omitted]');
   });
 });
@@ -353,7 +412,7 @@ describe('advisor tool review, accounting and call limit', () => {
           request_id: 'req-advisor',
         },
       });
-      const { tool, ctx, provider, recordUsage } = setup({
+      const { tool, ctx, provider, logger } = setup({
         response: final('error', content, body),
       });
 
@@ -368,7 +427,9 @@ describe('advisor tool review, accounting and call limit', () => {
       );
       expect(JSON.stringify(result)).not.toContain('GATEWAY-GUIDE');
       expect(JSON.stringify(result)).not.toContain('blocked words');
-      expect(recordUsage).toHaveBeenCalledOnce();
+      expect(logger.info).toHaveBeenCalledOnce();
+      expect(logger.info.mock.calls[0]?.[0]).toMatchObject({ outcome: 'withheld' });
+      expect(JSON.stringify(logger.info.mock.calls)).not.toContain('GATEWAY-GUIDE');
     },
   );
 
@@ -392,9 +453,65 @@ describe('advisor tool review, accounting and call limit', () => {
     ).toBe(true);
   });
 
+  it('judges a result the user looks at by the latest images of it', async () => {
+    const { tool, ctx, provider } = setup({
+      modelInput: ['text', 'image'],
+      response: final('stop', [{ type: 'text', text: 'Capture the first screen.' }]),
+    });
+
+    await tool.impl.execute(ctx, {});
+
+    const systemPrompt = provider.requests[0]?.context.systemPrompt ?? '';
+    const rules = systemPrompt.slice(systemPrompt.indexOf('Rules:'));
+    expect(rules).toContain(
+      'When the deliverable is something the user looks at, judge the requirements in step 1 against the images of it. When the transcript contains images of the result, study the most recent ones before you answer',
+    );
+    expect(rules).toContain("is the interface in the user's language");
+    expect(rules).toContain(
+      "Images of the result are stronger evidence than the agent's own description of it.",
+    );
+    expect(rules).toContain(
+      'no recent image shows it as the user will first open it (the whole first screen after the latest change, at a desktop size and at any other screen size the request names), ask the agent to capture exactly that',
+    );
+    expect(rules).not.toContain('Images do not reach you in this session');
+    expect(
+      rules.endsWith('Keep the advice under 300 words unless the situation genuinely needs more.'),
+    ).toBe(true);
+  });
+
+  // A text-only advisor model reads `[image omitted]`, and a text-only main model leaves
+  // `(tool image omitted: ...)` in the transcript. Every new screenshot would reach such an
+  // advisor as a placeholder again, so a capture it asked for could never be met.
+  it('asks for no capture when images cannot reach the advisor', async () => {
+    const textAdvisor = setup({ modelInput: ['text'] });
+    const textMain = setup({
+      modelInput: ['text', 'image'],
+      material: { ...MATERIAL, imagesKept: false },
+    });
+
+    await textAdvisor.tool.impl.execute(textAdvisor.ctx, {});
+    await textMain.tool.impl.execute(textMain.ctx, {});
+
+    for (const { provider } of [textAdvisor, textMain]) {
+      const systemPrompt = provider.requests[0]?.context.systemPrompt ?? '';
+      const rules = systemPrompt.slice(systemPrompt.indexOf('Rules:'));
+      expect(rules).toContain(
+        "Images do not reach you in this session; any you see mentioned were left out. Judge the result by the agent's files, outputs and test results, and do not ask it to capture or show images. When the deliverable is something the user looks at, say that you have not seen it.",
+      );
+      expect(rules).not.toContain('study the most recent ones');
+      expect(rules).not.toContain('Images of the result are stronger evidence');
+      expect(rules).not.toContain('ask the agent to capture exactly that');
+      expect(
+        rules.endsWith(
+          'Keep the advice under 300 words unless the situation genuinely needs more.',
+        ),
+      ).toBe(true);
+    }
+  });
+
   it('stops a request that outlives the call limit and lets the main model continue', async () => {
     let requestSignal: AbortSignal | undefined;
-    const { tool, ctx, recordUsage } = setup({
+    const { tool, ctx, logger } = setup({
       timeoutMs: 20,
       // The provider never answers, like the calls that hung for hours in evaluation.
       response: (signal) =>
@@ -413,7 +530,8 @@ describe('advisor tool review, accounting and call limit', () => {
     );
     // The request itself is stopped, not left running in the background.
     expect(requestSignal?.aborted).toBe(true);
-    expect(recordUsage).not.toHaveBeenCalled();
+    expect(logger.info.mock.calls[0]?.[0]).toMatchObject({ outcome: 'timed_out' });
+    expect(logger.info.mock.calls[0]?.[0]).not.toHaveProperty('input_tokens');
   });
 
   it('counts model resolution against the same call limit', async () => {
@@ -522,7 +640,8 @@ describe('advisor tool interrupted by user steering', () => {
     });
     expect(fixture.provider.requests).toHaveLength(1);
     expect((fixture.provider.requests[0]?.options?.signal as AbortSignal).aborted).toBe(true);
-    expect(fixture.recordUsage).not.toHaveBeenCalled();
+    expect(fixture.logger.info.mock.calls[0]?.[0]).toMatchObject({ outcome: 'steered' });
+    expect(fixture.logger.info.mock.calls[0]?.[0]).not.toHaveProperty('output_tokens');
   });
 
   it('sends no advisor request when user steering is already pending at the call', async () => {

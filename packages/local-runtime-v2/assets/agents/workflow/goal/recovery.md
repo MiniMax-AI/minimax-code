@@ -1,5 +1,5 @@
-Goal recovery check: This Goal is resuming after a retracted Turn or Runtime recovery. The
-conversation excerpt may be incomplete or stale.
+Goal recovery check: This Goal is resuming after a user resume, a budget change, a retracted Turn,
+or Runtime recovery. The conversation excerpt may be incomplete or stale.
 
 - Before taking any other action, call get_goal and use its returned goal id, objective, and status
   as the durable source of truth.

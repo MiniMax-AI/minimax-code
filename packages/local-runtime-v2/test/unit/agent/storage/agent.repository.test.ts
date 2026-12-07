@@ -30,14 +30,14 @@ import { createV2AgentExecutionSource } from "../../../../src/application/agent/
 import { createV2AgentProfileSource } from "../../../../src/application/agent/profile-source.js";
 import { createSessionRepository } from "../../../../src/service/session-system/sessions/repo/drizzle.js";
 import { SessionRecordService } from "../../../../src/service/session-system/sessions/lifecycle/record-service.js";
-import { readSessionAgentExecutionSnapshot } from "../../../../src/service/turn-system/agent-host/preparation/session-agent-execution-snapshot.js";
+import { readSessionAgentExecutionSnapshot } from "@mavis/harness";
 import { AgentImportService } from "../../../../src/service/agent/application/agent-import.js";
 import { LocalAgentService } from "../../../../src/service/agent/application/agent.service.js";
 import { createTestAgentService } from "../../../helpers/agent-service.js";
 import { AgentFiles } from "../../../../src/service/agent/storage/agent-files.js";
 import { DrizzleAgentRepository } from "../../../../src/service/agent/storage/agent.repository.js";
 import { encryptIdentityField } from "../../../../src/service/agent/storage/identity-codec.js";
-import { projectLocalAgentReferencesForModel } from "../../../../src/service/turn-system/agent-host/preparation/agent-prompt-surface.js";
+import { projectLocalAgentReferencesForModel } from "../../../../../harness/src/agent-host/preparation/agent-prompt-surface.js";
 import type { AgentSystemFactCallbacks } from "../../../../src/service/agent/contracts.js";
 
 vi.mock("../../../../src/compat/v1/cron.js", () => ({

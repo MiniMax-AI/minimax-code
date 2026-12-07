@@ -17,8 +17,6 @@ import { Type, type Static } from '@sinclair/typebox';
 
 import type { ToolDefinition } from '@mavis/agent-core/tools';
 
-// ─── create_goal ───────────────────────────────────────────────────────
-
 export const CreateGoalToolDef = {
   name: 'create_goal',
   executionMode: 'sequential',
@@ -44,8 +42,6 @@ export const CreateGoalToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type CreateGoalToolInput = Static<typeof CreateGoalToolDef.schema>;
-
-// ─── update_goal ───────────────────────────────────────────────────────
 
 export const UpdateGoalToolDef = {
   name: 'update_goal',
@@ -191,8 +187,6 @@ export function resolveUpdateGoalMode(
   if (hasStatus) return 'status';
   return 'none';
 }
-
-// ─── get_goal ───────────────────────────────────────────────────────────
 
 export const GetGoalToolDef = {
   name: 'get_goal',

@@ -240,7 +240,7 @@ export type LocalWebFetchToolInput = Static<typeof LocalWebFetchToolDef.schema>;
 
 /**
  * The two sentences of the `task` description that point at the
- * `session.dispatch` namespace. A trusted coordinator (coordinator) owns none of
+ * `session.dispatch` namespace. A trusted coordinator (Bunny) owns none of
  * those tools, so it reads the assignment variants instead; every other Agent
  * keeps the sentences below byte for byte.
  */
@@ -259,7 +259,7 @@ never describe it as a new session.`;
 
 /**
  * `assignment_send` refuses a Session the coordinator did not dispatch with
- * `TARGET_NOT_OWN_TASK`, so it continues its own work and nothing else.
+ * `BUNNY_TARGET_NOT_OWN_TASK`, so it continues its own work and nothing else.
  * Kept on one line so the sentence reads and asserts as one sentence.
  */
 const COORDINATOR_TASK_REACH_SESSION_SENTENCE = `To continue a task you dispatched, use assignment_send with session_id and reason. A Session you did not dispatch is read-only for you; to continue its work, start a new task with assignment_create.`;

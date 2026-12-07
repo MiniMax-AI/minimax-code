@@ -1,0 +1,49 @@
+{
+  "name": "@mavis/harness",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Matrix Harness: host-neutral accepted-work engine (AgentHost kernel + context compaction) shared by local and cloud runtimes.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/index.js"
+    },
+    "./compaction": {
+      "types": "./src/compaction/index.ts",
+      "import": "./dist/compaction/index.js"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "import": "./dist/testing/index.js"
+    }
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "workspace:*",
+    "@earendil-works/pi-ai": "workspace:*",
+    "@earendil-works/pi-coding-agent": "workspace:*",
+    "@mavis/agent-core": "workspace:*",
+    "@mavis/agent-extension": "workspace:*",
+    "@mavis/agent-runtime": "workspace:*",
+    "@mavis/agent-tools": "workspace:*",
+    "@mavis/config": "workspace:*",
+    "@mavis/context-manager": "workspace:^",
+    "@mavis/conversation-contract": "workspace:*",
+    "@mavis/plugin-hooks": "workspace:^",
+    "@mavis/protocol": "workspace:^",
+    "@mavis/shared": "workspace:^",
+    "@mavis/system-reminder": "workspace:^",
+    "@sinclair/typebox": "^0.34.0",
+    "quickjs-emscripten": "0.31.0"
+  },
+  "devDependencies": {
+    "@mavis/goal": "workspace:^",
+    "@mavis/permission": "workspace:^",
+    "@types/node": "^20.19.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.11"
+  }
+}

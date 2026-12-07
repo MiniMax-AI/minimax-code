@@ -35,34 +35,45 @@ export interface TuiAcpPrompt {
   readonly images: readonly TuiAcpPromptImage[];
 }
 
+export interface PreparedTuiAcpPrompt {
+  readonly estimatedImageBytes: number;
+  decode(): TuiAcpPrompt;
+}
+
 export interface TuiAcpPromptAttachments {
   readonly attachments: readonly TuiAttachment[];
   dispose(): Promise<void>;
 }
 
 /**
- * Validates every ACP prompt block before the Session is touched. Unsupported
- * blocks and malformed or oversized images are rejected as invalid params.
+ * Validates every ACP prompt block in a single pass without allocating decoded image Buffers,
+ * so queued prompts can reserve their byte budget first and decode only after acquiring a slot.
  */
-export function parseTuiAcpPrompt(blocks: readonly acp.ContentBlock[]): TuiAcpPrompt {
+export function prepareTuiAcpPrompt(blocks: readonly acp.ContentBlock[]): PreparedTuiAcpPrompt {
   const text: string[] = [];
-  const imageBlocks: Extract<acp.ContentBlock, { type: 'image' }>[] = [];
+  const preparedImages: Array<{
+    readonly index: number;
+    readonly mimeType: string;
+    readonly extension: string;
+    readonly normalizedData: string;
+    readonly sizeBytes: number;
+  }> = [];
+
   for (const block of blocks) {
     if (block.type === 'text') {
       text.push(block.text);
     } else if (block.type === 'resource_link') {
       text.push(`Referenced resource: ${block.title ?? block.name} (${block.uri})`);
     } else if (block.type === 'image') {
-      imageBlocks.push(block);
+      const index = preparedImages.length + 1;
+      const meta = validatePromptImageMetadata(block, index);
+      preparedImages.push({ index, ...meta });
     } else {
       throw invalidPrompt(`Prompt content type ${block.type} is not supported.`);
     }
   }
-  // Enforce count and total size from the encoded lengths before any image is
-  // decoded, so an over-limit prompt never allocates its decoded buffers.
-  const violation = findTuiAttachmentLimitViolation(
-    imageBlocks.map((block) => ({ sizeBytes: estimateDecodedBytes(block.data) })),
-  );
+
+  const violation = findTuiAttachmentLimitViolation(preparedImages);
   if (violation === 'count') {
     throw invalidPrompt(
       `A prompt can include at most ${MINIMAX_CODE_MAX_ATTACHMENT_COUNT} images.`,
@@ -73,8 +84,27 @@ export function parseTuiAcpPrompt(blocks: readonly acp.ContentBlock[]): TuiAcpPr
       `Prompt images exceed the ${MINIMAX_CODE_MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)} MB total limit.`,
     );
   }
-  const images = imageBlocks.map((block, index) => decodePromptImage(block, index + 1));
-  return { content: text.join('\n\n'), images };
+
+  const content = text.join('\n\n');
+  const estimatedImageBytes = preparedImages.reduce((sum, item) => sum + item.sizeBytes, 0);
+
+  return {
+    estimatedImageBytes,
+    decode(): TuiAcpPrompt {
+      const images = preparedImages.map(({ index, mimeType, extension, normalizedData }) => {
+        const bytes = Buffer.from(normalizedData, 'base64');
+        if (bytes.byteLength === 0) {
+          throw invalidPrompt(`Prompt image ${index} is empty.`);
+        }
+        return { fileName: `image-${index}.${extension}`, mimeType, bytes };
+      });
+      return { content, images };
+    },
+  };
+}
+
+export function parseTuiAcpPrompt(blocks: readonly acp.ContentBlock[]): TuiAcpPrompt {
+  return prepareTuiAcpPrompt(blocks).decode();
 }
 
 /**
@@ -154,10 +184,15 @@ async function readHistoryImage(
   }
 }
 
-function decodePromptImage(
+function validatePromptImageMetadata(
   block: Extract<acp.ContentBlock, { type: 'image' }>,
   index: number,
-): TuiAcpPromptImage {
+): {
+  readonly mimeType: string;
+  readonly extension: string;
+  readonly normalizedData: string;
+  readonly sizeBytes: number;
+} {
   const mimeType = block.mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
   const extension = ACP_PROMPT_IMAGE_EXTENSIONS[mimeType];
   if (!extension) {
@@ -165,15 +200,17 @@ function decodePromptImage(
       `Prompt image MIME type ${block.mimeType} is not supported. Use PNG, JPEG, WebP, or GIF.`,
     );
   }
-  const data = block.data.replace(/\s/gu, '');
-  if (!data || data.length % 4 === 1 || !BASE64_PATTERN.test(data)) {
+  const normalizedData = block.data.replace(/\s/gu, '');
+  const sizeBytes = estimateDecodedBytes(normalizedData);
+  if (
+    !normalizedData ||
+    normalizedData.length % 4 === 1 ||
+    !BASE64_PATTERN.test(normalizedData) ||
+    sizeBytes === 0
+  ) {
     throw invalidPrompt(`Prompt image ${index} is not valid base64 data.`);
   }
-  const bytes = Buffer.from(data, 'base64');
-  if (bytes.byteLength === 0) {
-    throw invalidPrompt(`Prompt image ${index} is empty.`);
-  }
-  return { fileName: `image-${index}.${extension}`, mimeType, bytes };
+  return { mimeType, extension, normalizedData, sizeBytes };
 }
 
 /** Upper bound of the decoded size, computed without decoding. */
@@ -182,7 +219,6 @@ function estimateDecodedBytes(data: string): number {
   let padding = 0;
   for (let index = 0; index < data.length; index += 1) {
     const code = data.charCodeAt(index);
-    // Skip ASCII whitespace, matching the decoder's normalization.
     if (code === 0x20 || (code >= 0x09 && code <= 0x0d)) continue;
     length += 1;
     padding = code === 0x3d ? padding + 1 : 0;

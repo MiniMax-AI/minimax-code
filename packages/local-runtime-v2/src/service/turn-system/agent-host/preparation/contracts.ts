@@ -1,232 +1,66 @@
-import type { UserModelSelection } from './config/model-selection-input.js';
-import type {
-  AgentBuiltinMcpToolId,
-  AgentBuiltinSkillId,
-  AgentBuiltinToolId,
-  ResolvedAgentCapabilities,
-} from '@mavis/config';
 import type { PromptReadScope } from '@mavis/agent-runtime';
-import type { InputSafetyDecision } from '../../../content-safety/index.js';
 import type {
-  LocalResolvedModelConfig,
-  ResolvedAdvisorModel,
-} from '../../../model-system/index.js';
-import type {
-  SessionRecord,
-  TaskSessionBinding,
-  UserMessageId,
-} from '../../../session-system/index.js';
-import type { CanonicalHistorySnapshot } from '../history/contracts.js';
-import type { AgentHostTurnCapabilityView } from '../assembly/turn-capability-lifecycle.js';
+  AgentExecutionSnapshot,
+  AgentHostUserInput,
+  LocalAgentExecutionProfile,
+  SessionContext,
+} from '@mavis/harness';
+import type { QueueModelOverride, TaskSessionBinding } from '../../../session-system/index.js';
 
-export interface AgentHostInputAttachment {
-  readonly type?: string;
-  readonly filePath?: string;
-  readonly fileName?: string;
-  readonly mimeType?: string;
-  readonly desktopPath?: string;
-  readonly dataUrl?: string;
-  readonly assetId?: string;
-  readonly error?: string;
+/** The per-Turn facts the host needs beyond its own capability state. */
+export interface NamespacedSkillGateInput {
+  readonly session: Pick<SessionContext, 'sessionKind' | 'memoryPolicy'>;
+  readonly resourceAgentName: string;
+  readonly excludeAgentResources?: boolean;
+  readonly agentMemoryEnabled?: boolean;
 }
 
-/** Materialized native attachment identity exposed only to Turn-scoped tool policy. */
-export interface AgentHostBrowserAsset {
-  readonly filePath: string;
-  readonly fileName: string;
-  readonly mimeType: string;
+/** The `RuntimeSkillGates` fields the namespace Skills are decided by. */
+export interface NamespacedSkillGates {
+  readonly desktopManageAvailable: boolean;
+  readonly cronToolsAvailable: boolean;
+  readonly memoryToolsAvailable: boolean;
 }
 
-export interface AgentHostChannelContext {
-  readonly platform: string;
-  readonly chatType?: string;
-  readonly chatId: string;
-  readonly senderId: string;
-  readonly clientName?: string;
-  readonly threadId?: string;
-  readonly sourceMessageId?: string;
-  readonly contextToken?: string;
-  readonly channel?: string;
-  readonly channel_id?: string;
-}
-
-interface AgentHostBackgroundTaskInputOrigin {
-  readonly kind: 'background-task-terminal';
-  readonly taskIds: readonly string[];
-  /** Absent only for a legacy automatic delivery row. */
-  readonly observedTerminalCount?: number;
-}
-
-export type AgentHostInputOrigin = AgentHostBackgroundTaskInputOrigin;
-
-export interface AgentHostQueuedUserInput {
-  readonly text: string;
-  readonly attachments?: readonly AgentHostInputAttachment[];
-  readonly origin?: AgentHostInputOrigin;
-  readonly quotedMessage?: {
-    readonly text: string;
-    readonly senderName?: string;
-  };
-  readonly channelContext?: AgentHostChannelContext;
+/** Host-owned availability facts the Skill catalog scope is assembled from. */
+export interface PromptHostFeatures {
+  readonly miniappAvailable: boolean;
+  readonly pptPreviewAvailable: boolean;
+  readonly pluginRecommendationAvailable: boolean;
+  /**
+   * Host-owned namespace Skill gates; see `LocalAgentConfigBuilderOptions`.
+   * Kept out of `runtimeFeatureScope` because they are per-Turn facts the host
+   * answers, not static surface flags.
+   */
+  readonly namespacedSkillGates?: (
+    input: NamespacedSkillGateInput,
+  ) => NamespacedSkillGates | undefined;
 }
 
 /**
- * Host-owned admitted input. `queuedMessages` remains outside AgentRuntime;
- * AgentHost renders it once into the secret-free `TurnAssemblyCtx.userInput`.
+ * The namespace Skill gates for this exact Turn, asked of the host that owns
+ * the adapters. Absent on hosts that never register namespaced tools, which is
+ * the same answer as "no group has tools here".
  */
-export interface AgentHostUserInput extends AgentHostQueuedUserInput {
-  readonly queuedMessages?: readonly AgentHostQueuedUserInput[];
-  readonly model?: UserModelSelection & {
-    readonly parameterSnapshot?: {
-      readonly context: 'default' | 'selection' | 'legacy';
-      readonly effort: 'default' | 'selection' | 'legacy';
-    };
-  };
-}
-
-export interface AgentHostCanonicalUserInput {
-  readonly text: string;
-  readonly messages: readonly AgentHostQueuedUserInput[];
-}
-
-export interface AgentHostTurnProvenance {
-  readonly source: string;
-  readonly sourceContext?: Readonly<Record<string, unknown>>;
-  readonly routingFingerprint: string;
-}
-
-export type TurnOutputContract =
-  | { readonly type: 'json_object' }
-  | {
-      readonly type: 'json_schema';
-      readonly schema: Readonly<Record<string, unknown>>;
-    };
-
-export interface AgentHostExecutionRequest {
-  readonly immediateSendBatch?: {
-    readonly id: string;
-    readonly members: readonly {
-      readonly input: AgentHostQueuedUserInput;
-      readonly genuineUserQueryText: string;
-      readonly userMessageId: UserMessageId;
-      readonly messageKey: string;
-      readonly createdAt: number;
-      readonly provenance: AgentHostTurnProvenance;
-    }[];
-  };
-  readonly input: AgentHostUserInput;
-  readonly outputContract?: TurnOutputContract;
-  /** Advisory Unix-ms deadline from the process-local cancellation owner. */
-  readonly executionDeadlineAtMs?: number;
-  readonly genuineUserQueryText: string;
-  readonly inputSafetyDecision?: InputSafetyDecision;
-  /** Set only for a committed, visible user query; hidden continuations skip input review. */
-  readonly requiresInputReview?: boolean;
-  readonly provenance: AgentHostTurnProvenance;
-  readonly clientRequestId?: string;
-  readonly userMessageId?: UserMessageId;
-  readonly queueItemIds?: readonly string[];
-  readonly clientIntent?: string;
-  /** Re-enter the current canonical agent loop without appending another user message. */
-  readonly executionMode?: 'continuation';
-}
-
-export interface TurnRuntimeFactSource {
-  snapshot(): {
-    readonly cuModeActive: boolean;
-  };
-}
-
-export interface AgentExecutionSnapshot {
-  readonly agentName: string;
-  /**
-   * Internal behaviour owner frozen for the whole Turn. For the primary family
-   * `agentName` stays the persisted storage owner (`main` on upgraded
-   * installs) while this field pins persona / profile / identity / config /
-   * capability ceiling / skill policy to the canonical row. Absent for callers
-   * that predate the split; consumers fall back to `agentName`.
-   */
-  readonly executionOwnerName?: string;
-  /** Physical Agent resource owner; differs for migrated `main` -> `mavis` aliases. */
-  readonly resourceAgentName?: string;
-  readonly displayName?: string;
-  readonly agentRole?: string;
-  readonly agentConfigDir?: string;
-  readonly persona?: string;
-  readonly systemPrompt: string;
-  /** The supplied system prompt already owns the common base layer. */
-  readonly systemPromptIncludesBase?: boolean;
-  readonly builtinCapabilities?: ResolvedAgentCapabilities;
-  readonly builtinSkillNames?: readonly string[];
-  readonly cuModeActive?: boolean;
-  readonly model?: Readonly<Record<string, unknown>>;
-  readonly tools?: Readonly<Record<string, unknown>>;
-  readonly metadata?: Readonly<Record<string, unknown>>;
-}
-
-export interface LocalAgentCapabilityCeiling {
-  readonly personaEnabled: boolean;
-  readonly tools?: readonly AgentBuiltinToolId[];
-  readonly builtinTools?: readonly AgentBuiltinMcpToolId[];
-  readonly skills?: readonly AgentBuiltinSkillId[];
-  readonly features: Readonly<{
-    mavis: boolean;
-    delegation: boolean;
-    webSearch: boolean;
-  }>;
-}
-
-export interface LocalAgentExecutionProfile {
-  readonly excludeAgentResources?: boolean;
-  readonly skipAgentResolution?: boolean;
-  readonly expectedAgentInstanceId?: string;
-  readonly requestRef: string;
-  readonly resourceReadRef: string;
-  readonly exactOwnerName: string;
-  readonly canonicalViewName: string;
-  readonly resolvedAgentName: string;
-  readonly agentRole: string;
-  readonly creationSource: 'manual' | 'auto' | 'builtin';
-  readonly surface: 'interactive' | 'task-child' | 'cli';
-  /** Session-derived task classification; authorization requires separate host-owned provenance. */
-  readonly taskExecutionMode?: 'foreground' | 'background' | 'team';
-  readonly memoryReadAgentNames: readonly string[];
-  readonly persona?: string;
-  /** Canonical Agent-owned prompt, before Runtime shared/surface layers. */
-  readonly agentSystemPrompt?: string;
-  readonly promptMetadata?: Readonly<Record<string, unknown>>;
-  readonly corePrompt: string;
-  readonly surfacePrompt: string;
-  /** Raw canonical selectors; ready-runtime inventory still forms the upper bound. */
-  readonly configSelection?: LocalAgentConfigurationSelection;
-  readonly capabilityCeiling: LocalAgentCapabilityCeiling;
-  readonly provenance: Readonly<{
-    source: 'builtin' | 'custom' | 'legacy-read-through';
-    assetAgentName: string;
-    locale: string;
-    appMode?: 'coding' | 'work';
-    promptChannel?: 'online' | 'internal';
-  }>;
-}
-
-export interface LocalAgentConfigurationSelection {
-  readonly model?: string;
-  readonly effort?: string;
-  readonly contextWindow?: number;
-  readonly maxOutputTokens?: number;
-  readonly tools?: readonly string[];
-  readonly disallowedTools?: readonly string[];
-  readonly mcpServers?: readonly string[];
-  readonly skills?: readonly string[];
-  readonly extensionSkills?: readonly string[];
-  /** Diagnostics only: set on profiles rendered from a Task snapshot. */
-  readonly frozenSelectorVersion?: 2 | 'legacy';
+export function namespacedSkillScope(
+  session: SessionContext,
+  runtimeFacts: { readonly resourceAgentName: string },
+  profile: LocalAgentExecutionProfile | undefined,
+  hostFeatures: PromptHostFeatures,
+) {
+  const gates = hostFeatures.namespacedSkillGates?.({
+    session,
+    resourceAgentName: runtimeFacts.resourceAgentName,
+    ...(profile?.excludeAgentResources ? { excludeAgentResources: true } : {}),
+    agentMemoryEnabled: (profile?.memoryReadAgentNames.length ?? 0) > 0,
+  });
+  return gates ?? {};
 }
 
 /** Neutral profile renderer supplied by the Agent owner at composition time. */
 export interface LocalAgentProfileSource {
   render(input: {
-    readonly session: SessionRecord;
+    readonly session: SessionContext;
     readonly agent: AgentExecutionSnapshot;
     readonly isSessionFirstTurn: boolean;
     readonly agentBinding?: TaskSessionBinding;
@@ -237,80 +71,72 @@ export interface LocalAgentProfileSource {
      * prompt section.
      */
     readonly ptcRequested?: boolean;
+    /**
+     * `beta.ptcStore` as the runtime decided it once at assembly, the same value
+     * the Agent Host's store was created from; the PTC section names `store`
+     * only when it is true.
+     */
+    readonly ptcStoreRequested?: boolean;
   }): Promise<LocalAgentExecutionProfile>;
 }
 
-export interface AgentExecutionSource<
-  TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
-> {
-  getExecutionSnapshot(
-    agentName: string,
-    context?: {
-      readonly sessionId?: string;
-      readonly appMode?: SessionRecord['appMode'];
-      /** Task snapshots must not consume mutable Custom-Agent files. */
-      readonly sessionKind?: SessionRecord['sessionKind'];
-    },
-  ): Promise<TAgent | undefined>;
-}
-
-export const CONTEXT_USAGE_PROMPT_KINDS = ['MEMORY', 'SKILLS', 'OTHER'] as const;
-
-export interface ContextUsagePromptRange {
-  readonly kind: (typeof CONTEXT_USAGE_PROMPT_KINDS)[number];
-  readonly startOffset: number;
-  readonly endOffset: number;
-}
-
-/** Resolved v2-owned AgentConfig and credential-bearing runner model. */
-export interface LocalTurnPreparation {
-  readonly agentConfig: Readonly<Record<string, unknown>>;
-  readonly llm: LocalResolvedModelConfig;
-  /** Frozen during normal-turn preparation with the same Prompt snapshot as System Prompt. */
-  readonly outputRevisionInstruction?: string;
-  /** Replaces the persisted retry fallback only for this model call. */
-  readonly retryContinuationPrompt?: string;
-  readonly promptRead?: PromptReadScope;
-  readonly advisor?: ResolvedAdvisorModel;
-}
-
-export interface LocalTurnPreparationInput<
-  TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
-> {
-  readonly turnId: string;
-  readonly request: AgentHostExecutionRequest;
-  readonly session: SessionRecord;
-  readonly agent: TAgent;
-  readonly history: CanonicalHistorySnapshot;
-  readonly desktopCapabilities?: AgentHostTurnCapabilityView;
-  /** Ephemeral internal scope carried by Greeting delivery; never persisted with the request. */
-  readonly promptRead?: PromptReadScope;
-}
-
 /**
- * V2 conversation-preparation owner shared by AgentHost and later compaction /
- * title / context-debug callers.
+ * Moves one resolved model group between the durable Queue representation and
+ * the AgentHost input. The fields are deliberately kept together with model
+ * selection so Queue dispatch cannot drop an Agent-selected parameter.
  */
-export interface LocalTurnPreparationSource<
-  TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
-> {
-  prepare(input: LocalTurnPreparationInput<TAgent>): Promise<LocalTurnPreparation>;
+export function queueModelFromAgentHost(
+  model: AgentHostUserInput['model'],
+): QueueModelOverride | undefined {
+  if (!model) return undefined;
+  return { ...queueModelIdentity(model), ...queueModelParameters(model) };
 }
 
-export interface ContextCompactionPreparationInput<
-  TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
-> {
-  readonly turnId: string;
-  readonly session: SessionRecord;
-  readonly agent: TAgent;
-  readonly history: CanonicalHistorySnapshot;
-  readonly desktopCapabilities?: AgentHostTurnCapabilityView;
+export function agentHostModelFromQueue(
+  model: QueueModelOverride | undefined,
+): AgentHostUserInput['model'] | undefined {
+  if (!model) return undefined;
+  return { ...agentHostModelIdentity(model), ...agentHostModelParameters(model) };
 }
 
-export interface ContextCompactionPreparationSource<
-  TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
-> {
-  prepareCompaction(
-    input: ContextCompactionPreparationInput<TAgent>,
-  ): Promise<LocalTurnPreparation>;
+type AgentHostModel = NonNullable<AgentHostUserInput['model']>;
+
+function queueModelIdentity(model: AgentHostModel): QueueModelOverride {
+  return {
+    ...(model.providerId ? { provider_id: model.providerId } : {}),
+    ...(model.modelId ? { model_id: model.modelId } : {}),
+  };
+}
+
+function queueModelParameters(model: AgentHostModel): QueueModelOverride {
+  return {
+    ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
+    ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+    ...(model.contextLimit === undefined ? {} : { context_limit: model.contextLimit }),
+    ...(model.maxOutputTokens === undefined ? {} : { max_output_tokens: model.maxOutputTokens }),
+    ...(model.variant === undefined ? {} : { variant: model.variant }),
+    ...(model.frozen === true ? { frozen: true as const } : {}),
+    ...(model.modelSource ? { modelSource: model.modelSource } : {}),
+    ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
+  };
+}
+
+function agentHostModelIdentity(model: QueueModelOverride): AgentHostUserInput['model'] {
+  return {
+    ...(model.provider_id ? { providerId: model.provider_id } : {}),
+    ...(model.model_id ? { modelId: model.model_id } : {}),
+  };
+}
+
+function agentHostModelParameters(model: QueueModelOverride): AgentHostUserInput['model'] {
+  return {
+    ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
+    ...(model.reasoning === undefined ? {} : { reasoning: model.reasoning }),
+    ...(model.context_limit === undefined ? {} : { contextLimit: model.context_limit }),
+    ...(model.max_output_tokens === undefined ? {} : { maxOutputTokens: model.max_output_tokens }),
+    ...(model.variant === undefined ? {} : { variant: model.variant }),
+    ...(model.frozen === true ? { frozen: true as const } : {}),
+    ...(model.modelSource ? { modelSource: model.modelSource } : {}),
+    ...(model.thinking === undefined ? {} : { thinking: model.thinking }),
+  };
 }

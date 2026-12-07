@@ -63,6 +63,7 @@ interface LocalRuntimeProductHostOptions extends V1LocalRuntimeProductHostOption
    */
   readonly promptSuggestionSurface?: boolean;
   readonly partialStreamRecoverySurface?: boolean;
+  readonly bunnyBuildVariant?: { readonly internalBuild?: boolean; readonly insideBuild?: boolean };
   getToolResultCompactionConfig?: () => ToolResultCompactionConfig | undefined;
   promptConfigKey?: Uint8Array;
   /** Selects a complete package-local mode template and freezes prompt assets for this process. */
@@ -100,6 +101,7 @@ interface CreateLocalRuntimeHostOptions extends V1CreateLocalRuntimeHostOptions 
    * still applies. Internal builds are always ungated.
    */
   readonly promptSuggestionUngated?: boolean;
+  readonly bunnyBuildVariant?: { readonly internalBuild?: boolean; readonly insideBuild?: boolean };
   getToolResultCompactionConfig?: () => ToolResultCompactionConfig | undefined;
   promptConfigKey?: Uint8Array;
   /** Selects a complete package-local mode template and freezes prompt assets for this process. */

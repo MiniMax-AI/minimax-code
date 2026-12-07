@@ -1,4 +1,5 @@
 import type {
+  QueueEnqueueBatchInput,
   QueueEnqueueInput,
   QueueEnqueueResult,
   QueueExecutionSnapshot,
@@ -39,6 +40,12 @@ export interface CommittedQueueCapability {
   /** Exact lookup includes claimed items so in-flight state is distinguishable from absence. */
   get(sessionId: string, itemId: string): Promise<QueueItem | undefined>;
   enqueue(input: QueueEnqueueInput): Promise<QueueEnqueueResult | undefined>;
+  /**
+   * All-or-nothing multi-item admission in one transaction, optionally writing
+   * the Session pause in that same transaction. Rejects without persisting
+   * anything when any item is rejected.
+   */
+  enqueueBatch(input: QueueEnqueueBatchInput): Promise<readonly QueueEnqueueResult[]>;
   update(input: QueueUpdateInput): Promise<QueueItem | 'invalid' | 'not_editable' | undefined>;
   promote(
     sessionId: string,
@@ -91,6 +98,10 @@ export class CommittedQueueService implements CommittedQueueCapability {
 
   enqueue(input: QueueEnqueueInput): Promise<QueueEnqueueResult | undefined> {
     return this.consume(this.options.queue.enqueue(input));
+  }
+
+  enqueueBatch(input: QueueEnqueueBatchInput): Promise<readonly QueueEnqueueResult[]> {
+    return this.consume(this.options.queue.enqueueBatch(input));
   }
 
   update(input: QueueUpdateInput): Promise<QueueItem | 'invalid' | 'not_editable' | undefined> {

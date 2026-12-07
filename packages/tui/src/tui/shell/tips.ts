@@ -1,9 +1,13 @@
+/** A product feature whose command a tip points at; the tip shows only while it is available. */
+export type TuiTipFeature = 'advisor';
+
 export interface TuiTip {
   readonly id: string;
   readonly command: string;
   readonly text: string;
   readonly shortText: string;
   readonly weight?: number;
+  readonly requires?: TuiTipFeature;
 }
 
 interface TuiTipDefinition {
@@ -12,6 +16,7 @@ interface TuiTipDefinition {
   readonly text: string;
   readonly shortText: string;
   readonly weight?: number;
+  readonly requires?: TuiTipFeature;
 }
 
 const TUI_TIP_DEFINITIONS: readonly TuiTipDefinition[] = [
@@ -35,6 +40,13 @@ const TUI_TIP_DEFINITIONS: readonly TuiTipDefinition[] = [
     text: 'Tip: /steer guides a response without interrupting it',
     shortText: 'Tip: /steer guides a live run',
     weight: 2,
+  },
+  {
+    id: 'advisor',
+    command: 'advisor',
+    text: "Tip: /advisor lets a stronger model review the agent's work",
+    shortText: 'Tip: /advisor adds a stronger reviewer',
+    requires: 'advisor',
   },
   {
     id: 'plugins',
@@ -88,10 +100,25 @@ export function buildTuiTips(): readonly TuiTip[] {
     text: tip.text,
     shortText: tip.shortText,
     ...(tip.weight === undefined ? {} : { weight: tip.weight }),
+    ...(tip.requires === undefined ? {} : { requires: tip.requires }),
   }));
 }
 
 export const TUI_TIPS = buildTuiTips();
+
+/**
+ * The tips whose command this package offers: a tip that `requires` a feature is left out while
+ * the feature is off (`beta.advisor: false` hides `/advisor`), so no tip points at a missing
+ * command. Returns `tips` itself when nothing is left out.
+ */
+export function availableTuiTips(
+  features: Readonly<Record<TuiTipFeature, boolean>>,
+  tips: readonly TuiTip[] = TUI_TIPS,
+): readonly TuiTip[] {
+  return tips.every((tip) => tip.requires === undefined || features[tip.requires])
+    ? tips
+    : tips.filter((tip) => tip.requires === undefined || features[tip.requires]);
+}
 
 export const TUI_TIP_ROTATION_INTERVAL_MS = 30_000;
 
@@ -119,13 +146,21 @@ export function buildWeightedTuiTipRotation(tips: readonly TuiTip[]): readonly T
   return rotation;
 }
 
-const DEFAULT_TUI_TIP_ROTATION = buildWeightedTuiTipRotation(TUI_TIPS);
+const tipRotations = new WeakMap<readonly TuiTip[], readonly TuiTip[]>();
+
+function rotationFor(tips: readonly TuiTip[]): readonly TuiTip[] {
+  const known = tipRotations.get(tips);
+  if (known) return known;
+  const rotation = buildWeightedTuiTipRotation(tips);
+  tipRotations.set(tips, rotation);
+  return rotation;
+}
 
 export function selectTuiTipAt(
   nowMs: number,
   tips: readonly TuiTip[] = TUI_TIPS,
 ): TuiTip | undefined {
-  const rotation = tips === TUI_TIPS ? DEFAULT_TUI_TIP_ROTATION : buildWeightedTuiTipRotation(tips);
+  const rotation = rotationFor(tips);
   if (rotation.length === 0) return undefined;
 
   const bucket = Math.floor(nowMs / TUI_TIP_ROTATION_INTERVAL_MS);

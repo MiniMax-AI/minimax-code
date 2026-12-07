@@ -1,6 +1,7 @@
 import type { AppDb } from '../../../../infra/db/client.js';
 import type { SessionRepository } from '../../sessions/repo/contract.js';
 import type { MessageRepository } from '../repo/contract.js';
+import type { MessageWriteObservers } from '../repo/write-observers.js';
 import {
   isQuestionnaireResponseInput,
   isRewindableQuestionnaireResponseInput,
@@ -13,6 +14,8 @@ export function createSessionRewindCapability(input: {
   readonly messages: Pick<MessageRepository, 'list'>;
   readonly sessions: Pick<SessionRepository, 'update'>;
   readonly nowMs?: () => number;
+  /** The database's message write observers, told of the deleted suffix. */
+  readonly writeObservers?: MessageWriteObservers;
 }): SessionRewindCapability {
   const nowMs = input.nowMs ?? Date.now;
   return {
@@ -54,7 +57,7 @@ export function createSessionRewindCapability(input: {
       };
     },
     commit: async (request) => {
-      const result = commitSessionRewind(input.db, nowMs, request);
+      const result = commitSessionRewind(input.db, nowMs, request, input.writeObservers);
       const session = await input.sessions.update(request.sessionId, {
         status: 'idle',
         errorMessage: undefined,

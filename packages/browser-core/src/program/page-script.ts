@@ -1222,7 +1222,6 @@ export interface ProgramPageResponse {
   readonly [key: string]: unknown;
 }
 
-/** The evaluate expression of one request. */
 export function programPageExpression(
   request: ProgramPageRequest,
   selectMutationSource?: string,

@@ -91,7 +91,7 @@ export interface SessionLifecycleEventProjectorOptions {
 
 const ARCHIVE_PLUGIN_HOOK_FOREGROUND_BUDGET_MS = 5_000;
 
-function publishModelUpdated(
+export function publishModelUpdated(
   publish: GlobalEventPublisher,
   session: SessionRecord,
 ): void {

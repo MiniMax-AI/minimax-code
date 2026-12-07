@@ -1,4 +1,4 @@
-import { LocalAgentTurnRunner } from '../../../local-runtime-v2/src/service/turn-system/agent-host/runner/local-agent-turn-runner.js';
+import { LocalAgentTurnRunner } from '../../../harness/src/agent-host/runner/local-agent-turn-runner.js';
 import { logger } from '../../src/common/logger.js';
 // Concurrency isolation for the output-safety host loop.
 //
@@ -116,6 +116,7 @@ describe('LocalRuntimeHost output safety — concurrency isolation', () => {
     const reviewContent = vi.fn(async () => ({ pass: false, errorKind: 'local_error' as const }));
     const runner = new LocalAgentTurnRunner({
       reviewContent,
+      logger,
       outputSafetyRetryDelay: async () => {},
       piRunner: { async runTurn(input) {
         await input.eventWriter.pushRuntime(finalMessage('unreviewed-output'));

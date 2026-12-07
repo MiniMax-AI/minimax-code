@@ -9,7 +9,7 @@
  *
  * MUST NOT import from `@mavis/ui` — dependency direction is ui → shared.
  */
-import { isImageAsset } from '../media-asset-meta.js';
+import { deriveMediaKind, isImageAsset } from '../media-asset-meta.js';
 import { isDataUrl, parseDataUrlSource } from './data-url.js';
 import {
   findMarkdownProtectedRanges,
@@ -27,12 +27,55 @@ export interface DeliverAssetItem {
   /** Runtime-materialized local screenshot used by the PC delivery card. */
   coverPath?: string;
   name?: string;
+  /**
+   * Label the delivery card shows instead of the file's own basename. Bunny's task catalog sets
+   * it so a caption with its catalog suffix survives; ordinary deliveries leave it unset.
+   */
+  displayName?: string;
   type?: string;
   downloadUrl?: string;
   previewUrl?: string;
   mimeType?: string;
   /** True only for a runtime-validated file deletion; missing means false. */
   deleted?: boolean;
+  /**
+   * Declared artifact role (`<media role="...">`). Only `deliverable` and `evidence` are
+   * accepted; any other value is dropped so the item stays unlabeled and the runtime
+   * fallback decides. An unlabeled item never becomes a deliverable on its own.
+   */
+  role?: DeliverAssetRole;
+}
+
+export type DeliverAssetRole = 'deliverable' | 'evidence';
+
+function parseDeliverAssetRole(value: string | undefined): DeliverAssetRole | undefined {
+  const role = value?.trim().toLowerCase();
+  return role === 'deliverable' || role === 'evidence' ? role : undefined;
+}
+
+/**
+ * An external link declared as an artifact: `<media type="link" src="https://...">`, a deployed or
+ * online web page (`type="website"`), or an `http(s)://` entry carrying `role="deliverable"` or
+ * `role="evidence"` that is not an image, audio or video media asset.
+ */
+export function isDeclaredLinkAsset(
+  item: Pick<DeliverAssetItem, 'path' | 'type' | 'role' | 'name' | 'mimeType'>,
+): boolean {
+  if (!isHttpUrl(item.path)) return false;
+  const type = item.type?.trim().toLowerCase();
+  if (type === 'link' || type === 'website') return true;
+  if (item.role === 'deliverable' || item.role === 'evidence') {
+    return (
+      !isImageAsset(item) &&
+      deriveMediaKind({
+        type: item.type,
+        mimeType: item.mimeType,
+        name: item.name,
+        path: item.path,
+      }) === 'file'
+    );
+  }
+  return false;
 }
 
 export type DeliverAssetsSegment =
@@ -482,6 +525,7 @@ function parseMediaItem(
 
   const status = attrs['status']?.trim().toLowerCase();
   const deleted = status === 'deleted' || attrs['deleted']?.trim().toLowerCase() === 'true';
+  const role = parseDeliverAssetRole(attrs['role']);
 
   return normalizeInlineDataImageItem({
     path: src,
@@ -494,6 +538,7 @@ function parseMediaItem(
     nodeId: attrs['node_id']?.trim() || undefined,
     coverPath: attrs['cover']?.trim() || undefined,
     ...(deleted ? { deleted: true } : {}),
+    ...(role ? { role } : {}),
   });
 }
 

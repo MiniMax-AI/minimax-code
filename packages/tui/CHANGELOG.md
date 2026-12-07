@@ -7,6 +7,29 @@ This changelog covers important changes that directly affect MCode TUI users. It
 
 Internal refactors, test-only changes, and changes limited to other product surfaces are excluded.
 
+## 0.8.5 · 2026-12-07
+
+### Added
+
+- Bunny coordinator support: enter Bunny's main conversation (`MCODE_TUI_DEFAULT_AGENT=bunny`, or `mcode --bunny` on distributions that enable the shortcut) with `/new-bunny` in-place context resets, `/space` workline switching, `/library` delivered-file browsing, and delegated task session inspection.
+- `mcode acp` adds `mcode/session/btw` (editor-side `/btw`) side questions: a hidden side session answers concurrently from the parent's latest committed boundary, including while a main turn is running, inheriting the parent's attachments and normal permission policy while auto-rejecting interactive `permission.ask` / `questionnaire.ask` prompts; answers never enter the main history and never block the main turn's settle.
+- `mcode acp` accepts `--profile <name>` (or `MINIMAX_PROFILE`) to select the account and config profile, exposes a `contextWindow` session config option and usage metadata, returns a structured `models` catalog (`currentModelId` and `availableModels` with `_meta["minimax-code/model"]` thinking and context metadata) in `session/new`, `session/load`, and `session/resume`, and supports `session/set_model` (`provider/model[#variant]`, unambiguous bare model IDs such as `MiniMax-M4`, and legacy `m:...` values).
+- The interactive TUI and `mcode exec` enable Programmatic Tool Calling (PTC) by default across all builds together with saved `run_code` scripts (`beta.ptcScripts`) and the `store` / `load` session store (`beta.ptcStore`), add `--no-ptc` for per-process direct tool calls, add `compaction.model` / `compaction.modelMode` (`cache_expired` by default) in `config.yaml`, and add proactive advisor mode (`advisor.mode: proactive`).
+
+### Improved
+
+- `/advisor` opens the advisor model picker directly on `Enter`, offers `model`, `on`, and `off` completions, and adds the global `Advisor` switch (`advisor.enabled`) to `/settings` with live status-line updates; proactive advisor reviews share a single cache-friendly system prompt prefix across mid-work and pre-delivery stages.
+- Upgraded model request retry and stream recovery across turns and context compaction (honoring `Retry-After`, `x-ratelimit-reset-*` / `*-ratelimit-*-reset`, and `x-should-retry` headers, and resetting thinking-only interrupted attempts in the interactive TUI), and trimmed near-limit histories into a stateless request first when switching to a larger-window model.
+- The `bash` tool now takes `timeout_ms` in milliseconds across direct calls and `run_code` (`tools.bash`) with up to 24 hours (`86400000`) for explicit background commands; `/status` and `/usage` hide the `5-hour` quota row on plans without a 5-hour cap; session titles default to the cloud-provided Flash model on official managed channels.
+
+### Fixed
+
+- Fixed `/context` not accepting `snake_case` context snapshot fields from the Runtime, and fixed `mcode acp` concurrent session/project writes failing with `database is locked` by upgrading write transactions to `IMMEDIATE`.
+- Fixed `@minimax-ai/code-acp` failing with npm `ETARGET` / `notarget` from stale local cache metadata right after a new release by cleaning staging files and retrying once with `--prefer-online`.
+- Fixed PTC context compaction persisting its resume reminder as a visible message instead of a hidden message, fixed `task_output` no-progress polling inside `run_code` (`TASK_POLLING_NO_PROGRESS`) and per-task read cursors, prevented disabled Skills from unlocking tools through `tool_search`, and preserved the parent's 1M context window and thinking effort when a subagent pins the same `MiniMax-M4` model.
+- Fixed partial-stream recovery counting normal post-recovery streaming duration against the 300-second retry window, fixed prompt-cache breakpoints landing on ephemeral per-request tail reminders, fixed BYOK Gemini `thought_signature` errors on user image turns following unsigned cross-model tool calls, and excluded `advisor` / `advisor_review` calls from main Session cumulative token totals.
+- Fixed interrupted login attempts leaving orphan device-authorization leases, fixed local SQLite connections when the system temporary directory is unwritable (`PRAGMA temp_store = MEMORY`), fixed false model-replacement notices on `minimax_api` API Key turns, fixed same-name Agent migration overwriting symlink backups, and fixed `mcode update` under `lib64/node_modules` prefixes.
+
 ## 0.8.0 · 2026-11-28
 
 ### Added

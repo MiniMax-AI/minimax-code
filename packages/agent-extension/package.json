@@ -21,6 +21,10 @@
     "./tool-output-budget": {
       "types": "./src/tool-output-budget.ts",
       "import": "./dist/tool-output-budget.js"
+    },
+    "./miniapp-diagnostics": {
+      "types": "./src/miniapp-diagnostics.ts",
+      "import": "./dist/miniapp-diagnostics.js"
     }
   },
   "dependencies": {

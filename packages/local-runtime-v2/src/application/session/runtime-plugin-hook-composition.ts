@@ -1,32 +1,86 @@
+import { PluginHookTranscript } from '@mavis/agent-tools/plugin-hooks';
+import { PluginHookRunner, type PluginHookSessionEndFence } from '@mavis/plugin-hooks';
+
 import type { InitializedPluginService } from '../../service/plugin-system/index.js';
 import {
-  configureLocalPluginHookEnabledResolver,
-  configureLocalPluginHookObservability,
-  configureLocalPluginHookSessionEndFence,
-  endAllLocalPluginHookSessionsForLogout,
+  initializeHookConfigService,
+  type HookConfigManagement,
+} from '../../service/hook-config/index.js';
+import {
+  requireTurnSystem,
+  type HarnessPluginHookConfig,
   type TurnSystemOwner,
 } from '../../service/turn-system/index.js';
 
-import { createRuntimePluginAuthContextNotifier } from './runtime-services-lifecycle.js';
+import {
+  createRuntimePluginAuthContextNotifier,
+  type RuntimePluginAuthContextNotifier,
+} from './runtime-services-lifecycle.js';
 
-export interface RuntimePluginHookCompositionInput {
-  readonly plugin: InitializedPluginService;
-  readonly turnSystem: TurnSystemOwner;
-  readonly logger?: { warn(fields: Readonly<Record<string, unknown>>, message: string): void };
-  readonly metrics?: {
-    counter(name: string, delta?: number, labels?: Record<string, string>): void;
-    histogram(name: string, value: number, labels?: Record<string, string>): void;
+/** The runtime owner initialization input, of which Plugin Hooks read the options below. */
+export interface RuntimePluginHookConfigInput {
+  readonly options: {
+    /** Holds the user `hooks.json` and the per-project hook enablement state. */
+    readonly dataDir: string;
+    readonly logger?: { warn(fields: Readonly<Record<string, unknown>>, message: string): void };
+    readonly metrics?: {
+      counter(name: string, delta?: number, labels?: Record<string, string>): void;
+      histogram(name: string, value: number, labels?: Record<string, string>): void;
+    };
+  };
+  readonly nowMs?: () => number;
+}
+
+export interface RuntimePluginHookConfig {
+  /** Desktop harness Plugin Hook config (runner, transcripts, config hooks, SessionEnd fence). */
+  readonly harness: HarnessPluginHookConfig;
+  /** User and project `hooks.json` management for the settings page. */
+  readonly hookConfig: HookConfigManagement;
+}
+
+/**
+ * Builds the harness Plugin Hook config: the Host-owned command runner, the
+ * file-backed vendor transcripts, the user / project config hooks merged ahead
+ * of Plugin hooks, the enabled Plugin resolver, SessionEnd fencing and Hook
+ * observation.
+ */
+export function createRuntimePluginHookConfig(
+  input: RuntimePluginHookConfigInput,
+  plugin: InitializedPluginService,
+  /** Read at SessionEnd time: the harness owning the hooks is built inside the TurnSystem. */
+  readTurnSystem: () => TurnSystemOwner | undefined,
+): RuntimePluginHookConfig {
+  const { dataDir, logger, metrics } = input.options;
+  const hookConfig = initializeHookConfigService({
+    dataDir,
+    ...(input.nowMs ? { nowMs: input.nowMs } : {}),
+    ...(logger ? { logger } : {}),
+  });
+  return {
+    harness: {
+      runner: new PluginHookRunner(),
+      createTranscript: (transcript) => PluginHookTranscript.create(transcript),
+      configSource: hookConfig.turnHooks,
+      enabledPluginNames: () => plugin.enabledHookPluginNames(),
+      sessionEndFence: createRuntimePluginHookSessionEndFence(() =>
+        requireTurnSystem(readTurnSystem()),
+      ),
+      ...(logger ? { logger } : {}),
+      ...(metrics ? { metrics } : {}),
+      runtime: 'desktop',
+      deferredExecutionReason:
+        'PreToolUse Plugin Hook requested deferred execution, which Desktop does not support.',
+    },
+    hookConfig: hookConfig.management,
   };
 }
 
-/** Binds process-local Plugin Hook observation, SessionEnd fencing, and auth lifecycle. */
-export function configureRuntimePluginHooks(
-  input: RuntimePluginHookCompositionInput,
-): ReturnType<typeof createRuntimePluginAuthContextNotifier> {
-  const { plugin, turnSystem } = input;
-  configureLocalPluginHookEnabledResolver(() => plugin.enabledHookPluginNames());
-  configureLocalPluginHookSessionEndFence({
+function createRuntimePluginHookSessionEndFence(
+  readTurnSystem: () => TurnSystemOwner,
+): PluginHookSessionEndFence {
+  return {
     run: async (fenceInput) => {
+      const turnSystem = readTurnSystem();
       const tryRunExclusive = turnSystem.sessionLifecycle.tryRunExclusive;
       if (!tryRunExclusive) {
         return { status: 'executed', result: await fenceInput.operation() };
@@ -69,15 +123,21 @@ export function configureRuntimePluginHooks(
       });
       return attempt.acquired ? attempt.value : { status: 'deferred' };
     },
-  });
-  configureLocalPluginHookObservability({
-    ...(input.logger ? { logger: input.logger } : {}),
-    ...(input.metrics ? { metrics: input.metrics } : {}),
-  });
+  };
+}
+
+/** Auth lifecycle of Plugin Hooks; logout ends their Sessions through the harness lifecycle. */
+export function createRuntimePluginHookAuthNotifier(input: {
+  readonly plugin: InitializedPluginService;
+  readonly turnSystem: TurnSystemOwner;
+}): RuntimePluginAuthContextNotifier {
+  const { plugin, turnSystem } = input;
   return createRuntimePluginAuthContextNotifier({
     authContextChanged: () => plugin.authContextChanged(),
     enabledHookPluginNames: () => plugin.enabledHookPluginNames(),
     abortSession: (sessionId) => turnSystem.turns.abort({ sessionId, reason: 'logout' }),
-    endAllSessionsForLogout: endAllLocalPluginHookSessionsForLogout,
+    endAllSessionsForLogout: async (enabledPluginNames, abortSession) => {
+      await turnSystem.pluginHooks?.endAllForLogout(enabledPluginNames, abortSession);
+    },
   });
 }

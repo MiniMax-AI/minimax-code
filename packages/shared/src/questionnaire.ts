@@ -1,3 +1,5 @@
+export interface AttachmentInput { readonly id?: string; readonly name?: string; readonly mime?: string; readonly dataUrl?: string; readonly path?: string; readonly size?: number; readonly [key: string]: unknown; }
+
 /**
  * V2 multi-step questionnaire schema.
  *
@@ -10,10 +12,6 @@
  * (decision: composer replacement; one question per step; required by default;
  * Others always present; image optional with safe URL schemes only).
  */
-
-// ---------------------------------------------------------------------------
-// Step + option
-// ---------------------------------------------------------------------------
 
 /**
  * Single answer option presented to the user.
@@ -30,7 +28,14 @@ export interface AskQuestionOption {
   label: string;
   description?: string;
   image?: AskQuestionImage;
-  /** Canonical marker, emitted only for a Goal-owned questionnaire. */
+  /**
+   * Canonical marker. Legacy Goal questionnaires always carry one (runtime
+   * fills the first option when the model omitted it); v2 questionnaires
+   * (`responseMode` set) keep only what the model marked. The runtime answers
+   * on the user's behalf only for Goal + `skip`, where the waiting ask_user
+   * call takes the recommended options at its deadline; that tool result is
+   * marked as automatically selected and never reads as the user's approval.
+   */
   recommended?: true;
 }
 
@@ -72,10 +77,6 @@ export interface AskQuestionStep {
   required: true;
 }
 
-// ---------------------------------------------------------------------------
-// Request
-// ---------------------------------------------------------------------------
-
 /**
  * Lifecycle status of a questionnaire request. Lives on the request payload
  * so UI consumers can render expired / superseded panels without an extra
@@ -87,6 +88,39 @@ export type AskQuestionnaireStatus =
   | 'expired'
   | 'superseded'
   | 'dismissed';
+
+/**
+ * How the runtime handled the ask_user call that created a v2 questionnaire.
+ * `sync` waited inside the tool call; `async` returned immediately. Fixed at
+ * creation. Absent means a legacy questionnaire (created before AskUser v2, by
+ * an IM/CLI/TUI Turn, a Plan card or a feature-enable card) that keeps the
+ * original turn-ending lifecycle.
+ */
+export type AskQuestionnaireResponseMode = 'sync' | 'async';
+
+/**
+ * State snapshot for v2 questionnaires, carried by reply responses and the
+ * `questionnaire.state` event. Every field only moves forward (status leaves
+ * `pending` once, `injectedAt` is set once), so consumers merge snapshots by
+ * keeping the later state; no revision number is needed.
+ */
+export interface AskQuestionnaireState {
+  /** Transient sync tool wait state; pending database rows may no longer wait. */
+  syncWaiting?: boolean;
+  requestId: string;
+  status: AskQuestionnaireStatus;
+  responseMode?: AskQuestionnaireResponseMode;
+  /** Unix ms when the user answered. */
+  answeredAt?: number;
+  /** Unix ms when the answer reached the model; absent until then. */
+  injectedAt?: number;
+  /**
+   * Unix ms when the user skipped or closed it (v2). The status stays
+   * `pending`: the question can still be answered, but it no longer waits
+   * for the user.
+   */
+  dismissedAt?: number;
+}
 
 /**
  * Tool-call metadata linking the questionnaire back to the LLM message and
@@ -138,13 +172,21 @@ export type AskQuestionnaireMode =
   | 'plan'
   | 'plugin-preparation';
 
+/**
+ * Inline plugin recommendation card created by the Runtime `request_plugin`
+ * tool. Plugin identity and app dependencies are host-validated.
+ */
 export interface PluginPreparationRequest {
+  /** Canonical official marketplace plugin name. */
   pluginName: string;
   reason: string;
+  /** App providers the task needs; omitted means every app of the plugin. */
   requiredApps?: string[];
+  /** Server-projected from the row status; never model-authored or stored. */
   outcome?: 'ready' | 'declined';
 }
 
+/** Card reply contract: one answer `{ stepId: STEP_ID, selectedOptionIds: [READY_OPTION_ID] }`. */
 export const PLUGIN_PREPARATION_STEP_ID = 'plugin-preparation';
 export const PLUGIN_PREPARATION_READY_OPTION_ID = 'ready';
 
@@ -154,6 +196,11 @@ export type PluginPreparationReadiness =
   | 'needs-app-connection'
   | 'ready';
 
+/**
+ * Official plugin readiness shared by Runtime discovery/verification and the
+ * preparation UI. An app needs connection unless its status is `connected`;
+ * without `requiredApps`, apps missing from the detail also need connection.
+ */
 export function getPluginPreparationReadiness(
   detail: {
     summary: { installExists: boolean; enabled: boolean; capabilities: { appCount: number } };
@@ -178,11 +225,32 @@ export interface AskQuestionnaireModePayload {
   pluginPreparation?: PluginPreparationRequest;
 }
 
+/** runtime 根据一份已回答的问卷重新创建待回答问卷的原因。 */
+export type AskQuestionnaireReopenReason = 'content_recall';
+
 export interface OrdinaryQuestionnaireResponseOrigin {
   readonly kind: 'questionnaire-response';
   readonly requestId: string;
   readonly mode: 'questionnaire';
   readonly purpose: 'ordinary';
+}
+
+/**
+ * Steering producer id for an AskUser v2 answer steered into a running Turn.
+ * It is machine delivery (never counts as new user input), but the answer is
+ * an already-persisted user decision, so Turn teardown must keep it instead of
+ * dropping it like other machine steering.
+ */
+export const QUESTIONNAIRE_ANSWER_STEERING_PRODUCER = 'questionnaire-reply' as const;
+/** 任何问卷回答的 origin，不管问卷是做什么用的。 */
+export function isQuestionnaireResponseOrigin(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  return (value as Readonly<Record<string, unknown>>).kind === 'questionnaire-response';
+}
+
+/** 消息正文是问卷回答，而不是用户打的字。 */
+export function isQuestionnaireResponseText(content: string): boolean {
+  return /<questionnaire-response\b/u.test(content);
 }
 
 export function isOrdinaryQuestionnaireResponseOrigin(
@@ -217,20 +285,51 @@ export interface AskQuestionnaireRequest {
   requester?: AskQuestionnaireRequester;
   presentation: AskQuestionnairePresentation;
   steps: AskQuestionStep[];
-  /** Unix ms; consumer renders local-tz string. */
+  /**
+   * Unix ms: the runtime answers with the recommended options at this time.
+   * Legacy Goal questionnaires auto-adopt them. A v2 questionnaire sets it only
+   * for Goal + `skip`, as the deadline of its waiting ask_user call; every
+   * other v2 questionnaire has no backend deadline (`countdownSeconds` is the
+   * client's panel timer, not a deadline).
+   */
   expiresAt?: number;
   status?: AskQuestionnaireStatus;
   /** Unix ms; set by the daemon when the request is created. */
   createdAt?: number;
+  /** Set only for v2 questionnaires; see {@link AskQuestionnaireResponseMode}. */
+  responseMode?: AskQuestionnaireResponseMode;
+  /**
+   * Total seconds for the initial async panel. The client derives an absolute
+   * deadline from `createdAt` and keeps it running across visibility, focus,
+   * session-switch, and input changes; the runtime does not schedule a timer.
+   * Manual/history opens never start another countdown.
+   */
+  countdownSeconds?: number;
+  /** Read-only live projection. Missing means unknown, not false. */
+  syncWaiting?: boolean;
+  /** Read-only origin Runtime turn liveness, used by cold recovery. */
+  originTurnRunning?: boolean;
+  /**
+   * Unix ms when the user answered. Never stored in the request payload and
+   * absent from `questionnaire.ask`; only DesktopService views
+   * (QuestionnaireRequestView) fill it from the row. Use
+   * `questionnaire.state` / the views for this value.
+   */
+  answeredAt?: number;
+  /**
+   * Unix ms when the answer reached the model. Same as `answeredAt`: only the
+   * DesktopService views fill it; `questionnaire.ask` never carries it.
+   */
+  injectedAt?: number;
   /** Missing on historical rows and therefore interpreted as `questionnaire`. */
   mode?: AskQuestionnaireMode;
   /** Mode-specific data. Plan review Markdown lives only under this payload. */
   modePayload?: AskQuestionnaireModePayload;
+  /** 由 runtime 设置；只出现在回答被撤回后重新创建的问卷上。 */
+  reopenReason?: AskQuestionnaireReopenReason;
+  /** 被撤回那次回答的答案；客户端用它预填重新创建的问卷。 */
+  prefillAnswers?: AskQuestionnaireReplyAnswer[];
 }
-
-// ---------------------------------------------------------------------------
-// Draft answer + reply
-// ---------------------------------------------------------------------------
 
 /**
  * Per-step draft answer held in the composer's local state.
@@ -253,19 +352,33 @@ export interface AskQuestionnaireDraftAnswer {
   selectedOther: boolean;
   otherText?: string;
   skipped?: boolean;
+  /** Session-owned screenshots restored with a recalled answer, removable before resubmission. */
+  contextImages?: AskQuestionnaireContextImage[];
 }
 
-/**
- * Final per-step answer in the reply payload. Same shape as the draft so
- * the UI can serialize directly without translation; the daemon enforces
- * the validation invariants on receipt.
- */
+/** Match the chat attachment budget; bound decoded pixels before image preprocessing. */
+export const QUESTIONNAIRE_CONTEXT_IMAGE_LIMITS = {
+  count: 10,
+  bytes: 100 * 1024 * 1024,
+  pixels: 40_000_000,
+} as const;
+
+export interface AskQuestionnaireContextImage {
+  contextId: string;
+  annotationId: string;
+  attachment: AttachmentInput;
+  /** Runtime-computed identity; never trust a caller-supplied hash. */
+  sha256?: string;
+}
+
+/** Final per-step answer; context images are collected from the submitted selection snapshot. */
 export interface AskQuestionnaireReplyAnswer {
   stepId: string;
   selectedOptionIds: string[];
   selectedOther: boolean;
   otherText?: string;
   skipped?: boolean;
+  contextImages?: AskQuestionnaireContextImage[];
 }
 
 /**
@@ -333,7 +446,7 @@ export interface AskUserToolStepInput {
 }
 
 /** Model-authored renderer modes carried by the generic ask_user wire contract. */
-export type AskUserToolMode = Exclude<AskQuestionnaireMode, "plan" | "plugin-preparation">;
+export type AskUserToolMode = Exclude<AskQuestionnaireMode, 'plan' | 'plugin-preparation'>;
 
 export interface AskUserToolModePayload {
   featureKey?: string;
@@ -348,18 +461,20 @@ export interface AskUserToolInput {
   mode?: AskUserToolMode;
   modePayload?: AskUserToolModePayload;
   /**
-   * Set true for a confirmation that an active Goal must never infer from its
-   * timeout. Ordinary AskUser requests ignore this field because they never
-   * auto-reply.
+   * Model asks not to wait for the answer; omitted means wait (sync). Only
+   * honored when the effective ask_user policy is AUTO; "block" / "skip"
+   * settings override it.
+   */
+  async?: boolean;
+  /**
+   * @deprecated Replaced by `async`. The tool layer strips it before
+   * validation and the runtime ignores it; kept so historical tool calls and
+   * the IDL field keep type-checking.
    */
   requiresExplicitResponse?: boolean;
   title?: string;
   steps?: AskUserToolStepInput[];
 }
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
 
 /** The literal placeholder enforced for every step's Others input. */
 export const ASK_OTHER_PLACEHOLDER = 'Others...' as const;
@@ -371,10 +486,3 @@ export const ASK_OTHER_PLACEHOLDER = 'Others...' as const;
  * `<questionnaire-ask>` XML instruction for the LLM to emit.
  */
 export const ASK_USER_TOOL_NAME = 'ask_user' as const;
-
-export interface AskQuestionnaireState {
-  status: "pending" | "answered" | "expired" | "superseded" | "dismissed";
-  answeredAt?: number;
-  injectedAt?: number;
-  dismissedAt?: number;
-}

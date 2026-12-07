@@ -1,5 +1,8 @@
-import type { AgentEventContext, CommittedHistoryChange } from '../agent-host/contracts.js';
-import type { RequiredAgentEventProjector } from '../agent-host/events/required-agent-event-delivery.js';
+import type {
+  AgentEventContext,
+  CommittedHistoryChange,
+  RequiredAgentEventProjector,
+} from '@mavis/harness';
 import type { TurnRepository } from './contracts.js';
 
 class TurnFactAssociationError extends Error {

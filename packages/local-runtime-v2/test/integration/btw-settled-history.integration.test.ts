@@ -15,6 +15,7 @@ import { resolveSessionHistoryPaths } from '../../src/service/session-system/mes
 import { createSessionOperationIntentRepository } from '../../src/service/session-system/mutation/operation-intent-repository.js';
 import type { SessionRecord } from '../../src/service/session-system/sessions/repo/contract.js';
 import { createHistoryMutationCapability } from '../../src/service/turn-system/lifecycle/history-mutation-capability.js';
+import { createHarnessHistory } from '@mavis/harness/testing';
 
 const user: CanonicalHistoryEnvelope = {
   message_id: 'msg-user-v1-question',
@@ -56,38 +57,33 @@ function result(id: string): CanonicalHistoryEnvelope {
     },
   };
 }
-// `userForkable`: whether a user-facing Fork of the latest tool-call Assistant can copy all of its
-// own tool results. BTW always forks the settled prefix, so it succeeds either way.
+// A user-facing Fork of the latest tool-call Assistant drops its calls without a result, so it is
+// always available. BTW forks the settled prefix.
 const cases = [
   {
     name: 'pending tool',
     rows: [user, answer, call(['one'])],
     retained: [user, answer],
-    userForkable: false,
   },
   {
     name: 'persisted result without a later assistant',
     rows: [user, answer, call(['one']), result('one')],
     retained: [user, answer, call(['one']), result('one')],
-    userForkable: true,
   },
   {
     name: 'partially completed parallel tools',
     rows: [user, answer, call(['one', 'two']), result('one')],
     retained: [user, answer],
-    userForkable: false,
   },
   {
     name: 'completed parallel tools',
     rows: [user, answer, call(['one', 'two']), result('two'), result('one')],
     retained: [user, answer, call(['one', 'two']), result('two'), result('one')],
-    userForkable: true,
   },
   {
     name: 'first assistant is a pending tool',
     rows: [user, call(['one'])],
     retained: [user],
-    userForkable: false,
   },
 ];
 
@@ -155,6 +151,7 @@ async function fixture(rows: readonly CanonicalHistoryEnvelope[], archived: bool
   );
   const turn = createHistoryMutationCapability({
     sessions: history,
+    harnessHistory: createHarnessHistory(),
     forkProjections: { forkPrefix: async () => undefined },
     rewindProjections: {
       preflight: async () => undefined,
@@ -204,30 +201,13 @@ async function fixture(rows: readonly CanonicalHistoryEnvelope[], archived: bool
 describe('BTW production fork with persisted tool history', () => {
   it.each(cases.flatMap((test) => [false, true].map((archived) => ({ ...test, archived }))))(
     '$name (archived=$archived)',
-    async ({ rows, retained, archived, userForkable }) => {
+    async ({ rows, retained, archived }) => {
       const f = await fixture(rows, archived);
       try {
         const before = await f.history.read('source');
-        if (userForkable) {
-          expect(
-            await f.workflow.getSessionForkOptions({} as never, { id: 'source' }),
-          ).toMatchObject({ canFork: true });
-        } else {
-          // A user Fork through this Assistant would split its unfinished tool call: options and
-          // Fork agree and refuse before any child exists.
-          expect(
-            await f.workflow.getSessionForkOptions({} as never, { id: 'source' }),
-          ).toMatchObject({ canFork: false, unavailableReason: 'message-boundary-invalid' });
-          await expect(
-            f.workflow.forkSession({} as never, {
-              id: 'source',
-              clientRequestId: 'user-fork-pending-tool',
-              useSuggestedTitle: true,
-              createIsolatedWorktree: false,
-            }),
-          ).rejects.toMatchObject({ status: 400, key: 'MESSAGE_BOUNDARY_INVALID' });
-          expect(f.create).not.toHaveBeenCalled();
-        }
+        expect(
+          await f.workflow.getSessionForkOptions({} as never, { id: 'source' }),
+        ).toMatchObject({ canFork: true });
         const child = await f.workflow.createSideSession({
           operationId: 'btw:tools',
           parentSessionId: 'source',

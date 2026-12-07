@@ -19,7 +19,10 @@ import {
 } from '../../commands/side-session.js';
 import { LIGHTWEIGHT_SESSION_PURPOSE } from '@mavis/protocol/local';
 import { ADVISOR_CALL_TIMEOUT_MS, ADVISOR_LIMIT_HINT_MS } from '@mavis/shared/advisor-call';
-import { TUI_ADVISOR_TOOL_NAME } from '../../../runtime/stream-events.js';
+import {
+  TUI_ADVISOR_REVIEW_TOOL_NAME,
+  TUI_ADVISOR_TOOL_NAME,
+} from '../../../runtime/stream-events.js';
 
 export interface ResolveTuiVisiblePresentationInput {
   readonly snapshot: TuiChatSnapshot;
@@ -195,18 +198,22 @@ function resolveVisibleActivity(input: ResolveTuiVisiblePresentationInput): TuiA
 
 /**
  * An advisor call streams nothing for up to the call limit, so the line names it, times this
- * call instead of the Turn, and on the slow tail states the limit and how to cut it short.
+ * call instead of the Turn, and on the slow tail states the limit and how to cut it short. A
+ * review the runtime runs in proactive mode waits the same way.
  */
 function resolveAdvisorWait(
   input: ResolveTuiVisiblePresentationInput,
   runId: string,
 ): Pick<TuiActivityLineState, 'label' | 'stepStartedAtMs' | 'note'> {
-  const stepStartedAtMs = input.transcript.runningToolStartedAt(runId, TUI_ADVISOR_TOOL_NAME);
+  const consulting = input.transcript.runningToolStartedAt(runId, TUI_ADVISOR_TOOL_NAME);
+  const stepStartedAtMs =
+    consulting ?? input.transcript.runningToolStartedAt(runId, TUI_ADVISOR_REVIEW_TOOL_NAME);
   if (stepStartedAtMs === undefined) return {};
+  const action = consulting === undefined ? 'Advisor reviewing' : 'Consulting advisor';
   const modelId = input.selectedAdvisor?.modelId?.trim();
   const limit = `max ${String(Math.round(ADVISOR_CALL_TIMEOUT_MS / 60_000))}min`;
   return {
-    label: modelId ? `Consulting advisor · ${modelId}` : 'Consulting advisor',
+    label: modelId ? `${action} · ${modelId}` : action,
     stepStartedAtMs,
     // A steer ends the call with a normal result; Esc stops the whole run, so it is not offered.
     note: {

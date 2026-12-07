@@ -30,7 +30,14 @@ export function queueRoutingProvenance(item: QueueItem): QueueRoutingProvenance 
   };
 }
 
+/** Remote Control rides along for the Turn; the fingerprint reads only its own keys. */
 function routingContext(item: QueueItem): Readonly<Record<string, unknown>> | undefined {
+  const context = executionContext(item);
+  if (item.message.remoteControl !== true) return context;
+  return { ...(context ?? {}), remoteControl: true };
+}
+
+function executionContext(item: QueueItem): Readonly<Record<string, unknown>> | undefined {
   const channelContext = item.message.channelContext ?? item.channelContext;
   if (item.message.clientIntent === 'cloud-handoff') {
     return {

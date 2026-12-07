@@ -398,7 +398,14 @@ describe('mavis session messages projection', () => {
     const result = await run(CHILD, { listMessages }, { session_id: 'cloud-session', source: 'cloud', limit: 5 });
 
     expect(listMessages).toHaveBeenCalledWith(
-      { sessionId: 'cloud-session', source: 'cloud', limit: 5 },
+      {
+        sessionId: 'cloud-session',
+        source: 'cloud',
+        limit: 5,
+        // The view the page is projected to, so an adapter that screens it reviews what is shown.
+        view: { includeToolOutputs: false, includeThinking: false, maxOutputChars: 2_000 },
+        callerSessionId: 'mvs_caller',
+      },
       undefined,
     );
     expect(await responseOf(result)).toEqual({

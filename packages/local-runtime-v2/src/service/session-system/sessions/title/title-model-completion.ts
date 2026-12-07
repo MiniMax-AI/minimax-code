@@ -1,14 +1,16 @@
 import type { ModelThinkingLevel, SimpleStreamOptions, Tool } from '@earendil-works/pi-ai';
 
 import type { SessionRecord } from '../repo/contract.js';
+import { TitleGenerationBudget } from './title-generation-budget.js';
 
 export interface TitleResolvedModel<TModel> {
   readonly model: TModel;
   readonly apiKey?: string;
   readonly headers?: Readonly<Record<string, string>>;
+  readonly fetch?: SimpleStreamOptions['fetch'];
   readonly thinkingLevel?: ModelThinkingLevel;
   readonly stream?: TitleModelStream<TModel>;
-  /** Only an explicit `false` skips title review (a BYOK model does not); omitted reviews as before. */
+  /** 只有明确为 false 才跳过标题安审（BYOK 模型生成的标题不送 MiniMax 审核）；不传照常审核。 */
   readonly contentReviewRequired?: boolean;
 }
 
@@ -39,6 +41,7 @@ export type TitleModelStream<TModel> = (
   options: {
     readonly apiKey?: string;
     readonly headers?: Readonly<Record<string, string>>;
+    readonly fetch?: SimpleStreamOptions['fetch'];
     readonly reasoning?: SimpleStreamOptions['reasoning'];
     readonly maxTokens: number;
     readonly timeoutMs: number;
@@ -70,6 +73,8 @@ export async function completeTitleModel<TAgentConfig, TModel>(
     readonly userPrompt: string;
     readonly maxTokens: number;
     readonly timeoutMs: number;
+    readonly deadlineAt?: number;
+    readonly signal?: AbortSignal;
   },
 ): Promise<string> {
   const result = await completeTitleModelResponse(options, input);
@@ -88,36 +93,52 @@ export async function completeTitleModelResponse<TAgentConfig, TModel>(
     readonly userPrompt: string;
     readonly maxTokens: number;
     readonly timeoutMs: number;
+    readonly deadlineAt?: number;
+    readonly signal?: AbortSignal;
     readonly tools?: readonly Tool[];
   },
 ): Promise<TitleModelResponse> {
-  const agentConfig = await options.buildAgentConfig(input.session);
-  const resolved = await options.resolveModel({
-    sessionId: input.session.sessionId,
-    turnId: input.turnId,
-    agentConfig,
-  });
-  const response = await (resolved.stream ?? options.stream)(
-    resolved.model,
-    {
-      systemPrompt: input.systemPrompt,
-      messages: [{ role: 'user', content: input.userPrompt, timestamp: options.nowMs() }],
-      ...(input.tools ? { tools: input.tools } : {}),
-    },
-    {
-      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
-      ...(resolved.headers ? { headers: resolved.headers } : {}),
-      ...(resolved.thinkingLevel && resolved.thinkingLevel !== 'off'
-        ? { reasoning: resolved.thinkingLevel }
-        : {}),
-      maxTokens: input.maxTokens,
-      timeoutMs: input.timeoutMs,
-      signal: AbortSignal.timeout(input.timeoutMs),
-    },
+  const budget = new TitleGenerationBudget(
+    input.timeoutMs,
+    input.signal ? [input.signal] : [],
+    input.deadlineAt,
   );
-  const result = await response.result();
-  if (result.stopReason === 'error' || result.stopReason === 'aborted') {
-    throw new TitleModelCompletionError(result.errorMessage ?? `title LLM ${result.stopReason}`);
+  try {
+    budget.assertActive();
+    const agentConfig = await options.buildAgentConfig(input.session);
+    budget.assertActive();
+    const resolved = await options.resolveModel({
+      sessionId: input.session.sessionId,
+      turnId: input.turnId,
+      agentConfig,
+    });
+    budget.assertActive();
+    const response = await (resolved.stream ?? options.stream)(
+      resolved.model,
+      {
+        systemPrompt: input.systemPrompt,
+        messages: [{ role: 'user', content: input.userPrompt, timestamp: options.nowMs() }],
+        ...(input.tools ? { tools: input.tools } : {}),
+      },
+      {
+        ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+        ...(resolved.headers ? { headers: resolved.headers } : {}),
+        fetch: resolved.fetch,
+        ...(resolved.thinkingLevel && resolved.thinkingLevel !== 'off'
+          ? { reasoning: resolved.thinkingLevel }
+          : {}),
+        maxTokens: input.maxTokens,
+        timeoutMs: budget.remainingMs,
+        signal: budget.signal,
+      },
+    );
+    const result = await response.result();
+    budget.assertActive();
+    if (['error', 'aborted'].includes(result.stopReason)) {
+      throw new TitleModelCompletionError(result.errorMessage ?? `title LLM ${result.stopReason}`);
+    }
+    return result;
+  } finally {
+    budget.dispose();
   }
-  return result;
 }

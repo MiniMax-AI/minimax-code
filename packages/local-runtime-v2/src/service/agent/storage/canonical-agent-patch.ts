@@ -1,11 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import yaml from 'yaml';
 
 import { replaceFileAtomically } from '../../../infra/file/jsonl.js';
 import {
   AgentConfigError,
+  parseCanonicalAgentMarkdownSource,
   parseCanonicalAgentMarkdown,
   readStableAgentMarkdown,
 } from './canonical-agent-config.js';
@@ -18,6 +20,14 @@ export interface CanonicalCustomAgentPatch {
   readonly description?: string | null;
   readonly displayName?: string | null;
   readonly avatar?: string | null;
+}
+
+/** Builtin Config PUT preserves every policy field outside its prompt and model group. */
+export class BuiltinAgentConfigModelOnlyError extends Error {
+  constructor() {
+    super('Built-in Agent configuration may only change its system prompt and model selection.');
+    this.name = 'BuiltinAgentConfigModelOnlyError';
+  }
 }
 
 export type CanonicalCustomNameRewriteResult = {
@@ -33,6 +43,36 @@ export function hasCanonicalPatch(patch: CanonicalCustomAgentPatch): boolean {
     Object.hasOwn(patch, 'displayName') ||
     Object.hasOwn(patch, 'avatar')
   );
+}
+
+export function assertBuiltinConfigModelOnlyUpdate(
+  currentContent: string,
+  incomingContent: string,
+): void {
+  const current = immutableBuiltinDocumentSource(currentContent);
+  const incoming = immutableBuiltinDocumentSource(incomingContent);
+  if (!isDeepStrictEqual(current.frontmatter, incoming.frontmatter)) {
+    throw new BuiltinAgentConfigModelOnlyError();
+  }
+}
+
+function immutableBuiltinDocumentSource(content: string): {
+  readonly frontmatter: Record<string, unknown>;
+} {
+  const source = parseCanonicalAgentMarkdownSource(content);
+  const frontmatter = { ...source.frontmatter };
+  delete frontmatter.model;
+  delete frontmatter.effort;
+
+  const mavis = frontmatter['x-mavis'];
+  if (mavis && typeof mavis === 'object' && !Array.isArray(mavis)) {
+    const immutableMavis = { ...(mavis as Record<string, unknown>) };
+    delete immutableMavis.contextWindow;
+    delete immutableMavis.maxOutputTokens;
+    if (Object.keys(immutableMavis).length === 0) delete frontmatter['x-mavis'];
+    else frontmatter['x-mavis'] = immutableMavis;
+  }
+  return { frontmatter };
 }
 
 export function patchCanonicalMarkdown(

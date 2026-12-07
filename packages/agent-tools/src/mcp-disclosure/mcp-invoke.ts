@@ -1,6 +1,7 @@
 import { Type } from '@sinclair/typebox';
 import {
   defineRuntimeTool,
+  markToolRejection,
   repairRuntimeToolInput,
   validateRuntimeToolInput,
   type RuntimeTool,
@@ -99,7 +100,9 @@ export function createMcpInvokeTool<TCtx extends ToolExecutionContext = ToolExec
       const authorized = metadata.authorizedInputs.get(input);
       if (authorized) metadata.authorizedInputs.delete(input);
       const resolution = authorized ?? metadata.resolve(input);
-      if (resolution.kind === 'error') return errorResult(resolution.message);
+      if (resolution.kind === 'error') {
+        return markToolRejection(errorResult(resolution.message), 'validation');
+      }
       if (resolution.selectorKind === 'tool_ref' && !authorized) {
         return errorResult(
           'Host-bound tool_ref execution was not admitted by the Host policy pipeline.',

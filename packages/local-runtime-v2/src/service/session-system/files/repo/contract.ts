@@ -5,6 +5,7 @@ export interface SessionAssetRecord {
   readonly sessionId: string;
   readonly messageId: string;
   readonly messageCreatedAtMs: number;
+  readonly firstDeliveredAtMs?: number;
   readonly assetKey: string;
   readonly sourceTag: string;
   readonly path: string;

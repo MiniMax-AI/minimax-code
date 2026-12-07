@@ -261,3 +261,5 @@ function toRunLocationView(
     createdAt: location.createdAt,
   };
 }
+
+export function toAssignmentStateView<T>(status: T): T { return status; }

@@ -1,3 +1,23 @@
+import {
+  MEMORY_V2_DEFAULTS,
+  parseMemoryConfig,
+  type MemoryConfig,
+  type MemoryReasoningEffort,
+  type MemoryV2Config,
+} from "./memory-config.js";
+export { MEMORY_V2_DEFAULTS, type MemoryConfig, type MemoryReasoningEffort, type MemoryV2Config };
+import {
+  AGENT_STOP_DETECTOR_DEFAULTS,
+  parseAgentStopDetectorConfig as parseAgentStopDetectorSection,
+  type AgentStopDetectorConfig,
+} from "./agent-stop-detector-config.js";
+import {
+  COMPACTION_CONFIG_DEFAULTS,
+  parseCompactionConfig,
+  type CompactionConfig,
+  type CompactionModelMode,
+} from "./compaction-config.js";
+import { parseBunnyConfig, type BunnyConfig } from "./bunny-local-config.js";
 import { MINIMAX_FIRST_RUN_DEFAULT_MODEL_ID, MINIMAX_MODELS } from "./minimax-model-catalog.js";
 import { configFileSignature } from "./config-file-signature.js";
 import { createSectionFallback } from "./config-section-fallback.js";
@@ -341,22 +361,7 @@ export interface SessionRotateConfig {
  *   maxActiveSpanMs: 1800000  # 30 min; 0 disables the backstop
  * ```
  */
-export interface AgentStopDetectorConfig {
-  /**
-   * Window in ms for coalescing terminal `session.*` events before the
-   * detector evaluates AgentStop gates. Default 500ms. Setting `0`
-   * effectively disables debouncing — every terminal event triggers a
-   * synchronous re-evaluation, which is generally only useful in tests.
-   */
-  debounceMs: number;
-  /**
-   * Maximum continuous producer-active span (in ms) before the detector
-   * forces an `AgentStop` even when the inbox is non-empty. Default 30
-   * minutes. Set to `0` to disable the backstop entirely (the detector
-   * still fires on natural idle).
-   */
-  maxActiveSpanMs: number;
-}
+export type { AgentStopDetectorConfig } from "./agent-stop-detector-config.js";
 
 export type * from "./asr.js";
 // ── Beta Features ────────────────────────────────────────────────
@@ -570,6 +575,7 @@ export interface BetaConfig {
   codexOAuth: boolean;
   pluginMarketplaces: boolean;
   advisor: boolean;
+  compactionModel: boolean;
 }
 
 export type FeatureVisibility = "none" | "test" | "internal" | "online";
@@ -739,6 +745,7 @@ export const BETA_FEATURE_DEFS = {
     configurableVisibility: "online",
   },
   pluginMarketplaces: { defaultVisibility: "internal", configurableVisibility: "internal" },
+  compactionModel: { defaultVisibility: "online", configurableVisibility: "online" },
   advisor: { defaultVisibility: "online", configurableVisibility: "online" },
 } satisfies Record<keyof BetaConfig, BetaFeatureDef>;
 
@@ -864,6 +871,8 @@ export type { AskUserConfig } from "./ask-user-config.js";
  */
 export interface SessionTitleConfig {
   enabled: boolean;
+  model?: string | null;
+  effort?: string;
 }
 
 // ── Next Prompt Suggestion ───────────────────────────────────────
@@ -931,27 +940,6 @@ export interface DailyDigestConfig {
    * Default: false.
    */
   enabled: boolean;
-}
-
-export interface MemoryConfig {
-  /**
-   * Master switch for desktop memory behavior.
-   *
-   * When false, the desktop daemon/plugin stop injecting memory, showing
-   * memory reminders, auto-generating/cleaning memory, and accepting memory
-   * writes through Mavis APIs. Existing files are preserved and read/search
-   * remains available for inspection.
-   *
-   * Default: true.
-   */
-  enabled: boolean;
-  /**
-   * Opt-in hot-path reminder that asks the main agent to evaluate durable memory.
-   *
-   * Default: false.
-   */
-  proactive: boolean;
-  dailyDigest: DailyDigestConfig;
 }
 
 export interface ContextManagementConfig {
@@ -1117,6 +1105,8 @@ export interface Config extends WorktreeConfig, PtcConfigFields, AdvisorConfigFi
   runawayGuard: RunawayGuardSettings;
   /** ToolResult archive/trim thresholds shared by TUI, CLI and managed Desktop. */
   toolResultCompaction: ToolResultCompactionSettings;
+  compaction: CompactionConfig;
+  bunny?: BunnyConfig;
   /** Per-image encoding limits, and how far a request rejected for its media is cut. */
   requestMedia: RequestMediaSettings;
   /** Runtime selection knobs (e.g. `defaultFramework` for new sessions). */
@@ -1272,6 +1262,7 @@ export interface ProviderOptions {
 }
 
 export interface ProviderConfig {
+  defaultFlashModel?: string;
   api?: string;
   name?: string;
   env?: string[];
@@ -1829,21 +1820,19 @@ const DEFAULTS: Omit<
   ) as unknown as BetaConfig,
   agents: { default: {} },
   memory: {
-    enabled: true,
+    enabled: false,
     proactive: false,
     dailyDigest: {
       enabled: false,
     },
+    v2: { ...MEMORY_V2_DEFAULTS },
   },
   skillEvolve: SKILL_EVOLVE_CONFIG_DEFAULTS,
   sessionRotate: {
     enabled: true,
     activeSessionLookbackHours: 12,
   },
-  agentStop: {
-    debounceMs: 500,
-    maxActiveSpanMs: 30 * 60 * 1000, // 30 min
-  },
+  agentStop: { ...AGENT_STOP_DETECTOR_DEFAULTS },
   asr: { ...ASR_DEFAULTS }, // Cloud ASR master switch only. Seed / Qwen client providers and their WS bridge were retired; Amadeus uses the authenticated HTTP+SSE proxy from Web/Electron. Legacy `asr.mode` / `asr.proxyBaseUrl` / `asr.primaryProvider` / `asr.fallbackProvider` / `asr.{seed,qwen}.*` are dropped on parse with a warn.
   skills: DEFAULT_SKILLS_CONFIG,
   askUser: { ...ASK_USER_CONFIG_DEFAULTS },
@@ -1886,8 +1875,9 @@ const DEFAULTS: Omit<
     disableSystemReminderModels: [],
     cuMaxScreenshotsInContext: 2,
   },
-  runawayGuard: { enabled: true },
+  runawayGuard: { enabled: true, bunnyRoundBudgetBlock: false },
   toolResultCompaction: { ...TOOL_RESULT_COMPACTION_DEFAULTS },
+  compaction: { modelMode: "off", ...COMPACTION_CONFIG_DEFAULTS },
   requestMedia: { ...REQUEST_MEDIA_DEFAULTS },
   agentRuntime: {
     // Single source of truth lives in `./agent-runtime-config.ts` so the
@@ -1898,7 +1888,7 @@ const DEFAULTS: Omit<
   cuBackend: DEFAULT_CU_BACKEND,
   ...parseWorktreeConfig({}),
   review: {
-    mode: "subagent",
+    mode: "inline",
     modeSource: "default",
   },
   goal: structuredClone(GOAL_CONFIG_DEFAULTS),
@@ -2211,7 +2201,7 @@ export function resolveConfigFromRaw(
     beta,
     explicitPtc,
     agents: section("agents", (source) => parseAgentsConfig(source.agents)),
-    memory: section("memory", (source) => parseMemoryConfig(source)),
+    memory: section("memory", (source) => parseMemoryConfig(source, DEFAULTS.memory)),
     skillEvolve: failClosed(
       "skillEvolve",
       (source) => parseSkillEvolveConfig(source, beta),
@@ -2261,6 +2251,12 @@ export function resolveConfigFromRaw(
     toolResultCompaction: section("toolResultCompaction", (source) =>
       parseToolResultCompactionConfig(source.toolResultCompaction),
     ),
+    compaction: section("compaction", (source) =>
+      parseCompactionConfig(source.compaction, {
+        defaultModelMode: beta.compactionModel ? "cache_expired" : "off",
+      }),
+    ),
+    bunny: section("bunny", (source) => parseBunnyConfig(source)),
     requestMedia: section("requestMedia", (source) => parseRequestMediaConfig(source.requestMedia)),
     agentRuntime: section("agentRuntime", (source) => parseAgentRuntimeConfig(source.agentRuntime)),
     logRetentionDays: parseLogRetentionDays(raw),
@@ -2298,39 +2294,6 @@ function parseTelemetryConfig(raw: unknown): TelemetryConfig {
   };
 }
 
-function parseMemoryConfig(raw: Record<string, unknown>): MemoryConfig {
-  const memoryRaw = raw.memory;
-  const memoryObj =
-    memoryRaw != null &&
-    typeof memoryRaw === "object" &&
-    !Array.isArray(memoryRaw)
-      ? (memoryRaw as Record<string, unknown>)
-      : {};
-  const dailyDigestRaw = memoryObj.dailyDigest;
-  const dailyDigestObj =
-    dailyDigestRaw != null &&
-    typeof dailyDigestRaw === "object" &&
-    !Array.isArray(dailyDigestRaw)
-      ? (dailyDigestRaw as Record<string, unknown>)
-      : {};
-
-  return {
-    enabled:
-      typeof memoryObj.enabled === "boolean"
-        ? memoryObj.enabled
-        : DEFAULTS.memory.enabled,
-    proactive:
-      typeof memoryObj.proactive === "boolean"
-        ? memoryObj.proactive
-        : DEFAULTS.memory.proactive,
-    dailyDigest: {
-      enabled:
-        typeof dailyDigestObj.enabled === "boolean"
-          ? dailyDigestObj.enabled
-          : DEFAULTS.memory.dailyDigest.enabled,
-    },
-  };
-}
 
 // ── Beta features config parsing ────────────────────────────────
 

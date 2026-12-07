@@ -1,8 +1,7 @@
-import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { describe, expect, it } from 'vitest';
 
-import { decideOutputLimitRecovery } from '../src/index.js';
+import { decideOutputLimitRecovery, OUTPUT_LIMIT_COMPACTED_PROMPT } from '../src/index.js';
 
 type Block =
   | { type: 'thinking'; thinking: string }
@@ -17,169 +16,98 @@ function response(stopReason: string, content: Block[]): AssistantMessage {
   return { role: 'assistant', content, stopReason, timestamp: 0 } as unknown as AssistantMessage;
 }
 
-const userMessage = { role: 'user', content: [{ type: 'text', text: 'do it' }], timestamp: 0 };
-const toolResult = {
-  role: 'toolResult',
-  toolCallId: 'call-0',
-  toolName: 'read',
-  content: [{ type: 'text', text: 'ok' }],
-  isError: false,
-  timestamp: 0,
-};
-
-/** Decides for `current` appended to `history`, as the turn runner presents it. */
-function decide(current: AssistantMessage, history: unknown[] = [userMessage], maxRetries?: number) {
-  return decideOutputLimitRecovery(
-    current,
-    [...history, current] as unknown as AgentMessage[],
-    maxRetries,
-  );
-}
-
-/** The user message a retry decision appends to the transcript. */
-function hintFor(content: Block[]) {
-  const decision = decide(response('length', content));
-  if (decision.kind !== 'retry') throw new Error('expected a retry decision');
-  return { role: 'user', content: [{ type: 'text', text: decision.prompt }], timestamp: 0 };
+function expectSystemReminder(prompt: string): void {
+  expect(prompt.startsWith('<system-reminder>\n')).toBe(true);
+  expect(prompt.endsWith('\n</system-reminder>')).toBe(true);
 }
 
 describe('decideOutputLimitRecovery', () => {
-  it('retries a reasoning-only response cut off by the output limit', () => {
-    const decision = decide(response('length', [thinking]));
+  it('keeps reasoning cut off by the output limit and asks the model to continue from it', () => {
+    const decision = decideOutputLimitRecovery(response('length', [thinking]), 0);
 
-    expect(decision).toMatchObject({ kind: 'retry', attempts: 1, truncatedToolCall: false });
+    expect(decision).toMatchObject({ kind: 'continue', attempts: 1 });
     const prompt = (decision as { prompt: string }).prompt;
-    expect(prompt.startsWith('<system-reminder>\n')).toBe(true);
-    expect(prompt.endsWith('\n</system-reminder>')).toBe(true);
+    expectSystemReminder(prompt);
     expect(prompt).toContain('while you were still reasoning');
-    expect(prompt).toContain('reason much more briefly');
+    expect(prompt).toContain('kept above');
+    expect(prompt).not.toContain('discarded');
   });
 
-  it('uses the tool-call hint when the cut happened inside a tool call', () => {
-    const decision = decide(response('length', [thinking, toolCall]));
+  it('drops a response cut off inside a tool call, whose arguments are incomplete', () => {
+    const decision = decideOutputLimitRecovery(response('length', [thinking, toolCall]), 0);
 
-    expect(decision).toMatchObject({ kind: 'retry', truncatedToolCall: true });
-    expect((decision as { prompt: string }).prompt).toContain('that tool call was not run');
+    expect(decision).toMatchObject({ kind: 'retry', attempts: 1, truncatedToolCall: true });
+    const prompt = (decision as { prompt: string }).prompt;
+    expectSystemReminder(prompt);
+    expect(prompt).toContain('that tool call was not run');
+  });
+
+  it('drops a cut-off response that has no reasoning to keep', () => {
+    expect(
+      decideOutputLimitRecovery(response('length', [{ type: 'thinking', thinking: '  ' }]), 0),
+    ).toMatchObject({ kind: 'retry', truncatedToolCall: false });
+    expect(decideOutputLimitRecovery(response('length', []), 0)).toMatchObject({
+      kind: 'retry',
+    });
   });
 
   it('treats whitespace-only text as no visible reply', () => {
-    expect(decide(response('length', [thinking, text('  \n')]))).toMatchObject({ kind: 'retry' });
+    expect(
+      decideOutputLimitRecovery(response('length', [thinking, text('  \n')]), 0),
+    ).toMatchObject({ kind: 'continue' });
   });
 
   it.each([
     ['text only', [thinking, text('partial answer')]],
     ['text and a tool call', [thinking, text('let me write'), toolCall]],
   ])('leaves a cut-off response with visible text alone (%s)', (_label, content) => {
-    expect(decide(response('length', content))).toEqual({ kind: 'none' });
+    expect(decideOutputLimitRecovery(response('length', content), 0)).toEqual({ kind: 'none' });
   });
 
   it.each(['stop', 'toolUse', 'error', 'aborted'])('ignores responses that ended with %s', (reason) => {
-    expect(decide(response(reason, [thinking]))).toEqual({ kind: 'none' });
+    expect(decideOutputLimitRecovery(response(reason, [thinking]), 0)).toEqual({ kind: 'none' });
   });
 
-  it('is exhausted after three consecutive retries', () => {
-    const hint = hintFor([thinking]);
-
-    expect(decide(response('length', [thinking]), [userMessage, hint])).toMatchObject({
-      kind: 'retry',
-      attempts: 2,
-    });
-    expect(decide(response('length', [thinking]), [userMessage, hint, hint])).toMatchObject({
-      kind: 'retry',
+  it('counts from the recovery requests already made for this step', () => {
+    expect(decideOutputLimitRecovery(response('length', [thinking]), 2)).toMatchObject({
+      kind: 'continue',
       attempts: 3,
     });
-    expect(
-      decide(response('length', [thinking, toolCall]), [userMessage, hint, hint, hint]),
-    ).toEqual({ kind: 'exhausted', attempts: 3, truncatedToolCall: true });
+    expect(decideOutputLimitRecovery(response('length', [thinking, toolCall]), 3)).toEqual({
+      kind: 'exhausted',
+      attempts: 3,
+      truncatedToolCall: true,
+    });
   });
 
-  it('counts both hint variants toward the same limit', () => {
-    const reasoningHint = hintFor([thinking]);
-    const toolHint = hintFor([thinking, toolCall]);
-
-    expect(
-      decide(response('length', [thinking]), [userMessage, reasoningHint, toolHint, reasoningHint]),
-    ).toMatchObject({ kind: 'exhausted', attempts: 3 });
-  });
-
-  it('honors a configured retry limit', () => {
-    const hint = hintFor([thinking]);
-
-    expect(decide(response('length', [thinking]), [userMessage, hint], 1)).toMatchObject({
+  it('honors a configured limit', () => {
+    expect(decideOutputLimitRecovery(response('length', [thinking]), 1, 1)).toMatchObject({
       kind: 'exhausted',
       attempts: 1,
     });
   });
 
-  it('starts counting again once a step completes in between', () => {
-    const hint = hintFor([thinking]);
-    const recoveredStep = response('toolUse', [thinking, toolCall]);
-
-    expect(
-      decide(response('length', [thinking]), [
-        userMessage,
-        hint,
-        hint,
-        hint,
-        recoveredStep,
-        toolResult,
-      ]),
-    ).toMatchObject({ kind: 'retry', attempts: 1 });
-  });
-
-  it('starts counting again after a real user message', () => {
-    const hint = hintFor([thinking]);
-
-    expect(
-      decide(response('length', [thinking]), [hint, hint, hint, userMessage]),
-    ).toMatchObject({ kind: 'retry', attempts: 1 });
-  });
-
-  it('reports recovery for a normal response that follows the hints', () => {
-    const hint = hintFor([thinking]);
-
-    expect(
-      decide(response('stop', [thinking, text('done')]), [userMessage, hint, hint]),
-    ).toEqual({ kind: 'recovered', attempts: 2 });
-    expect(decide(response('length', [text('partial')]), [userMessage, hint])).toEqual({
+  it('reports recovery for a normal response that follows recovery requests', () => {
+    expect(decideOutputLimitRecovery(response('stop', [thinking, text('done')]), 2)).toEqual({
+      kind: 'recovered',
+      attempts: 2,
+    });
+    expect(decideOutputLimitRecovery(response('length', [text('partial')]), 1)).toEqual({
       kind: 'recovered',
       attempts: 1,
     });
   });
 
-  it('does not report recovery for a provider error or abort after the hints', () => {
-    const hint = hintFor([thinking]);
-
-    expect(decide(response('error', []), [userMessage, hint])).toEqual({ kind: 'none' });
-    expect(decide(response('aborted', []), [userMessage, hint])).toEqual({ kind: 'none' });
+  it('does not report recovery for a provider error or abort', () => {
+    expect(decideOutputLimitRecovery(response('error', []), 1)).toEqual({ kind: 'none' });
+    expect(decideOutputLimitRecovery(response('aborted', []), 1)).toEqual({ kind: 'none' });
   });
+});
 
-  it('tolerates transcripts it does not recognize', () => {
-    const hint = hintFor([thinking]);
-    const odd = [
-      null,
-      'not a message',
-      { role: 'user', content: 'plain string content' },
-      { role: 'user', content: [] },
-      { role: 'user', content: [{ type: 'image', data: 'x' }] },
-      { role: 'user', content: [hint.content[0], hint.content[0]] },
-    ];
-
-    expect(decide(response('length', [thinking]), odd)).toMatchObject({
-      kind: 'retry',
-      attempts: 1,
-    });
-    expect(
-      decide(response('length', [thinking]), [userMessage, { ...hint, content: hint.content[0]!.text }]),
-    ).toMatchObject({ kind: 'retry', attempts: 2 });
-  });
-
-  it('counts from the end of the transcript when the response is not in it', () => {
-    const hint = hintFor([thinking]);
-    const current = response('length', [thinking]);
-
-    expect(
-      decideOutputLimitRecovery(current, [userMessage, hint, hint] as unknown as AgentMessage[]),
-    ).toMatchObject({ kind: 'retry', attempts: 3 });
+describe('OUTPUT_LIMIT_COMPACTED_PROMPT', () => {
+  it('asks to continue from the summary and produce the next tool call', () => {
+    expectSystemReminder(OUTPUT_LIMIT_COMPACTED_PROMPT);
+    expect(OUTPUT_LIMIT_COMPACTED_PROMPT).toContain('summary');
+    expect(OUTPUT_LIMIT_COMPACTED_PROMPT).toContain('next tool call');
   });
 });

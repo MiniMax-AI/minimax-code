@@ -25,6 +25,7 @@ export function deleteLegacyDaemonSessionMessages(options: {
   // Obsolete copies are best effort: never wait for a legacy writer to release its lock.
   const db = new Database(databasePath, { fileMustExist: true, timeout: 0 });
   try {
+    db.exec('PRAGMA temp_store = MEMORY;');
     return db
       .transaction(() => {
         if (!hasColumns(db, 'session_messages', ['session_id'])) return 0;

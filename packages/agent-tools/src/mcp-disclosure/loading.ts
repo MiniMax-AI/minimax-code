@@ -44,6 +44,7 @@ export function buildToolLoadingCatalog<T extends RuntimeTool>(
     ...(input.inlineOnDemandToolNames
       ? { inlineOnDemandToolNames: input.inlineOnDemandToolNames }
       : {}),
+    ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
     ...(input.window ? { window: input.window } : {}),
     gatewaysExposed: Boolean(input.alwaysExpose || existing),
   });
@@ -54,20 +55,34 @@ export function buildToolLoadingCatalog<T extends RuntimeTool>(
   const registry = plan.deferred ? plan.deferredRegistry : new Map<string, RuntimeTool>();
   const index = plan.deferred
     ? plan.index
-    : buildOrReuseIndex([], { maxSchemaTextLen: input.options?.maxSchemaTextLen ?? 4096 });
+    : buildOrReuseIndex([], {
+        maxSchemaTextLen: input.options?.maxSchemaTextLen ?? 4096,
+        ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
+      });
   const invoke = createMcpInvokeTool(registry, existing?.referenceRegistry);
   const options = input.options;
   const directCall = Boolean(options?.directCall) && !input.ptc;
   const callForm = input.ptc ? 'ptc' : directCall ? 'direct' : 'mcp_invoke';
-  const catalogOptions = {
+  const baseCatalogOptions = {
     callForm,
     exactSelect: Boolean(options?.exactSelect),
     ...(options?.catalogBudgetTokens !== undefined
       ? { budgetTokens: options.catalogBudgetTokens }
       : {}),
   } as const;
+  const noticeCatalogOptions = {
+    ...baseCatalogOptions,
+    ...(input.disabledSkillNames?.length ? { disabledSkillNames: input.disabledSkillNames } : {}),
+  } as const;
+  const frozenDisabledSkillNames = plan.window
+    ? plan.window.window.disabledSkillNames
+    : input.disabledSkillNames;
+  const catalogOptions = {
+    ...baseCatalogOptions,
+    ...(frozenDisabledSkillNames?.length ? { disabledSkillNames: frozenDisabledSkillNames } : {}),
+  } as const;
   const windowUpdate = plan.availability
-    ? renderToolAvailabilityNotice(plan.availability, catalogOptions)
+    ? renderToolAvailabilityNotice(plan.availability, noticeCatalogOptions)
     : undefined;
   // Nothing due: a notice already told states this deviation, in the very same words.
   const availabilityNotice =

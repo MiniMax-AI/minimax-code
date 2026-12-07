@@ -7,7 +7,8 @@ import type {
   ConversationSteerResult,
   GetSessionActivityResp,
 } from '@mavis/local-runtime-v2/cli-service';
-import { MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../product-context.js';
+import { BUNNY_TUI_AGENT_NAME, MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../product-context.js';
+import { normalizeDispatchedTaskSession } from './adapters/normalizers.js';
 import { TuiEventAccess } from './adapters/event-access.js';
 import { TuiRuntimeAccessContext } from './adapters/access-context.js';
 import { TuiWorkspaceAccess } from './adapters/workspace-access.js';
@@ -33,7 +34,14 @@ import type {
   TuiBackgroundTask,
   TuiPtcSetting,
   TuiBackgroundTaskListOptions,
+  TuiBunnyArtifactPage,
+  TuiBunnyArtifactQuery,
+  TuiBunnyAssignment,
+  TuiBunnySpace,
+  TuiBunnyViewState,
   TuiCompactionResult,
+  TuiDispatchedTaskQuery,
+  TuiDispatchedTaskSession,
   TuiDelegationSnapshot,
   TuiDelegationStopOptions,
   TuiDelegationStopReceipt,
@@ -167,10 +175,12 @@ export class TuiRuntimeAdapter implements TuiRuntime {
   private readonly ptcLaunchOverride: boolean;
   private readonly readSavedPtc: (() => boolean) | undefined;
   private readonly writeProcessPermissionMode: TuiRuntimeAdapterOptions['writeProcessPermissionMode'];
+  private readonly defaultAgentName: string;
 
   constructor(cliService: CliService, options: TuiRuntimeAdapterOptions = {}) {
     this.cliService = cliService;
     const defaultAgentName = options.defaultAgentName ?? MINIMAX_CODE_DEFAULT_AGENT_NAME;
+    this.defaultAgentName = defaultAgentName;
     this.tokenPlanAccountStatusGetter = options.tokenPlanAccountStatusGetter;
     this.synchronizeAuth = options.synchronizeAuth;
     this.accountIdentityGetter = options.accountIdentityGetter;
@@ -209,6 +219,10 @@ export class TuiRuntimeAdapter implements TuiRuntime {
     this.delegationAccess = new TuiDelegationAccess({
       defaultAgentName,
       listSessionPage: (input) => this.sessionAccess.listSessionPage(input),
+      getPendingQuestionnaire: (agentName, sessionId) =>
+        this.interactionAccess.getPendingQuestionnaire(agentName, sessionId),
+      listPendingPermissions: () => this.interactionAccess.listPendingPermissions(),
+      listDispatchedTaskSessions: (query) => this.listDispatchedTaskSessions(query),
       abortSession: (req) => this.abortSession(req),
     });
   }
@@ -249,6 +263,16 @@ export class TuiRuntimeAdapter implements TuiRuntime {
   }
 
   async createSession(input: CreateTuiSessionInput): Promise<TuiSession> {
+    if (
+      this.isBunnyDefault() &&
+      !input.sessionId &&
+      !input.parentSessionId &&
+      !input.purpose &&
+      !input.visibility
+    ) {
+      const { mainSessionId } = await this.cliService.getBunnyRoot();
+      return this.sessionAccess.getSession(mainSessionId);
+    }
     const sessionInput =
       this.contextMode === "lightweight" &&
       !input.parentSessionId &&
@@ -348,6 +372,51 @@ export class TuiRuntimeAdapter implements TuiRuntime {
     input: TuiEditMessageInput,
   ): Promise<TuiEditMessageResult> {
     return this.sessionAccess.editSessionMessage(input);
+  }
+  async getBunnyViewState(): Promise<TuiBunnyViewState | undefined> {
+    const view = this.cliService.getBunnyViewState();
+    if (!view) return undefined;
+    return { panelOpen: view.panelOpen, ...(view.spaceId ? { spaceId: view.spaceId } : {}) };
+  }
+  async reportBunnyViewState(input: TuiBunnyViewState): Promise<void> {
+    this.cliService.reportBunnyViewState(input);
+  }
+  listBunnySpaces(): Promise<readonly TuiBunnySpace[]> {
+    return this.cliService.listBunnySpaces();
+  }
+  listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]> {
+    return this.cliService.listBunnyOpenAssignments(BUNNY_TUI_AGENT_NAME, limit);
+  }
+  async listDispatchedTaskSessions(query: TuiDispatchedTaskQuery): Promise<readonly TuiDispatchedTaskSession[]> {
+    const tasks = await this.cliService.listDispatchedTaskSessions(query.assignerSessionIds, query.limit);
+    return tasks.map((task) => ({
+      session: normalizeDispatchedTaskSession(task),
+      assignerSessionId: task.assignerSessionId,
+    }));
+  }
+  async listBunnyArtifacts(query: TuiBunnyArtifactQuery = {}): Promise<TuiBunnyArtifactPage> {
+    const page = await this.cliService.listArtifacts(query);
+    return {
+      artifacts: page.artifacts.map((artifact) => ({
+        id: artifact.id,
+        name: artifact.name,
+        path: artifact.path,
+        category: artifact.category,
+        sessionId: artifact.sessionId,
+        sessionTitle: artifact.sessionTitle,
+        workspaceDir: artifact.workspaceDir,
+        deliveredAtMs: artifact.deliveredAtMs,
+        ...(artifact.spaceId ? { spaceId: artifact.spaceId } : {}),
+      })),
+      hasMore: page.hasMore,
+      ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+      indexing: page.indexing,
+      indexErrorCount: page.indexErrorCount,
+      spaces: page.spaces,
+    };
+  }
+  private isBunnyDefault(): boolean {
+    return this.defaultAgentName === BUNNY_TUI_AGENT_NAME;
   }
   isGoalEnabled(): boolean {
     return this.goalAccess.isEnabled();

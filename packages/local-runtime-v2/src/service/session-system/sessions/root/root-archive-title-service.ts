@@ -2,8 +2,10 @@ import type { PromptSnapshotSource } from '@mavis/agent-runtime';
 
 import { readPromptWithBuiltinFallback } from '../../../agent/index.js';
 import type { SessionRecord, SessionRepository } from '../repo/contract.js';
+import { TitleGenerationBudget } from '../title/title-generation-budget.js';
 import {
   archiveTitleSystemPrompt,
+  resolveArchiveTitleLocale,
   archivedRootPrefix,
   ARCHIVE_TITLE_MAX_TOKENS,
   ARCHIVE_TITLE_PER_MESSAGE_CHAR_CAP,
@@ -55,45 +57,95 @@ export interface RootArchiveTitleServiceOptions {
   }) => void;
 }
 
+interface ArchiveTitleGenerationInput {
+  readonly agentName: string;
+  readonly fallbackName: string;
+  readonly signal?: AbortSignal;
+}
+
 export class RootArchiveTitleService {
   private readonly pending = new Map<string, Promise<void>>();
+  private readonly shutdown = new AbortController();
+  private closePromise?: Promise<void>;
 
   constructor(private readonly options: RootArchiveTitleServiceOptions) {}
 
-  generate(
+  generate(sessionId: string, input: ArchiveTitleGenerationInput): void {
+    const operation = this.startGeneration(sessionId, input);
+    if (operation) this.pending.set(sessionId, operation);
+  }
+
+  async generateArchiveTitle(sessionId: string, input: ArchiveTitleGenerationInput): Promise<void> {
+    const operation = this.startGeneration(sessionId, input);
+    if (!operation) return;
+    this.pending.set(sessionId, operation);
+    await operation;
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.shutdown.abort(new DOMException('Archive title service closed', 'AbortError'));
+    this.closePromise = this.drain();
+    return this.closePromise;
+  }
+
+  private async drain(): Promise<void> {
+    await Promise.allSettled([...this.pending.values()]);
+  }
+
+  private startGeneration(
     sessionId: string,
-    input: { readonly agentName: string; readonly fallbackName: string },
-  ): void {
-    if (this.pending.has(sessionId)) return;
-    this.pending.set(sessionId, this.runGeneration(sessionId, input));
+    input: ArchiveTitleGenerationInput,
+  ): Promise<void> | undefined {
+    if (this.shutdown.signal.aborted || input.signal?.aborted) return;
+    const existing = this.pending.get(sessionId);
+    if (existing) return existing;
+    const budget = new TitleGenerationBudget(ARCHIVE_TITLE_TIMEOUT_MS, [
+      this.shutdown.signal,
+      ...(input.signal ? [input.signal] : []),
+    ]);
+    return this.runGeneration(sessionId, input, budget);
   }
 
   private async runGeneration(
     sessionId: string,
-    input: { readonly agentName: string; readonly fallbackName: string },
+    input: ArchiveTitleGenerationInput,
+    budget: TitleGenerationBudget,
   ): Promise<void> {
     try {
-      await this.generateArchiveTitle(sessionId, input);
+      // Admit into pending before any injected code can synchronously fail or re-enter close().
+      await Promise.resolve();
+      budget.assertActive();
+      await this.generateCandidate(sessionId, input, budget);
     } catch (error) {
       this.report('model', sessionId, error);
     } finally {
+      budget.dispose();
       this.pending.delete(sessionId);
     }
   }
 
-  async generateArchiveTitle(
+  private async generateCandidate(
     sessionId: string,
-    input: { readonly agentName: string; readonly fallbackName: string },
+    input: ArchiveTitleGenerationInput,
+    budget: TitleGenerationBudget,
   ): Promise<void> {
-    const locale = this.options.locale?.() ?? 'en';
+    const locale = this.options.locale?.() ?? resolveArchiveTitleLocale();
     const session = await this.readEligibleSession(sessionId, input.fallbackName, locale);
-    if (!session) return;
+    if (!session || budget.remainingMs === 0) return;
     const transcript = await this.readTranscript(sessionId);
-    if (!transcript) return;
-    const summary = await this.summarize(sessionId, session, locale, transcript);
-    if (!summary) return;
+    if (!transcript || budget.remainingMs === 0) return;
+    const summary = await this.summarize(session, locale, transcript, budget);
+    if (!summary || budget.remainingMs === 0) return;
     const finalTitle = `${archivedRootPrefix(locale)}${summary}`;
-    if (!(await this.commitTitle(sessionId, input.fallbackName, locale, finalTitle))) return;
+    if (
+      !(await this.commitTitle(
+        sessionId,
+        { fallbackName: input.fallbackName, locale, title: finalTitle },
+        budget,
+      ))
+    )
+      return;
     await this.observeFact(sessionId, input.agentName, finalTitle);
   }
 
@@ -125,10 +177,10 @@ export class RootArchiveTitleService {
   }
 
   private async summarize(
-    sessionId: string,
     session: SessionRecord,
     locale: string,
     transcript: string,
+    budget: TitleGenerationBudget,
   ): Promise<string | null> {
     try {
       const systemPrompt = await readPromptWithBuiltinFallback({
@@ -139,16 +191,19 @@ export class RootArchiveTitleService {
             : ARCHIVE_TITLE_SYSTEM_PROMPT_EN_KEY,
         builtin: archiveTitleSystemPrompt(locale),
       });
+      budget.assertActive();
       return await this.options.model.summarize({
         session,
         ...buildArchiveTitlePrompts(locale, transcript, systemPrompt),
         maxTokens: ARCHIVE_TITLE_MAX_TOKENS,
-        timeoutMs: ARCHIVE_TITLE_TIMEOUT_MS,
+        timeoutMs: budget.remainingMs,
+        deadlineAt: budget.deadlineAt,
+        signal: budget.signal,
       });
     } catch (error) {
       this.report(
         error instanceof RootArchiveTitleModelError ? error.stage : 'model',
-        sessionId,
+        session.sessionId,
         error,
       );
       return null;
@@ -157,14 +212,15 @@ export class RootArchiveTitleService {
 
   private async commitTitle(
     sessionId: string,
-    fallbackName: string,
-    locale: string,
-    title: string,
+    input: { readonly fallbackName: string; readonly locale: string; readonly title: string },
+    budget: TitleGenerationBudget,
   ): Promise<boolean> {
+    const { fallbackName, locale, title } = input;
     try {
       const fresh = await this.options.sessions.get(sessionId);
-      if (!isEligibleArchiveSession(fresh, fallbackName, locale)) return false;
-      await this.options.sessions.update(sessionId, { title });
+      if (budget.remainingMs === 0 || !isEligibleArchiveSession(fresh, fallbackName, locale))
+        return false;
+      await this.options.sessions.update(sessionId, { title, titleSource: 'auto' });
       return true;
     } catch (error) {
       this.report('write', sessionId, error);

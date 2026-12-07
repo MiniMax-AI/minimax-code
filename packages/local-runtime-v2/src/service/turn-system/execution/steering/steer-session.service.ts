@@ -5,14 +5,17 @@ import type {
   TurnActivationSubmission,
   TurnMessageSubmission,
 } from '../../contracts.js';
-import { isUserSteeringProducer } from '../../agent-host/contracts.js';
-import type { AgentHostSteeringMessage } from '../../agent-host/contracts.js';
-import { captureAgentHostSteeringInput } from '../../agent-host/canonical-user-input.js';
+import {
+  isUserSteeringProducer,
+  type AgentHostSteeringMessage,
+  captureAgentHostSteeringInput,
+} from '@mavis/harness';
 import type { TurnExecutionService } from '../contracts.js';
 import type { TurnRepository } from '../../persistence/contracts.js';
 import { resolveGenuineUserQueryText } from '../message-query-authorship.js';
 import { steeringMessageKey, steeringReceiptId } from '../../steering-identity.js';
-import { createUserMessageId } from '../../../session-system/shared/user-message-id.js';
+import { createUserMessageId } from '../../../session-system/index.js';
+import { sessionClioSteeringQueryId } from '../../../session-clio/index.js';
 
 interface TurnActivation {
   execute(input: TurnActivationSubmission): Promise<ActivateTurnResult>;
@@ -25,6 +28,17 @@ interface SteerSessionServiceOptions {
     TurnRepository,
     'findSteeringReceipt' | 'reserveSteeringReceipt' | 'releaseSteeringReceipt'
   >;
+  readonly sessionClio?: {
+    admitQuery(input: {
+      readonly sessionId: string;
+      readonly queryId: string;
+      readonly genuineUserQueryText: string;
+      readonly originalInstructionText: string;
+      readonly source: string;
+      readonly occurredAtMs: number;
+    }): Promise<void>;
+  };
+  readonly nowMs?: () => number;
 }
 
 type ActiveDeliveryReservation =
@@ -45,26 +59,55 @@ type ActivationSteerOutcome =
 
 type ActiveRaceReason = 'active-turn' | 'compaction-active';
 
-export function createSteerSessionService(options: SteerSessionServiceOptions): {
+/**
+ * Runs once an active Turn is selected as the delivery target and its receipt
+ * is reserved, before any content reaches that Turn. Throwing vetoes this
+ * delivery: the receipt is released and the error propagates to the caller.
+ */
+type SteerTargetSelectedHook = (target: {
+  readonly sessionId: string;
+  readonly turnId: string;
+}) => Promise<void>;
+
+type SteerRunOptions = SteerSessionServiceOptions & {
+  readonly onTargetSelected?: SteerTargetSelectedHook;
+};
+
+export interface SteerSessionService {
   steer(input: SteerSessionInput): Promise<SteerSessionResult>;
-} {
+  /** Same delivery as `steer`, observed at the selected active target. */
+  steerWithTargetHook(
+    input: SteerSessionInput,
+    onTargetSelected: SteerTargetSelectedHook,
+  ): Promise<SteerSessionResult>;
+}
+
+export function createSteerSessionService(
+  options: SteerSessionServiceOptions,
+): SteerSessionService {
+  const run = async (runOptions: SteerRunOptions, input: SteerSessionInput) => {
+    const submittedAtMs = (runOptions.nowMs ?? Date.now)();
+    return deliver(
+      runOptions,
+      identifyVisibleSteering({
+        ...input,
+        ...(isUserSteeringProducer(input.producerId)
+          ? { createdAt: input.createdAt ?? submittedAtMs }
+          : {}),
+      }),
+      submittedAtMs,
+    );
+  };
   return {
-    steer: (input) =>
-      deliver(
-        options,
-        identifyVisibleSteering({
-          ...input,
-          ...(isUserSteeringProducer(input.producerId)
-            ? { createdAt: input.createdAt ?? Date.now() }
-            : {}),
-        }),
-      ),
+    steer: (input) => run(options, input),
+    steerWithTargetHook: (input, onTargetSelected) => run({ ...options, onTargetSelected }, input),
   };
 }
 
 async function deliver(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
+  submittedAtMs: number,
 ): Promise<SteerSessionResult> {
   const clientRequestId = durableSteeringReceiptId(input);
   if (clientRequestId) {
@@ -74,6 +117,18 @@ async function deliver(
     });
     if (receipt) return { delivered: true, mode: 'duplicate', turnId: receipt.turnId };
   }
+  await options.sessionClio?.admitQuery({
+    sessionId: input.sessionId,
+    queryId: sessionClioSteeringQueryId(input),
+    genuineUserQueryText: resolveGenuineUserQueryText({
+      input: input.input,
+      provenance: input.provenance,
+      delivery: input.delivery,
+    }),
+    originalInstructionText: input.input.text,
+    source: input.provenance.source,
+    occurredAtMs: submittedAtMs,
+  });
   const activeDelivery =
     input.clientIntent === 'cloud-handoff'
       ? undefined
@@ -83,7 +138,7 @@ async function deliver(
 }
 
 async function deliverToActive(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
   observedTurnId?: string,
@@ -98,7 +153,7 @@ async function deliverToActive(
 }
 
 async function deliverToKnownActive(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
   activeTurnId: string,
@@ -122,7 +177,7 @@ async function deliverToKnownActive(
 }
 
 async function reserveActiveDeliveryReceipt(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
   turnId: string,
@@ -140,11 +195,12 @@ async function reserveActiveDeliveryReceipt(
 }
 
 async function deliverToReservedActive(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   delivery: ReservedActiveDelivery,
 ): Promise<SteerSessionResult | undefined> {
   const { activeTurnId, input } = delivery;
   try {
+    await options.onTargetSelected?.({ sessionId: input.sessionId, turnId: activeTurnId });
     await input.preDelivery?.accept({ mode: 'steered', turnId: activeTurnId });
   } catch (error) {
     await releaseReservedReceipt(options, delivery);
@@ -156,11 +212,15 @@ async function deliverToReservedActive(
     // the active Turn and this receipt is safe to compensate.
     await releaseReservedReceipt(options, delivery);
   }
-  return result.delivered || result.reason === 'delivery-closed' ? result : undefined;
+  return result.delivered ||
+    result.reason === 'delivery-closed' ||
+    result.reason === 'computer-use-requires-new-turn'
+    ? result
+    : undefined;
 }
 
 async function releaseReservedReceipt(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   delivery: ReservedActiveDelivery,
 ): Promise<void> {
   if (!delivery.reservation.receiptReserved || !delivery.clientRequestId) return;
@@ -175,11 +235,13 @@ async function releaseReservedReceipt(
 }
 
 async function activateOrSteerRace(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
 ): Promise<SteerSessionResult> {
-  const activated = await options.activation.execute(steerActivationInput(input, clientRequestId));
+  const activated = await options.activation.execute(
+    steerActivationInput(options, input, clientRequestId),
+  );
   const outcome = activationSteerOutcome(activated);
   if (outcome.kind === 'result') return outcome.result;
   if (input.clientIntent === 'cloud-handoff') return { delivered: false, reason: outcome.reason };
@@ -187,6 +249,7 @@ async function activateOrSteerRace(
 }
 
 function steerActivationInput(
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
 ): TurnActivationSubmission {
@@ -195,6 +258,7 @@ function steerActivationInput(
     input: input.input,
     ...activationReceipt(input, clientRequestId),
     provenance: input.provenance,
+    ...(options.sessionClio ? { admittedQueryId: sessionClioSteeringQueryId(input) } : {}),
     ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
     ...(input.resumePausedQueue
       ? { admissionPriority: { kind: 'paused-queue-send' as const } }
@@ -226,6 +290,9 @@ function activationDelivery(input: SteerSessionInput): TurnMessageSubmission['de
   const preDelivery = input.preDelivery;
   return {
     ...input.delivery,
+    ...(input.activationDisplayContent !== undefined
+      ? { displayContent: input.activationDisplayContent }
+      : {}),
     messageKey: steeringMessageKey(input),
     ...(input.createdAt !== undefined ? { createdAt: input.createdAt } : {}),
     ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
@@ -271,7 +338,7 @@ function isActiveRaceReason(reason: string): reason is ActiveRaceReason {
 }
 
 async function deliverToRacedActive(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   input: SteerSessionInput,
   clientRequestId: string | undefined,
   rejectionReason: ActiveRaceReason,
@@ -292,7 +359,7 @@ function activeSteeringInput(input: SteerSessionInput): SteerSessionInput {
 }
 
 async function releaseKnownUndeliveredReceipt(
-  options: SteerSessionServiceOptions,
+  options: SteerRunOptions,
   receipt: Parameters<TurnRepository['releaseSteeringReceipt']>[0],
 ): Promise<void> {
   try {
@@ -318,6 +385,9 @@ async function steer(
   });
   if (result.status === 'accepted') {
     return { delivered: true, mode: 'steered', turnId: result.turnId };
+  }
+  if (result.status === 'computer-use-requires-new-turn') {
+    return { delivered: false, reason: result.status };
   }
   if (
     result.status === 'unsupported-delivery' ||
@@ -368,6 +438,7 @@ function bufferedSteeringMessage(input: SteerSessionInput): AgentHostSteeringMes
             message: {
               text: member.message.content,
               attachments: member.message.attachments,
+              computerUse: member.message.computerUse,
               ...(member.message.quotedMessage
                 ? { quotedMessage: member.message.quotedMessage }
                 : {}),

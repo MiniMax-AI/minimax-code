@@ -4,10 +4,12 @@ import { resolveProviderCredential, minimaxApiModels, getRuntimeRegion } from '@
 import type {
   LocalByokProviderConfig,
   LocalCustomProviderConfig,
+  LocalCustomProvidersConfig,
   LocalModelCompatOverrides,
   LocalModelConfig,
   LocalModelsConfig,
 } from '../contracts.js';
+import { formatModelKey, parseSourceQualifiedModelKey } from './model-key.js';
 import { mergeProviderHeaders } from '../connectivity/provider-request.js';
 import { enabledApiKeys, resolveApiKeyValue } from '../byok-keys/key-list.js';
 import type { ByokCallKey } from '../byok-keys/key-lifecycle.js';
@@ -16,10 +18,23 @@ import {
   MINIMAX_API_PROVIDER_ID,
 } from '../identity.js';
 
-const BYOK_FALLBACK_MODEL_LIMITS = {
-  contextWindow: 200_000,
+export const BYOK_FALLBACK_MODEL_LIMITS = {
+  contextWindow: 512_000,
   maxTokens: 16_384,
 } as const;
+export const BYOK_FALLBACK_CONTEXT_WINDOW = BYOK_FALLBACK_MODEL_LIMITS.contextWindow;
+export const CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW = 282_000;
+
+export function isCodexOAuthProviderConfig(
+  config: Pick<LocalCustomProviderConfig, 'api' | 'kind' | 'options'> | undefined,
+): boolean {
+  return Boolean(
+    config &&
+    (config.api === 'openai-codex-responses' ||
+      config.kind === 'oauth' ||
+      config.options?.authMode === 'oauth'),
+  );
+}
 const MESSAGES_API_COMPAT_PATH = '\x61\x6e\x74\x68\x72\x6f\x70\x69\x63';
 
 export interface ByokResolutionPlan {
@@ -99,11 +114,37 @@ export function planCustomProviderResolution(input: {
     provider: input.provider,
     api: resolveCustomProviderApi(config.api),
     ...credentials,
-    ...customProviderLimits(modelConfig),
+    ...customProviderLimits(modelConfig, config),
     ...(configHeaders ? { configHeaders } : {}),
     ...(modelCompat ? { modelCompat } : {}),
     ...(modelConfig.reasoning === true ? { thinkingCapable: true } : {}),
   };
+}
+
+/**
+ * The `provider/model` a configured key resolves to, when that differs from the key itself.
+ *
+ * An OAuth custom provider runs under its bare provider key (see
+ * `resolveCustomProviderCredentials`), so `custom_provider:openai-codex/gpt-5.1` really runs as
+ * `openai-codex/gpt-5.1` and anything comparing against a resolved model has to use that form.
+ * Every other provider keeps its configured key.
+ *
+ * `undefined` when the two routes cannot be told apart: a same-named entry of the `provider`
+ * tree is a different route — its own endpoint and credentials — that resolves to the same
+ * runtime key, so reporting one would call two models the same.
+ */
+export function resolveRuntimeModelKey(input: {
+  readonly modelKey: string;
+  readonly customProviders: LocalCustomProvidersConfig | undefined;
+  readonly providers: LocalModelsConfig | undefined;
+}): string | undefined {
+  const parsed = parseSourceQualifiedModelKey(input.modelKey);
+  if (!parsed || parsed.source !== 'custom_provider') return undefined;
+  const config = input.customProviders?.[parsed.providerKey];
+  if (!config) return undefined;
+  if (config.kind !== 'oauth' && config.options?.authMode !== 'oauth') return undefined;
+  if (input.providers?.[parsed.providerKey] !== undefined) return undefined;
+  return formatModelKey(parsed.providerKey, parsed.modelId);
 }
 
 /**
@@ -171,9 +212,14 @@ function resolveEnabledApiKeys(config: LocalCustomProviderConfig, provider: stri
 
 function customProviderLimits(
   modelConfig: LocalModelConfig,
+  config: LocalCustomProviderConfig,
 ): Pick<ByokResolutionPlan, 'contextWindow' | 'maxTokens'> {
   return {
-    contextWindow: modelConfig.limit?.context ?? BYOK_FALLBACK_MODEL_LIMITS.contextWindow,
+    contextWindow:
+      modelConfig.limit?.context ??
+      (isCodexOAuthProviderConfig(config)
+        ? CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW
+        : BYOK_FALLBACK_MODEL_LIMITS.contextWindow),
     maxTokens: byokEffectiveOutputLimit(modelConfig),
   };
 }

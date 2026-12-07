@@ -24,7 +24,7 @@ export const agents = sqliteTable(
     configSyncedHash: text('config_synced_hash'),
     opencodeConfigHash: text('opencode_config_hash'),
     mainSessionId: text('main_session_id'),
-    // Freeze legacy Root candidates in a one-time migration; new Agents do not infer this value from later sessions.
+    // 一次性迁移冻结的旧 Root 候选；新 Agent 不会从后续会话推导该值。
     legacyHistorySessionId: text('legacy_history_session_id'),
     sourceProject: text('source_project'),
     harnessSourceType: text('harness_source_type').notNull().default(''),

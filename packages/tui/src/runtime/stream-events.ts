@@ -15,11 +15,13 @@ export interface TuiToolCall {
   error?: unknown;
   durationMs?: number;
   structuredPreview?: TuiStructuredPreview;
-  /** Facts of an `advisor` call, present once Runtime returned its result. */
+  /** Facts of an `advisor` call or proactive review, present once Runtime returned its result. */
   advisor?: TuiAdvisorCallFacts;
 }
 
 export const TUI_ADVISOR_TOOL_NAME = 'advisor';
+/** The display-only call of a review the runtime ran in proactive mode; no model calls it. */
+export const TUI_ADVISOR_REVIEW_TOOL_NAME = 'advisor_review';
 
 /**
  * The scalar facts the Runtime advisor tool reports in its result `details`. The advice text
@@ -84,6 +86,7 @@ export interface TuiMessage {
     | 'review_failed'
     | 'review_aborted'
     | 'review_interrupted'
+    | 'advisor_review'
     | 'context_reset';
   source?: string;
   origin?: unknown;
@@ -455,23 +458,25 @@ function normalizeToolResult(
   });
 }
 
+const TUI_MESSAGE_KINDS: ReadonlySet<string> = new Set<NonNullable<TuiMessage['kind']>>([
+  'preamble',
+  'final',
+  'compaction_start',
+  'compaction',
+  'compaction_failed',
+  'review_start',
+  'review_result',
+  'review_failed',
+  'review_aborted',
+  'review_interrupted',
+  'advisor_review',
+  'context_reset',
+]);
+
 function normalizeMessageKind(kind: string | undefined): TuiMessage['kind'] {
-  if (
-    kind === 'preamble' ||
-    kind === 'final' ||
-    kind === 'compaction_start' ||
-    kind === 'compaction' ||
-    kind === 'compaction_failed' ||
-    kind === 'review_start' ||
-    kind === 'review_result' ||
-    kind === 'review_failed' ||
-    kind === 'review_aborted' ||
-    kind === 'review_interrupted' ||
-    kind === 'context_reset'
-  ) {
-    return kind;
-  }
-  return undefined;
+  return kind !== undefined && TUI_MESSAGE_KINDS.has(kind)
+    ? (kind as NonNullable<TuiMessage['kind']>)
+    : undefined;
 }
 
 export function buildTuiMessageParts(message: TuiMessage): TuiMessagePart[] {
@@ -625,7 +630,7 @@ function normalizeToolCalls(raw: unknown[] | undefined): TuiToolCall[] | undefin
 }
 
 function readAdvisorCallFacts(name: string, output: unknown): TuiAdvisorCallFacts | undefined {
-  if (name !== TUI_ADVISOR_TOOL_NAME) return undefined;
+  if (name !== TUI_ADVISOR_TOOL_NAME && name !== TUI_ADVISOR_REVIEW_TOOL_NAME) return undefined;
   const details = readRecord(readRecord(output)?.details);
   if (!details) return undefined;
   const facts: TuiAdvisorCallFacts = compact({

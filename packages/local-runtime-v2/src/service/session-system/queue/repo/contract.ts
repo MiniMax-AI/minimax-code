@@ -15,7 +15,9 @@ export type QueueMessageSource =
   | 'greeting'
   | 'channel:wechat'
   | 'channel:feishu'
-  | 'channel:telegram';
+  | 'channel:telegram'
+  /** Mini App Agent `run({ whenBusy })` follow-ups; not user-editable in the composer queue. */
+  | 'miniapp';
 
 export type QueueItemStatus = 'queued' | 'claimed';
 
@@ -28,22 +30,30 @@ export interface QueueChannelContext {
   readonly threadId?: string;
   readonly channel?: string;
   readonly channel_id?: string;
+  /** Custom Agent incarnation captured by the inbound channel resolver. */
+  readonly targetAgentId?: string;
   readonly [key: string]: unknown;
 }
 
 export interface QueueMessageAttachment {
-  readonly type: 'file' | 'image';
+  /** `folder` only for a Drive folder (`driveNodeId` set, empty `filePath`). */
+  readonly type: 'file' | 'image' | 'folder';
   readonly filePath: string;
   readonly fileName: string;
   readonly mimeType: string;
   readonly dataUrl?: string;
   readonly assetId?: string;
   readonly error?: string;
+  /** Drive node the attachment came from; only used for its asset reference line. */
+  readonly driveNodeId?: string;
+  readonly drivePath?: string;
+  readonly sizeBytes?: number;
 }
 
 export interface QueueMessageInput {
   readonly content: string;
   readonly attachments: readonly QueueMessageAttachment[];
+  readonly computerUse?: { readonly enable: boolean };
   readonly inputSafetyDecision?: InputSafetyDecision;
   readonly displayAttachments?: readonly Readonly<Record<string, unknown>>[];
   readonly hideUserMessage?: boolean;
@@ -54,7 +64,15 @@ export interface QueueMessageInput {
   readonly origin?: unknown;
   readonly quotedMessage?: { readonly text: string; readonly senderName?: string };
   readonly channelContext?: QueueChannelContext;
+  /**
+   * A paired phone sent it over Remote Control. Kept on the queued row so the Turn it starts is
+   * still unattended (see queueRoutingProvenance); an edit replaces it with the editor's message.
+   */
+  readonly remoteControl?: boolean;
 }
+
+/** Durable provenance for a model group resolved by the Channel Agent boundary. */
+export type QueueModelSelectionSource = 'agent' | 'runtime-default';
 
 export interface QueueModelOverride {
   /** Trusted managed admission provenance, omitted from public wire projections. */
@@ -64,9 +82,14 @@ export interface QueueModelOverride {
   };
   readonly reasoning?: boolean;
   readonly context_limit?: number;
+  /** The output cap is part of the resolved Agent model group, not a catalog default. */
+  readonly max_output_tokens?: number;
   readonly provider_id?: string;
   readonly model_id?: string;
   readonly variant?: string;
+  /** Blocks legacy/session repair from replacing a queue-time frozen selection. */
+  readonly frozen?: true;
+  readonly modelSource?: QueueModelSelectionSource;
   readonly thinking?: {
     readonly effort?: string;
   };
@@ -161,6 +184,35 @@ export interface QueuePauseInput {
   readonly sessionId: string;
   readonly cause: QueuePauseCause;
   readonly triggerTurnId: string;
+}
+
+/**
+ * All-or-nothing multi-item admission. Every item goes through the exact
+ * single-item path (validation, `clientRequestId` idempotency, front
+ * placement); the whole set shares one transaction, so a rejected item rolls
+ * back the ones already written and no partially persisted set is ever
+ * visible to a claim. The optional pause is written in that same transaction,
+ * after every item, so no item is dispatchable before its pause exists.
+ *
+ * Owner: the steering requeue lane, which splits one discarded batch into one
+ * item per reply target and must never expose a suffix of that set.
+ */
+export interface QueueEnqueueBatchInput {
+  /** Applied in order; every item must target the same session. */
+  readonly inputs: readonly QueueEnqueueInput[];
+  /** Written in the same transaction as the items, after all of them. */
+  readonly pause?: QueuePauseInput;
+}
+
+/** Thrown to roll the batch transaction back when one item is rejected. */
+export class QueueBatchEnqueueRejectedError extends Error {
+  constructor(
+    readonly sessionId: string,
+    readonly index: number,
+  ) {
+    super(`Queue batch enqueue rejected at index ${index}: ${sessionId}`);
+    this.name = 'QueueBatchEnqueueRejectedError';
+  }
 }
 export type QueueEnqueueAdmissionRejection = 'session-not-found' | 'maintenance-active';
 export interface QueueEnqueueAdmission {
@@ -288,6 +340,15 @@ export interface QueueClaimRecoveryScope {
   readonly claimedAtOrBeforeMs?: number;
 }
 export interface QueueRepository {
+  renewClaim(sessionId: string, claimId: string): boolean;
+  consumeTransferClaimInTransaction(
+    db: AppDb,
+    claim: QueueDispatchItem,
+  ): CommittedQueueResult<QueueItem>;
+  enqueueInTransaction(
+    db: AppDb,
+    input: QueueEnqueueInput,
+  ): CommittedQueueResult<QueueEnqueueResult | undefined>;
   listPendingSessionIds(): Promise<readonly string[]>;
   snapshot(sessionId: string): Promise<CommittedQueueResult<QueueExecutionSnapshot>>;
   pauseIfPending(input: QueuePauseInput): Promise<CommittedQueueResult<QueueExecutionSnapshot>>;
@@ -309,6 +370,14 @@ export interface QueueRepository {
    */
   get(sessionId: string, itemId: string): Promise<CommittedQueueResult<QueueItem | undefined>>;
   enqueue(input: QueueEnqueueInput): Promise<CommittedQueueResult<QueueEnqueueResult | undefined>>;
+  /**
+   * All-or-nothing multi-item enqueue in one transaction. Rejects with
+   * {@link QueueBatchEnqueueRejectedError} when any item is rejected, leaving
+   * nothing persisted.
+   */
+  enqueueBatch(
+    input: QueueEnqueueBatchInput,
+  ): Promise<CommittedQueueResult<readonly QueueEnqueueResult[]>>;
   /** Only queued Desktop/API composer items support update; product-source items reject it. */
   updateQueued(
     input: QueueUpdateInput,

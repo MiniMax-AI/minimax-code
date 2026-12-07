@@ -3,13 +3,20 @@ import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnai
 
 import type { DisplayMessageRecord } from '../repo/contract.js';
 
-const INTERNAL_USER_SOURCES = new Set(['system', 'communication', 'team-engine']);
-const SYNTHETIC_RESPONSE_RE = /<(questionnaire|permission)-response\b/u;
+/** 来自这些来源的 user 行不是用户本人输入的。 */
+export const INTERNAL_USER_SOURCES: readonly string[] = ['system', 'communication', 'team-engine'];
+/** 替用户发出的问卷回复和权限回复的开头标签。 */
+export const SYNTHETIC_RESPONSE_MARKERS: readonly string[] = [
+  '<questionnaire-response',
+  '<permission-response',
+];
+const SYNTHETIC_RESPONSE_RE = new RegExp(`(?:${SYNTHETIC_RESPONSE_MARKERS.join('|')})\\b`, 'u');
 const QUESTIONNAIRE_RESPONSE_RE = /<questionnaire-response\b/u;
 
 export function isNavigableUserInput(message: DisplayMessageRecord): boolean {
-  if (message.role !== 'user' || message.kind != null) return false;
-  if (message.source && INTERNAL_USER_SOURCES.has(message.source)) return false;
+  if (message.role !== 'user') return false;
+  if (message.kind != null && message.kind !== 'steered_user') return false;
+  if (message.source && INTERNAL_USER_SOURCES.includes(message.source)) return false;
   return !SYNTHETIC_RESPONSE_RE.test(messageContent(message));
 }
 

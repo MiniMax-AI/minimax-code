@@ -39,6 +39,11 @@ export const sessions = sqliteTable(
       'local_runtime_sessions_default_workspace_check',
       sql`${table.isDefaultWorkspace} IN (0, 1)`,
     ),
+    index('idx_local_runtime_sessions_hidden_purpose_v3')
+      .on(table.purpose)
+      .where(
+        sql`${table.columnarVersion} = 3 AND ${table.archived} = 0 AND ${table.visibility} = 'hidden'`,
+      ),
     index('idx_local_runtime_sessions_updated_at').on(desc(table.updatedAtMs)),
     index('idx_local_runtime_sessions_recency_v2').on(
       desc(table.updatedAtMs),
@@ -226,3 +231,28 @@ export const SESSION_FTS_SQL = `
     tokenize = 'unicode61'
   );
 `;
+
+/** Active SideChat ownership; origin survives promotion separately in session extra data. */
+export const sessionSideChats = sqliteTable(
+  'local_runtime_session_sidechats',
+  {
+    sideSessionId: text('side_session_id')
+      .primaryKey()
+      .references(() => sessions.sessionId, { onDelete: 'cascade' }),
+    mainSessionId: text('main_session_id')
+      .notNull()
+      .references(() => sessions.sessionId, { onDelete: 'restrict' }),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (table) => [
+    check(
+      'local_runtime_session_sidechats_not_self',
+      sql`${table.sideSessionId} <> ${table.mainSessionId}`,
+    ),
+    index('idx_local_runtime_session_sidechats_main_created').on(
+      table.mainSessionId,
+      desc(table.createdAtMs),
+      asc(table.sideSessionId),
+    ),
+  ],
+);

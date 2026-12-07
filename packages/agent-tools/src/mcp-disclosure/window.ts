@@ -45,6 +45,8 @@ export interface ToolSearchWindow {
   readonly deferred: ReadonlyMap<string, FrozenToolSearchEntry>;
   /** `tool_search` and `mcp_invoke` are declared. */
   readonly gateways: boolean;
+  /** Builtin Skills disabled when the window froze its catalog. */
+  readonly disabledSkillNames?: readonly string[];
 }
 
 export interface FrozenToolSearchEntry extends McpToolEntry {
@@ -156,6 +158,7 @@ interface WindowPlanInput {
   /** Gateways are declared whether or not anything is deferred. */
   readonly gatewaysExposed: boolean;
   readonly maxSchemaTextLen: number;
+  readonly disabledSkillNames?: readonly string[];
   readonly stats: (deferred: readonly McpToolEntry[]) => McpDisclosureStats;
 }
 
@@ -165,7 +168,10 @@ interface WindowPlanInput {
  */
 export function startToolSearchWindow(
   plan: McpDisclosurePlan,
-  input: Pick<WindowPlanInput, 'entries' | 'isCandidate' | 'gatewaysExposed'> & {
+  input: Pick<
+    WindowPlanInput,
+    'entries' | 'isCandidate' | 'gatewaysExposed' | 'disabledSkillNames'
+  > & {
     readonly fingerprint: string;
     readonly reset?: ToolSearchWindowOutcome['reset'];
   },
@@ -186,6 +192,9 @@ export function startToolSearchWindow(
     inline: new Map(inline),
     deferred: new Map(plan.deferred ? plan.deferredEntries.map(freeze) : []),
     gateways: input.gatewaysExposed || plan.deferred,
+    ...(input.disabledSkillNames?.length
+      ? { disabledSkillNames: [...input.disabledSkillNames] }
+      : {}),
   };
   return {
     window,
@@ -383,7 +392,10 @@ export function continueToolSearchWindow(
   if (registry.size === 0) {
     return { plan: { deferred: false, inlineTools: inline, ...extras } };
   }
-  const index = buildOrReuseIndex(deferred, { maxSchemaTextLen: input.maxSchemaTextLen });
+  const index = buildOrReuseIndex(deferred, {
+    maxSchemaTextLen: input.maxSchemaTextLen,
+    ...(input.disabledSkillNames ? { disabledSkillNames: input.disabledSkillNames } : {}),
+  });
   return {
     plan: {
       deferred: true,

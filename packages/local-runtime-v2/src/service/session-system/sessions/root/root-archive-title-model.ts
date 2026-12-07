@@ -6,6 +6,8 @@ export interface RootArchiveTitleModelInput {
   readonly userPrompt: string;
   readonly maxTokens: number;
   readonly timeoutMs: number;
+  readonly deadlineAt?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface RootArchiveTitleModel {

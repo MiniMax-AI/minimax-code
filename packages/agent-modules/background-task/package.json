@@ -8,6 +8,10 @@
     ".": {
       "types": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./local": {
+      "types": "./src/local.ts",
+      "import": "./dist/local.js"
     }
   },
   "devDependencies": {

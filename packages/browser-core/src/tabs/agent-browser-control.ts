@@ -161,8 +161,6 @@ export class AgentBrowserControl {
     this.session(sessionId).ephemeral = true;
   }
 
-  // ---- tabs ---------------------------------------------------------------
-
   registerTab(
     sessionId: string,
     tabId: number,

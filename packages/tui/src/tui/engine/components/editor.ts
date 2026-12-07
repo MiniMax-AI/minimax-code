@@ -843,7 +843,7 @@ export class Editor implements Component, Focusable {
           const isCommand = this.autocompleteSuggestions?.kind
             ? this.autocompleteSuggestions.kind === 'command'
             : this.autocompletePrefix.startsWith('/');
-          if (isCommand && !selected.continueCompletion) {
+          if (isCommand && (!selected.continueCompletion || selected.submitOnEnter)) {
             this.cancelAutocomplete();
             // Fall through to submit
           } else {

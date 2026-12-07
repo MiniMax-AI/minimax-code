@@ -1,11 +1,20 @@
+import { migration as m0063 } from './migrations/session/migration-0063-hidden-session-purpose-index.js';
+import { migration as m0062 } from './migrations/miniapp/migration-0062-create-miniapp-launchpad.js';
 import type { MigrationEntry } from './migrate.js';
 import { migration as m0014 } from './migrations/agent/migration-0014-create-agents.js';
 import { migration as m0024 } from './migrations/canvas/migration-0024-create-canvas.js';
 import { migration as m0031 } from './migrations/canvas/migration-0031-repair-canvas-version-collision.js';
+import { migration as m0037 } from './migrations/memory/migration-0037-create-memory-v2.js';
+import { migration as m0038 } from './migrations/memory/migration-0038-rebuild-memory-v2.js';
 import { migration as m0002 } from './migrations/cron/migration-0002-copy-legacy-cron-data.js';
 import { migration as m0004 } from './migrations/cron/migration-0004-copy-legacy-cron-run-history.js';
 import { migration as m0036 } from './migrations/cron/migration-0036-repair-cron-manual-request-index.js';
 import { migration as m0005 } from './migrations/plugin/migration-0005-adopt-plugin-state.js';
+import { migration as m0050 } from './migrations/plugin/migration-0050-create-plugin-miniapp-permission.js';
+import { migration as m0068 } from './migrations/plugin/migration-0068-create-extension-preview-consents.js';
+import { migration as m0076 } from './migrations/plugin/migration-0076-create-plugin-miniapp-grant.js';
+import { migration as m0051 } from './migrations/goal/migration-0051-add-goal-cache-write-unreported.js';
+import { migration as m0075 } from './migrations/share/migration-0075-create-share-installation.js';
 import { migration as m0023 } from './migrations/miniapp/migration-0023-create-miniapp-state.js';
 import { migration as m0030 } from './migrations/miniapp/migration-0030-repair-liveboard-state-version-collision.js';
 import { migration as m0001 } from './migrations/runtime/migration-0001-runtime-v2-baseline.js';
@@ -34,6 +43,34 @@ import { migration as m0032 } from './migrations/session/migration-0032-repair-q
 import { migration as m0033 } from './migrations/session/migration-0033-converge-channel-session-project-schema.js';
 import { migration as m0034 } from './migrations/session/migration-0034-restore-shared-project-schema-compatibility.js';
 import { migration as m0035 } from './migrations/session/migration-0035-converge-published-schema-collisions.js';
+import { migration as m0041 } from './migrations/session/migration-0041-create-session-clio.js';
+
+import { migration as m0039 } from './migrations/memory/migration-0039-memory-governance-revision.js';
+import { migration as m0040 } from './migrations/memory/migration-0040-memory-executions.js';
+import { migration as m0042 } from './migrations/session/migration-0042-repair-session-sidechats-version-collision.js';
+import { migration as m0043 } from './migrations/cron/migration-0043-cron-deferred-delivery.js';
+import { migration as m0044 } from './migrations/session/migration-0044-converge-rc-sidechat-version-collision.js';
+import { migration as m0045 } from './migrations/goal/migration-0045-repair-goal-branch-version-collision.js';
+import { migration as m0046 } from './migrations/goal/migration-0046-create-goal-owner-table.js';
+import { migration as m0047 } from './migrations/goal/migration-0047-create-goal-request-ledger.js';
+import { migration as m0048 } from './migrations/goal/migration-0048-add-goal-token-usage.js';
+import { migration as m0052 } from './migrations/goal/migration-0052-add-goal-request-and-time-limits.js';
+import { migration as m0049 } from './migrations/background-task/migration-0049-adopt-background-tasks.js';
+import { migration as m0053 } from './migrations/session/migration-0053-add-project-display-name.js';
+import { migration as m0054 } from './migrations/runtime/migration-0054-create-ppt-preview.js';
+import { migration as m0055 } from './migrations/session/migration-0055-create-message-search-index.js';
+import { migration as m0064 } from './migrations/session/migration-0064-create-session-auto-resume.js';
+import { migration as m0065 } from './migrations/cron/migration-0065-add-cron-run-scheduled-for.js';
+import { migration as m0066 } from './migrations/session/migration-0066-converge-session-file-syncs-cron-scheduled-for.js';
+
+import { migration as m0067 } from './migrations/session/migration-0067-file-sync-owner.js';
+import { migration as m0069 } from './migrations/skill/migration-0069-create-skill-usage.js';
+import { migration as m0070 } from './migrations/session/migration-0070-add-project-listed-at.js';
+import { migration as m0071 } from './migrations/session/migration-0071-create-session-merge-requests.js';
+import { migration as m0072 } from './migrations/session/migration-0072-drop-turn-end-merge-request-links.js';
+import { migration as m0073 } from './migrations/miniapp/migration-0073-add-miniapp-creation-status-observed.js';
+
+import { migration as m0074 } from './migrations/session/migration-0074-task-suggestions.js';
 
 export const ALL_MIGRATIONS: readonly MigrationEntry[] = [
   m0001,
@@ -71,4 +108,38 @@ export const ALL_MIGRATIONS: readonly MigrationEntry[] = [
   m0034,
   m0035,
   m0036,
+  m0037,
+  m0038,
+  m0039,
+  m0040,
+  m0041,
+  m0042,
+  m0043,
+  m0044,
+  m0045,
+  m0046,
+  m0047,
+  m0048,
+  m0049,
+  m0050,
+  m0051,
+  m0052,
+  m0053,
+  m0054,
+  m0055,
+  m0062,
+  m0063,
+  m0064,
+  m0065,
+  m0066,
+  m0067,
+  m0068,
+  m0069,
+  m0070,
+  m0071,
+  m0072,
+  m0073,
+  m0074,
+  m0075,
+  m0076,
 ];

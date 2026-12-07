@@ -28,7 +28,6 @@ import {
   unwrapCommandWrappers,
 } from './bash-wrapper-unwrap.js';
 
-/** Result of a positive slow-command match. */
 export interface SlowCommandMatch {
   /** Stable category tag surfaced on the permission decision reason. */
   category: 'slow-command';

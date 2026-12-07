@@ -200,7 +200,6 @@ class ScriptPageTransport implements BrowserTransport {
         this.location,
         // A request the page JavaScript starts, as Chrome reports it to Fetch while it is intercepted.
         (url: string, method: string) => this.emitPaused(url, method),
-        // The main frame commits a new document at `url`.
         (url: string) => this.commitMainFrame(url),
       );
       return { result: { value: await value } } as T;

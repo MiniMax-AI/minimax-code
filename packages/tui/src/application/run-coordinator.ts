@@ -1,3 +1,4 @@
+import { BUNNY_TUI_AGENT_NAME } from '../product-context.js';
 import type { CliSendMessageReq } from '@mavis/local-runtime-v2/cli-service';
 import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
 
@@ -273,8 +274,10 @@ export class TuiRunCoordinator {
           ) {
             // Lifecycle frames are runtime bookkeeping, not model responses: they
             // never consume a step or replace the answer. Compaction still spends
-            // an auxiliary provider call whose usage is not exposed here.
+            // an auxiliary provider call whose usage is not exposed here; a proactive
+            // advisor review reports its own, like an advisor call.
             usageIncomplete ||= isTurnCompactionMessage(event.message, request.turnId);
+            advisorCalls.observe(event);
           } else if (isCompletedAssistantMessage(event)) {
             const responseUsage = responseUsageFromMessage(event.message, request.turnId);
             if (responseUsage) upsertResponseUsage(usageResponses, responseUsage);
@@ -304,9 +307,21 @@ export class TuiRunCoordinator {
                 selectedChars: answer?.length ?? 0,
               });
             }
-            if (event.message.toolCalls?.length) {
-              // Pre-tool prose is not the final answer.
-              answer = null;
+            // Bunny's display projection keeps only send_to_user deliveries as assistant
+            // text, so text on a Bunny row that also calls other tools (a working_state
+            // update, say) is a delivery made in parallel with them, not pre-tool prose.
+            const parallelDelivery =
+              event.message.toolCalls?.length && session.agentName === BUNNY_TUI_AGENT_NAME
+                ? event.message.content?.trim()
+                  ? event.message.content
+                  : assistantDraft
+                : '';
+            if (event.message.toolCalls?.length && !parallelDelivery.trim()) {
+              // Pre-tool prose is not the final answer, so this row never becomes one.
+              // It must not discard an answer an earlier row already delivered either: a
+              // Turn can end on a Tool Call (a `send_to_user` delivery is one), and clearing
+              // the selected answer there made a delivered reply read as EMPTY_RESPONSE.
+              if (session.agentName !== BUNNY_TUI_AGENT_NAME) answer = null;
               this.reportAnswerSelection({
                 kind: 'answer_excluded',
                 messageId: event.message.id,
@@ -336,7 +351,7 @@ export class TuiRunCoordinator {
                   replacedAnswer,
                 });
               } else {
-                answer = null;
+                if (session.agentName !== BUNNY_TUI_AGENT_NAME) answer = null;
                 this.reportAnswerSelection({
                   kind: 'answer_excluded',
                   messageId: event.message.id,
@@ -349,7 +364,7 @@ export class TuiRunCoordinator {
           } else if (isAssistantTextDelta(event)) {
             assistantDraft += event.content;
           } else if (isSingleReplyRewind(event)) {
-            // Discard text streamed from a withdrawn single reply while the Turn continues.
+            // 被撤回的这一条已经流出的文字不能当成答案；本轮接着跑，后面的回复照常计。
             assistantDraft = '';
           }
           const eventFailure = failureFromEvent(event);
@@ -662,7 +677,10 @@ function questionnaireContinuationError(): TuiTurnRunError {
   };
 }
 
-/** True when the Runtime withdrew only a single reply (`messagesOnly: true`) and kept the Turn running. */
+/**
+ * Runtime 只撤回被打回的一条回复、本轮接着跑（帧的 data 里带 `messagesOnly: true`）。
+ * 帧经通用投影后保留线上信封：`{ data: { messageIds, messagesOnly } }`。
+ */
 function isSingleReplyRewind(event: TuiStreamEvent): boolean {
   if (event.type !== 'generic' || event.eventType !== 'messages-rewound') return false;
   const envelope = event.data.data;
@@ -679,7 +697,7 @@ function failureFromEvent(event: TuiStreamEvent):
       readonly error?: TuiTurnRunError;
     }
   | undefined {
-  // Only a full-turn rewind ends the Turn here; a single-reply rewind continues or soft-stops later.
+  // 只有整轮撤回才算被挡下；单条撤回后本轮会重发或软停，结果看后面的帧。
   if (
     event.type === 'generic' &&
     event.eventType === 'messages-rewound' &&
@@ -794,7 +812,6 @@ async function observeBestEffort(observe: TuiRunObserver, event: TuiStreamEvent)
   }
 }
 
-/** Resolves when `work` settles or `signal` aborts, whichever happens first. */
 function untilSettledOrAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise<void>((resolve) => {

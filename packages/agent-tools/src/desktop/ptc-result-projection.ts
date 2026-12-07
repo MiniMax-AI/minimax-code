@@ -5,6 +5,7 @@ import type {
   PtcChildExecutionDetails,
   PtcExecutionDetails,
   PtcRetainedFact,
+  PtcTaskOutputReadRecord,
   PtcToolCallRecord,
   PtcToolExecutionOutcome,
   PtcToolResultProjection,
@@ -112,6 +113,9 @@ export function sanitizePtcExecutionDetailsForSafety(
     version: 1,
     child_calls: details.child_calls.map(safeEvidenceRecord),
     retained_facts: details.retained_facts.map(safeEvidenceFact),
+    ...(details.task_output_reads
+      ? { task_output_reads: details.task_output_reads.map(safeTaskOutputRead) }
+      : {}),
   };
 }
 
@@ -122,6 +126,20 @@ export function sanitizePtcChildExecutionDetailsForSafety(
     version: 1,
     record: safeEvidenceRecord(details.record),
     retained_facts: details.retained_facts.map(safeEvidenceFact),
+    ...(details.task_output_reads
+      ? { task_output_reads: details.task_output_reads.map(safeTaskOutputRead) }
+      : {}),
+  };
+}
+
+/** Same masking as a retained task fact: ids and status, never free text. */
+function safeTaskOutputRead(read: PtcTaskOutputReadRecord): PtcTaskOutputReadRecord {
+  return {
+    child_tool_call_id: read.child_tool_call_id,
+    task_id: safeEvidenceText(read.task_id),
+    ...(read.status === undefined ? {} : { status: safeEvidenceText(read.status) }),
+    ...(read.next_offset === undefined ? {} : { next_offset: read.next_offset }),
+    ...(read.is_error === undefined ? {} : { is_error: read.is_error }),
   };
 }
 
@@ -760,10 +778,12 @@ export function createDesktopPtcResultProjection(
         ...bashExitFacts(input.childToolCallId, input.toolName, input.source, details),
         ...(options.projectRetainedFacts?.(input) ?? []),
       ];
+      const taskOutputReads = taskOutputReadsOf(input, details);
       return {
         ...(projectedInput ? { input: projectedInput } : {}),
         ...(resultRef ? { resultRef } : {}),
         ...(facts.length > 0 ? { retainedFacts: facts } : {}),
+        ...(taskOutputReads.length > 0 ? { taskOutputReads } : {}),
         ...(bashCompleted ? { status: 'completed' as const, isError: false } : {}),
       };
     },
@@ -1193,6 +1213,61 @@ function backgroundTaskFacts(
   return typeof details.task_id === 'string' && details.task_id
     ? [{ kind: 'background_task', child_tool_call_id: childToolCallId, task_id: details.task_id }]
     : [];
+}
+
+function taskOutputReadsOf(
+  input: PtcToolResultProjectionInput,
+  details: Readonly<Record<string, unknown>> | undefined,
+): readonly PtcTaskOutputReadRecord[] {
+  if (input.toolName !== 'task_output' || input.source !== 'builtin') return [];
+  if (
+    !isRecord(input.args) ||
+    typeof input.args.task_id !== 'string' ||
+    !input.args.task_id.trim()
+  ) {
+    return [];
+  }
+  const taskId = input.args.task_id;
+  const receiptTaskId =
+    details && typeof details.task_id === 'string' && details.task_id.trim()
+      ? details.task_id
+      : undefined;
+  if (receiptTaskId !== undefined && receiptTaskId !== taskId) return [];
+  const pollingNoProgress =
+    input.isErrorOrigin !== 'hook' &&
+    (details?.error_code === 'TASK_POLLING_NO_PROGRESS' ||
+      details?.errorCode === 'TASK_POLLING_NO_PROGRESS');
+  if (
+    !pollingNoProgress &&
+    (input.isError === true ||
+      input.status !== 'completed' ||
+      !details ||
+      details.ok === false ||
+      details.is_error === true)
+  ) {
+    return [
+      {
+        child_tool_call_id: input.childToolCallId,
+        task_id: taskId,
+        is_error: true,
+      },
+    ];
+  }
+  if (!details || receiptTaskId !== taskId) return [];
+  const status =
+    typeof details.status === 'string' && details.status.length > 0 ? details.status : undefined;
+  const nextOffset =
+    isSafeInteger(details.next_offset) && details.next_offset >= 0
+      ? details.next_offset
+      : undefined;
+  return [
+    {
+      child_tool_call_id: input.childToolCallId,
+      task_id: taskId,
+      ...(status ? { status } : {}),
+      ...(nextOffset === undefined ? {} : { next_offset: nextOffset }),
+    },
+  ];
 }
 
 function bashExitFacts(

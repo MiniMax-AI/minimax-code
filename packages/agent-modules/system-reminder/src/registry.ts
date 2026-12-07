@@ -12,15 +12,11 @@
 
 import type { AgentFrameworkType, ReminderProviderFn } from './types.js';
 
-// ─── Named Provider ─────────────────────────────────────────────────────────
-
 export interface NamedProvider {
   name: string;
   fn: ReminderProviderFn;
   critical: boolean;
 }
-
-// ─── Registry ───────────────────────────────────────────────────────────────
 
 export class SystemReminderRegistry {
   private readonly defaults: NamedProvider[] = [];

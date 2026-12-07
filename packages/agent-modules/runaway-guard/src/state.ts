@@ -11,6 +11,7 @@ export interface ProgressStreak {
   /** Continuous task polling persists across text and reads of other tasks. */
   readonly continuousPolling?: boolean;
   readonly reminderEligible?: boolean;
+  readonly cursor?: number;
 }
 
 export interface ShadowState {

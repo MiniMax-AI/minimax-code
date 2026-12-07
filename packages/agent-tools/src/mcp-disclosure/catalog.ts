@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import {
   BUILTIN_TOOL_NAMESPACES,
+  isBuiltinSkillDisabled,
   skillForNamespace,
   summaryForNamespace,
 } from '../shared/builtin-tool-namespaces.js';
@@ -41,6 +42,8 @@ export interface DeferredToolCatalogOptions {
   /** `tool_search` accepts `select:` exact loading. */
   readonly exactSelect: boolean;
   readonly budgetTokens?: number;
+  /** Builtin Skill names disabled for this Turn, hidden from `namespaceSection`. */
+  readonly disabledSkillNames?: readonly string[];
 }
 
 interface CatalogItem {
@@ -198,7 +201,7 @@ function budgetedGroups(
 ): string[] {
   const groups = groupEntries(entries);
   const budget = options.budgetTokens ?? DEFAULT_CATALOG_BUDGET_TOKENS;
-  const section = namespaceSection(groups);
+  const section = namespaceSection(groups, options.disabledSkillNames);
   let used =
     estimateTokens(fixed.join('\n')) +
     (section.length > 0 ? estimateTokens(section.join('\n')) : 0);
@@ -378,7 +381,10 @@ function isSkillBound(
  * The Skill name and the summary are registry text, not provider text, so they
  * are not quoted; the summary is one sentence, so no separator is needed.
  */
-function namespaceSection(groups: ReadonlyMap<GroupKey, readonly CatalogItem[]>): string[] {
+function namespaceSection(
+  groups: ReadonlyMap<GroupKey, readonly CatalogItem[]>,
+  disabledSkillNames?: readonly string[],
+): string[] {
   const counts = new Map<string, number>();
   for (const [group, items] of groups) {
     if (isSkillBound(group)) counts.set(group.name, items.length);
@@ -390,10 +396,18 @@ function namespaceSection(groups: ReadonlyMap<GroupKey, readonly CatalogItem[]>)
     const count = counts.get(namespace);
     const skill = skillForNamespace(namespace);
     const summary = summaryForNamespace(namespace);
-    if (count === undefined || skill === undefined || summary === undefined) continue;
+    if (
+      count === undefined ||
+      skill === undefined ||
+      summary === undefined ||
+      isBuiltinSkillDisabled(skill, disabledSkillNames)
+    ) {
+      continue;
+    }
     total += count;
     lines.push(`- ${quote(namespace)} (${count} tools, Skill \`${skill}\`): ${summary}`);
   }
+  if (lines.length === 0) return [];
   return [
     `## Built-in tool namespaces (${total} tools): load a namespace's Skill with the \`skill\` tool before calling its tools.`,
     ...lines,

@@ -1,4 +1,4 @@
-import type { SessionRepository } from '../repo/contract.js';
+import type { SessionRecord, SessionRepository } from '../repo/contract.js';
 import {
   recoverPtcCrashState,
   type PtcCrashRecoveryTerminalFact,
@@ -9,14 +9,30 @@ import type {
   SessionProcessRestartRecovery,
   SessionProcessRestartRecoveryResult,
 } from './recovery-contract.js';
+import { SESSION_SHUTDOWN_SOURCE } from './capabilities.js';
+import type { SubagentExecutionEvents } from '../../session-send/subagent-execution-events.js';
+import { logger } from '../../../../infra/logging/logger.js';
 
 export const SESSION_INTERRUPTION_MESSAGE =
   'This session was interrupted because the previous local runtime stopped.';
+/** `errorSource` of a Session whose running Turn the previous process left behind. */
 const SESSION_CRASH_RECOVERY_SOURCE = 'crash-recovery';
+
+/**
+ * Whether the Session's last Turn was cut off by the app stopping, by a
+ * shutdown abort or by crash recovery, and not stopped by anyone.
+ */
+export function stoppedByRestart(session: Pick<SessionRecord, 'status' | 'errorSource'>): boolean {
+  return (
+    (session.status === 'aborted' && session.errorSource === SESSION_SHUTDOWN_SOURCE) ||
+    (session.status === 'interrupted' && session.errorSource === SESSION_CRASH_RECOVERY_SOURCE)
+  );
+}
 
 const DEFAULT_RECOVERY_BATCH_SIZE = 1000;
 
 export interface SessionRecoveryServiceOptions {
+  readonly subagentExecutions?: Pick<SubagentExecutionEvents, 'recover'>;
   readonly sessions: Pick<SessionRepository, 'listStalePiSessions' | 'update'> &
     Partial<Pick<SessionRepository, 'get'>>;
   /** Existing display and canonical stores, used only to close interrupted PTC turns. */
@@ -47,6 +63,18 @@ export class SessionRecoveryService implements SessionProcessRestartRecovery {
     );
   }
 
+  /** Display-only: a failed fact replay must not keep this or later Sessions stale. */
+  private async recoverChildExecutions(sessionId: string): Promise<void> {
+    try {
+      await this.options.subagentExecutions?.recover(sessionId);
+    } catch (error) {
+      logger.warn(
+        { error: error instanceof Error ? error.message : String(error), sessionId },
+        'Subagent execution recovery failed; Session is still interrupted',
+      );
+    }
+  }
+
   async recoverPreviousProcess(input: {
     readonly processStartedAtMs: number;
     readonly protectedSessionIds?: readonly string[];
@@ -74,6 +102,8 @@ export class SessionRecoveryService implements SessionProcessRestartRecovery {
       batchPtc.recoveredTurnIds.forEach((turnId) => recoveredPtcTurnIds.add(turnId));
       this.rememberDeferredFacts(batchPtc.deferredSessionIds, input.terminalFacts);
       for (const candidate of candidates) {
+        // Close exact durable child-turn markers before clearing stale Session state.
+        await this.recoverChildExecutions(candidate.sessionId);
         if (await this.markSessionInterrupted(candidate.sessionId)) {
           interruptedSessionIds.push(candidate.sessionId);
         }

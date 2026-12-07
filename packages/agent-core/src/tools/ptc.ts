@@ -7,6 +7,7 @@
  */
 
 import type { ProgrammaticImageEncoding } from './programmatic.js';
+import type { ToolRejectionReason } from './result-error.js';
 import type { ProgrammaticToolResult, RuntimeTool, ToolResultContent } from './types.js';
 
 export type PtcChildCallStatus = 'completed' | 'failed' | 'unknown';
@@ -87,6 +88,20 @@ export type PtcRetainedFact =
       readonly refused_calls?: number;
     };
 
+/**
+ * One `task_output` child call's polling observation. It travels beside
+ * `retained_facts` rather than inside it: a reader that predates this record
+ * drops an unknown fact and then loses the whole `details.ptc` envelope
+ * (child calls included), while an unknown top-level field is simply ignored.
+ */
+export interface PtcTaskOutputReadRecord {
+  readonly child_tool_call_id: string;
+  readonly task_id: string;
+  readonly status?: string;
+  readonly next_offset?: number;
+  readonly is_error?: true;
+}
+
 export interface PtcToolResultProjectionInput {
   readonly childToolCallId: string;
   readonly parentToolCallId: string;
@@ -117,6 +132,8 @@ export interface PtcToolResultProjection {
     readonly input?: Readonly<Record<string, unknown>>;
     readonly resultRef?: string;
     readonly retainedFacts?: readonly PtcRetainedFact[];
+    /** `task_output` polling observations; never part of `retainedFacts`. */
+    readonly taskOutputReads?: readonly PtcTaskOutputReadRecord[];
     /** A source-owned completion classification, for example Bash exitCode. */
     readonly status?: Exclude<PtcChildCallStatus, 'unknown'>;
     readonly isError?: boolean;
@@ -242,7 +259,8 @@ export interface PtcChildDeadline {
   /** Unix ms; always the current batch deadline, including any extension and admission pause. */
   readonly atMs: number;
   /**
-   * Called by a foreground Bash child with its own `timeout` (seconds). When
+   * Called by a foreground Bash child with its own timeout in seconds (the
+   * bash `timeout_ms` argument, converted at the tool entry). When
    * that is longer than the program has left, the batch deadline moves to fit
    * it instead of the command being cut short (rule and one-hour cap in the
    * batch clock of pi-turn-runner/ptc-tool-executor.ts). Returns the deadline
@@ -278,6 +296,11 @@ export interface PtcToolExecutionOutcome {
   readonly source?: PtcToolSource;
   /** Host-verified ownership for result projection, independent of permission source. */
   readonly evidenceSource?: PtcToolSource;
+  /**
+   * Non-platform rejection classification from the tool or hook carrier, for
+   * host metrics only; never exposed to the guest or persisted in history.
+   */
+  readonly rejectionReason?: ToolRejectionReason;
   readonly error?: PtcToolExecutionError;
   /**
    * The tool's own programmatic payload (data, completeness, raw error).
@@ -304,6 +327,8 @@ export interface PtcToolExecutionOutcome {
   };
   readonly record: PtcToolCallRecord;
   readonly retainedFacts: readonly PtcRetainedFact[];
+  /** `task_output` polling observations; never part of `retainedFacts`. */
+  readonly taskOutputReads?: readonly PtcTaskOutputReadRecord[];
   readonly terminateAgent: boolean;
 }
 
@@ -330,6 +355,7 @@ export interface PtcChildExecutionDetails {
   readonly version: 1;
   readonly record: PtcToolCallRecord;
   readonly retained_facts: readonly PtcRetainedFact[];
+  readonly task_output_reads?: readonly PtcTaskOutputReadRecord[];
 }
 
 /** Turn-local host fact buffer shared by PTC hook collection and projection. */
@@ -374,6 +400,8 @@ export interface PtcExecutionDetails {
   readonly version: 1;
   readonly child_calls: readonly PtcToolCallRecord[];
   readonly retained_facts: readonly PtcRetainedFact[];
+  /** `task_output` polling observations, kept out of `retained_facts` on purpose. */
+  readonly task_output_reads?: readonly PtcTaskOutputReadRecord[];
   /** Files the program actually loaded, recorded even when the program failed. */
   readonly sources?: readonly PtcScriptSourceRecord[];
   /** Host-authored mandatory prefix already present in the outer run_code content. */
@@ -406,6 +434,9 @@ export function readPtcExecutionDetails(message: unknown): PtcExecutionDetails |
   // entry this build does not know, must not cost the caller its child calls
   // and retained facts as well.
   const sources = readPtcScriptSources(ptc.sources);
+  // Same best-effort rule as `sources`: an unreadable list, or one entry this
+  // build does not know, must not cost the caller its child calls and facts.
+  const taskOutputReads = readPtcTaskOutputReads(ptc.task_output_reads);
   if (
     childCalls.length !== ptc.child_calls.length ||
     retainedFacts.length !== ptc.retained_facts.length
@@ -416,6 +447,9 @@ export function readPtcExecutionDetails(message: unknown): PtcExecutionDetails |
     version: 1,
     child_calls: childCalls,
     retained_facts: retainedFacts,
+    ...(taskOutputReads && taskOutputReads.length > 0
+      ? { task_output_reads: taskOutputReads }
+      : {}),
     ...(sources && sources.length > 0 ? { sources } : {}),
     ...(typeof ptc.host_forced_content === 'string'
       ? { host_forced_content: ptc.host_forced_content }
@@ -432,6 +466,28 @@ export function readPtcExecutionDetails(message: unknown): PtcExecutionDetails |
 function readPtcScriptSources(value: unknown): readonly PtcScriptSourceRecord[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter(isPtcScriptSourceRecord);
+}
+
+/**
+ * The `task_output` observations this build understands, or undefined when
+ * there is no list to read. An entry this build cannot read is dropped instead
+ * of failing the whole envelope, for the same reason `sources` is best effort.
+ */
+function readPtcTaskOutputReads(value: unknown): readonly PtcTaskOutputReadRecord[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter(isPtcTaskOutputReadRecord);
+}
+
+function isPtcTaskOutputReadRecord(value: unknown): value is PtcTaskOutputReadRecord {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.child_tool_call_id) &&
+    isNonEmptyString(value.task_id) &&
+    (value.status === undefined || isNonEmptyString(value.status)) &&
+    (value.next_offset === undefined ||
+      (isSafeInteger(value.next_offset) && value.next_offset >= 0)) &&
+    (value.is_error === undefined || value.is_error === true)
+  );
 }
 
 function isPtcScriptSourceRecord(value: unknown): value is PtcScriptSourceRecord {
@@ -472,6 +528,7 @@ export function readPtcChildExecutionDetails(value: unknown): PtcChildExecutionD
     return undefined;
   }
   const retainedFacts = ptcChild.retained_facts.filter(isPtcRetainedFact);
+  const taskOutputReads = readPtcTaskOutputReads(ptcChild.task_output_reads);
   if (
     retainedFacts.length !== ptcChild.retained_facts.length ||
     ptcChild.record.child_tool_call_id !== value.tool_call_id ||
@@ -483,6 +540,9 @@ export function readPtcChildExecutionDetails(value: unknown): PtcChildExecutionD
     version: 1,
     record: ptcChild.record,
     retained_facts: retainedFacts,
+    ...(taskOutputReads && taskOutputReads.length > 0
+      ? { task_output_reads: taskOutputReads }
+      : {}),
   };
 }
 

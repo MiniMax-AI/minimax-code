@@ -1,6 +1,14 @@
+import { logger } from '@mavis/shared/local-runtime-logging';
 import { readOptionalString } from '../../../infra/conversation/model-selection.js';
-import { ThinkingLevel } from '@mavis/protocol';
-import { modelRefForModel, type ManagedModelParameterSnapshot } from '../resolution/model-ref.js';
+import { ThinkingLevel, type IModelRef } from '@mavis/protocol';
+import {
+  isThinkingEffortDisabled,
+  modelRefForModel,
+  normalizeModelThinkingEffort,
+  normalizeModelThinkingEffortOptions,
+  withMinimumModelThinking,
+  type ManagedModelParameterSnapshot,
+} from '../resolution/model-ref.js';
 import type {
   ConversationModelThinkingSelection,
   ConversationModelSelection,
@@ -11,10 +19,17 @@ import {
   getRuntimePresetKey,
   isLegacyManagedMinimaxProvider,
   listRouteModelIds,
+  readProviderDefaultFlashModel,
+  resolveModelCallRoute,
   resolveModelReplacement,
 } from '@mavis/config';
-import { LocalModelProviderError, type LocalRuntimeConfig } from '../contracts.js';
+import {
+  LocalModelProviderError,
+  type LocalConversationRuntimeConfig,
+  type LocalRuntimeConfig,
+} from '../contracts.js';
 import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
+import { modelConfigForRef } from './list-models.js';
 
 export const LEGACY_MINIMAX_PROVIDER_ID = 'custom_provider:minimax-legacy';
 
@@ -335,6 +350,179 @@ function inheritedQueueSelection(
     context_limit: parameters.effectiveModelContextWindow ?? undefined,
     thinking: parameters.effectiveModelThinking ?? undefined,
   };
+}
+
+const DEFAULT_OFFICIAL_TITLE_EFFORT = 'low';
+
+function matchListedModelId(
+  listed: readonly string[],
+  modelId: string | undefined,
+): string | undefined {
+  if (!modelId) return undefined;
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return listed.find((id) => id.trim().toLowerCase() === normalized);
+}
+
+function parseOfficialModelOverride(raw: string, providerId: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!trimmed.includes('/')) return trimmed;
+  const parsed = parseSourceQualifiedModelKey(trimmed);
+  if (!parsed || parsed.providerId !== providerId) return undefined;
+  return parsed.modelId;
+}
+
+function matchEffortOption(
+  options: readonly string[] | undefined,
+  requested: string,
+): string | undefined {
+  if (!options) return undefined;
+  const normalized = requested.trim().toLowerCase();
+  return options.find((opt) => opt.trim().toLowerCase() === normalized);
+}
+
+/**
+ * 解析官方托管渠道（managed_token_plan）下统一的默认 Flash / 轻量模型（当前供标题链路使用，
+ * 后续其他轻量辅助能力可直接复用）。
+ * 优先级：本地 config.defaultLightModel（同官方渠道，覆盖云端）> 云端下发
+ * provider.minimax.defaultFlashModel；未配置且云端未下发、非官方渠道或目标不在可用目录中时返回 undefined。
+ */
+export function resolveOfficialDefaultFlashModel(
+  config: LocalConversationRuntimeConfig,
+  providerId: string,
+): { readonly providerId: string; readonly modelId: string } | undefined {
+  if (resolveModelCallRoute(config, providerId) !== 'managed_token_plan') {
+    return undefined;
+  }
+  const listed = listRouteModelIds(config, providerId, getRuntimePresetKey());
+  const explicitLight = parseSourceQualifiedModelKey(config.defaultLightModel);
+  const normalizedLight = explicitLight
+    ? (resolveLegacyMinimaxModel(config, explicitLight) ?? explicitLight)
+    : undefined;
+  if (normalizedLight && normalizedLight.providerId === providerId) {
+    const matched = matchListedModelId(listed, normalizedLight.modelId);
+    if (matched) return { providerId, modelId: matched };
+    logger.warn(
+      {
+        event: 'official_default_flash_model_skipped',
+        source: 'local_default_light_model',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: normalizedLight.modelId,
+      },
+      'Configured local defaultLightModel is not in the official catalog; falling back to cloud defaultFlashModel',
+    );
+  }
+  const cloudDefault = readProviderDefaultFlashModel(config.provider?.[providerId]);
+  if (!cloudDefault) return undefined;
+  const matchedCloud = matchListedModelId(listed, cloudDefault);
+  if (!matchedCloud) {
+    logger.warn(
+      {
+        event: 'official_default_flash_model_skipped',
+        source: 'cloud_default_flash_model',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: cloudDefault,
+      },
+      'Cloud-delivered defaultFlashModel is not in the official catalog; keeping session model',
+    );
+    return undefined;
+  }
+  return { providerId, modelId: matchedCloud };
+}
+
+function resolveExplicitTitleModelId(
+  config: LocalConversationRuntimeConfig,
+  providerId: string,
+  configuredTitleModel: string,
+): string | undefined {
+  const wanted = parseOfficialModelOverride(configuredTitleModel, providerId);
+  if (!wanted) {
+    logger.warn(
+      {
+        event: 'session_title_model_override_skipped',
+        reason: 'provider_mismatch',
+        provider: providerId,
+        configuredModel: configuredTitleModel,
+      },
+      'Ignoring sessionTitle.model that does not match the official managed provider',
+    );
+    return undefined;
+  }
+  const listed = listRouteModelIds(config, providerId, getRuntimePresetKey());
+  const matched = matchListedModelId(listed, wanted);
+  if (!matched) {
+    logger.warn(
+      {
+        event: 'session_title_model_override_skipped',
+        reason: 'not_listed',
+        provider: providerId,
+        wantedModelId: wanted,
+      },
+      'Configured sessionTitle.model is not listed in the official catalog; keeping session model',
+    );
+  }
+  return matched;
+}
+
+/**
+ * 标题辅助请求专用：仅在官方托管渠道（managed_token_plan）下生效。
+ * 模型优先级：本地 sessionTitle.model（设为 null/空串可关闭）> 本地 defaultLightModel（同官方渠道）>
+ * 云端下发 provider.minimax.defaultFlashModel；均未设置或不在当前目录中时返回 undefined，调用方保持原模型。
+ * 思考档位取 sessionTitle.effort（默认 low，大小写不敏感匹配；不支持时告警并退回最低档）。
+ */
+export function resolveOfficialTitleModelRef(
+  config: LocalConversationRuntimeConfig,
+  selectedModel: IModelRef,
+): IModelRef | undefined {
+  if (resolveModelCallRoute(config, selectedModel.provider) !== 'managed_token_plan') {
+    return undefined;
+  }
+  const configuredTitleModel = config.sessionTitle?.model;
+  if (configuredTitleModel === null) return undefined;
+  const targetModelId =
+    typeof configuredTitleModel === 'string'
+      ? resolveExplicitTitleModelId(config, selectedModel.provider, configuredTitleModel)
+      : resolveOfficialDefaultFlashModel(config, selectedModel.provider)?.modelId;
+  if (!targetModelId) return undefined;
+  const targetModelConfig = modelConfigForRef(config, selectedModel.provider, targetModelId);
+  const baseRef = modelRefForModel(selectedModel.provider, targetModelId, targetModelConfig, {
+    managed: true,
+  });
+  const explicitEffort = normalizeModelThinkingEffort(config.sessionTitle?.effort);
+  const desiredEffort = explicitEffort ?? DEFAULT_OFFICIAL_TITLE_EFFORT;
+  const effortOptions = normalizeModelThinkingEffortOptions(
+    targetModelConfig?.thinking?.effortOptions,
+  );
+  const matchedEffort = matchEffortOption(effortOptions, desiredEffort);
+  if (matchedEffort) {
+    const capabilities = { ...baseRef.capabilities };
+    Reflect.set(capabilities, SELECTED_THINKING_EFFORT_CAPABILITY, matchedEffort);
+    const result: IModelRef = {
+      ...baseRef,
+      capabilities,
+      thinking_level: isThinkingEffortDisabled(matchedEffort)
+        ? ThinkingLevel.OFF
+        : ThinkingLevel.MINIMAL,
+      thinking_effort: matchedEffort,
+    };
+    delete result.thinking_budgets;
+    return result;
+  }
+  if (explicitEffort) {
+    logger.warn(
+      {
+        event: 'session_title_effort_fallback',
+        provider: selectedModel.provider,
+        modelId: targetModelId,
+        configuredEffort: explicitEffort,
+      },
+      'Configured sessionTitle.effort is not supported by the title model; using minimum thinking',
+    );
+  }
+  return withMinimumModelThinking(baseRef, targetModelConfig);
 }
 
 export type { LocalModelThinkingBudgets } from '../../../infra/conversation/model-selection.js';

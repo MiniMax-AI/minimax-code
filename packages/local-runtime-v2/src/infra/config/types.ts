@@ -42,6 +42,7 @@ export interface LocalProviderConfig {
   models?: Record<string, LocalModelConfig>;
   catalogModels?: Record<string, LocalModelConfig>;
   model_order?: string[];
+  defaultFlashModel?: string;
 }
 
 /** @internal Exported only for focused tests. */
@@ -74,8 +75,6 @@ export type LocalCustomProvidersConfig = Record<string, LocalCustomProviderConfi
 type LocalBetaConfig = Partial<Config['beta']>;
 
 export interface LocalRuntimeConfig {
-  /** Absent `enabled` means the user never chose; the host fills the effective value. */
-  taskSuggestion?: { enabled?: boolean };
   provider: LocalModelsConfig;
   /** BYOK trees — read-only here; written only via the ModelProvider API. */
   minimax_api?: LocalMinimaxApiConfig;
@@ -99,6 +98,8 @@ export interface LocalRuntimeConfig {
   beta?: LocalBetaConfig;
   /** `beta.ptc` as written in config.yaml, absent when the user never chose. */
   explicitPtc?: boolean;
+  /** The host's PTC default in place of the build default; see `PtcConfigView`. */
+  ptcSurfaceDefault?: boolean;
   agents?: Config['agents'];
   skills?: Config['skills'];
   asr?: Partial<AsrConfig>;
@@ -122,6 +123,8 @@ export interface LocalRuntimeConfig {
   toolResultCompaction?: Config['toolResultCompaction'];
   /** Retention periods for post-ready storage cleanup; invalid values skip their policy. */
   storageRetention?: Config['storageRetention'];
+  /** Context-compaction model, mode and checkpoint request shape from config.yaml. */
+  compaction?: Config['compaction'];
   mcp?: {
     nativeToolAllowlist?: string[];
   };

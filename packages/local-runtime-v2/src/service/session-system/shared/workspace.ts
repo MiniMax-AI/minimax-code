@@ -96,8 +96,7 @@ function hasLegacyAgentDataDirectoryAlias(
     );
   }
   return (
-    active.dataDirBase === NEW_DATA_DIR_BASENAME &&
-    legacy.dataDirBase === LEGACY_DATA_DIR_BASENAME
+    active.dataDirBase === NEW_DATA_DIR_BASENAME && legacy.dataDirBase === LEGACY_DATA_DIR_BASENAME
   );
 }
 
@@ -108,10 +107,7 @@ interface AgentWorkspacePath {
   readonly profileSuffix: string;
 }
 
-function parseAgentWorkspacePath(
-  value: string,
-  agentName: string,
-): AgentWorkspacePath | undefined {
+function parseAgentWorkspacePath(value: string, agentName: string): AgentWorkspacePath | undefined {
   const flavor = pathFlavor(value);
   const windows = flavor === path.win32;
   const root = flavor.parse(value).root;

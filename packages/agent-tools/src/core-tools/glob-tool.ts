@@ -106,8 +106,6 @@ export function splitAbsoluteGlob(pattern: string): { root?: string; pattern: st
   return { root, pattern: pattern.slice(cut + 1) };
 }
 
-// ─── 工具编排 ──────────────────────────────────────────────────────────
-
 export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContext>
   implements ToolImpl<typeof LocalGlobToolDef.schema, Ctx>
 {

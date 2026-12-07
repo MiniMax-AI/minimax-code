@@ -16,6 +16,7 @@ export function createBuiltinPromptContext(
   input: BuiltinRenderInput,
   featurePrompts: Readonly<Record<string, string>>,
 ): Record<string, unknown> {
+  const promptMode = input.promptMode ?? (input.promptProfile === 'tui' ? 'tui' : input.appMode);
   const capabilities: ResolvedAgentCapabilities = input.capabilities;
   const tools = Object.fromEntries(
     AGENT_BUILTIN_TOOL_IDS.map((toolName) => [
@@ -33,6 +34,11 @@ export function createBuiltinPromptContext(
     profile: { tui: input.promptProfile === 'tui' },
     features: capabilities.features,
     skills,
+    mode: {
+      coding: promptMode === 'coding',
+      work: promptMode === 'work',
+      tui: promptMode === 'tui',
+    },
     memory: { enabled: input.memoryEnabled ?? capabilities.features.mavis },
     cron: { enabled: input.cronEnabled ?? capabilities.features.mavis },
     surface: {
@@ -45,6 +51,9 @@ export function createBuiltinPromptContext(
     // online prompts are shared by every client version, older contexts have
     // no `ptc`, and strict mode throws on `ptc.enabled` when it is missing.
     ptc: { enabled: input.ptc !== undefined, section: input.ptc?.section ?? '' },
+    // Always present (strict mode throws on a missing field): the PTC section reads it
+    // to decide whether to name `store`, and no other template uses it.
+    ptcStore: input.ptcStoreRequested === true,
     DATA_DIR: input.dataDirToken ?? '{{DATA_DIR}}',
     ROLE_DIRECTORY: roleDirectoryText(),
   };

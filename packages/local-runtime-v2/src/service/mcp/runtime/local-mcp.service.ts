@@ -428,6 +428,7 @@ export class LocalMcpService {
       }
       file.mcpServers[serverName] = stored;
       await this.writeFile(file);
+      this.serverAuth.gate.forgetTarget({ kind: 'user', serverName });
       this.notifyServerChangeListeners();
       return configuredDetail(serverName, stored, requireConfiguredInput(stored));
     });
@@ -854,7 +855,6 @@ export class LocalMcpService {
     input: LocalMcpCallOptions & { toolName: string; args: Record<string, unknown> },
   ): Promise<LocalMcpCallResult> {
     const { toolName, args, context, signal } = input;
-    // Live path: route through the injected connection pool when configured.
     const pool = this.options.connectionPool;
     if (pool) {
       const transport = configToTransportConfig(config);
@@ -1115,6 +1115,7 @@ export class LocalMcpService {
     await this.options.connectionPool?.disconnect(serverName);
     await this.writeFile(file);
     await this.options.connectionPool?.disconnect(serverName);
+    this.serverAuth.gate.forgetTarget({ kind: 'user', serverName });
     this.resetPublicRuntimeStatus(serverName);
     this.notifyServerChangeListeners();
   }

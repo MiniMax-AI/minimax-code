@@ -16,8 +16,6 @@
 import type { MemoryDirSnapshot } from './types.js';
 import { EVOLUTION_CONFIG } from './types.js';
 
-// ─── Bound helpers ───────────────────────────────────────────────────────────
-
 const MAX_MAP_SIZE = 200;
 
 /** Evict oldest entries when a Map exceeds the size bound. */
@@ -28,8 +26,6 @@ export function boundMap<K, V>(map: Map<K, V>, max = MAX_MAP_SIZE): void {
     map.delete(key);
   }
 }
-
-// ─── Evolution Reminder ──────────────────────────────────────────────────────
 
 export interface EvolutionState {
   memorySnapshots: Map<string, MemoryDirSnapshot>;

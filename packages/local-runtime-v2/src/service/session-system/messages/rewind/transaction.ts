@@ -8,11 +8,16 @@ import {
 } from '../../../../infra/db/schema/messages.js';
 import { tokenUsage } from '../../../../infra/db/schema/usage.js';
 import type { SessionRewindCommitInput, SessionRewindCommitResult } from './contracts.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
+import { MessageWriteObservers } from '../repo/write-observers.js';
+
+const NO_OBSERVERS = new MessageWriteObservers();
 
 export function commitSessionRewind(
   db: AppDb,
   nowMs: () => number,
   input: SessionRewindCommitInput,
+  writes: MessageWriteObservers = NO_OBSERVERS,
 ): SessionRewindCommitResult {
   return db.transaction(
     (tx) => {
@@ -35,6 +40,7 @@ export function commitSessionRewind(
             )
             .run();
         }
+        writes.deleted(tx, { sessionId: input.sessionId, messageIds: deletedMessageIds });
       }
       if (input.affectedTurnIds.length > 0) {
         tx.delete(tokenUsage)
@@ -133,7 +139,7 @@ function markAssetIndexCurrent(
 ): void {
   const state = {
     sessionId,
-    indexVersion: 1,
+    indexVersion: SESSION_ASSET_INDEX_VERSION,
     indexedThroughMessageRowId: displayRevision,
     indexedAtMs,
     status: 'ready',

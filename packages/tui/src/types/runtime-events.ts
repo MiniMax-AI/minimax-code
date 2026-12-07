@@ -35,6 +35,11 @@ export type TuiSessionLifecycleEvent = TuiRuntimeEventBase & {
   errorSource?: string;
   errorDetail?: string;
   errorProviderId?: string;
+  /**
+   * `session.finish` only: the Runtime judged the Turn silent. It was woken only by system
+   * events, consumed no user input and showed the user no text.
+   */
+  silent?: true;
 };
 
 export type TuiQueueUpdatedEvent = TuiRuntimeEventBase & {

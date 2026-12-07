@@ -82,10 +82,10 @@ export function createBrowserUseExtension(options: {
 }
 
 /**
- * Browser actions that read the page without changing it. One of these
- * failing inside run_code (a selector that matched nothing, a wait that timed
- * out) leaves the page as it was, so the program's later Browser calls may
- * still run.
+ * Browser actions that read the page (or, for history, the user's Browser
+ * history) without changing it. One of these failing inside run_code (a
+ * selector that matched nothing, a wait that timed out) leaves the page as it
+ * was, so the program's later Browser calls may still run.
  */
 const READ_ONLY_BROWSER_ACTIONS: Readonly<Record<string, true>> = {
   inspect: true,
@@ -93,6 +93,7 @@ const READ_ONLY_BROWSER_ACTIONS: Readonly<Record<string, true>> = {
   wait: true,
   screenshot: true,
   list_tabs: true,
+  history: true,
 };
 
 export function createBrowserUseTurnToolSafetyGuard(options: {

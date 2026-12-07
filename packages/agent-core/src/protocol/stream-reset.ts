@@ -25,6 +25,36 @@ import type { AssistantMessage } from '@earendil-works/pi-ai';
  */
 export const LLM_PARTIAL_STREAM_RESET: unique symbol = Symbol('mavis.llmPartialStreamReset');
 
+/**
+ * Symbol-keyed option on `StreamFn` calls whose consumer reviews the abandoned
+ * partial output asynchronously (see `withdrawRejectedAbandonedAttempt`) and
+ * must finish that review — either cancelling the turn or staging a guide
+ * prompt — before `recoveringStream` dispatches the replacement attempt.
+ */
+export const LLM_AWAIT_PARTIAL_STREAM_RESET: unique symbol = Symbol(
+  'mavis.llmAwaitPartialStreamReset',
+);
+
+/**
+ * Symbol-keyed getter on `StreamFn` options that supplies per-attempt headers
+ * staged mid-call (e.g. `X-Mavis-Regenerate-Attempt` after a partial stream
+ * fails review with Guide), regardless of intermediate wrappers that copy
+ * `options.headers`.
+ */
+export const LLM_IN_FLIGHT_REQUEST_HEADERS: unique symbol = Symbol(
+  'mavis.llmInFlightRequestHeaders',
+);
+
+export function readInFlightRequestHeaders(
+  options: unknown,
+): Readonly<Record<string, string>> | undefined {
+  if (typeof options !== 'object' || options === null) return undefined;
+  const reader = (options as Record<symbol, unknown>)[LLM_IN_FLIGHT_REQUEST_HEADERS];
+  return typeof reader === 'function'
+    ? (reader as () => Readonly<Record<string, string>> | undefined)()
+    : undefined;
+}
+
 /** What the transport reports when it abandons a streaming attempt. */
 export interface AbandonedStreamAttempt {
   /**
@@ -34,6 +64,8 @@ export interface AbandonedStreamAttempt {
    * the empty message the frame carries.
    */
   readonly abandoned: AssistantMessage;
+  /** Present when `LLM_AWAIT_PARTIAL_STREAM_RESET` is set; releases the pending resend. */
+  readonly settle?: () => void;
 }
 
 /** The abandoned attempt's message, or undefined when the frame carries no marker. */
@@ -45,6 +77,15 @@ export function readAbandonedStreamAttempt(event: unknown): AssistantMessage | u
   return typeof abandoned === 'object' && abandoned !== null
     ? (abandoned as AssistantMessage)
     : undefined;
+}
+
+/** Release a `recoveringStream` waiting on this reset frame, if any. */
+export function settleAbandonedStreamAttempt(event: unknown): void {
+  if (typeof event !== 'object' || event === null) return;
+  const marker = (event as Record<symbol, unknown>)[LLM_PARTIAL_STREAM_RESET];
+  if (typeof marker !== 'object' || marker === null) return;
+  const settle = (marker as { settle?: unknown }).settle;
+  if (typeof settle === 'function') (settle as () => void)();
 }
 
 /** Whether a pi assistant-message event reports an abandoned streaming attempt. */

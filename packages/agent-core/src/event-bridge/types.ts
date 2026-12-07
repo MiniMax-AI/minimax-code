@@ -47,7 +47,6 @@ export interface EventBridgeContext {
   /** Optional hook applied to completed AgentMessage RespData before serialization. */
   respDataTransform?: RespDataTransform;
   logger?: PiTurnRunnerLogger;
-  /** Optional context-window size for the active model. */
   contextWindow?: number;
   /** Measure per-tool-call `duration_ms` (start → end). Host sets it non-prod only. */
   captureToolTiming?: boolean;

@@ -100,6 +100,13 @@ Remove `L024` when the selected Pi baseline natively matches legacy-terminal `Ct
 - Focused evidence: `test/unit/tui-command-argument-autocomplete.test.ts` covers product assembly, aliases, descriptions, Tab / Enter / Esc, cursor suffixes, slash arguments, failures, and delayed results. Existing file, shell, editor, catalog, active-run-flow, and upstream editor / autocomplete tests verify compatibility.
 - Removal condition: migrate back when the selected Pi baseline supports equivalent candidate phases and continuous command-argument completion. Product commands and runtime data remain product-owned.
 
+## L044: Explicit submitOnEnter command completion
+
+- Product contract: commands declaring submitOnEnter submit the bare command on Enter in the command menu while offering argument completion on Tab or space.
+- Minimal delta: autocomplete.ts carries submitOnEnter alongside continueCompletion; components/editor.ts submits bare commands when submitOnEnter is set.
+- Validation: test/unit/tui-command-argument-autocomplete.test.ts and upstream Editor/autocomplete suites.
+- Removal condition: migrate back when the selected Pi baseline supports equivalent candidate phases.
+
 ## L033: Strip OSC 133 navigation markers in normal mode
 
 - Product contract: OSC 133 A/B/C zones are internal navigation metadata and must not reach a normal-mode terminal.

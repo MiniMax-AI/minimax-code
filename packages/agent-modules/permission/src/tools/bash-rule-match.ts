@@ -77,12 +77,10 @@ export function parseShellRule(ruleContent: string): ShellPermissionRule {
     return { type: 'prefix', prefix: prefixMatch[1] };
   }
 
-  // Wildcard: contains unescaped *
   if (containsUnescapedWildcard(ruleContent)) {
     return { type: 'wildcard', pattern: ruleContent };
   }
 
-  // Exact match
   return { type: 'exact', command: ruleContent };
 }
 

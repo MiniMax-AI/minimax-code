@@ -11,9 +11,7 @@ export type BrowserTabFailureCode = 'TAB_NOT_FOUND' | 'TAB_LIMIT_REACHED';
 export interface BrowserTabFailure {
   readonly success: false;
   readonly code: BrowserTabFailureCode;
-  /** Why the tab action failed. */
   readonly error: string;
-  /** What to do next. */
   readonly recovery: string;
   readonly tabId: number | null;
 }

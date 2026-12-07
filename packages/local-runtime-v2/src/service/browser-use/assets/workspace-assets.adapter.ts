@@ -3,6 +3,7 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path
 
 import {
   LOCAL_BROWSER_ACTION_NAMES,
+  LOCAL_BROWSER_DECLARED_ONLY_ACTIONS,
   type LocalBrowserAdapter,
   type LocalBrowserAsset,
   type LocalBrowserToolAction,
@@ -19,8 +20,11 @@ const LEGACY_BROWSER_ACTIONS = [
   'verify_text',
   'inspect_editable_targets',
 ] as const satisfies readonly LocalBrowserToolAction[];
+/** A delegate that declares no capabilities gets every action except provider-specific ones. */
 const DEFAULT_BROWSER_ACTIONS: readonly LocalBrowserToolAction[] = [
-  ...LOCAL_BROWSER_ACTION_NAMES,
+  ...LOCAL_BROWSER_ACTION_NAMES.filter(
+    (action) => !LOCAL_BROWSER_DECLARED_ONLY_ACTIONS.has(action),
+  ),
   ...LEGACY_BROWSER_ACTIONS,
 ];
 const MIME_TYPE_BY_EXTENSION: Readonly<Record<string, string>> = {

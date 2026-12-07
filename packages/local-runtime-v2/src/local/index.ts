@@ -1,5 +1,11 @@
 export {
   CliService,
+  type CliArtifactPage,
+  type CliArtifactQuery,
+  type CliBunnyAssignment,
+  type CliBunnySpace,
+  type CliBunnyViewState,
+  type CliDispatchedTaskSession,
   type CliSendMessageReq,
   type CliSendMessageOptions,
   type CliServiceOptions,

@@ -52,8 +52,7 @@ export const legacyMigrations = sqliteTable(
 );
 
 /**
- * The legacy owner ledger only diagnoses published versions; it must not determine the new global
- * migration order.
+ * 旧 owner ledger 仅用于诊断已发布版本，不能参与新的全局 migration 顺序判定。
  */
 export const legacyOwnerMigrations = sqliteTable(
   'local_runtime_owner_migrations',

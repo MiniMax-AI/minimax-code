@@ -616,17 +616,14 @@ export function bashCommandIsSafe(command: string): string | null {
     return 'Contains backtick command substitution';
   }
 
-  // Check for process substitution: <(...) or >(...)
   if (/<\(/.test(permissionSurface) || />\(/.test(permissionSurface)) {
     return 'Contains process substitution';
   }
 
-  // Check for eval
   if (/\beval\b/.test(permissionSurface)) {
     return 'Contains eval';
   }
 
-  // Check for source / dot-source
   if (/^\s*source\s+/.test(permissionSurface) || /^\s*\.\s+\S/.test(permissionSurface)) {
     return 'Contains source command';
   }

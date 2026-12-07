@@ -375,6 +375,7 @@ function sessionExecutionPreferences(input: ConversationSessionCreateInput) {
     ...(hasConversationTaskModelSelection(input.taskModelSelection)
       ? { taskModelSelection: input.taskModelSelection }
       : {}),
+    ...(input.taskToolEntry ? { taskToolEntry: input.taskToolEntry } : {}),
     ...(input.isDefaultWorkspace !== undefined
       ? { isDefaultWorkspace: input.isDefaultWorkspace }
       : {}),

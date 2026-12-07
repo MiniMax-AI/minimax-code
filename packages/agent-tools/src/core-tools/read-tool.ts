@@ -447,25 +447,32 @@ async function resolveReadPath(
   workspaceRoot: string,
   host: CoreToolHost,
 ): Promise<string> {
+  const seen = new Set<string>();
+  const probe = async (candidate: string): Promise<boolean> => {
+    // Device paths must short-circuit before any filesystem / compute RPC probe.
+    if (checkBlockedDeviceRead(candidate)) return true;
+    if (seen.has(candidate)) return false;
+    seen.add(candidate);
+    return pathExists(candidate, host.fs);
+  };
+
   const literalResolved = resolveCandidatePath(input, workspaceRoot, host);
-  if (await pathExists(literalResolved, host.fs)) return literalResolved;
+  if (await probe(literalResolved)) return literalResolved;
 
   const resolved = resolveReadCandidatePath(input, workspaceRoot, host);
-  if (await pathExists(resolved, host.fs)) return resolved;
+  if (await probe(resolved)) return resolved;
 
   const amPmVariant = resolved.replace(/ (AM|PM)\./gi, '\u202f$1.');
-  if (amPmVariant !== resolved && (await pathExists(amPmVariant, host.fs))) return amPmVariant;
+  if (await probe(amPmVariant)) return amPmVariant;
 
   const nfdVariant = resolved.normalize('NFD');
-  if (nfdVariant !== resolved && (await pathExists(nfdVariant, host.fs))) return nfdVariant;
+  if (await probe(nfdVariant)) return nfdVariant;
 
   const curlyVariant = resolved.replace(/'/g, '\u2019');
-  if (curlyVariant !== resolved && (await pathExists(curlyVariant, host.fs))) return curlyVariant;
+  if (await probe(curlyVariant)) return curlyVariant;
 
   const nfdCurlyVariant = nfdVariant.replace(/'/g, '\u2019');
-  if (nfdCurlyVariant !== resolved && (await pathExists(nfdCurlyVariant, host.fs))) {
-    return nfdCurlyVariant;
-  }
+  if (await probe(nfdCurlyVariant)) return nfdCurlyVariant;
 
   return resolved;
 }

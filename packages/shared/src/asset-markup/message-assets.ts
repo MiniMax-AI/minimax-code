@@ -10,6 +10,7 @@ import {
   type DeliverAssetItem,
   type ParseDeliverAssetsOptions,
   isBlobUrl,
+  isDeclaredLinkAsset,
   isHttpUrl,
   maskMarkdownProtectedRanges,
   parseDeliverAssetsContent,
@@ -54,6 +55,16 @@ export interface CollectMessageAssetItemsOptions extends ParseDeliverAssetsOptio
    * the UI collector still threads its own flag for the streaming fallback.
    */
   includeStandaloneMedia?: boolean;
+  /**
+   * Keep external links declared with `type="link"` instead of filtering every http(s) URL.
+   * The session asset index turns them on so a link can be a deliverable; the UI Workspace
+   * collector leaves them off because Workspace only lists local files.
+   */
+  includeDeclaredLinks?: boolean;
+}
+
+interface AddAssetItemOptions {
+  includeDeclaredLinks?: boolean;
 }
 
 /** Strip line number suffix (:42) from a file path. */
@@ -120,26 +131,36 @@ export function hasRicherAssetMetadata(a: DeliverAssetItem, b: DeliverAssetItem)
 export function addAssetItemToMap(
   map: Map<string, DeliverAssetItem>,
   item: DeliverAssetItem,
+  options: AddAssetItemOptions = {},
 ): void {
-  if (shouldSkipAssetPath(item.path)) return;
+  const link = options.includeDeclaredLinks === true && isDeclaredLinkAsset(item);
+  if (!link && shouldSkipAssetPath(item.path)) return;
 
-  const key = normalizeAssetPathKey(item.path);
+  const key = link ? item.path.trim() : normalizeAssetPathKey(item.path);
   const existing = map.get(key);
   const normalizedItem = item.path === key ? item : { ...item, path: key };
   if (!existing || hasRicherAssetMetadata(item, existing)) {
-    map.set(key, normalizedItem);
+    // A role declared on either duplicate survives: the first declaration in the message wins.
+    const role = existing?.role ?? item.role;
+    map.set(
+      key,
+      role && normalizedItem.role !== role ? { ...normalizedItem, role } : normalizedItem,
+    );
+  } else if (!existing.role && item.role) {
+    map.set(key, { ...existing, role: item.role });
   }
 }
 
 function collectFromAssetMarkup(
   map: Map<string, DeliverAssetItem>,
   content: string,
-  options: ParseDeliverAssetsOptions,
+  options: ParseDeliverAssetsOptions & AddAssetItemOptions,
 ): void {
-  const segments = parseDeliverAssetsContent(content, options);
+  const { includeDeclaredLinks, ...parseOptions } = options;
+  const segments = parseDeliverAssetsContent(content, parseOptions);
   for (const seg of segments) {
     if (seg.type === 'deliver-assets' || seg.type === 'image-gallery') {
-      for (const item of seg.items) addAssetItemToMap(map, item);
+      for (const item of seg.items) addAssetItemToMap(map, item, { includeDeclaredLinks });
     }
   }
 }

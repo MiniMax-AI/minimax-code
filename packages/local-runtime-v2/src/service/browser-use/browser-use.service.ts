@@ -8,23 +8,23 @@ import {
 
 import { logger } from '../../infra/logging/logger.js';
 
-import type {
-  BrowserUseService,
-  BrowserUseServiceOptions,
-  BrowserUseTurnToolSafetyGuard,
-  BrowserUseTurnCapability,
-  BrowserUseTurnCapabilityInput,
-  BrowserUseBoundSkill,
-  BrowserUseBuiltinSkillDescriptor,
-  BrowserUseTurnReminder,
-  BrowserUseTurnReminderInput,
+import {
+  isOfficialBrowserUseHostBinding,
+  type BrowserUseService,
+  type BrowserUseServiceOptions,
+  type BrowserUseTurnToolSafetyGuard,
+  type BrowserUseTurnCapability,
+  type BrowserUseTurnCapabilityInput,
+  type BrowserUseBoundSkill,
+  type BrowserUseBuiltinSkillDescriptor,
+  type BrowserUseTurnReminder,
+  type BrowserUseTurnReminderInput,
 } from './contracts.js';
 import {
   readBrowserUseBuiltinSkillAsset,
   readBrowserUseProgramSkillAsset,
   readBrowserUseShortSkillAsset,
-  withBrowserOnDemandNote,
-  withBrowserProgramSection,
+  withBrowserToolName,
 } from './assets/browser-skill-asset.js';
 import {
   createBrowserUseExtension,
@@ -322,37 +322,39 @@ export class LocalBrowserUseService implements BrowserUseService {
         programs: wantPrograms && !programVariant,
       };
     }
-    if (skill.content === undefined) return { skill, programs: wantPrograms };
-    return this.pluginTurnSkill({ ...skill, content: skill.content }, wantPrograms, programVariant);
+    if (skill.official) {
+      return this.officialPluginTurnSkill(skill, wantPrograms, programVariant, short);
+    }
+    return { skill, programs: false };
   }
 
   /**
-   * The Plugin-bound Skill (desktop): the program section when this turn runs
-   * programs (without programs when the section cannot be built), and the
-   * on-demand host note at its end.
+   * The OFFICIAL Browser Use Plugin resolves its Skill from the built-in asset
+   * variants (ordinary, short, program) with `mcp_browser` mapped in place of
+   * `browser`. Missing built-in assets fail closed without falling back to the
+   * plugin package's Skill file.
    */
-  private pluginTurnSkill(
-    skill: BrowserUseBoundSkill & { readonly content: string },
+  private officialPluginTurnSkill(
+    skill: BrowserUseBoundSkill,
     wantPrograms: boolean,
     programVariant: boolean,
-  ): { skill: BrowserUseBoundSkill; programs: boolean } {
-    const section = programVariant
-      ? this.skillVariant('plugin-program', () =>
-          withBrowserProgramSection(skill.content, 'mcp_browser'),
-        )
-      : undefined;
-    const programs = wantPrograms && (!programVariant || section !== undefined);
+    short: boolean,
+  ): { skill: BrowserUseBoundSkill | undefined; programs: boolean } {
+    const programAsset = programVariant ? this.readBuiltinAsset(true, short) : undefined;
+    const selected = programAsset ?? this.readBuiltinAsset(false, short);
+    if (!selected) return { skill: undefined, programs: false };
     return {
-      skill: { ...skill, content: withBrowserOnDemandNote(section ?? skill.content) },
-      programs,
+      skill: {
+        ...skill,
+        content: withBrowserToolName(selected.content, 'mcp_browser'),
+        location: selected.location,
+      },
+      programs: programAsset ? true : wantPrograms && !programVariant,
     };
   }
 
   /**
-   * The builtin Skill. A variant (program, short) whose assets do not fit
-   * falls back to the next plainer one: a program variant to undefined (the
-   * caller then runs the turn without programs), the short Skill to SKILL.md.
-   * Only a missing or invalid SKILL.md withdraws Browser.
+   * The builtin Skill for explicit CLI/TUI mode.
    */
   private readBuiltinSkill(
     programs = false,
@@ -365,13 +367,26 @@ export class LocalBrowserUseService implements BrowserUseService {
     ) {
       return undefined;
     }
+    return this.readBuiltinAsset(programs, short);
+  }
+
+  /**
+   * Reads the built-in Browser Skill asset or one of its variants. A variant
+   * (program, short) whose assets do not fit falls back to the next plainer
+   * one; only a missing or invalid SKILL.md withdraws Browser.
+   */
+  private readBuiltinAsset(
+    programs = false,
+    short = false,
+  ): BrowserUseBuiltinSkillDescriptor | undefined {
+    if (this.builtinSkillFailed) return undefined;
     if (programs) {
       return this.skillVariant(`program${short ? '-short' : ''}`, () =>
         readBrowserUseProgramSkillAsset(short),
       );
     }
     if (short) {
-      return this.skillVariant('short', readBrowserUseShortSkillAsset) ?? this.readBuiltinSkill();
+      return this.skillVariant('short', readBrowserUseShortSkillAsset) ?? this.readBuiltinAsset();
     }
     try {
       return readBrowserUseBuiltinSkillAsset();
@@ -469,11 +484,19 @@ function resolveDesktopRequiredSkill(
   }
   const skill = capabilities.skills.find((candidate) => candidate.name === name);
   if (!skill) return undefined;
+  const official =
+    isOfficialBrowserUseHostBinding(binding.pluginName, binding.hostCapability) &&
+    capabilities.plugins?.some(
+      (plugin) =>
+        normalizedName(plugin.name) === normalizedName(binding.pluginName) &&
+        plugin.source === 'official',
+    ) === true;
   return {
     name: skill.name,
     content: skill.content,
     location: skill.location,
     sourceKind: skill.sourceKind,
+    official,
   };
 }
 

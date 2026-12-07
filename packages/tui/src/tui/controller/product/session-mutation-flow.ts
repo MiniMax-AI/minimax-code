@@ -197,7 +197,6 @@ export class TuiSessionMutationFlow {
     this.beginInvocation('fork', sourceSessionId);
   }
 
-  /** Public entry point for `/rewind`. */
   startRewind(): void {
     if (this.options.hasLiveRun()) {
       this.options.editor.setText('/rewind');

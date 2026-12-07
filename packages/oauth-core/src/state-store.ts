@@ -38,6 +38,7 @@ export interface AuthState {
   authorization?: {
     leaseId: string;
     leaseExpiresAtMs: number;
+    owner?: RefreshOwner;
     userCode?: string;
     verificationUri?: string;
     verificationUriComplete?: string;
@@ -105,19 +106,22 @@ function isOptionalAuthScope(buildEnv: unknown, region: unknown): boolean {
   );
 }
 
-function isRefreshTransaction(value: unknown): boolean {
+function isRefreshOwner(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const transaction = value as Record<string, unknown>;
-  if (typeof transaction.id !== 'string' || !transaction.id.length) return false;
-  if (transaction.owner === undefined) return true;
-  if (typeof transaction.owner !== 'object' || transaction.owner === null) return false;
-  const owner = transaction.owner as Record<string, unknown>;
+  const owner = value as Record<string, unknown>;
   return (
     Number.isSafeInteger(owner.pid) &&
     (owner.pid as number) > 0 &&
     Number.isSafeInteger(owner.startedAtMs) &&
     (owner.startedAtMs as number) > 0
   );
+}
+
+function isRefreshTransaction(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const transaction = value as Record<string, unknown>;
+  if (typeof transaction.id !== 'string' || !transaction.id.length) return false;
+  return transaction.owner === undefined || isRefreshOwner(transaction.owner);
 }
 
 function isAuthorizationLease(value: unknown): boolean {
@@ -128,6 +132,7 @@ function isAuthorizationLease(value: unknown): boolean {
     lease.leaseId.length > 0 &&
     typeof lease.leaseExpiresAtMs === 'number' &&
     Number.isFinite(lease.leaseExpiresAtMs) &&
+    (lease.owner === undefined || isRefreshOwner(lease.owner)) &&
     isOptionalString(lease.userCode) &&
     isOptionalString(lease.verificationUri) &&
     isOptionalString(lease.verificationUriComplete)

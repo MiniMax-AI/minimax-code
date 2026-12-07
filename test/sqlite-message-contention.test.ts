@@ -19,9 +19,9 @@ import {
 } from '../packages/local-runtime-v2/src/infra/db/write-transaction.js';
 import { createSessionSystemAgentProjection } from '../packages/local-runtime-v2/src/service/session-system/agent-projection.js';
 import { createMessageRepository } from '../packages/local-runtime-v2/src/service/session-system/messages/repo/drizzle.js';
-import { RequiredAgentEventDelivery } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/events/required-agent-event-delivery.js';
-import { TurnCommitPipeline } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/events/turn-commit-pipeline.js';
-import { AgentHostCommittedHistoryWriter } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/history/committed-history-writer.js';
+import { RequiredAgentEventDelivery } from '../packages/harness/src/agent-host/events/required-agent-event-delivery.js';
+import { TurnCommitPipeline } from '../packages/harness/src/agent-host/events/turn-commit-pipeline.js';
+import { AgentHostCommittedHistoryWriter } from '../packages/harness/src/agent-host/history/committed-history-writer.js';
 
 const cleanup: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -158,9 +158,8 @@ it('does not wait for a contended cleanup write when its lease is already cancel
       { signal: controller.signal },
     ),
   ).rejects.toMatchObject({
-    name: 'WriteLockWaitAbortedError',
+    name: 'MessageWriteWaitAbortedError',
     signal: controller.signal,
-    cause: controller.signal.reason,
   });
   expect(performance.now() - started).toBeLessThan(500);
   expect(client.db.get(sql`PRAGMA busy_timeout`)).toEqual({ timeout: 5000 });

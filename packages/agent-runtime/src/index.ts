@@ -69,7 +69,6 @@ export {
   NEXT_STEP_RECAP_MAX,
   breaksAppActionLimits,
   isBackgroundTaskUserMessage,
-  isHostSubmittedUserInput,
   isNextStepAction,
   readNextStepCard,
   trimNextStepActions,

@@ -1624,77 +1624,7 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
     point: { x: number; y: number } | null,
     axis: 'x' | 'y',
   ): Promise<BrowserScrollSnapshot | null> {
-    const command = { point, axis };
-    const raw = await evaluate<unknown>(
-      session,
-      `(() => {
-      const command = ${JSON.stringify(command)};
-      const documentScroller = document.scrollingElement || document.documentElement;
-      const ownerRegistryKey = Symbol.for('mavis.browser.scroll-owner-registry');
-      const ownerRegistry = globalThis[ownerRegistryKey] ||
-        (globalThis[ownerRegistryKey] = { nextId: 1, ids: new WeakMap() });
-      const ownerId = (element) => {
-        if (element === documentScroller) return 'document';
-        let id = ownerRegistry.ids.get(element);
-        if (!id) {
-          id = 'element:' + ownerRegistry.nextId++;
-          ownerRegistry.ids.set(element, id);
-        }
-        return id;
-      };
-      const isScrollable = (element) => {
-        if (!(element instanceof Element)) return false;
-        const style = getComputedStyle(element);
-        const overflow = command.axis === 'y' ? style.overflowY : style.overflowX;
-        const allowsUserScroll = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
-        const hasOverflow = command.axis === 'y'
-          ? element.scrollHeight > element.clientHeight + ${SCROLL_BOUNDARY_EPSILON}
-          : element.scrollWidth > element.clientWidth + ${SCROLL_BOUNDARY_EPSILON};
-        return allowsUserScroll && hasOverflow;
-      };
-      const resolveScrollTarget = (point) => {
-        let element = point ? document.elementFromPoint(point.x, point.y) : documentScroller;
-        if (element instanceof HTMLIFrameElement) return null;
-        if (point) {
-          while (element && element !== documentScroller && !isScrollable(element)) {
-            element = element.parentElement;
-          }
-        }
-        if (!element || (element !== documentScroller && !isScrollable(element))) {
-          element = documentScroller;
-        }
-        return element || null;
-      };
-      const element = resolveScrollTarget(command.point);
-      if (!element) {
-        return {
-          ownerId: 'unknown',
-          kind: 'unknown',
-          scrollable: false,
-          scrollTop: 0,
-          scrollLeft: 0,
-          scrollHeight: 0,
-          scrollWidth: 0,
-          clientHeight: 0,
-          clientWidth: 0,
-        };
-      }
-      const hasScrollableExtent = command.axis === 'y'
-        ? element.scrollHeight > element.clientHeight + ${SCROLL_BOUNDARY_EPSILON}
-        : element.scrollWidth > element.clientWidth + ${SCROLL_BOUNDARY_EPSILON};
-      return {
-        ownerId: ownerId(element),
-        kind: element === documentScroller ? 'document' : 'element',
-        scrollable: element === documentScroller ? hasScrollableExtent : isScrollable(element),
-        scrollTop: Number(element.scrollTop || 0),
-        scrollLeft: Number(element.scrollLeft || 0),
-        scrollHeight: Number(element.scrollHeight || 0),
-        scrollWidth: Number(element.scrollWidth || 0),
-        clientHeight: Number(element.clientHeight || 0),
-        clientWidth: Number(element.clientWidth || 0),
-      };
-    })()`,
-    );
+    const raw = await evaluate<unknown>(session, buildScrollSnapshotExpression(point, axis));
     return normalizeScrollSnapshot(raw, axis);
   }
 
@@ -2070,4 +2000,128 @@ function valueControlTypeOf(
   return Object.prototype.hasOwnProperty.call(VALUE_CONTROL_FORMATS, normalized)
     ? (normalized as ValueControlType)
     : undefined;
+}
+
+export function buildScrollSnapshotExpression(
+  point: { x: number; y: number } | null,
+  axis: 'x' | 'y',
+): string {
+  const command = { point, axis };
+  return `(() => {
+      const command = ${JSON.stringify(command)};
+      const documentScroller = document.scrollingElement || document.documentElement;
+      const ownerRegistryKey = Symbol.for('mavis.browser.scroll-owner-registry');
+      const ownerRegistry = globalThis[ownerRegistryKey] ||
+        (globalThis[ownerRegistryKey] = { nextId: 1, ids: new WeakMap() });
+      const ownerId = (element) => {
+        if (element === documentScroller) return 'document';
+        let id = ownerRegistry.ids.get(element);
+        if (!id) {
+          id = 'element:' + ownerRegistry.nextId++;
+          ownerRegistry.ids.set(element, id);
+        }
+        return id;
+      };
+      const hasExtent = (element) =>
+        command.axis === 'y'
+          ? element.scrollHeight > element.clientHeight + ${SCROLL_BOUNDARY_EPSILON}
+          : element.scrollWidth > element.clientWidth + ${SCROLL_BOUNDARY_EPSILON};
+      const styleOf = (element) =>
+        (element.ownerDocument?.defaultView || window).getComputedStyle(element);
+      const isScrollable = (element) => {
+        if (!element || element.nodeType !== 1) return false;
+        const style = styleOf(element);
+        const overflow = command.axis === 'y' ? style.overflowY : style.overflowX;
+        const allowsUserScroll = overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
+        return allowsUserScroll && hasExtent(element);
+      };
+      const canScrollDocumentRoot = (doc) => {
+        const root = doc.scrollingElement || doc.documentElement;
+        if (!root || !hasExtent(root)) return false;
+        for (const candidate of [doc.documentElement, doc.body]) {
+          if (!candidate) continue;
+          const style = styleOf(candidate);
+          const overflow = command.axis === 'y' ? style.overflowY : style.overflowX;
+          if (overflow === 'hidden' || overflow === 'clip') return false;
+        }
+        return true;
+      };
+      const resolveScrollTarget = (point) => {
+        if (!point) return { element: documentScroller, rootScroller: documentScroller };
+        let doc = document;
+        let localX = point.x;
+        let localY = point.y;
+        const frameAncestors = [];
+        let hit = doc.elementFromPoint(localX, localY);
+        for (let depth = 0; depth < 8 && hit && hit.nodeType === 1 && String(hit.tagName || '').toUpperCase() === 'IFRAME'; depth += 1) {
+          let childDoc = null;
+          try {
+            childDoc = hit.contentDocument;
+          } catch {
+            return null;
+          }
+          if (!childDoc) return null;
+          const rect = hit.getBoundingClientRect();
+          const style = styleOf(hit);
+          localX -= rect.left + (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.paddingLeft) || 0);
+          localY -= rect.top + (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.paddingTop) || 0);
+          frameAncestors.push({ frameElement: hit, parentDoc: doc });
+          doc = childDoc;
+          hit = doc.elementFromPoint(localX, localY);
+        }
+        const findInDoc = (startNode, currentDoc) => {
+          const frameScroller = currentDoc.scrollingElement || currentDoc.documentElement;
+          let cursor = startNode;
+          while (cursor && cursor !== frameScroller && !isScrollable(cursor)) {
+            cursor = cursor.parentElement;
+          }
+          if (cursor && cursor !== frameScroller && isScrollable(cursor)) {
+            return { element: cursor, rootScroller: frameScroller };
+          }
+          if (frameScroller && (currentDoc === document || canScrollDocumentRoot(currentDoc))) {
+            return { element: frameScroller, rootScroller: frameScroller };
+          }
+          return null;
+        };
+        const direct = findInDoc(hit, doc);
+        if (direct) return direct;
+        for (let index = frameAncestors.length - 1; index >= 0; index -= 1) {
+          const { frameElement, parentDoc } = frameAncestors[index];
+          const fallback = findInDoc(frameElement.parentElement, parentDoc);
+          if (fallback) return fallback;
+        }
+        return documentScroller ? { element: documentScroller, rootScroller: documentScroller } : null;
+      };
+      const resolved = resolveScrollTarget(command.point);
+      const element = resolved?.element || null;
+      if (!element) {
+        return {
+          ownerId: 'unknown',
+          kind: 'unknown',
+          scrollable: false,
+          scrollTop: 0,
+          scrollLeft: 0,
+          scrollHeight: 0,
+          scrollWidth: 0,
+          clientHeight: 0,
+          clientWidth: 0,
+        };
+      }
+      const isRootScroller = element === resolved.rootScroller;
+      return {
+        ownerId: ownerId(element),
+        kind: element === documentScroller ? 'document' : 'element',
+        scrollable: isRootScroller
+          ? element === documentScroller
+            ? hasExtent(element)
+            : canScrollDocumentRoot(element.ownerDocument || document)
+          : isScrollable(element),
+        scrollTop: Number(element.scrollTop || 0),
+        scrollLeft: Number(element.scrollLeft || 0),
+        scrollHeight: Number(element.scrollHeight || 0),
+        scrollWidth: Number(element.scrollWidth || 0),
+        clientHeight: Number(element.clientHeight || 0),
+        clientWidth: Number(element.clientWidth || 0),
+      };
+    })()`;
 }

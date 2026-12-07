@@ -46,7 +46,6 @@ export enum AgentRole {
   Orchestrator = 1,
 }
 
-/** Underlying agent framework. */
 export enum AgentFrameworkType {
   /** @deprecated Legacy opencode sessions are only resumable through the legacy boundary. */
   OpenCode = 'opencode',
@@ -76,6 +75,12 @@ export interface SessionInfo {
    * absent runs every registered provider.
    */
   reminderAllowlist?: ReadonlySet<string>;
+  /**
+   * Provider names (without the `Provider` suffix) this Turn leaves out, critical
+   * ones included. The host sets it from a development prompt override; absent
+   * leaves every provider in.
+   */
+  reminderDenylist?: ReadonlySet<string>;
   createdAt: number;
   updatedAt: number;
 }
@@ -96,8 +101,6 @@ export interface MessageRequest {
   };
   turnId?: string;
 }
-
-// ─── Provider Function Type ──────────────────────────────────────────────────
 
 /**
  * A reminder provider function — the unit of the chain-of-responsibility pattern.
@@ -408,8 +411,6 @@ export interface SystemReminderInput {
   systemReminders?: ReadonlyArray<ReminderPolicyEntry> | undefined;
 }
 
-// ─── Reminder Policy Entry ─────────────────────────────────────────────────
-
 /**
  * Narrow per-provider policy entry consumed by this package.
  *
@@ -434,8 +435,6 @@ export interface ReminderPolicyThresholds {
   todo_reminder_interval_turns?: number | string | undefined;
 }
 
-// ─── Evolution Config ────────────────────────────────────────────────────────
-
 export const EVOLUTION_CONFIG = {
   /** First memory-write reminder fires after this many turns. */
   MEMORY_REMINDER_INITIAL_INTERVAL: 10,
@@ -455,8 +454,6 @@ export const EVOLUTION_CONFIG = {
   /** @deprecated v3: see SKILL_REMINDER_THRESHOLD. */
   SKILL_REMINDER_INTERVAL: 20,
 } as const;
-
-// ─── Memory Snapshot ─────────────────────────────────────────────────────────
 
 export interface MemoryDirSnapshot {
   files: string[];

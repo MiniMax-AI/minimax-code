@@ -19,6 +19,28 @@ const MINIMAX_M3_FILE_API_CAPABILITIES: ModelCapabilitiesConfig = {
 };
 
 export const MINIMAX_MODELS: Record<string, ModelConfig> = {
+  'MiniMax-M4': {
+    name: 'M4',
+    attachment: true,
+    reasoning: true,
+    tool_call: true,
+    temperature: true,
+    modalities: { input: ['text', 'image', 'video'], output: ['text'] },
+    limit: { context: 400000, output: 128000 },
+    contextWindowOptions: [400000, 1000000],
+    contextWindowOptionHints: { '1000000': 'higher_usage' },
+    options: { reasoningSummary: 'auto' },
+    thinking: {
+      effortOptions: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'default',
+    },
+    thinking_config: { mode: 'forced_on' },
+    variants: {
+      'none-thinking': { thinking: { type: 'disabled' } },
+      thinking: { thinking: { type: 'adaptive' } },
+    },
+    capabilities: MINIMAX_M3_FILE_API_CAPABILITIES,
+  },
   'MiniMax-M3': {
     name: 'MiniMax-M3',
     attachment: true,

@@ -187,8 +187,6 @@ function isColdStartAudience(input: SystemReminderInput): boolean {
   return false;
 }
 
-// ─── Individual Providers ────────────────────────────────────────────────────
-
 /** Inject <agent-context> block with session/agent metadata. */
 export const agentContextProvider: ReminderProviderFn = (input) => {
   if (!input.env) return undefined;
@@ -259,7 +257,6 @@ export const memorySkillReminderProvider: ReminderProviderFn = (input) => {
   const policy = findReminderPolicy(input, 'memorySkillReminderProvider');
   const overrideIntervals = policy?.frequency?.intervals;
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     memorySkillReminderState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
     boundMap(memorySkillReminderState);
@@ -332,7 +329,6 @@ function memorySkillReminderInterval(level: number): number {
 // Suppress lint warning — kept on purpose for back-compat (see deprecation note above).
 void memorySkillReminderInterval;
 
-/** Test helper — clear memory-skill-reminder backoff state. */
 export function _resetMemorySkillReminderStateForTests(): void {
   memorySkillReminderState.clear();
 }
@@ -522,7 +518,6 @@ export const configUpdateProvider: ReminderProviderFn = (input) => {
   return buildConfigUpdateBlock();
 };
 
-/** Inject inbound message metadata block. */
 export const inboundMetaProvider: ReminderProviderFn = (input) => {
   if (!input.inboundMeta || Object.keys(input.inboundMeta).length === 0) return undefined;
   return buildInboundMetaBlock(input.inboundMeta);
@@ -577,7 +572,6 @@ const asyncAuditState = new Map<string, AsyncAuditState>();
 /** Default backoff schedule: 5, 10, 20 (cap). Apollo `intervals` overrides this. */
 const ASYNC_AUDIT_DEFAULTS = [5, 10, 20] as const;
 
-/** Test helper — clear async audit state. */
 export function _resetAsyncAuditStateForTests(): void {
   asyncAuditState.clear();
 }
@@ -601,7 +595,6 @@ export const asyncAuditProvider: ReminderProviderFn = (input) => {
   const policy = findReminderPolicy(input, 'asyncAuditProvider');
   const overrideIntervals = policy?.frequency?.intervals;
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
     return buildAsyncAuditBlock();
@@ -613,7 +606,6 @@ export const asyncAuditProvider: ReminderProviderFn = (input) => {
     return buildAsyncAuditBlock();
   }
 
-  // Check if enough turns have elapsed for the next injection
   const interval = effectiveInterval(state.backoffLevel, overrideIntervals, ASYNC_AUDIT_DEFAULTS);
   if (turn - state.lastInjectedAt >= interval) {
     asyncAuditState.set(sessionId, {
@@ -647,7 +639,6 @@ const mediaOutputState = new Map<string, MediaOutputState>();
 /** Default backoff schedule: 10, 20, 40 (cap). Apollo `intervals` overrides this. */
 const MEDIA_OUTPUT_DEFAULTS = [10, 20, 40] as const;
 
-/** Test helper — clear media output state. */
 export function _resetMediaOutputStateForTests(): void {
   mediaOutputState.clear();
 }
@@ -674,7 +665,6 @@ export const mediaOutputReminderProvider: ReminderProviderFn = (input) => {
   const policy = findReminderPolicy(input, 'mediaOutputReminderProvider');
   const overrideIntervals = policy?.frequency?.intervals;
 
-  // First turn or no state → inject and initialize
   if (turn <= 1 || !state) {
     mediaOutputState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
     return buildMediaOutputReminderBlock({ scene: input.env?.scene });
@@ -686,7 +676,6 @@ export const mediaOutputReminderProvider: ReminderProviderFn = (input) => {
     return buildMediaOutputReminderBlock({ scene: input.env?.scene });
   }
 
-  // Check if enough turns have elapsed for the next injection
   const interval = effectiveInterval(state.backoffLevel, overrideIntervals, MEDIA_OUTPUT_DEFAULTS);
   if (turn - state.lastInjectedAt >= interval) {
     mediaOutputState.set(sessionId, {
@@ -736,7 +725,6 @@ function djb2Hash(str: string): number {
   return hash >>> 0;
 }
 
-/** Test helper — clear secret-env-reminder state across all sessions. */
 export function _resetSecretEnvReminderStateForTests(): void {
   secretEnvReminderState.clear();
 }
@@ -801,8 +789,6 @@ export function createBoardNudgeProvider(nudgeRegistry: NudgeRegistry): Reminder
     return buildBoardNudgeBlock(nudge.boardPath);
   };
 }
-
-// ─── Default Registry Factory ────────────────────────────────────────────────
 
 /**
  * Create a SystemReminderRegistry pre-loaded with all default providers.

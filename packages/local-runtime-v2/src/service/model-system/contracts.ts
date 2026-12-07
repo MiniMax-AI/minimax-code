@@ -92,6 +92,7 @@ export interface LocalProviderConfig {
   models?: Record<string, LocalModelConfig>;
   catalogModels?: Record<string, LocalModelConfig>;
   model_order?: string[];
+  defaultFlashModel?: string;
 }
 
 export type LocalModelsConfig = Record<string, LocalProviderConfig>;
@@ -128,10 +129,16 @@ export interface LocalRuntimeConfig {
   defaultModelContextWindow?: number;
   /** New-conversation advisor; never copied into Sessions by the runtime. */
   defaultAdvisor?: LocalDefaultAdvisorConfig;
-  /** Global advisor switch: the user's choice, or the effective one filled at the read boundary. */
-  advisor?: { readonly enabled?: boolean };
+  /**
+   * Global advisor switch (the user's choice, or the effective one filled at the read boundary),
+   * and how the advisor joins the work (`mode`, `reviewEverySteps`; see `AdvisorConfig`).
+   */
+  advisor?: {
+    readonly enabled?: boolean;
+    readonly mode?: 'tool' | 'proactive';
+    readonly reviewEverySteps?: number;
+  };
   permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'off';
-  taskSuggestion?: Config['taskSuggestion'];
   dataDir: string;
   beta?: LocalBetaConfig;
   /** Continue a quota-limited Turn when the account window resets; absent means on. */
@@ -169,6 +176,8 @@ export interface LocalConversationRuntimeConfig extends LocalRuntimeConfig {
   readonly toolResultCompaction?: Config['toolResultCompaction'];
   /** Context management values resolved from config.yaml. */
   readonly contextManagement?: Partial<Config['contextManagement']>;
+  /** Context-compaction model, mode and checkpoint request shape resolved from config.yaml. */
+  readonly compaction?: Config['compaction'];
   /** Request media recovery values resolved from config.yaml. */
   readonly requestMedia?: Config['requestMedia'];
   /** Verification-only diagnostics hooks; absent in product configs. */
@@ -414,12 +423,14 @@ export interface ModelDiscoveryTarget {
   headers?: Record<string, string>;
 }
 
+export type DiscoveredModelInputModality = 'text' | 'image' | 'pdf' | 'video' | 'audio';
+
 export interface DiscoveredModel {
   readonly modelId: string;
   readonly displayName?: string;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
-  readonly input?: readonly ('text' | 'image')[];
+  readonly input?: readonly DiscoveredModelInputModality[];
   readonly reasoningEfforts?: readonly string[];
   /** Source-reported credit multiplier, including zero-cost models. */
   readonly creditMultiplier?: number;

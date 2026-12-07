@@ -1,6 +1,6 @@
 /**
  * Stable per-user rollout hash shared by Desktop rollouts (desktop update
- * grayscale, the PTC remote default). One implementation
+ * grayscale, the Bunny beta switch, the PTC remote default). One implementation
  * keeps a user in the same bucket across every rollout that reads
  * `userIdHashEndNumbers` or cuts its own percentage from `stableRolloutHash`.
  */

@@ -74,7 +74,6 @@ export function parseWatchInterval(input: string): ParsedInterval {
   return { cronExpr: secondsToCronExpr(totalSeconds, input), approxSeconds: totalSeconds, raw };
 }
 
-/** Convert a compound duration string into total seconds. */
 function parseDurationSeconds(raw: string, original: string): number {
   // Match all <number><unit> tuples; reject anything left over.
   const matches: RegExpExecArray[] = [];
@@ -123,18 +122,15 @@ function secondsToCronExpr(seconds: number, original: string): string {
     return `*/${seconds} * * * * *`;
   }
 
-  // Whole minutes
   if (seconds % 60 === 0 && seconds < 3600) {
     return `*/${seconds / 60} * * * *`;
   }
 
-  // Whole hours
   if (seconds % 3600 === 0 && seconds < 86400) {
     const hours = seconds / 3600;
     return hours === 1 ? '0 * * * *' : `0 */${hours} * * *`;
   }
 
-  // Whole days
   if (seconds % 86400 === 0) {
     const days = seconds / 86400;
     return days === 1 ? '0 0 * * *' : `0 0 */${days} * *`;

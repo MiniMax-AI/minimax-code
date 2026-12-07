@@ -100,6 +100,8 @@ export interface ToolLoadingCatalogOptions {
    * catalog and the Tool Search index all stop carrying them.
    */
   readonly inlineOnDemandToolNames?: readonly string[];
+  /** Builtin Skill names disabled for this Turn, omitted from namespace catalogs and search. */
+  readonly disabledSkillNames?: readonly string[];
   /**
    * The Session's prefix window (`ToolSearchWindow`). Absent: every build plans
    * afresh, as for a caller without a Session.

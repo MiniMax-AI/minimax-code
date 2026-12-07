@@ -182,7 +182,6 @@ export class CronRegistry {
       });
   }
 
-  /** Stop all cron jobs. */
   stop(): void {
     for (const [key, { job }] of this.tasks) {
       job.stop();
@@ -192,7 +191,6 @@ export class CronRegistry {
     logger.info(backgroundCtx(), '[cron] Registry stopped');
   }
 
-  /** List all tasks for a given agent. */
   listTasks(agentName: string): CronTaskState[] {
     const result: CronTaskState[] = [];
     for (const { state, job } of this.tasks.values()) {
@@ -204,7 +202,6 @@ export class CronRegistry {
     return result;
   }
 
-  /** Get a specific task by agent name and cron name. */
   getTask(agentName: string, cronName: string): CronTaskState | undefined {
     const entry = this.tasks.get(this.taskKey(agentName, cronName));
     if (entry) {
@@ -265,13 +262,11 @@ export class CronRegistry {
       // Create new job first — if this throws (invalid schedule), old job remains running
       const newJob = this.createJob(newConfig, entry.state);
 
-      // Success — stop old job and replace
       entry.job.stop();
       entry.job = newJob;
       entry.state.nextRun = newJob.nextRun()?.getTime() ?? null;
     }
 
-    // Update in-memory state
     entry.state.config = newConfig;
     entry.state.enabled = !newConfig.disabled;
 
@@ -368,7 +363,6 @@ export class CronRegistry {
       );
     }
 
-    // Delegate file deletion to the store
     await cronStore.delete(agentName, cronName);
 
     logger.info(
@@ -392,7 +386,6 @@ export class CronRegistry {
     return cronStore.getSessionHistory(agentName, cronName);
   }
 
-  /** List all tasks across all agents. */
   listAllTasks(): CronTaskState[] {
     const result: CronTaskState[] = [];
     for (const { state, job } of this.tasks.values()) {
@@ -402,18 +395,14 @@ export class CronRegistry {
     return result;
   }
 
-  /** Set global enabled flag. */
   setGlobalEnabled(enabled: boolean): void {
     this.globalEnabled = enabled;
     logger.info(backgroundCtx(), `[cron] Global enabled flag changed, enabled=${enabled}`);
   }
 
-  /** Get global enabled flag. */
   isGlobalEnabled(): boolean {
     return this.globalEnabled;
   }
-
-  // ── Harness registration ──
 
   /**
    * Register cron tasks from a harness's crons directory.
@@ -530,8 +519,6 @@ export class CronRegistry {
     }
     return removed;
   }
-
-  // ── Private ──
 
   private createJob(config: CronConfig, state: CronTaskState): CronJobPort {
     const { agentName, cronName } = state;

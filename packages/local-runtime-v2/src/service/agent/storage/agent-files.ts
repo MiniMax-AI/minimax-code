@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Dirent } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 
-import { isDefaultAgentAvatarMarker } from '@mavis/shared/agent-avatar';
+import { isDefaultAgentAvatarMarker, isBunnyAgentAvatarMarker } from '@mavis/shared/agent-avatar';
 import yaml from 'yaml';
+import lockfile from 'proper-lockfile';
 
 import { publishFileIfAbsent, replaceFileAtomically } from '../../../infra/file/jsonl.js';
 import type {
@@ -18,9 +18,9 @@ import { isPrimaryFamilyName } from '../domain/primary-identity.js';
 import {
   AgentConfigError,
   assertSafeAgentAvatarDirectory,
+  contentTypeForAvatarExtension,
   decodeAgentAvatarDataUrl,
   parseCanonicalAgentMarkdown,
-  parseCanonicalAgentMarkdownSource,
   readBuiltinCanonicalAgentConfig,
   readCanonicalAgentConfig,
   readSafeAgentAvatar,
@@ -30,6 +30,7 @@ import {
   type CanonicalAgentConfig,
 } from './canonical-agent-config.js';
 import {
+  assertBuiltinConfigModelOnlyUpdate,
   hasCanonicalPatch,
   isPerAgentReadAccessError,
   patchCanonicalMarkdown,
@@ -39,6 +40,7 @@ import {
 } from './canonical-agent-patch.js';
 
 export type { CanonicalCustomAgentPatch } from './canonical-agent-patch.js';
+export { BuiltinAgentConfigModelOnlyError } from './canonical-agent-patch.js';
 
 const CONFIG_FILE = 'config.yaml';
 const PERSONA_FILE = 'PERSONA.md';
@@ -80,14 +82,6 @@ export class AgentConfigInstanceConflictError extends Error {
   constructor() {
     super('Agent instance has changed.');
     this.name = 'AgentConfigInstanceConflictError';
-  }
-}
-
-/** Builtin Config PUT preserves every raw field outside its model group. */
-export class BuiltinAgentConfigModelOnlyError extends Error {
-  constructor() {
-    super('Built-in Agent configuration may only change its model selection.');
-    this.name = 'BuiltinAgentConfigModelOnlyError';
   }
 }
 
@@ -372,7 +366,8 @@ export class AgentFiles {
   async readCanonicalAvatar(name: string): Promise<AgentAvatarAsset | undefined> {
     const config = await this.getCanonicalConfig(name);
     const avatar = config.xMavis?.avatar;
-    if (!avatar || isDefaultAgentAvatarMarker(avatar)) return undefined;
+    if (!avatar || isDefaultAgentAvatarMarker(avatar) || isBunnyAgentAvatarMarker(avatar))
+      return undefined;
     const { bytes, extension } = await readSafeAgentAvatar(
       this.agentDir(name),
       avatar,
@@ -907,6 +902,25 @@ export class AgentFiles {
       : this.withLock(name, () => this.remove(name, true));
   }
 
+  /** Acquired before the service's existence check; not the instance-private file queue. */
+  async withCreationLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
+    await this.ensureLayout(name);
+    // Canonicalize the directory so aliases/symlinks to the same profile share one lock.
+    // agent.md may not exist yet. proper-lockfile owns the sibling agent.md.lock directory.
+    const target = join(await realpath(this.agentDir(name)), SYSTEM_PROMPT_FILE);
+    const release = await lockfile.lock(target, {
+      realpath: false,
+      stale: 30_000,
+      update: 5_000,
+      retries: { retries: 100, factor: 1, minTimeout: 50, maxTimeout: 50 },
+    });
+    try {
+      return await operation();
+    } finally {
+      await release();
+    }
+  }
+
   async withLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.locks.get(name) ?? Promise.resolve();
     let result!: T;
@@ -1083,62 +1097,8 @@ export function documentRevision(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
-function assertBuiltinConfigModelOnlyUpdate(currentContent: string, incomingContent: string): void {
-  const current = immutableBuiltinDocumentSource(currentContent);
-  const incoming = immutableBuiltinDocumentSource(incomingContent);
-  if (
-    current.body !== incoming.body ||
-    !isDeepStrictEqual(current.frontmatter, incoming.frontmatter)
-  ) {
-    throw new BuiltinAgentConfigModelOnlyError();
-  }
-}
-
-function immutableBuiltinDocumentSource(content: string): {
-  readonly frontmatter: Record<string, unknown>;
-  readonly body: string;
-} {
-  const source = parseCanonicalAgentMarkdownSource(content);
-  const frontmatter = { ...source.frontmatter };
-  delete frontmatter.model;
-  delete frontmatter.effort;
-
-  const mavis = frontmatter['x-mavis'];
-  if (mavis && typeof mavis === 'object' && !Array.isArray(mavis)) {
-    const immutableMavis = { ...(mavis as Record<string, unknown>) };
-    delete immutableMavis.contextWindow;
-    delete immutableMavis.maxOutputTokens;
-    if (Object.keys(immutableMavis).length === 0) delete frontmatter['x-mavis'];
-    else frontmatter['x-mavis'] = immutableMavis;
-  }
-  return { frontmatter, body: source.body };
-}
-
 function isAgentInstanceId(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value);
-}
-
-function contentTypeForAvatarExtension(extension: string): AgentAvatarAsset['contentType'] {
-  switch (extension) {
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.gif':
-      return 'image/gif';
-    case '.webp':
-      return 'image/webp';
-    default:
-      // readSafeAgentAvatar has already validated this extension. Keeping the
-      // impossible branch fail-closed protects the HTTP content type if that
-      // validator changes later.
-      throw new AgentConfigError(
-        'AGENT_CONFIG_AVATAR_INVALID',
-        'x-mavis.avatar',
-        'Avatar must be a supported image file.',
-      );
-  }
 }
 
 const isNotFound = (error: unknown): boolean =>

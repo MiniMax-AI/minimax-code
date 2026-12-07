@@ -591,7 +591,7 @@ describe('withLLMRetry', () => {
       expectedMessage: 'LLM provider authentication failed',
     },
     {
-      finalError: '[Error] 503 upstream unavailable',
+      finalError: '500 upstream error (invalid_argument): There is an issue with this request',
       expectedReason: 'server_error',
       expectedCode: LLM_ERROR_CODES.LLM_UPSTREAM_ERROR,
       expectedMessage: 'LLM provider request failed',
@@ -1132,7 +1132,7 @@ describe('withLLMRetry', () => {
     expect(attempts).toBe(1);
     expect(sleep).not.toHaveBeenCalled();
     expect(observed).toMatchObject([
-      { status: 'exhausted', retryAttempt: 0, requestAttempt: 1 },
+      { status: 'exhausted', retryAttempt: 0, requestAttempt: 1, exhaustedReason: 'window_expired' },
     ]);
   });
 
@@ -1383,7 +1383,7 @@ describe('withLLMRetry', () => {
     expect(sleep.mock.calls.map(([delayMs]) => delayMs)).toEqual([7_000]);
   });
 
-  it('honors a bounded Retry-After response header', async () => {
+  it('honors a bounded Retry-After response header up to the server Retry-After cap', async () => {
     let attempts = 0;
     const sleep = vi.fn(async () => {});
     const inner = (async (model, _context, options) => {
@@ -1402,7 +1402,7 @@ describe('withLLMRetry', () => {
     const result = await wrapped(fakeModel(), CONTEXT, {});
     await collectEvents(result);
 
-    expect(sleep).toHaveBeenCalledWith(30_000, undefined);
+    expect(sleep).toHaveBeenCalledWith(120_000, undefined);
   });
 
   it('waits out a refusal cool-down the 429 names before each retry', async () => {
@@ -2252,7 +2252,12 @@ describe('unified backoff', () => {
     expect(attempts).toBe(RETRIES + 1);
     expect(sleep.mock.calls.map(([delayMs]) => delayMs)).toEqual(ZERO_JITTER_DELAYS);
     expect(observed.find((event) => event.status === 'waiting')?.error?.reason).toBe(reason);
-    expect(observed.at(-1)).toMatchObject({ status: 'exhausted', retryAttempt: RETRIES, maxRetries: RETRIES });
+    expect(observed.at(-1)).toMatchObject({
+      status: 'exhausted',
+      retryAttempt: RETRIES,
+      maxRetries: RETRIES,
+      exhaustedReason: 'max_retries',
+    });
   });
 
   it('fits every wait inside the elapsed window at full jitter', async () => {

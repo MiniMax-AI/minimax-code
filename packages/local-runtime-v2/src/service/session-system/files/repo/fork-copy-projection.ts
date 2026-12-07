@@ -2,6 +2,7 @@ import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
 import { and, desc, eq } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { messageRows, sessionAssetIndexState } from '../../../../infra/db/schema/messages.js';
 
 export interface ForkAssetProjection {
@@ -67,7 +68,7 @@ export function markAssetIndexCurrent(db: AppDb, sessionId: string, indexedAtMs:
       .get()?.id ?? 0;
   const state = {
     sessionId,
-    indexVersion: 1,
+    indexVersion: SESSION_ASSET_INDEX_VERSION,
     indexedThroughMessageRowId: latestRowId,
     indexedAtMs,
     status: 'ready',
@@ -95,7 +96,7 @@ function rewriteForkDisplayAssetData(
   }
 }
 
-function rewriteForkAssetMarkup(
+export function rewriteForkAssetMarkup(
   content: string,
   replacements: ReadonlyMap<string, string | undefined>,
 ): string {

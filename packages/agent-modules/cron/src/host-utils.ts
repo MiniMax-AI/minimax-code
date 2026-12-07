@@ -240,7 +240,6 @@ export interface CronHostUtils {
   channelDelivery?: ChannelDeliveryPort;
   /** OPTIONAL: bounded-concurrency lane queue (immediate dispatch if absent). */
   messageQueue?: MessageQueuePort;
-  /** OPTIONAL: host logger for cron internals. */
   logger?: Logger;
   /** OPTIONAL: host metrics reporter for cron internals. */
   metricsReporter?: MetricsReporter;

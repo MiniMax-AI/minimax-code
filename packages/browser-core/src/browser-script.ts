@@ -115,6 +115,8 @@ export interface BrowserScriptScreenshot {
   readonly format: 'png' | 'jpeg';
   readonly width?: number;
   readonly height?: number;
+  readonly cssWidth?: number;
+  readonly cssHeight?: number;
   readonly reason: 'script' | 'failure';
 }
 
@@ -1048,6 +1050,8 @@ export class BrowserScriptRun {
       format: record.format === 'jpeg' || record.format === 'jpg' ? 'jpeg' : 'png',
       ...(typeof record.width === 'number' ? { width: record.width } : {}),
       ...(typeof record.height === 'number' ? { height: record.height } : {}),
+      ...(typeof record.cssWidth === 'number' ? { cssWidth: record.cssWidth } : {}),
+      ...(typeof record.cssHeight === 'number' ? { cssHeight: record.cssHeight } : {}),
       reason,
     };
     this.screenshots.push(shot);

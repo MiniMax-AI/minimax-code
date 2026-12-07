@@ -109,7 +109,6 @@ export function collectCronTurnText(
   });
 }
 
-/** Deliver the cron result to the explicitly configured channel target. */
 export async function deliverToChannel(
   state: CronTaskState,
   delivery: NonNullable<DeliveryConfig>,

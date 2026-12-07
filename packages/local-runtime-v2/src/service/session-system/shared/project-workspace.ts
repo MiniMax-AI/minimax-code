@@ -1,9 +1,6 @@
 import type { SessionRunLocation } from '../sessions/repo/contract.js';
 import { normalizeAbsolutePath } from './path-normalization.js';
-import {
-  isAgentInternalDefaultWorkspaceDir,
-  isSessionDefaultWorkspaceDir,
-} from './workspace.js';
+import { isAgentInternalDefaultWorkspaceDir, isSessionDefaultWorkspaceDir } from './workspace.js';
 
 export interface ProjectWorkspaceClassificationInput {
   readonly sessionId: string;
@@ -69,16 +66,23 @@ function matchesAgentInternalWorkspace(
   const agentName = input.agentName;
   return (
     agentName !== undefined &&
-    isAgentInternalDefaultWorkspaceDir(
-      workspaceDir,
-      input.agentInternalWorkspaceDir,
-      agentName,
-    )
+    isAgentInternalDefaultWorkspaceDir(workspaceDir, input.agentInternalWorkspaceDir, agentName)
   );
 }
 
 function hasWorkspaceProjectRunLocation(runLocation: SessionRunLocation | undefined): boolean {
   return runLocation !== undefined;
+}
+
+/**
+ * Whether a stored Session is in the default Project. A stored record carries the flag it was
+ * classified with; an explicit run location keeps its worktree Project even under a stale flag.
+ */
+function isStoredDefaultProjectSession(session: {
+  readonly isDefaultWorkspace?: boolean;
+  readonly runLocation?: SessionRunLocation;
+}): boolean {
+  return session.isDefaultWorkspace === true && session.runLocation === undefined;
 }
 
 /**
@@ -94,9 +98,7 @@ export function deriveLegacyDefaultProjectSessionIds(input: {
   const existingById = new Map(input.existing.map((session) => [session.sessionId, session]));
   const defaultWorkspaces = new Set(
     input.existing.flatMap((session) =>
-      session.isDefaultWorkspace === true && session.runLocation === undefined
-        ? normalizedWorkspace(session.workspaceDir)
-        : [],
+      isStoredDefaultProjectSession(session) ? normalizedWorkspace(session.workspaceDir) : [],
     ),
   );
   const eligibleWorkspaceById = new Map<string, string>();

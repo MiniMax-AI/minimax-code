@@ -19,6 +19,8 @@ export interface UserMessageAttachment extends Readonly<Record<string, unknown>>
     readonly filePath?: string;
     readonly desktopPath?: string;
     readonly dataUrl?: string;
+    readonly driveNodeId?: string;
+    readonly drivePath?: string;
   };
   readonly cloud?: {
     readonly uploadId?: string;
@@ -123,7 +125,7 @@ export class UserMessageCommitService {
         msg_id: messageId,
         role: 'user',
         msg_content: input.content ?? '',
-        ...(input.editContent !== undefined ? { editContent: input.editContent } : {}),
+        ...optionalEditContent(input.editContent),
         msg_type: 1,
         timestamp: input.timestamp ?? this.nowMs(),
         kind: input.kind,
@@ -146,6 +148,10 @@ export class UserMessageCommitService {
       message: result.message,
     };
   }
+}
+
+function optionalEditContent(editContent: string | undefined): { editContent?: string } {
+  return editContent === undefined ? {} : { editContent };
 }
 
 function toDisplayAttachment(attachment: UserMessageAttachment): Readonly<Record<string, unknown>> {

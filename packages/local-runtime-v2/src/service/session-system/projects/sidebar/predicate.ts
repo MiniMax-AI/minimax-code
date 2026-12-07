@@ -1,5 +1,17 @@
 import { projectConversationRootPredicate } from '../../sessions/repo/filters.js';
-import { and, eq, isNull, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import {
+  and,
+  eq,
+  exists as sqlExists,
+  isNull,
+  ne,
+  notInArray,
+  or,
+  sql,
+  type SQL,
+} from 'drizzle-orm';
+import type { AppDb } from '../../../../infra/db/client.js';
+import { explicitWorkspaceProjectPredicate } from '../repo/activity.js';
 import { sessions as s, sessionAgentState as a } from '../../../../infra/db/schema/sessions.js';
 import { projects as p } from '../../../../infra/db/schema/projects.js';
 import { turnIngress as t } from '../../../../infra/db/schema/turn.js';
@@ -7,6 +19,7 @@ import type { NormalizedSidebarQuery } from './context.js';
 import { sessionAfterProjectRemoval } from '../../shared/project-removal.js';
 
 export const TRUSTED_IM_MARKER = '[mavis:trusted-legacy-im-root]';
+export const ordinarySidebarSession = or(isNull(s.purpose), ne(s.purpose, 'miniapp-authoring'))!;
 const trustedImRoot = and(
   eq(s.sessionType, 'root'),
   eq(s.sessionKind, 'conversation'),
@@ -28,15 +41,26 @@ function membership(
     ? sql`${column} NOT IN (SELECT value FROM json_each(${JSON.stringify(values)}))`
     : sql`${column} IN (SELECT value FROM json_each(${JSON.stringify(values)}))`;
 }
-export function eligible(includeHiddenProject = false, internalRootIds: readonly string[] = []): SQL {
+export function eligible(
+  includeHiddenProject = false,
+  internalRootIds: readonly string[] = [],
+  includeArchived = false,
+  bunny?: Pick<NormalizedSidebarQuery, 'bunnyCreatedIds' | 'showBunnyCreatedSessions'>,
+): SQL {
   return and(
     eq(s.columnarVersion, 3),
-    eq(s.archived, 0),
+    includeArchived ? undefined : eq(s.archived, 0),
     isNull(s.parentSessionId),
     includeHiddenProject ? undefined : eq(p.hidden, 0),
     sessionAfterProjectRemoval(),
     membership(s.sessionId, internalRootIds, true),
+    bunny && !bunny.showBunnyCreatedSessions && bunny.bunnyCreatedIds.length
+      ? membership(s.sessionId, bunny.bunnyCreatedIds, true)
+      : undefined,
     or(
+      bunny?.showBunnyCreatedSessions && bunny.bunnyCreatedIds.length
+        ? and(eq(s.sessionKind, 'conversation'), membership(s.sessionId, bunny.bunnyCreatedIds))
+        : undefined,
       and(
         eq(s.sessionType, 'branch'),
         ne(s.visibility, 'hidden'),
@@ -47,14 +71,59 @@ export function eligible(includeHiddenProject = false, internalRootIds: readonly
     ),
   )!;
 }
-export function sidebarProjectPredicate(q: NormalizedSidebarQuery): SQL {
+/**
+ * Whether a Project is in the sidebar list. A workspace project stays listed after all of its
+ * conversations are archived; only an explicit removal (hidden) takes it out of the sidebar. The
+ * default "no project" bucket still needs an active conversation, and a project the user created
+ * is listed before its first conversation. Existence includes pinned sessions but never internal
+ * ones. The sidebar query and the Session repository (which lists a returning project first)
+ * share it; `excludedSessionId` asks how it stood before that Session was created.
+ */
+export function listedProjectPredicate(
+  db: AppDb,
+  {
+    internalRootIds,
+    query,
+    excludedSessionId,
+  }: {
+    internalRootIds: readonly string[];
+    /** The sidebar query's own visibility inputs; absent where they are not known. */
+    query?: Parameters<typeof eligible>[3];
+    excludedSessionId?: string;
+  },
+): SQL {
+  const hasEligibleSession = (includeArchived: boolean) =>
+    sqlExists(
+      db
+        .select({ id: s.sessionId })
+        .from(s)
+        .where(
+          and(
+            eq(s.projectId, p.projectId),
+            excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId),
+            eligible(false, internalRootIds, includeArchived, query),
+            ordinarySidebarSession,
+          ),
+        )
+        .limit(1),
+    );
+  return or(
+    hasEligibleSession(false),
+    and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)),
+    explicitWorkspaceProjectPredicate,
+  )!;
+}
+export function sidebarProjectPredicate(
+  q: NormalizedSidebarQuery,
+  includePinnedProject = false,
+): SQL {
   return and(
     eq(p.hidden, 0),
-    eq(p.pinned, 0),
+    includePinnedProject ? undefined : eq(p.pinned, 0),
     membership(p.projectId, q.excludedProjectIds, true),
   )!;
 }
-export function sidebarPredicate(q: NormalizedSidebarQuery): SQL {
+export function sidebarPredicate(q: NormalizedSidebarQuery, includePinnedProject = false): SQL {
   const typeConditions: Record<string, SQL> = {
     chat: eq(p.projectKind, 'default'),
     task: eq(p.projectKind, 'workspace'),
@@ -67,8 +136,9 @@ export function sidebarPredicate(q: NormalizedSidebarQuery): SQL {
     unread: membership(s.sessionId, q.unreadIds),
   };
   return and(
-    eligible(false, q.internalRootIds),
-    sidebarProjectPredicate(q),
+    eligible(false, q.internalRootIds, false, q),
+    ordinarySidebarSession,
+    sidebarProjectPredicate(q, includePinnedProject),
     membership(s.sessionId, q.excludedIds, true),
     q.types.length ? or(...q.types.map((v) => typeConditions[v])) : undefined,
     q.statuses.length ? or(...q.statuses.map((v) => statusConditions[v])) : undefined,

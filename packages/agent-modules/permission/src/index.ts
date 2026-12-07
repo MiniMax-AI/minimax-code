@@ -214,3 +214,13 @@ export type {
 export { PermissionEngine } from './engine.js';
 export { registerDefaultCheckers } from './tools/index.js';
 export { matchHardBlockedBash } from './classifier/dangerous-patterns.js';
+
+export {
+  canonicalMavisTrashProgramName,
+  isMavisTrashProgramName,
+  isRuntimeMavisTrashProgramName,
+  windowsTrashLauncherPath,
+  windowsTrashRuntimeFileNames,
+  windowsTrashRuntimeId,
+  type WindowsTrashRuntimeFileNames,
+} from './windows-trash-launcher.js';

@@ -15,7 +15,11 @@ import {
 import { createBashEnvSpawnHook, resolveBashEnvPolicy } from '../bash-subprocess-env.js';
 import type { TSchema } from '@sinclair/typebox';
 import { isTurnTerminatingToolResultDetails } from '../tools/turn-termination.js';
-import { toolResultIsError } from '../tools/result-error.js';
+import {
+  readToolRejectionReason,
+  toolResultIsError,
+  type ToolRejectionReason,
+} from '../tools/result-error.js';
 import { steerInterruptibleSignal } from '../tools/steer-interruption.js';
 import type { RuntimeTool, ToolExecutionContext, ToolResult } from '../tools/index.js';
 import type { RuntimeToolSource } from '../tools/types.js';
@@ -33,6 +37,7 @@ export function newTools<TCtx extends ToolExecutionContext>(
   options: {
     disableBuiltinFallback?: boolean;
     readAssistantMessageId?: () => string | undefined;
+    onToolRejected?: (toolCallId: string, reason: ToolRejectionReason) => void;
   } = {},
 ): AgentTool[] {
   const seen = new Set<string>();
@@ -42,7 +47,9 @@ export function newTools<TCtx extends ToolExecutionContext>(
       throw new Error(`PiTurnRunner: duplicate tool name '${b.def.name}'`);
     }
     seen.add(b.def.name);
-    out.push(newRuntimeTool(b, ctx, options.readAssistantMessageId));
+    out.push(
+      newRuntimeTool(b, ctx, options.readAssistantMessageId, undefined, options.onToolRejected),
+    );
   }
   if (!options.disableBuiltinFallback) {
     if (!seen.has('read')) out.push(withFallbackExecutionMode(createReadTool(cwd), 'parallel'));
@@ -90,24 +97,32 @@ export function setToolHooks(agent: Agent, turn: turnState): void {
     sourceByToolName.set(tool.def.name, tool.source);
   }
 
-  if (turn.hooks.beforeTool.length > 0) {
-    agent.beforeToolCall = async (toolContext, signal) => {
-      const sourcedContext = attachRuntimeToolSource(toolContext, sourceByToolName);
-      for (const hook of turn.hooks.beforeTool) {
-        const result = await hook(sourcedContext, signal ?? turn.input.signal);
-        if (result?.block) {
-          if (turn.hooks.onStepEnd.length > 0 && result.blockedBy) {
-            turn.blockedToolCalls.push({
-              toolCallId: toolContext.toolCall.id,
-              blockedBy: result.blockedBy,
-            });
-          }
-          return result;
+  turn.metrics?.enableBeforeToolHookTracking();
+  agent.beforeToolCall = async (toolContext, signal) => {
+    turn.metrics?.observeToolReachedBeforeHook(toolContext.toolCall.id);
+    if (turn.hooks.beforeTool.length === 0) return undefined;
+    const sourcedContext = attachRuntimeToolSource(toolContext, sourceByToolName);
+    for (const hook of turn.hooks.beforeTool) {
+      const result = await hook(sourcedContext, signal ?? turn.input.signal);
+      if (result?.block) {
+        if (result.terminateAgent === true) {
+          turn.metrics?.observeToolBatchTerminatedByHook();
         }
+        const rejection = readToolRejectionReason(result);
+        if (rejection) {
+          turn.metrics?.markToolCallRejected(toolContext.toolCall.id, rejection);
+        }
+        if (turn.hooks.onStepEnd.length > 0 && result.blockedBy) {
+          turn.blockedToolCalls.push({
+            toolCallId: toolContext.toolCall.id,
+            blockedBy: result.blockedBy,
+          });
+        }
+        return result;
       }
-      return undefined;
-    };
-  }
+    }
+    return undefined;
+  };
 
   if (turn.hooks.onToolExecutionStart.length > 0) {
     agent.onToolExecutionStart = (toolContext) => {
@@ -126,6 +141,13 @@ export function setToolHooks(agent: Agent, turn: turnState): void {
     for (const hook of turn.hooks.afterTool) {
       const patch = await hook(currentContext, signal ?? turn.input.signal);
       if (!patch) continue;
+      if (patch.terminateAgent === true) {
+        turn.metrics?.observeToolBatchTerminatedByHook();
+      }
+      const rejection = readToolRejectionReason(patch);
+      if (rejection) {
+        turn.metrics?.markToolCallRejected(toolContext.toolCall.id, rejection);
+      }
       merged = mergeToolResult(merged, patch);
       currentContext = applyToolResult(currentContext, patch);
     }
@@ -161,6 +183,7 @@ export function newRuntimeTool<TCtx extends ToolExecutionContext>(
   ctx: TCtx,
   readAssistantMessageId?: () => string | undefined,
   observer?: RuntimeToolResultObserver,
+  onToolRejected?: (toolCallId: string, reason: ToolRejectionReason) => void,
 ): AgentTool {
   const tool: SourcedAgentTool = {
     name: b.def.name,
@@ -195,6 +218,8 @@ export function newRuntimeTool<TCtx extends ToolExecutionContext>(
       try {
         result = await b.impl.execute(callCtx, input, toolSignal, onUpdate);
       } catch (error) {
+        const rejection = readToolRejectionReason(error);
+        if (rejection) onToolRejected?.(toolCallId, rejection);
         // Pi keeps only the message of a thrown error; PTC may still need the
         // raw protocol error attached to it. The error propagates unchanged.
         observer?.onError(error);
@@ -202,6 +227,8 @@ export function newRuntimeTool<TCtx extends ToolExecutionContext>(
       } finally {
         settled?.abort();
       }
+      const rejection = readToolRejectionReason(result);
+      if (rejection) onToolRejected?.(toolCallId, rejection);
       observer?.onResult(result);
       // `programmatic` is intentionally dropped here: model calls never carry it.
       return {

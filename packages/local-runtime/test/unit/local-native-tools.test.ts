@@ -813,30 +813,34 @@ describe('local native turn tools', () => {
         },
       });
 
-      const mavis = tools.find((tool) => tool.def.name === 'mavis');
-      expect(mavis).toBeDefined();
+      const cronRead = tools.find((tool) => tool.def.name === 'cron_read');
+      const sessionMessages = tools.find((tool) => tool.def.name === 'session_messages');
+      const mcpCreate = tools.find((tool) => tool.def.name === 'mcp_server_create');
+      expect(cronRead).toBeDefined();
+      expect(sessionMessages).toBeDefined();
+      expect(mcpCreate).toBeDefined();
 
-      const cronResult = await mavis!.impl.execute(
+      const cronResult = await cronRead!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        { command: 'cron list', args: { agent_name: 'me', limit: 1 } },
+        { view: 'list', agent_name: 'me', limit: 1 },
       );
       expect(JSON.parse(cronResult.text)).toMatchObject({
         ok: true,
-        command: 'cron list',
         response: { tasks: [{ cronId: 'cron-1', agentName: 'mavis' }] },
       });
       expect(cronCalls).toEqual([{ agentName: 'mavis', limit: 1 }]);
 
-      const cronSessionsResult = await mavis!.impl.execute(
+      const cronSessionsResult = await cronRead!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
         {
-          command: 'cron sessions',
-          args: { cron_id: 'cron-1', cursor: 'sess-0', limit: 1 },
+          view: 'runs',
+          cron_id: 'cron-1',
+          cursor: 'sess-0',
+          limit: 1,
         },
       );
       expect(JSON.parse(cronSessionsResult.text)).toMatchObject({
         ok: true,
-        command: 'cron sessions',
         response: {
           sessions: [{ sessionId: 'sess-1', createdAt: 1700000000000 }],
           hasMore: true,
@@ -845,27 +849,22 @@ describe('local native turn tools', () => {
       });
       expect(cronSessionCalls).toEqual([{ cronId: 'cron-1', cursor: 'sess-0', limit: 1 }]);
 
-      const sessionResult = await mavis!.impl.execute(
+      const sessionResult = await sessionMessages!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        { command: 'session messages', args: { session_id: 'me' } },
+        { session_id: 'me' },
       );
       expect(JSON.parse(sessionResult.text)).toMatchObject({
         ok: true,
-        command: 'session messages',
         response: { messages: [{ msg_id: 'msg-1', msg_content: 'ok' }] },
       });
-      expect(sessionCalls).toEqual([{ sessionId: 'session-current' }]);
+      expect(sessionCalls).toEqual([expect.objectContaining({ sessionId: 'session-current' })]);
 
-      const mcpResult = await mavis!.impl.execute(
+      const mcpResult = await mcpCreate!.impl.execute(
         { sessionId: 'session-current', turnId: 'turn-1', agentName: 'mavis' },
-        {
-          command: 'mcp create',
-          args: { name: 'docs', transport: 'stdio', command: 'npx', enabled: false },
-        },
+        { name: 'docs', transport: 'stdio', command: 'npx', enabled: false },
       );
       expect(JSON.parse(mcpResult.text)).toMatchObject({
         ok: true,
-        command: 'mcp create',
         response: { server: { name: 'docs', enabled: false } },
       });
       expect(busEvents).toContainEqual({

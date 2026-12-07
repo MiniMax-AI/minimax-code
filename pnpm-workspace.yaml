@@ -10,6 +10,7 @@ packages:
   - "packages/agent-modules/background-task"
   - "packages/browser-core"
   - "packages/config"
+  - "packages/harness"
   - "packages/agent-modules/context-manager"
   - "packages/agent-modules/conversation-contract"
   - "packages/agent-modules/cron"

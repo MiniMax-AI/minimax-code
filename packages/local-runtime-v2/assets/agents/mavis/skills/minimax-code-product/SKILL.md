@@ -56,7 +56,7 @@ These are the four authoritative discovery roots:
 
 | Runtime region | MiniMax Code product/workflow/Agent/extension docs | Open Platform account/model/API/billing docs  |
 | -------------- | -------------------------------------------------- | --------------------------------------------- |
-| `cn`           | `https://agent.minimax.cn/docs/llms.txt`           | `https://platform.minimaxi.com/docs/llms.txt` |
+| `cn`           | `https://agent.minimax.cn/docs/llms.txt`           | `https://platform.minimax.cn/docs/llms.txt` |
 | `en`           | `https://agent.minimax.io/docs/llms.txt`           | `https://platform.minimax.io/docs/llms.txt`   |
 
 Select the column by the question domain:

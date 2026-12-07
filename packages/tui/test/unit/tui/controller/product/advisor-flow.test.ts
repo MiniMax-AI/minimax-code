@@ -156,15 +156,93 @@ describe('TuiAdvisorFlow', () => {
     expect(harness.flow.selected()).toMatchObject({ enabled: true, modelId: 'critic' });
   });
 
-  it('points `/advisor on` at the picker when this session has no advisor model', async () => {
-    const harness = createHarness({ switchOn: false });
+  it('opens the picker directly on `/advisor on` when this session has no advisor model', async () => {
+    const canceled = createHarness({ switchOn: false });
 
-    await harness.flow.show('on');
+    await canceled.flow.show('on');
 
-    expect(harness.runtime.setAdvisorEnabled).toHaveBeenCalledWith(true);
-    expect(harness.append).toHaveBeenCalledWith(
+    expect(canceled.runtime.setAdvisorEnabled).toHaveBeenCalledWith(true);
+    expect(canceled.shown).toHaveLength(1);
+    expect(render(canceled.shown[0])).toContain('Advisor');
+    expect(canceled.append).not.toHaveBeenCalled();
+
+    canceled.shown[0]?.handleInput('\u001b');
+    expect(canceled.append).toHaveBeenCalledWith(
       'Advisor turned on for all sessions. Run /advisor to choose a model for this one.',
     );
+
+    const pickedFromOff = createHarness({ switchOn: false });
+    await pickedFromOff.flow.show('on');
+    pickedFromOff.shown[0]?.handleInput(DOWN);
+    pickedFromOff.shown[0]?.handleInput(ENTER);
+
+    await waitFor(() =>
+      expect(pickedFromOff.runtime.selectAdvisor).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true, modelId: 'critic' }),
+        'session-a',
+      ),
+    );
+    expect(pickedFromOff.append).toHaveBeenCalledWith('Advisor turned on for all sessions.');
+    expect(pickedFromOff.append).toHaveBeenCalledWith(
+      'Advisor on: custom_provider:acme/critic · Effort medium for this session and saved as the default. The full conversation, including tool results and images, is sent to this model.',
+    );
+
+    const canceledWhenAlreadyOn = createHarness({ switchOn: true });
+    await canceledWhenAlreadyOn.flow.show('on');
+    canceledWhenAlreadyOn.shown[0]?.handleInput('\u001b');
+    expect(canceledWhenAlreadyOn.append).not.toHaveBeenCalled();
+
+    const loadFailedWhenAlreadyOn = createHarness({ switchOn: true });
+    loadFailedWhenAlreadyOn.runtime.listModels.mockRejectedValueOnce(new Error('offline'));
+    await loadFailedWhenAlreadyOn.flow.show('on');
+    expect(loadFailedWhenAlreadyOn.append).not.toHaveBeenCalledWith(
+      expect.stringContaining('Advisor turned on for all sessions.'),
+    );
+    expect(loadFailedWhenAlreadyOn.append).toHaveBeenCalledWith(
+      expect.stringContaining("Couldn't load the advisor"),
+      'warning',
+    );
+
+    const pickedWhenAlreadyOn = createHarness({ switchOn: true });
+    await pickedWhenAlreadyOn.flow.show('on');
+    pickedWhenAlreadyOn.shown[0]?.handleInput(DOWN);
+    pickedWhenAlreadyOn.shown[0]?.handleInput(ENTER);
+
+    await waitFor(() =>
+      expect(pickedWhenAlreadyOn.runtime.selectAdvisor).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: true, modelId: 'critic' }),
+        'session-a',
+      ),
+    );
+    expect(pickedWhenAlreadyOn.append).not.toHaveBeenCalledWith(
+      'Advisor turned on for all sessions.',
+    );
+  });
+
+  it('opens the picker on `/advisor model [filter]` and reports usage for unknown arguments', async () => {
+    const plainModel = createHarness();
+    await plainModel.flow.show('model');
+    expect(render(plainModel.shown[0])).toContain('● Off');
+    expect(render(plainModel.shown[0])).toContain('Acme Critic');
+    expect(render(plainModel.shown[0])).toContain('MiniMax-M3');
+
+    const filtered = createHarness();
+    await filtered.flow.show('model critic');
+    const rendered = render(filtered.shown[0]);
+    expect(rendered).toContain('Search: critic');
+    expect(rendered).toContain('Acme Critic');
+    expect(rendered).not.toContain('MiniMax-M3');
+    expect(filtered.append).not.toHaveBeenCalled();
+
+    for (const invalid of ['of', 'off now']) {
+      const unknown = createHarness();
+      await unknown.flow.show(invalid);
+      expect(unknown.shown).toHaveLength(0);
+      expect(unknown.append).toHaveBeenCalledWith(
+        'Usage: /advisor [model [filter] | on | off]',
+        'warning',
+      );
+    }
   });
 
   it('turns the switch on first when a model is picked while it is off', async () => {

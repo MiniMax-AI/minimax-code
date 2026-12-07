@@ -131,8 +131,10 @@ export async function isNarrowSearchRoot(
   defaultRoot: string,
   canonicalize: CanonicalizePath = realpath,
 ): Promise<boolean> {
-  const canonicalOrResolved = async (path: string) => {
-    const resolved = resolve(path);
+  const resolvedSearch = resolve(searchRoot);
+  const resolvedDefault = resolve(defaultRoot);
+  if (resolvedSearch === resolvedDefault) return false;
+  const canonicalOrResolved = async (resolved: string) => {
     try {
       return await canonicalize(resolved);
     } catch {
@@ -140,8 +142,8 @@ export async function isNarrowSearchRoot(
     }
   };
   const [searchCanonical, defaultCanonical] = await Promise.all([
-    canonicalOrResolved(searchRoot),
-    canonicalOrResolved(defaultRoot),
+    canonicalOrResolved(resolvedSearch),
+    canonicalOrResolved(resolvedDefault),
   ]);
   return resolve(searchCanonical) !== resolve(defaultCanonical);
 }

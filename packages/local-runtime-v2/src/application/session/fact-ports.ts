@@ -112,8 +112,12 @@ export function createApplicationFactPorts(
           type: 'content.retry.exceeded',
           payload: {
             sessionId: fact.sessionId,
-            variant: fact.variant,
-            ...(fact.lastUserMsgId ? { lastUserMsgId: fact.lastUserMsgId } : {}),
+            ...(fact.kind === "turn-retracted"
+              ? {
+                  variant: fact.variant,
+                  ...(fact.lastUserMsgId ? { lastUserMsgId: fact.lastUserMsgId } : {}),
+                }
+              : { variant: "content" as const }),
           },
         });
         options.publish({

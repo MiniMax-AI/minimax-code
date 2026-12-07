@@ -1,5 +1,6 @@
 import { dirname, join } from 'node:path';
 
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { toAgentRequestRef } from '@mavis/agent-tools/desktop/subagent-roles';
 import type { PromptReadScope } from '@mavis/agent-runtime';
 import { isPtcTurnEnabled } from '@mavis/config';
@@ -11,7 +12,6 @@ import {
   type BuiltinPtcRender,
   type BuiltinRenderInput,
 } from '../builtin/catalog.js';
-import { mergeBuiltinAgentSystemPrompt } from './config/builtin-canonical-files.js';
 import { AgentServiceError } from '../errors.js';
 import {
   toBuiltinProfile,
@@ -162,7 +162,27 @@ export async function resolveAgentProfileRenderContext(
     surface,
     memoryReadAgentNames,
     canonicalBuiltin,
+    // `definition` exists only for a canonical built-in owner.
+    ...builtinCoordination(definition, input.bunnyHelperAgents === true),
   };
+}
+
+/** The read-only sub-agents Bunny's main conversation gets when `bunny.helperAgents` is on. */
+const BUNNY_HELPER_AGENTS = Object.freeze(['explore', 'verifier']) as readonly string[];
+
+/**
+ * Coordination is a bundled built-in declaration; every other owner renders without it.
+ * Bunny's bundled declaration has no helpers; the local `bunny.helperAgents` switch adds them.
+ */
+function builtinCoordination(
+  definition: BuiltinAgentDefinition | undefined,
+  bunnyHelperAgents = false,
+): Pick<BuiltinAgentDefinition, 'coordination'> {
+  if (!definition?.coordination) return {};
+  if (bunnyHelperAgents && definition.name === BUNNY_AGENT_NAME) {
+    return { coordination: { ...definition.coordination, helperAgents: BUNNY_HELPER_AGENTS } };
+  }
+  return { coordination: definition.coordination };
 }
 
 export function createAgentPromptSelection(
@@ -242,7 +262,7 @@ export async function renderFrozenAgentProfile(
       capabilities,
     ),
   );
-  const [surfacePrompt, sharedBase] = await Promise.all([
+  const [surfacePrompt, sharedBase, renderedDefinition] = await Promise.all([
     // Agent-private surface overrides were never part of the saved definition.
     snapshot && canonicalViewName === PRIMARY_AGENT_NAME && surface !== 'task-child'
       ? Promise.resolve('')
@@ -251,10 +271,11 @@ export async function renderFrozenAgentProfile(
       includeAllLayer:
         canonicalViewName !== PRIMARY_AGENT_NAME || definition.promptSnapshot === undefined,
     }),
+    Promise.resolve(renderFrozenDefinition(dependencies.catalog, renderInput, definition)),
   ]);
   return toFrozenAgentExecutionProfile({
     input,
-    definition: renderFrozenDefinition(dependencies.catalog, renderInput, definition),
+    definition: renderedDefinition,
     builtin,
     exactOwnerName,
     canonicalViewName,
@@ -358,6 +379,7 @@ function toFrozenAgentExecutionProfile(input: {
       .join('\n\n'),
     surfacePrompt,
     capabilityCeiling: toCapabilityCeiling(capabilities),
+    ...builtinCoordination(builtin, request.bunnyHelperAgents === true),
     configSelection,
     provenance: frozenProfileProvenance(request, builtin, canonicalViewName),
   };
@@ -421,10 +443,12 @@ async function renderBuiltinProfile(
     context.input,
   );
   const renderInput = await withPtcRender(dependencies.catalog, context.input, baseRenderInput);
-  const rendered = await dependencies.catalog.render(renderInput);
   const read = dependencies.repository.getBuiltinCanonicalConfig;
   if (!read) {
-    return bundledBuiltinProfile(context, rendered);
+    throw new AgentServiceError(
+      'AGENT_CONFIG_NOT_FOUND',
+      'Canonical Built-in Agent configuration storage is unavailable.',
+    );
   }
   const name = context.canonicalViewName;
   let managed: CanonicalAgentConfig;
@@ -454,39 +478,15 @@ async function renderBuiltinProfile(
       throw await builtinConfigBrokenError(dependencies, name, rereadError);
     }
   }
-  if (rendered.promptSnapshot) {
-    const profile = await bundledBuiltinProfile(context, rendered);
-    return { ...profile, configSelection: toConfigSelection(managed) };
-  }
-  const base = toBuiltinProfile(context, rendered, resolveLocale, toCapabilityCeiling);
-  const withoutPersona = { ...base };
-  delete (withoutPersona as { persona?: string }).persona;
-  const sharedBasePrompt = await dependencies.catalog.renderSharedBasePrompt(
+  // Bunny's rules are application-owned, never the seeded data-directory copy.
+  const rendered = await dependencies.catalog.render(
     renderInput,
-    context.executionMeta.agentRole,
-    { includeAllLayer: false },
+    context.canonicalViewName === BUNNY_AGENT_NAME ? undefined : managed.systemPrompt,
   );
   return {
-    ...withoutPersona,
-    agentSystemPrompt: managed.systemPrompt,
-    corePrompt: [managed.systemPrompt.trim(), sharedBasePrompt.trim()].filter(Boolean).join('\n\n'),
-    // Canonical selectors are intersected with the ready inventory at Turn
-    // admission; they are not static builtin MCP tool IDs.
-    capabilityCeiling: toCapabilityCeiling(context.capabilities),
-    configSelection: toConfigSelection(managed),
-  };
-}
-
-async function bundledBuiltinProfile(
-  context: AgentProfileRenderContext,
-  rendered: Awaited<ReturnType<BuiltinAgentCatalog['render']>>,
-): Promise<AgentExecutionProfile> {
-  return {
     ...toBuiltinProfile(context, rendered, resolveLocale, toCapabilityCeiling),
-    agentSystemPrompt: mergeBuiltinAgentSystemPrompt(
-      rendered.persona,
-      rendered.promptSnapshot?.systemPrompt ?? rendered.agentSystemPrompt,
-    ),
+    agentSystemPrompt: rendered.agentSystemPrompt,
+    configSelection: toConfigSelection(managed),
   };
 }
 
@@ -505,6 +505,16 @@ function isMissingBuiltinConfig(error: unknown): boolean {
  * drop the user's edits); a file that could not be regenerated is not rendered
  * from memory either. The message itself is a copyable instruction that the
  * user can hand to another Agent to fix the file.
+ *
+ * A coordinator on the segment profile is the exception (emergency rebuild
+ * spec 8): when this error fails the preparation of its Turn, the Turn system
+ * calls `LocalAgentService.repairCorruptedCoordinatorConfig`, which archives
+ * the corrupted file byte-for-byte as startup does, rewrites it from the
+ * bundled template keeping its valid model group, and lets the Turn prepare
+ * again. When the
+ * emergency rebuild is switched off or that repair cannot run, the user sees
+ * this instruction as for any other Builtin. The hot path itself still never
+ * rewrites a file.
  */
 async function builtinConfigBrokenError(
   dependencies: AgentProfileRendererDependencies,
@@ -649,7 +659,12 @@ async function withPtcRender<T extends BuiltinRenderInput>(
   renderInput: T,
 ): Promise<T> {
   if (!isPtcTurnEnabled({ requested: request.ptcRequested === true })) return renderInput;
-  const ptc: BuiltinPtcRender = { section: await catalog.renderPtcSection(renderInput) };
+  const ptc: BuiltinPtcRender = {
+    section: await catalog.renderPtcSection({
+      ...renderInput,
+      ptcStoreRequested: request.ptcStoreRequested === true,
+    }),
+  };
   return { ...renderInput, ptc };
 }
 
@@ -710,6 +725,8 @@ function toConfigSelection(config: CanonicalAgentConfig): AgentConfigurationSele
     ...(config.tools === undefined ? {} : { tools: config.tools }),
     ...(config.disallowedTools === undefined ? {} : { disallowedTools: config.disallowedTools }),
     ...(config.mcpServers === undefined ? {} : { mcpServers: config.mcpServers }),
+    // Preloaded on the first Turn only. `x-mavis.extensionSkills` is still
+    // parsed and kept in the file but no longer selects Skills.
     ...(config.skills === undefined ? {} : { skills: config.skills }),
   };
 }
@@ -739,6 +756,9 @@ function frozenConfigSelection(
     ...copyFrozenSelector(capabilities, 'tools'),
     ...copyFrozenSelector(capabilities, 'disallowedTools'),
     ...frozenMcpServers(copyFrozenSelector(capabilities, 'mcpServers').mcpServers, current),
+    // Frozen `skills` / `extensionSkills` record the Skills ready at capture,
+    // not a preload list, so reading them back would preload every Skill. Only
+    // `preloadSkills` is; a snapshot without it preloads none.
     ...frozenPreloadSkills(copyFrozenSelector(capabilities, 'preloadSkills').preloadSkills),
     frozenSelectorVersion: current ? FROZEN_SELECTOR_VERSION : 'legacy',
   };

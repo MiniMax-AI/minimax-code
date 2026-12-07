@@ -1,3 +1,5 @@
+import { pptPreviewArtifacts, pptPreviewRequests, pptPreviewEvents } from './ppt-preview.js';
+import { taskSuggestions } from './task-suggestions.js';
 import { getTableConfig, SQLiteSyncDialect, type AnySQLiteTable } from 'drizzle-orm/sqlite-core';
 
 import {
@@ -33,6 +35,7 @@ import {
   SESSION_FTS_TABLE,
   sessionAgentState,
   sessionAgentDefinitions,
+  sessionSideChats,
   taskSessionBindings,
   sessionFtsKeys,
   sessionSchemaMigrations,
@@ -49,17 +52,19 @@ import { canonicalizeSqlExpression } from '../sql-contract.js';
 import { fileApiUploads } from './file-api.js';
 import { queryCollapseViewStates } from './query-collapse.js';
 import { sessionResources, sessionTurnResources } from './session-resources.js';
+import { sessionClioOutbox, sessionClioState } from './session-clio.js';
 
 /**
- * Centralized Session storage metadata. Categories describe current read/write responsibilities
- * without creating a second migration registry.
+ * 集中式 Session storage metadata。分类只描述当前读写职责，不形成第二套 migration registry。
  */
 export const SESSION_STORAGE_SCHEMA = {
   active: [
+    taskSuggestions,
     sessions,
     sessionFtsKeys,
     sessionAgentState,
     sessionAgentDefinitions,
+    sessionSideChats,
     taskSessionBindings,
     projects,
     messageRows,
@@ -76,6 +81,8 @@ export const SESSION_STORAGE_SCHEMA = {
     queryCollapseViewStates,
     sessionResources,
     sessionTurnResources,
+    sessionClioState,
+    sessionClioOutbox,
     preferences,
   ],
   migrationAudit: [fileHistoryMigrations, legacyMigrations, queueMigrationQuarantine],
@@ -133,7 +140,7 @@ export const SESSION_STORAGE_TRIGGER_METADATA = Array.from(
 
 const dialect = new SQLiteSyncDialect();
 
-/** Stable metadata for production consumers such as schema-consistency, without leaking Drizzle dependencies. */
+/** schema-consistency 等 production consumer 使用的稳定、无 Drizzle 依赖泄漏的 metadata。 */
 export const SESSION_STORAGE_TABLE_METADATA = {
   required: [
     ...SESSION_STORAGE_SCHEMA.active,
@@ -143,6 +150,12 @@ export const SESSION_STORAGE_TABLE_METADATA = {
   optionalDiagnostic: SESSION_STORAGE_SCHEMA.legacyDiagnostic.map(tableMetadata),
   conditionalLegacyInput: SESSION_STORAGE_SCHEMA.conditionalLegacyInput.map(tableMetadata),
 } as const;
+
+export const PPT_PREVIEW_TABLE_METADATA = [
+  pptPreviewArtifacts,
+  pptPreviewRequests,
+  pptPreviewEvents,
+].map(tableMetadata);
 
 const finalProjectMetadata = tableMetadata(projects);
 export const SESSION_STORAGE_TRANSITIONAL_TABLE_METADATA = [
@@ -163,7 +176,10 @@ export const SESSION_STORAGE_TRANSITIONAL_TABLE_METADATA = [
       'project_kind',
     ],
     columnDefinitions: [
-      ...finalProjectMetadata.columnDefinitions.filter(({ name }) => name !== 'project_kind'),
+      // The m0006 shape predates project_kind, m0053's display_name and m0070's listed_at_ms.
+      ...finalProjectMetadata.columnDefinitions.filter(
+        ({ name }) => name !== 'project_kind' && name !== 'display_name' && name !== 'listed_at_ms',
+      ),
       {
         ...requireColumn(finalProjectMetadata.columnDefinitions, 'project_kind'),
         notNull: false,

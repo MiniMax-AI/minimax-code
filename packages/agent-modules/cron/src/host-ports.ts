@@ -58,8 +58,6 @@ export interface AgentMessage {
   origin?: MessageOrigin;
 }
 
-// ─── Cron store port ─────────────────────────────────────────────────────
-
 /**
  * A single run record for a cron task that uses session mode 'new'.
  * Stored in the companion `<cronName>.sessions.json` file by the daemon.
@@ -99,7 +97,6 @@ export interface CronStorePort {
   /** Load a single cron config. Returns undefined if not found or invalid. */
   get(agentName: string, cronName: string): Promise<CronConfig | undefined>;
 
-  /** List all cron configs for a specific agent. */
   listByAgent(agentName: string): Promise<CronLoadResult[]>;
 
   /** List all cron configs across all agents. Used at startup. */
@@ -129,22 +126,18 @@ export interface CronStorePort {
   /** Delete a cron config file from disk. */
   delete(agentName: string, cronName: string): Promise<void>;
 
-  // ── Session history ───────────────────────────────────────────────
-
   /** Append a session run record to the cron's session history (best-effort). */
   appendSessionRun(agentName: string, cronName: string, record: CronSessionRecord): Promise<void>;
 
   /** Read the ordered session history for a cron task (oldest first). */
   getSessionHistory(agentName: string, cronName: string): Promise<CronSessionRecord[]>;
 
-  /** Replace the persisted cron session history with the supplied records. */
   replaceSessionHistory(
     agentName: string,
     cronName: string,
     records: CronSessionRecord[],
   ): Promise<void>;
 
-  /** Delete the session history file for a cron task. */
   deleteSessionHistory(agentName: string, cronName: string): Promise<void>;
 }
 
@@ -228,9 +221,6 @@ export interface AgentSpawnerPort {
   ): Promise<{ sessionId: string }>;
 }
 
-// ─── Channel delivery port ───────────────────────────────────────────────
-
-/** Minimum runner shape consumed by cron delivery. */
 export interface CronChannelRunner {
   readonly isRunning: boolean;
   sendProactiveMessage(chatId: string, text: string, meta?: { sessionId?: string }): Promise<void>;
@@ -268,8 +258,6 @@ export interface ChannelDeliveryPort {
   listBindingsByAgent?(agentName: string): Promise<CronChannelBinding[]>;
 }
 
-// ─── Message queue port ──────────────────────────────────────────────────
-
 /**
  * Subset of `MessageQueue` consumed by cron — the executor enqueues each
  * cron-triggered send into the dedicated `cron` lane to bound concurrency.
@@ -304,7 +292,6 @@ export interface CronSendMessageRequest {
   silent?: boolean;
 }
 
-/** Subscriber callback receiving streaming agent responses. */
 export type CronAgentResponseHandler = (
   sessionId: string,
   message: AgentMessage,

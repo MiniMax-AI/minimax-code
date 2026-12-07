@@ -1,9 +1,10 @@
 import { InvalidArgumentError, Option, type Command } from 'commander';
 import { parseAdvisorOverride, parseHeadlessModelOverride } from '../headless/model-selection.js';
 import type { TuiMode } from '../tui/engine/public.js';
+import { parseTuiProfileName } from '../runtime/profile.js';
 import { parseTuiStartupEnvironment } from './environment.js';
 import type { TuiBuildEnvironment } from '../auth/environment.js';
-import type { McodeContextMode } from '@mavis/protocol/local';
+import type { McodeContextMode } from '@mavis/shared/mcode-context-mode';
 import {
   applySystemPromptCliOptions,
   resolveSystemPromptOverrides,
@@ -15,6 +16,7 @@ const RETIRED_TOP_LEVEL_COMMAND_NAMES = new Set(['git', 'changes', 'projects']);
 
 export interface TuiInteractiveLaunchRequest {
   readonly initialPrompt?: string;
+  readonly bunny?: boolean;
   readonly model?: string;
   /** `--advisor`: provider/model or off for the startup Session only; the default is unchanged. */
   readonly advisor?: string;
@@ -25,13 +27,17 @@ export interface TuiInteractiveLaunchRequest {
   readonly resumeDraftAfterLogin?: boolean;
   readonly tuiMode?: TuiMode;
   readonly contextMode?: McodeContextMode;
-  /** `--ptc`: Programmatic Tool Calling for new Sessions in this process only. */
+  /**
+   * `--ptc` (true) or `--no-ptc` (false): Programmatic Tool Calling for new Sessions in this
+   * process only; absent leaves config.yaml and the surface default in charge.
+   */
   readonly ptc?: boolean;
   readonly lane?: string;
   readonly systemPromptOverrides?: SystemPromptOverrides;
 }
 
 export interface RawTuiInteractiveOptions extends RawSystemPromptOptions {
+  readonly bunny?: boolean;
   readonly model?: string;
   readonly advisor?: string;
   readonly session?: string | boolean;
@@ -49,14 +55,24 @@ export interface InteractiveCliContractOptions {
   readonly exposeManagedBackendLane?: boolean;
   /** False in a package without the advisor (`beta.advisor`): `--advisor` is not registered. */
   readonly exposeAdvisor?: boolean;
+  /** Registered in packages that expose the Bunny CLI shortcut (internal builds). */
+  readonly exposeBunny?: boolean;
 }
 
 export function applyInteractiveCliContract(
   command: Command,
   options: InteractiveCliContractOptions = {},
 ): Command {
+  command.argument('[prompt]', 'task to execute in the interactive TUI');
+  if (options.exposeManagedBackendLane) {
+    command.addOption(
+      new Option('--lane <lane>', 'managed backend lane for test or staging builds'),
+    );
+  }
+  if (options.exposeBunny) {
+    command.addOption(new Option('--bunny', 'open Bunny mode in the interactive TUI'));
+  }
   const configured = command
-    .argument('[prompt]', 'task to execute in the interactive TUI')
     .addOption(
       new Option('-m, --model <provider/model>', 'select the model for this Session only'),
     );
@@ -66,11 +82,6 @@ export function applyInteractiveCliContract(
         '--advisor <provider/model|off>',
         'select the advisor for this Session only, or off; the default is unchanged, and a model turns the advisor switch on',
       ),
-    );
-  }
-  if (options.exposeManagedBackendLane !== false) {
-    configured.addOption(
-      new Option('--lane <lane>', 'managed backend lane for test or staging builds'),
     );
   }
   configured
@@ -88,13 +99,9 @@ export function applyInteractiveCliContract(
         parseContextMode,
       ),
     )
-    .addOption(
-      new Option(
-        '--ptc',
-        'use Programmatic Tool Calling (run_code) for Sessions this process creates or compacts; config.yaml is unchanged',
-      ),
-    )
     .addOption(new Option('--resume <id>').hideHelp());
+  applyPtcCliOptions(configured);
+  applyProfileCliOption(configured);
   applySystemPromptCliOptions(configured).allowExcessArguments(false).showHelpAfterError();
   if (options.allowStartupEnvironmentSelection) {
     configured.addOption(
@@ -152,8 +159,14 @@ export function resolveInteractiveLaunchRequest(
     }
   }
   const systemPromptOverrides = resolveSystemPromptOverrides(commandOptions);
+  validateBunnyStartup({
+    bunny: commandOptions.bunny,
+    showSessionPicker,
+    contextMode: commandOptions.mode,
+  });
   return {
     ...(prompt ? { initialPrompt: prompt } : {}),
+    ...(commandOptions.bunny ? { bunny: true } : {}),
     ...(model ? { model } : {}),
     ...(advisor ? { advisor } : {}),
     ...(sessionId ? { sessionId } : {}),
@@ -161,7 +174,7 @@ export function resolveInteractiveLaunchRequest(
     ...(commandOptions.continue ? { continueLatestSession: true } : {}),
     ...(commandOptions.tuiMode ? { tuiMode: commandOptions.tuiMode } : {}),
     ...(commandOptions.mode === 'lightweight' ? { contextMode: 'lightweight' as const } : {}),
-    ...(commandOptions.ptc === true ? { ptc: true } : {}),
+    ...(typeof commandOptions.ptc === 'boolean' ? { ptc: commandOptions.ptc } : {}),
     ...(commandOptions.lane ? { lane: commandOptions.lane } : {}),
     ...(systemPromptOverrides ? { systemPromptOverrides } : {}),
   };
@@ -205,12 +218,6 @@ export function applyExecCliContract(
     .addOption(new Option('--session <id>', 'run in an existing active Session'))
     .addOption(new Option('--continue', 'continue the latest active Session in --cwd'))
     .addOption(
-      new Option(
-        '--ptc',
-        'use Programmatic Tool Calling (run_code) for Sessions this process creates or compacts; config.yaml is unchanged',
-      ),
-    )
-    .addOption(
       new Option('--config <path>', 'use an explicit Runtime config file for this process'),
     )
     .addOption(
@@ -237,6 +244,8 @@ export function applyExecCliContract(
     .addOption(
       new Option('-o, --output-last-message <path>', 'write the final agent message to a file'),
     );
+  applyPtcCliOptions(configured);
+  applyProfileCliOption(configured);
   return applySystemPromptCliOptions(configured);
 }
 
@@ -260,7 +269,89 @@ export function applyExecReviewCliContract(command: Command): Command {
     .addOption(
       new Option('-o, --output-last-message <path>', 'write the final review result to a file'),
     );
+  applyProfileCliOption(configured);
   return applySystemPromptCliOptions(configured).allowExcessArguments(false).showHelpAfterError();
+}
+
+export function applyPtcCliOptions(command: Command): Command {
+  command
+    .addOption(
+      new Option(
+        '--ptc',
+        'use Programmatic Tool Calling (run_code) for Sessions this process creates or compacts; config.yaml is unchanged',
+      ),
+    )
+    .addOption(
+      new Option(
+        '--no-ptc',
+        'call tools directly instead of through run_code for Sessions this process creates or compacts; config.yaml is unchanged',
+      ),
+    );
+  rejectCombinedPtcFlags(command);
+  return command;
+}
+
+export function inheritPtcOption(
+  command: Command,
+  options: { readonly ptc?: boolean },
+): boolean | undefined {
+  if (command.getOptionValueSource('ptc') === 'cli') return options.ptc;
+  for (let parent = command.parent; parent; parent = parent.parent) {
+    if (parent.getOptionValueSource('ptc') === 'cli') {
+      return parent.getOptionValue('ptc') as boolean;
+    }
+  }
+  return undefined;
+}
+
+export function applyProfileCliOption(command: Command): Command {
+  return command.addOption(
+    new Option(
+      '--profile <name>',
+      'account and config profile (~/.minimax-<name>, or "default" for ~/.minimax)',
+    ).argParser(parseProfileCliOption),
+  );
+}
+
+export function inheritProfileOption(command: Command): string | undefined {
+  for (let current: Command | null = command; current; current = current.parent) {
+    if (current.getOptionValueSource('profile') === 'cli') {
+      return current.getOptionValue('profile') as string;
+    }
+  }
+  return undefined;
+}
+
+export function rejectUnsupportedProfileOption(command: Command): void {
+  if (command.options.some((option) => option.attributeName() === 'profile')) return;
+  for (let parent = command.parent; parent; parent = parent.parent) {
+    if (parent.getOptionValueSource('profile') !== 'cli') continue;
+    const path: string[] = [];
+    for (let current: Command | null = command; current?.parent; current = current.parent) {
+      path.unshift(current.name());
+    }
+    command.error(`error: option '--profile <name>' is not supported by '${path.join(' ')}'`, {
+      code: 'commander.unknownOption',
+    });
+  }
+}
+
+/**
+ * `--ptc` and `--no-ptc` share one value, so Commander alone would let the last one win;
+ * passing both is a mistake to report instead of a choice to guess.
+ */
+function rejectCombinedPtcFlags(command: Command): void {
+  const seen = new Set<string>();
+  const record = (flag: '--ptc' | '--no-ptc'): void => {
+    seen.add(flag);
+    if (seen.size > 1) {
+      command.error("error: options '--ptc' and '--no-ptc' cannot be used together", {
+        code: 'commander.conflictingOption',
+      });
+    }
+  };
+  command.on('option:ptc', () => record('--ptc'));
+  command.on('option:no-ptc', () => record('--no-ptc'));
 }
 
 function parseTuiMode(value: string): TuiMode {
@@ -273,11 +364,35 @@ function parseContextMode(value: string): McodeContextMode {
   throw new InvalidArgumentError('mode must be standard or lightweight');
 }
 
+function parseProfileCliOption(value: string): string {
+  try {
+    return parseTuiProfileName(value);
+  } catch (error) {
+    throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
 function parseStartupEnvironmentOption(value: string): TuiBuildEnvironment {
   try {
     return parseTuiStartupEnvironment(value);
   } catch (error) {
     throw new InvalidArgumentError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+export function validateBunnyStartup(options: {
+  readonly bunny?: boolean;
+  readonly showSessionPicker?: boolean;
+  readonly contextMode?: string;
+}): void {
+  if (!options.bunny) return;
+  if (options.showSessionPicker) {
+    throw new Error(
+      '--bunny cannot be combined with the Session picker; omit --session or pass --session <id>.',
+    );
+  }
+  if (options.contextMode === 'lightweight') {
+    throw new Error('--bunny requires standard context mode.');
   }
 }
 

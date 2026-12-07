@@ -60,6 +60,17 @@ export interface AgentModelSelectionSource {
    * 不替它选默认档位，也不当成关闭思考。
    */
   readonly requireExplicitEffort?: boolean;
+  /**
+   * 新建子对话的目标 Agent 显式配了与父会话相同的模型：未显式填写的参数继续继承下一级同模型来源。
+   */
+  readonly inheritSameModelSource?: boolean;
+  /**
+   * 这一级的 `contextWindow` 来自已保存的 Agent 定义（agent.md）：当前受管目录不再提供这个
+   * 窗口时忽略它、回退到模型自己的默认窗口，并记一条诊断，而不是抛 400。官方目录撤下某个
+   * 窗口或换账号之后，已保存该窗口的 Agent 仍然要能启动和派发。请求直传的来源不带这个标记，
+   * 保持严格校验。
+   */
+  readonly dropUnavailableContextWindow?: boolean;
 }
 
 export interface AgentModelSelectionDiagnostic {
@@ -77,6 +88,7 @@ export interface ResolvedAgentModelSelection {
   readonly providerId: string;
   readonly modelId: string;
   readonly source: string;
+  readonly inheritedSource?: string;
   readonly effort?: string;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
@@ -280,7 +292,8 @@ export function resolveAgentModelSelection(input: {
 }): ResolvedAgentModelSelection {
   const context = resolveSelectionContext(input);
   assertExplicitEffort(input.config, context);
-  const { sources, modelIndex, modelSource, model, modelConfig, contributors } = context;
+  const { sources, modelIndex, modelSource, model, modelConfig, contributors, inheritedSource } =
+    context;
   if (
     model.providerId === MANAGED_MINIMAX_PROVIDER_ID &&
     input.config.minimaxModelSource !== 'minimax_api_key'
@@ -310,6 +323,7 @@ export function resolveAgentModelSelection(input: {
     providerId: model.providerId,
     modelId: model.modelId,
     source: modelSource.source,
+    ...(inheritedSource ? { inheritedSource: inheritedSource.source } : {}),
     ...(effort ? { effort } : {}),
     ...(contextWindow.effective === undefined ? {} : { contextWindow: contextWindow.effective }),
     ...(maxOutputTokens.effective === undefined
@@ -328,55 +342,184 @@ function resolveManagedAgentSelection(
   config: LocalConversationRuntimeConfig,
   context: ReturnType<typeof resolveSelectionContext>,
 ): ResolvedAgentModelSelection {
-  const { modelSource, model, modelConfig, contributors } = context;
-  validateManagedAgentOverrides(context);
+  const { modelSource, contributors } = context;
+  const snapshotSource = contributors.find((source) => source.parameterSnapshot !== undefined);
+  validateManagedAgentOverrides(context, snapshotSource);
   const effort = firstString(contributors, 'effort');
-  const reasoning = contributors.find(({ selection }) => selection?.reasoning !== undefined)
-    ?.selection?.reasoning;
-  const variant = contributors.find(({ selection }) => selection?.variant !== undefined)?.selection
-    ?.variant;
   const parameterSnapshot: ManagedModelParameterSnapshot = {
-    context: managedParameterOrigin(contributors, modelSource, 'contextWindow', 'context'),
-    effort: managedParameterOrigin(contributors, modelSource, 'effort', 'effort'),
+    context: managedParameterOrigin(contributors, snapshotSource, 'contextWindow', 'context'),
+    effort: managedParameterOrigin(contributors, snapshotSource, 'effort', 'effort'),
   };
-  const ref = modelRefForModel(model.providerId, model.modelId, modelConfig, {
-    managed: true,
-    ...(modelSource.parameterSnapshot ? { parameterSnapshot } : {}),
-    ...managedAgentThinkingInput(effort),
-    ...(reasoning === undefined ? {} : { reasoning }),
-    variant:
-      variant ?? (modelSource.usesRuntimeDefaultVariant ? config.defaultModelVariant : undefined),
-    contextLimit: firstNumber(contributors, 'contextWindow'),
+  const contextWindow = managedContextLimit({
+    requested: firstNumber(contributors, 'contextWindow'),
+    source: contributorFor(contributors, 'contextWindow'),
+    modelConfig: context.modelConfig,
+  });
+  const ref = managedAgentModelRef(config, context, {
+    effort,
+    parameterSnapshot,
+    contextLimit: contextWindow.contextLimit,
   });
   const output = resolveLimit({
     field: 'maxOutputTokens',
     requested: firstNumber(contributors, 'maxOutputTokens'),
     source: sourceFor(contributors, 'maxOutputTokens') ?? modelSource.source,
-    physicalLimit: positiveLimit(modelConfig?.limit?.output),
+    physicalLimit: positiveLimit(context.modelConfig?.limit?.output),
   });
+  return managedAgentSelectionResult(context, ref, {
+    parameterSnapshot,
+    output,
+    diagnostics: contextWindow.diagnostics,
+  });
+}
+
+/**
+ * The context window a managed source asks for, after dropping one the current
+ * catalog no longer offers from a source that tolerates catalog drift. Only an
+ * Agent definition opts in, and only when the model still declares a default
+ * window to fall back to; everything else keeps the strict 400.
+ */
+function managedContextLimit(input: {
+  readonly requested: number | undefined;
+  readonly source: AgentModelSelectionSource | undefined;
+  readonly modelConfig: LocalModelConfig | undefined;
+}): {
+  readonly contextLimit: number | undefined;
+  readonly diagnostics: readonly AgentModelSelectionDiagnostic[];
+} {
+  const { requested, source, modelConfig } = input;
+  if (requested === undefined || source?.dropUnavailableContextWindow !== true) {
+    return { contextLimit: requested, diagnostics: [] };
+  }
+  if (!isManagedContextWindowUnavailable(requested, modelConfig)) {
+    return { contextLimit: requested, diagnostics: [] };
+  }
+  const effective = positiveLimit(modelConfig?.limit?.context);
+  // No default window to fall back to: keep the strict failure rather than
+  // silently running the model without any context limit at all.
+  if (effective === undefined) return { contextLimit: requested, diagnostics: [] };
+  const options = modelConfig?.contextWindowOptions?.filter(
+    (value) => positiveLimit(value) !== undefined,
+  );
+  return {
+    contextLimit: undefined,
+    diagnostics: [
+      {
+        code: 'context_window_clamped',
+        source: source.source,
+        requested,
+        effective,
+        physicalLimit: options?.length ? Math.max(...options) : effective,
+      },
+    ],
+  };
+}
+
+/** Mirrors `validateManagedContext` in resolution/model-ref.ts, minus the value shape check. */
+function isManagedContextWindowUnavailable(
+  requested: number,
+  modelConfig: LocalModelConfig | undefined,
+): boolean {
+  if (modelConfig?.parameterErrors?.contextOptions) return true;
+  const allowed =
+    modelConfig?.contextWindowOptions ??
+    (typeof modelConfig?.limit?.context === 'number' ? [modelConfig.limit.context] : []);
+  return !allowed.includes(requested);
+}
+
+/** An effort switch owns reasoning and variant; any other switch keeps them as given. */
+function managedSwitchParameters(contributors: readonly AgentModelSelectionSource[]): {
+  readonly switchByEffort: boolean;
+  readonly reasoning: boolean | undefined;
+  readonly variant: string | undefined;
+} {
+  const switchSource = contributors.find(
+    ({ selection }) =>
+      selection?.effort === 'on' ||
+      selection?.effort === 'off' ||
+      selection?.reasoning !== undefined ||
+      selection?.variant !== undefined,
+  );
+  const switchByEffort =
+    switchSource?.selection?.effort === 'on' || switchSource?.selection?.effort === 'off';
+  return {
+    switchByEffort,
+    reasoning: switchByEffort ? undefined : switchSource?.selection?.reasoning,
+    variant: switchByEffort ? undefined : switchSource?.selection?.variant,
+  };
+}
+
+function managedAgentModelRef(
+  config: LocalConversationRuntimeConfig,
+  context: ReturnType<typeof resolveSelectionContext>,
+  input: {
+    readonly effort: string | undefined;
+    readonly parameterSnapshot: ManagedModelParameterSnapshot;
+    readonly contextLimit: number | undefined;
+  },
+): ReturnType<typeof modelRefForModel> {
+  const { effort, parameterSnapshot, contextLimit } = input;
+  const { modelSource, model, modelConfig, contributors } = context;
+  const snapshotSource = contributors.find((source) => source.parameterSnapshot !== undefined);
+  const { switchByEffort, reasoning, variant } = managedSwitchParameters(contributors);
+  return modelRefForModel(model.providerId, model.modelId, modelConfig, {
+    managed: true,
+    ...(snapshotSource?.parameterSnapshot ? { parameterSnapshot } : {}),
+    ...managedAgentThinkingInput(effort),
+    ...(reasoning === undefined ? {} : { reasoning }),
+    variant:
+      variant ??
+      (!switchByEffort && modelSource.usesRuntimeDefaultVariant
+        ? config.defaultModelVariant
+        : undefined),
+    contextLimit,
+  });
+}
+
+function managedAgentSelectionResult(
+  context: ReturnType<typeof resolveSelectionContext>,
+  ref: ReturnType<typeof modelRefForModel>,
+  input: {
+    readonly parameterSnapshot: ManagedModelParameterSnapshot;
+    readonly output: ReturnType<typeof resolveLimit>;
+    readonly diagnostics: readonly AgentModelSelectionDiagnostic[];
+  },
+): ResolvedAgentModelSelection {
+  const { parameterSnapshot, output, diagnostics } = input;
+  const { model, modelSource, inheritedSource } = context;
   return {
     ...model,
     source: modelSource.source,
+    ...(inheritedSource ? { inheritedSource: inheritedSource.source } : {}),
     reasoning: ref.thinking_level !== ThinkingLevel.OFF,
     parameterSnapshot,
     effort: ref.thinking_effort ?? (ref.thinking_level === ThinkingLevel.OFF ? 'off' : undefined),
     ...(ref.context_window === undefined ? {} : { contextWindow: ref.context_window }),
     ...(output.effective === undefined ? {} : { maxOutputTokens: output.effective }),
-    diagnostics: output.diagnostics,
+    diagnostics: Object.freeze([...diagnostics, ...output.diagnostics]),
   };
 }
 
-function validateManagedAgentOverrides(context: ReturnType<typeof resolveSelectionContext>): void {
-  const { modelSource, model, modelConfig, contributors } = context;
-  if (!modelSource.parameterSnapshot) return;
+function validateManagedAgentOverrides(
+  context: ReturnType<typeof resolveSelectionContext>,
+  snapshotSource: AgentModelSelectionSource | undefined,
+): void {
+  const { model, modelConfig, contributors } = context;
+  if (!snapshotSource?.parameterSnapshot) return;
   // A new partial override cannot borrow the inherited group's acceptance.
   // Validate only its winning fields before freezing the merged selection.
+  const unacceptedEffort = unacceptedManagedField(contributors, 'effort');
+  const unacceptedReasoning = unacceptedManagedField(contributors, 'reasoning');
   modelRefForModel(model.providerId, model.modelId, modelConfig, {
     managed: true,
-    ...managedAgentThinkingInput(unacceptedManagedField(contributors, 'effort')),
-    reasoning: unacceptedManagedField(contributors, 'reasoning'),
+    ...managedAgentThinkingInput(unacceptedEffort),
+    ...(unacceptedReasoning === undefined ? {} : { reasoning: unacceptedReasoning }),
     variant: unacceptedManagedField(contributors, 'variant'),
-    contextLimit: unacceptedManagedField(contributors, 'contextWindow'),
+    contextLimit: managedContextLimit({
+      requested: unacceptedManagedField(contributors, 'contextWindow'),
+      source: contributorFor(contributors, 'contextWindow'),
+      modelConfig,
+    }).contextLimit,
   });
 }
 
@@ -384,19 +527,19 @@ function unacceptedManagedField<K extends 'effort' | 'reasoning' | 'variant' | '
   contributors: readonly AgentModelSelectionSource[],
   field: K,
 ): AgentModelSelectionInput[K] {
-  const contributor = contributors.find(({ selection }) => selection?.[field] !== undefined);
+  const contributor = contributorFor(contributors, field);
   return contributor?.parameterSnapshot ? undefined : contributor?.selection?.[field];
 }
 
 function managedParameterOrigin(
   contributors: readonly AgentModelSelectionSource[],
-  modelSource: AgentModelSelectionSource,
+  snapshotSource: AgentModelSelectionSource | undefined,
   field: 'contextWindow' | 'effort',
   key: keyof ManagedModelParameterSnapshot,
 ): 'default' | 'selection' | 'legacy' {
   const contributor = contributors.find(({ selection }) => selection?.[field] !== undefined);
-  if ((!contributor || contributor === modelSource) && modelSource.parameterSnapshot) {
-    return modelSource.parameterSnapshot[key];
+  if ((!contributor || contributor === snapshotSource) && snapshotSource?.parameterSnapshot) {
+    return snapshotSource.parameterSnapshot[key];
   }
   return contributor ? 'selection' : 'default';
 }
@@ -420,12 +563,33 @@ function resolveSelectionContext(input: {
     parsedModel,
     modelSource,
   );
-  // Only sources at or above the model source may contribute field overrides.
-  // This is the reset boundary that prevents an old model's effort/limits from
-  // following a higher-priority model selection.
-  const contributors = sources.slice(0, modelIndex + 1);
+  // Only sources at or above the model source may contribute field overrides,
+  // except when a new Task target Agent explicitly pins the same model as its
+  // parent and inherits the parent's unconfigured parameters.
+  const baseContributors = sources.slice(0, modelIndex + 1);
+  const inheritedSource = modelSource.inheritSameModelSource
+    ? findSameModelFallbackSource(input.config, sources.slice(modelIndex + 1), model)
+    : undefined;
+  const contributors = inheritedSource
+    ? [...baseContributors, inheritedSource]
+    : baseContributors;
   assertRequiredCatalogModel(modelSource, modelConfig, model);
-  return { sources, modelIndex, modelSource, model, modelConfig, contributors };
+  return { sources, modelIndex, modelSource, model, modelConfig, contributors, inheritedSource };
+}
+
+function findSameModelFallbackSource(
+  config: LocalConversationRuntimeConfig,
+  lowerSources: readonly AgentModelSelectionSource[],
+  model: { readonly providerId: string; readonly modelId: string },
+): AgentModelSelectionSource | undefined {
+  const nextModelSource = lowerSources.find(({ selection }) => selection?.model !== undefined);
+  if (!nextModelSource?.selection?.model) return undefined;
+  const canonical = canonicalSelectionModelKey(config, nextModelSource.selection.model, {
+    allowCustomProviderPrefixFallback: nextModelSource.allowCustomProviderPrefixFallback === true,
+  });
+  return canonical === formatModelKey(model.providerId, model.modelId)
+    ? nextModelSource
+    : undefined;
 }
 
 function resolveContextWindow(input: {
@@ -785,11 +949,18 @@ function firstNumber(
   return undefined;
 }
 
+function contributorFor(
+  sources: readonly AgentModelSelectionSource[],
+  field: Exclude<keyof AgentModelSelectionInput, 'model'>,
+): AgentModelSelectionSource | undefined {
+  return sources.find((source) => source.selection?.[field] !== undefined);
+}
+
 function sourceFor(
   sources: readonly AgentModelSelectionSource[],
   field: Exclude<keyof AgentModelSelectionInput, 'model'>,
 ): string | undefined {
-  return sources.find((source) => source.selection?.[field] !== undefined)?.source;
+  return contributorFor(sources, field)?.source;
 }
 
 function defaultsMissingEffortOff(

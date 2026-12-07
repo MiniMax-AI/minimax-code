@@ -11,3 +11,5 @@ export {
   bindRuntimeServicePromptLifecycle,
   createRuntimePromptAuthNotifier,
 } from './runtime/runtime-service-composition.js';
+
+export { resolveBuiltinPromptAssetsDir } from './managed-desktop-prompts.js';

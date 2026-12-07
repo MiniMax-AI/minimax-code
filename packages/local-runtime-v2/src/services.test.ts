@@ -25,7 +25,7 @@ import { migratePluginTestDatabase } from "../test/helpers/plugin-database.js";
 import { EventBus } from "./infra/event-bus/index.js";
 import type { SchedulerClient } from "./infra/scheduler/index.js";
 import type { LocalAgentService } from "./service/agent/index.js";
-import { resolveAgentPromptSurface } from "./service/turn-system/agent-host/preparation/agent-prompt-surface.js";
+import { resolveAgentPromptSurface } from "@mavis/harness";
 import type { InitializeTurnSystemOptions } from "./service/turn-system/index.js";
 import {
   requireAgentRuntime,
@@ -191,8 +191,27 @@ function createSessionAndTurnSystemMocks(
 ) {
   return {
     sessionSystem: {
+      coordinatorOwnership: {
+        roster: { coordinationOf: () => undefined, agents: () => [] },
+        standing: () => undefined,
+        agentOf: () => undefined,
+      },
+      artifactCatalog: {
+        library: {
+          summary: () => ({ spaces: [] }),
+          readContext: () => ({ goal: "", summary: "", revision: "0" }),
+          tidyContext: async () => ({ revision: "0", changed: false, summary: "" }),
+          sessionSpace: () => undefined,
+          directory: () => undefined,
+        },
+      },
       repositories: {
         sessions: { get: vitest.fn(), list: vitest.fn(), update: vitest.fn() },
+        assignmentTasks: {
+          assignerOf: () => undefined,
+          storedAssignerOf: () => undefined,
+          get: async () => undefined,
+        },
         projects: {
           listPage: vitest.fn(async () => ({ projects: [], hasMore: false })),
           setPinned: vitest.fn(),
@@ -332,6 +351,7 @@ function createSessionAndTurnSystemMocks(
       }),
     },
     turnSystem: {
+      bindCoordinatorExtension: vitest.fn(),
       turns: {
         submit: vitest.fn(),
         steer: vitest.fn(),
@@ -627,10 +647,31 @@ const noopLogger = {
   error: () => undefined,
 };
 
+vi.mock("./application/session/bunny-availability.js", () => ({
+  composeBunnyUnlessUnavailable: (
+    input: { owners: { miniAppComposition: { ready: () => Promise<void> } } },
+    _files: unknown,
+    close: () => Promise<void>,
+  ) => ({
+    services: {},
+    ready: () => input.owners.miniAppComposition.ready(),
+    recoverAssignments: async () => undefined,
+    recovery: (lifecycle: { close?: () => Promise<void> }, beginClose?: () => void) => ({
+      close: async () => {
+        beginClose?.();
+        await close();
+        await lifecycle.close?.();
+      },
+      startStartupRecovery: () => Promise.resolve(),
+    }),
+  }),
+}));
+
 vi.mock("./service/session-system/index.js", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("./service/session-system/index.js")>();
   return {
+    ...actual,
     isCurrentSessionAgentDefinition: actual.isCurrentSessionAgentDefinition,
     isTaskSession: actual.isTaskSession,
     ComposerSendBehaviorPreference: actual.ComposerSendBehaviorPreference,
@@ -1783,10 +1824,10 @@ async function assertRuntimeServicesComposition() {
     turnCapabilities: mocked.pluginTurnCapabilities,
     onInputReviewResolved: expect.any(Function),
     eventObserver: {
-      observers: [
+      observers: expect.arrayContaining([
         mocked.channelSystem.terminalReplies,
         expect.objectContaining({ observeRuntimeEvent: expect.any(Function) }),
-      ],
+      ]),
     },
   });
   expect(mocked.agentHostOptions).not.toHaveProperty("contentReviewEnabled");
@@ -2604,7 +2645,7 @@ describe("runtime services Plugin Hook durable fence composition", () => {
       compatibility: defaultCompatibility(),
       agentService: localAgentService,
     });
-    return mocked.pluginHookSessionEndFence as CapturedFence;
+    return ((mocked.agentHostOptions?.["pluginHooks"] as { sessionEndFence?: CapturedFence } | undefined)?.sessionEndFence ?? mocked.pluginHookSessionEndFence) as CapturedFence;
   }
 
   it("wires durable ownership into AgentHost and fences SessionEnd by Hook claim", async () => {

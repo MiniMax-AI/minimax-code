@@ -1,5 +1,9 @@
+export interface AgentHostTurnCapabilityPreparation {
+  readonly runtimeTools: readonly any[];
+  readonly runtimeToolBindings: readonly any[];
+}
 import type {
-  AgentHostTurnCapabilityPreparation,
+
   AgentHostTurnCapabilityView,
 } from '../turn-system/index.js';
 import type { ConnectorRuntimePort } from './app/runtime.js';

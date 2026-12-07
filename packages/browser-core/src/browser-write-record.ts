@@ -159,7 +159,6 @@ export function browserWriteTarget(action: string, input: Record<string, unknown
   return target.slice(0, MAX_TARGET_TEXT);
 }
 
-/** Outcome of a write that returned a result. */
 export function classifyBrowserWriteResult(result: unknown): {
   outcome: BrowserWriteOutcome;
   reason?: BrowserUncertainWriteReason;

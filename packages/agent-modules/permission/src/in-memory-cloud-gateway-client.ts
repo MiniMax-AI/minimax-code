@@ -60,7 +60,6 @@ export class InMemoryCloudGatewayClient implements CloudGatewayClient {
     return this.picker(req);
   }
 
-  /** Reset the recorded request log. */
   clear(): void {
     this.requests.length = 0;
   }

@@ -5,13 +5,20 @@ import { join } from 'node:path';
 import {
   canonicalActiveHistoryRevision,
   selectCanonicalHistorySource,
+  verifyCanonicalHistorySnapshotFile,
   type CanonicalHistoryEnvelope,
   type CanonicalHistoryFileAdapter,
 } from '../../sessions/representation/canonical-history-contract.js';
+import { repairCanonicalHistory } from './canonical-history-recovery.js';
 import {
   normalizeLegacyHistoryForMessages,
   type LegacyHistoryNormalizationResult,
 } from './legacy-history-normalizer.js';
+import {
+  canonicalSnapshotCodec,
+  listSnapshotNames,
+  type CanonicalSnapshotEntry,
+} from './mutation/canonical-history-scanner.js';
 import type { SessionHistoryPaths } from './session-history-paths.js';
 
 type CanonicalHistoryMigrationSource = 'ledger-snapshot' | 'sqlite-rows' | 'sqlite-blob' | 'empty';
@@ -161,23 +168,111 @@ async function verifyExistingTarget(
   observedTarget: readonly CanonicalHistoryEnvelope[],
   candidate: readonly CanonicalHistoryEnvelope[],
 ): Promise<MaterializedHistory> {
-  const target = await options.files.readStrict(options.paths.messages);
-  if (canonicalActiveHistoryRevision(observedTarget) !== canonicalActiveHistoryRevision(target)) {
+  const decoded = await options.files.readEnvelopesStrict(options.paths.messages);
+  const observed = repairCanonicalHistory(observedTarget, { allowPendingToolCallTail: true });
+  const recovery = repairCanonicalHistory(decoded, { allowPendingToolCallTail: true });
+  const target = recovery.records;
+  if (canonicalActiveHistoryRevision(observed.records) !== canonicalActiveHistoryRevision(target)) {
     throw new Error(
       `Canonical history target changed during materialization: ${options.sessionId}`,
     );
   }
-  if (canonicalActiveHistoryRevision(target) !== canonicalActiveHistoryRevision(candidate)) {
+  const materialization = await classifyExistingTarget(options, target, candidate);
+  if (!materialization) {
     throw new Error(`Canonical history materialization is ambiguous: ${options.sessionId}`);
   }
-  return { records: target, materialization: 'matched-target' };
+  if (recovery.issues.length > 0) {
+    await options.files.replaceActive(options.paths.messages, target);
+  }
+  return { records: target, materialization };
+}
+
+async function classifyExistingTarget(
+  options: CanonicalHistoryMaterializerOptions,
+  target: readonly CanonicalHistoryEnvelope[],
+  candidate: readonly CanonicalHistoryEnvelope[],
+): Promise<MaterializationMode | undefined> {
+  if (canonicalActiveHistoryRevision(target) === canonicalActiveHistoryRevision(candidate)) {
+    return 'matched-target';
+  }
+  if (target.length === 0) return undefined;
+  if (candidate.length === 0) return 'target-only';
+  if (isTargetContainedBaseline(target, candidate)) return 'target-contained-baseline';
+  if (await hasCompactedLineageFromCandidate(options, target, candidate)) {
+    return 'target-contained-baseline';
+  }
+  return undefined;
+}
+
+function isTargetContainedBaseline(
+  target: readonly CanonicalHistoryEnvelope[],
+  candidate: readonly CanonicalHistoryEnvelope[],
+): boolean {
+  if (target.length < candidate.length) return false;
+  return (
+    canonicalActiveHistoryRevision(target.slice(0, candidate.length)) ===
+    canonicalActiveHistoryRevision(candidate)
+  );
+}
+
+async function hasCompactedLineageFromCandidate(
+  options: CanonicalHistoryMaterializerOptions,
+  target: readonly CanonicalHistoryEnvelope[],
+  candidate: readonly CanonicalHistoryEnvelope[],
+): Promise<boolean> {
+  const generation = target[0]?.history_artifact?.generation;
+  if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1) {
+    return false;
+  }
+  const codec = canonicalSnapshotCodec(options.paths.snapshots);
+  const entries = await listSnapshotNames(options.paths.snapshots);
+  let currentHead: readonly CanonicalHistoryEnvelope[] = target;
+  for (let currentGen = generation; currentGen > 0; currentGen -= 1) {
+    const step = await readVerifiedParentSnapshot({
+      codec,
+      entries,
+      currentHead,
+      currentGen,
+      candidateLength: candidate.length,
+    });
+    if (!step) return false;
+    if (step.generation === 0) return isTargetContainedBaseline(step.captured, candidate);
+    currentHead = step.captured;
+  }
+  return false;
+}
+
+async function readVerifiedParentSnapshot(input: {
+  readonly codec: ReturnType<typeof canonicalSnapshotCodec>;
+  readonly entries: readonly CanonicalSnapshotEntry[];
+  readonly currentHead: readonly CanonicalHistoryEnvelope[];
+  readonly currentGen: number;
+  readonly candidateLength: number;
+}): Promise<
+  { readonly generation: number; readonly captured: CanonicalHistoryEnvelope[] } | undefined
+> {
+  const pointer = input.codec.parentOf(input.currentHead, input.currentGen, input.entries);
+  const entry = pointer
+    ? input.entries.find(
+        (item) =>
+          item.generation === pointer.generation && item.compactionId === pointer.compactionId,
+      )
+    : undefined;
+  if (!pointer?.revision || !entry) return undefined;
+  if (!entry.regular) throw new Error(`Unsafe canonical history snapshot: ${entry.path}`);
+  const limit = entry.generation === 0 ? input.candidateLength : 1;
+  const captured: CanonicalHistoryEnvelope[] = [];
+  await verifyCanonicalHistorySnapshotFile(entry.path, pointer.revision, (envelope, index) => {
+    if (index < limit) captured.push(envelope);
+  });
+  return { generation: entry.generation, captured };
 }
 
 async function verifyMaterializedTarget(
   options: CanonicalHistoryMaterializerOptions,
   expected: readonly CanonicalHistoryEnvelope[],
 ): Promise<readonly CanonicalHistoryEnvelope[]> {
-  const verified = await options.files.readStrict(options.paths.messages);
+  const verified = await options.files.readActiveStrict(options.paths.messages);
   if (canonicalActiveHistoryRevision(verified) !== canonicalActiveHistoryRevision(expected)) {
     throw new Error(`Canonical history materialization verification failed: ${options.sessionId}`);
   }

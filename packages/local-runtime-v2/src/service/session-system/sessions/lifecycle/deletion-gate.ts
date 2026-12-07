@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
+import { sessionLocks, isDeletionOwnerKind } from '../../../../infra/db/schema/turn.js';
 import type { QueueEnqueueAdmission } from '../../queue/repo/contract.js';
 
 export type SessionDeletionStartResult =
@@ -23,7 +24,7 @@ export interface SessionDeletionGateOptions {
  * Coordinates deletion only inside the owning local-runtime process.
  *
  * Durable Turn settlement remains in TurnSystem. The Session gate deliberately
- * does not persist deletion state or fence unrelated Session tree mutations.
+ * reads the existing durable Turn deletion fence but does not persist another state.
  */
 export class SessionDeletionGate {
   readonly turnAdmission: TurnSessionAdmission;
@@ -53,12 +54,33 @@ export class SessionDeletionGate {
     this.deleting.delete(sessionId);
   }
 
+  /**
+   * Point-in-time read of the same deletion facts admission rejects on. Reserves
+   * nothing; a caller uses it to avoid starting work a deleting Session owns.
+   */
+  isDeleting(sessionId: string): boolean {
+    if (this.deleting.has(sessionId)) return true;
+    const lock = this.options.db
+      .select({ ownerKind: sessionLocks.ownerKind })
+      .from(sessionLocks)
+      .where(eq(sessionLocks.sessionId, sessionId))
+      .get();
+    return isDeletionOwnerKind(lock?.ownerKind);
+  }
+
   private turnRejection(
     db: AppDb,
     sessionId: string,
   ): 'invalid-session' | 'session-deleting' | undefined {
     if (!sessionExists(db, sessionId)) return 'invalid-session';
-    return this.deleting.has(sessionId) ? 'session-deleting' : undefined;
+    const lock = db
+      .select({ ownerKind: sessionLocks.ownerKind })
+      .from(sessionLocks)
+      .where(eq(sessionLocks.sessionId, sessionId))
+      .get();
+    return this.deleting.has(sessionId) || isDeletionOwnerKind(lock?.ownerKind)
+      ? 'session-deleting'
+      : undefined;
   }
 
   private queueRejection(

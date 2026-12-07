@@ -32,9 +32,6 @@ import { decideMcpAllow, findMcpSubjectRule } from './mcp-rule-subject.js';
 
 export type { ToolCheckResult } from './types.js';
 
-// ---------------------------------------------------------------------------
-// Tool permission checker interface
-// ---------------------------------------------------------------------------
 
 /**
  * Interface that tool-specific permission checkers must implement.
@@ -76,9 +73,6 @@ function checkerFailureMessage(error: unknown): string {
   return message || 'Unknown tool permission checker failure';
 }
 
-// ---------------------------------------------------------------------------
-// PermissionEngine
-// ---------------------------------------------------------------------------
 
 /**
  * Tool-checker registry with selectable Core and legacy Engine policy paths.
@@ -108,9 +102,6 @@ export class PermissionEngine {
     logger.debug(ctx, `Registered tool permission checker: toolName=${toolName}`);
   }
 
-  /**
-   * Unregister a tool-specific permission checker.
-   */
   unregisterToolPermissionChecker(toolName: string): void {
     const ctx = backgroundCtx();
     this.checkers.delete(toolName);
@@ -209,14 +200,12 @@ export class PermissionEngine {
     // Step 1: Reject check (hard block, bypass-immune)
     // -----------------------------------------------------------------------
 
-    // 1a. Whole tool in deny rules?
     const denyRule = hasWholeToolRule(context, toolName, 'deny');
     if (denyRule) {
       logger.debug(ctx, `Step 1a: Tool denied by whole-tool deny rule: toolName=${toolName}`);
       return { behavior: 'deny', reason: { type: 'rule', rule: denyRule } };
     }
 
-    // Also check MCP server-level deny rules
     const mcpDenyRule =
       this.findMcpServerRule(toolName, context, 'deny') ??
       findMcpSubjectRule(options.mcpRuleSubject, context, 'deny');
@@ -258,7 +247,6 @@ export class PermissionEngine {
     // 1b. Whole tool in ask rules? → ASK (sandbox exception)
     const askRule = hasWholeToolRule(context, toolName, 'ask');
     if (askRule) {
-      // Sandbox exception: bash tool + sandbox enabled + autoAllowBashIfSandboxed
       if (toolName === 'bash' && context.sandboxEnabled && context.autoAllowBashIfSandboxed) {
         logger.debug(ctx, `Step 1b: Bash ask rule bypassed by sandbox: toolName=${toolName}`);
         // Don't return ASK — let it fall through to further checks
@@ -278,7 +266,6 @@ export class PermissionEngine {
       }
     }
 
-    // Also check MCP server-level ask rules
     const mcpAskRule =
       this.findMcpServerRule(toolName, context, 'ask') ??
       findMcpSubjectRule(options.mcpRuleSubject, context, 'ask');
@@ -303,7 +290,6 @@ export class PermissionEngine {
       };
     }
 
-    // 1e. requiresUserInteraction? → ASK
     if (isInteractiveTool(context, toolName)) {
       logger.debug(ctx, `Step 1e: Tool requires user interaction: toolName=${toolName}`);
       return {
@@ -460,10 +446,6 @@ export class PermissionEngine {
       rewrittenInput: toolCheckResult?.rewrittenInput,
     };
   }
-
-  // -------------------------------------------------------------------------
-  // Private helpers
-  // -------------------------------------------------------------------------
 
   private notifyCheckerDecision(
     options: PermissionCheckOptions,

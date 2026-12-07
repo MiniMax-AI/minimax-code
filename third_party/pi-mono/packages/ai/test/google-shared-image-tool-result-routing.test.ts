@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { convertMessages } from "../src/providers/google-shared.ts";
 import type { Context, Model } from "../src/types.ts";
 
-function makeModel<TApi extends "google-generative-ai">(
+function makeModel<TApi extends "google-generative-ai" | "google-vertex">(
 	api: TApi,
 	provider: Model<TApi>["provider"],
 	id: string,
@@ -98,5 +98,134 @@ describe("google-shared image tool result routing", () => {
 		expect(imageResponse).toBeTruthy();
 		expect(imageResponse?.parts).toHaveLength(1);
 		expect(imageResponse?.parts?.[0]?.inlineData).toBeTruthy();
+	});
+});
+
+/** A clean user message, then an unsigned tool call from another model and its result. */
+function makeCrossModelToolTurn(model: { api: string; provider: string; id: string }): Context {
+	const now = Date.now();
+	return {
+		messages: [
+			{ role: "user", content: "read the files", timestamp: now },
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call_a", name: "read", arguments: { path: "a.txt" } }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: now,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call_a",
+				toolName: "read",
+				content: [{ type: "text", text: "alpha text" }],
+				isError: false,
+				timestamp: now,
+			},
+		],
+	};
+}
+
+const USER_IMAGE_MESSAGE = {
+	role: "user" as const,
+	content: [
+		{ type: "text" as const, text: "see this" },
+		{ type: "image" as const, data: "xyz", mimeType: "image/png" },
+	],
+	timestamp: Date.now(),
+};
+
+describe("google-shared placeholder signatures when a user message joins the tool turn", () => {
+	it("signs the cross-model call when a user image joins the function responses", () => {
+		const model = makeModel("google-generative-ai", "google", "gemini-4-carbon");
+		const context = makeCrossModelToolTurn({ ...model, id: "other-model", provider: "other" });
+		context.messages.push({ ...USER_IMAGE_MESSAGE, timestamp: Date.now() });
+		const contents = convertMessages(model, context);
+
+		expect(contents.map((content) => content.role)).toEqual(["user", "model", "user"]);
+		const parts = contents[2].parts ?? [];
+		expect(parts[0]?.functionResponse).toBeTruthy();
+		expect(parts.slice(1)).toEqual([{ text: "see this" }, { inlineData: { mimeType: "image/png", data: "xyz" } }]);
+		// The merged block still carries a function response, so Gemini stays in the tool turn
+		// and validates the unsigned cross-model step of that turn.
+		expect(contents[1].parts?.find((part) => part.functionCall)?.thoughtSignature).toBe(
+			"skip_thought_signature_validator",
+		);
+	});
+
+	it("signs the cross-model call when deferred tool media precedes a plain user message", () => {
+		const model = makeModel("google-generative-ai", "google", "gemini-4-carbon");
+		const context = makeCrossModelToolTurn({ ...model, id: "other-model", provider: "other" });
+		const lastResult = context.messages[context.messages.length - 1];
+		if (lastResult.role === "toolResult") {
+			lastResult.content = [{ type: "image", data: "abc", mimeType: "video/mp4" }];
+		}
+		context.messages.push({ role: "user", content: "what now?", timestamp: Date.now() });
+		const contents = convertMessages(model, context);
+
+		const parts = contents[2].parts ?? [];
+		expect(parts[0]?.functionResponse).toBeTruthy();
+		expect(parts.slice(1)).toEqual([
+			{ text: "Tool result media from read:" },
+			{ inlineData: { mimeType: "video/mp4", data: "abc" } },
+			{ text: "what now?" },
+		]);
+		expect(contents[1].parts?.find((part) => part.functionCall)?.thoughtSignature).toBe(
+			"skip_thought_signature_validator",
+		);
+	});
+
+	it("leaves the cross-model call unsigned once a later user message opens a new turn", () => {
+		const model = makeModel("google-generative-ai", "google", "gemini-4-carbon");
+		const context = makeCrossModelToolTurn({ ...model, id: "other-model", provider: "other" });
+		context.messages.push(
+			{ ...USER_IMAGE_MESSAGE, timestamp: Date.now() },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "Done" }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			},
+			{ role: "user", content: "next question", timestamp: Date.now() },
+		);
+		const contents = convertMessages(model, context);
+
+		expect(contents.map((content) => content.role)).toEqual(["user", "model", "user", "model", "user"]);
+		expect(contents[4].parts?.some((part) => part.functionResponse)).toBe(false);
+		expect(contents[1].parts?.find((part) => part.functionCall)?.thoughtSignature).toBeUndefined();
+		expect(JSON.stringify(contents)).not.toContain("skip_thought_signature_validator");
+	});
+
+	it("does not add skip_thought_signature_validator for Vertex", () => {
+		const model = makeModel("google-vertex", "google-vertex", "gemini-4-carbon");
+		const context = makeCrossModelToolTurn({ ...model, id: "other-model", provider: "other" });
+		context.messages.push({ ...USER_IMAGE_MESSAGE, timestamp: Date.now() });
+		const contents = convertMessages(model, context);
+
+		const parts = contents[2].parts ?? [];
+		expect(parts[0]?.functionResponse).toBeTruthy();
+		expect(contents[1].parts?.find((part) => part.functionCall)?.thoughtSignature).toBeUndefined();
+		expect(JSON.stringify(contents)).not.toContain("skip_thought_signature_validator");
 	});
 });

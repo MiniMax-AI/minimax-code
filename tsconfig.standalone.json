@@ -100,6 +100,9 @@
       "@mavis/agent-extension": [
         "./packages/agent-extension/src/index.ts"
       ],
+      "@mavis/agent-extension/miniapp-diagnostics": [
+        "./packages/agent-extension/src/miniapp-diagnostics.ts"
+      ],
       "@mavis/agent-extension/output-limit-recovery": [
         "./packages/agent-extension/src/output-limit-recovery.ts"
       ],
@@ -112,6 +115,9 @@
       "@mavis/agent-runtime": [
         "./packages/agent-runtime/src/index.ts"
       ],
+      "@mavis/agent-runtime/testing": [
+        "./packages/agent-runtime/src/testing/index.ts"
+      ],
       "@mavis/agent-tools": [
         "./packages/agent-tools/src/index.ts"
       ],
@@ -121,6 +127,9 @@
       "@mavis/agent-tools/core-tools": [
         "./packages/agent-tools/src/core-tools/index.ts"
       ],
+      "@mavis/agent-tools/cron": [
+        "./packages/agent-tools/src/cron/tool-defs.ts"
+      ],
       "@mavis/agent-tools/desktop": [
         "./packages/agent-tools/src/desktop/index.ts"
       ],
@@ -129,6 +138,12 @@
       ],
       "@mavis/agent-tools/desktop/matrix-client": [
         "./packages/agent-tools/src/desktop/matrix-client.ts"
+      ],
+      "@mavis/agent-tools/desktop/matrix-mcp-stdio": [
+        "./packages/agent-tools/src/desktop/matrix-mcp-stdio.ts"
+      ],
+      "@mavis/agent-tools/desktop/space-drive-backend": [
+        "./packages/agent-tools/src/desktop/space-drive-backend.ts"
       ],
       "@mavis/agent-tools/desktop/subagent-roles": [
         "./packages/agent-tools/src/desktop/subagent-roles.ts"
@@ -141,6 +156,9 @@
       ],
       "@mavis/agent-tools/multimodal-attachments": [
         "./packages/agent-tools/src/shared/multimodal-attachments.ts"
+      ],
+      "@mavis/agent-tools/namespaced-tools": [
+        "./packages/agent-tools/src/namespaced-tools/index.ts"
       ],
       "@mavis/agent-tools/plugin-hooks": [
         "./packages/agent-tools/src/plugin-hooks/index.ts"
@@ -157,17 +175,26 @@
       "@mavis/agent-tools/read-contract": [
         "./packages/agent-tools/src/shared/read-contract.ts"
       ],
+      "@mavis/agent-tools/send-to-user": [
+        "./packages/agent-tools/src/send-to-user/index.ts"
+      ],
       "@mavis/agent-tools/shell-quote": [
         "./packages/agent-tools/src/shared/shell-quote.ts"
       ],
       "@mavis/agent-tools/skill-catalog-window": [
         "./packages/agent-tools/src/skill-catalog-window/index.ts"
       ],
+      "@mavis/agent-tools/space": [
+        "./packages/agent-tools/src/space/index.ts"
+      ],
       "@mavis/agent-tools/tool-policy": [
         "./packages/agent-tools/src/tool-policy/index.ts"
       ],
       "@mavis/background-task": [
         "./packages/agent-modules/background-task/src/index.ts"
+      ],
+      "@mavis/background-task/local": [
+        "./packages/agent-modules/background-task/src/local.ts"
       ],
       "@mavis/browser-core": [
         "./packages/browser-core/src/index.ts"
@@ -204,6 +231,15 @@
       ],
       "@mavis/goal": [
         "./packages/agent-modules/goal/src/index.ts"
+      ],
+      "@mavis/harness": [
+        "./packages/harness/src/index.ts"
+      ],
+      "@mavis/harness/compaction": [
+        "./packages/harness/src/compaction/index.ts"
+      ],
+      "@mavis/harness/testing": [
+        "./packages/harness/src/testing/index.ts"
       ],
       "@mavis/local-runtime": [
         "./packages/local-runtime/src/index.ts"
@@ -265,6 +301,9 @@
       "@mavis/permission": [
         "./packages/agent-modules/permission/src/index.ts"
       ],
+      "@mavis/permission/plugin-hook-permission-port": [
+        "./packages/agent-modules/permission/src/plugin-hook-permission-port.ts"
+      ],
       "@mavis/plugin-hooks": [
         "./packages/agent-modules/plugin-hooks/src/index.ts"
       ],
@@ -289,6 +328,9 @@
       "@mavis/shared/agent-avatar": [
         "./packages/shared/src/agent-avatar.ts"
       ],
+      "@mavis/shared/agent-coordination": [
+        "./packages/shared/src/agent-coordination.ts"
+      ],
       "@mavis/shared/agent-mention": [
         "./packages/shared/src/agent-mention/index.ts"
       ],
@@ -300,6 +342,15 @@
       ],
       "@mavis/shared/bounded-json-stringify": [
         "./packages/shared/src/bounded-json-stringify.ts"
+      ],
+      "@mavis/shared/bunny-assignment-purpose": [
+        "./packages/shared/src/bunny-assignment-purpose.ts"
+      ],
+      "@mavis/shared/bunny-links": [
+        "./packages/shared/src/bunny-links.ts"
+      ],
+      "@mavis/shared/bunny-task-report": [
+        "./packages/shared/src/bunny-task-report.ts"
       ],
       "@mavis/shared/byok-error-attribution": [
         "./packages/shared/src/byok-error-attribution.ts"
@@ -313,6 +364,9 @@
       "@mavis/shared/daily-signin": [
         "./packages/shared/src/daily-signin.ts"
       ],
+      "@mavis/shared/drive-assets": [
+        "./packages/shared/src/drive-assets.ts"
+      ],
       "@mavis/shared/eval-meta-info": [
         "./packages/shared/src/eval-meta-info.ts"
       ],
@@ -324,6 +378,9 @@
       ],
       "@mavis/shared/global-events": [
         "./packages/shared/src/global-events.ts"
+      ],
+      "@mavis/shared/goal-verifier-purpose": [
+        "./packages/shared/src/goal-verifier-purpose.ts"
       ],
       "@mavis/shared/hard-link-support": [
         "./packages/shared/src/hard-link-support.ts"
@@ -379,8 +436,17 @@
       "@mavis/shared/local-runtime-paths": [
         "./packages/shared/src/local-runtime-paths.ts"
       ],
+      "@mavis/shared/local-runtime-safety": [
+        "./packages/shared/src/local-runtime-safety.ts"
+      ],
+      "@mavis/shared/local-user-input": [
+        "./packages/shared/src/local-user-input.ts"
+      ],
       "@mavis/shared/logging": [
         "./packages/shared/src/logging/index.ts"
+      ],
+      "@mavis/shared/logging/provider-error-summary": [
+        "./packages/shared/src/logging/provider-error-summary.ts"
       ],
       "@mavis/shared/logging/redact-log-secret": [
         "./packages/shared/src/logging/redact-log-secret.ts"
@@ -391,14 +457,23 @@
       "@mavis/shared/mavis-widget-types": [
         "./packages/shared/src/mavis-widget-types.ts"
       ],
+      "@mavis/shared/mcode-context-mode": [
+        "./packages/shared/src/mcode-context-mode.ts"
+      ],
       "@mavis/shared/mcp-invoke-arguments": [
         "./packages/shared/src/mcp-invoke-arguments.ts"
       ],
       "@mavis/shared/media-asset-meta": [
         "./packages/shared/src/media-asset-meta.ts"
       ],
+      "@mavis/shared/memory-context-budget": [
+        "./packages/shared/src/memory-context-budget.ts"
+      ],
       "@mavis/shared/memory-limits": [
         "./packages/shared/src/memory-limits.ts"
+      ],
+      "@mavis/shared/memory-version": [
+        "./packages/shared/src/memory-version.ts"
       ],
       "@mavis/shared/metrics-proxy": [
         "./packages/shared/src/metrics-proxy.ts"
@@ -424,14 +499,26 @@
       "@mavis/shared/platform-error-codes": [
         "./packages/shared/src/platform-error-codes.ts"
       ],
+      "@mavis/shared/plugin-id": [
+        "./packages/shared/src/plugin-id.ts"
+      ],
       "@mavis/shared/plugin-mention": [
         "./packages/shared/src/plugin-mention.ts"
+      ],
+      "@mavis/shared/pptx-rendering": [
+        "./packages/shared/src/pptx-rendering.ts"
       ],
       "@mavis/shared/product-build-identity": [
         "./packages/shared/src/product-build-identity.ts"
       ],
       "@mavis/shared/product-time": [
         "./packages/shared/src/product-time.ts"
+      ],
+      "@mavis/shared/project-bound-miniapp": [
+        "./packages/shared/src/project-bound-miniapp.ts"
+      ],
+      "@mavis/shared/project-icon": [
+        "./packages/shared/src/project-icon.ts"
       ],
       "@mavis/shared/questionnaire": [
         "./packages/shared/src/questionnaire.ts"
@@ -451,6 +538,9 @@
       "@mavis/shared/safety-check-v2": [
         "./packages/shared/src/safety-check-v2.ts"
       ],
+      "@mavis/shared/segment-context-budget": [
+        "./packages/shared/src/segment-context-budget.ts"
+      ],
       "@mavis/shared/sensitive-paths": [
         "./packages/shared/src/sensitive-paths.ts"
       ],
@@ -465,6 +555,9 @@
       ],
       "@mavis/shared/storage-cleanup": [
         "./packages/shared/src/storage-cleanup.ts"
+      ],
+      "@mavis/shared/subagent-model-rules": [
+        "./packages/shared/src/subagent-model-rules.ts"
       ],
       "@mavis/shared/subagent-roles": [
         "./packages/shared/src/subagent-roles.ts"

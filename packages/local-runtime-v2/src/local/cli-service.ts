@@ -89,6 +89,22 @@ import type {
 } from "@mavis/conversation-contract";
 
 import type {
+  CliArtifactPage,
+  CliArtifactQuery,
+  CliBunnyAssignment,
+  CliBunnyAssignmentPort,
+  CliBunnySpace,
+  CliDispatchedTaskSession,
+  CliSessionSystemPort,
+} from "./cli-contract.js";
+export type {
+  CliArtifactPage,
+  CliArtifactQuery,
+  CliBunnyAssignment,
+  CliBunnySpace,
+  CliDispatchedTaskSession,
+} from "./cli-contract.js";
+import type {
   ConversationApplication,
   ConversationSendMessageRequest,
   ConversationSendOptions,
@@ -104,10 +120,30 @@ import type {
   McpAuthTestResult,
 } from "../application/session/process-local-application-contract.js";
 
+export interface CliBunnyViewState {
+  readonly panelOpen: boolean;
+  readonly spaceId?: string;
+  readonly reportedAtMs: number;
+}
+
+interface CliBunnyPort {
+  ensure(): Promise<{ bunny: { agentName: string; mainSessionId: string } }>;
+  viewState(): CliBunnyViewState | undefined;
+  reportViewState(input: Omit<CliBunnyViewState, "reportedAtMs">): void;
+}
+
+interface CliBunnyWorklinePort {
+  list(): Promise<readonly { id: string; name: string }[]>;
+}
+
 export interface CliServiceOptions {
   readonly applications: RuntimeApplications;
   readonly application: LocalRuntimeApplication;
   readonly conversation: ConversationApplication;
+  readonly bunny?: CliBunnyPort;
+  readonly worklines?: CliBunnyWorklinePort;
+  readonly assignments?: CliBunnyAssignmentPort;
+  readonly sessionSystem?: CliSessionSystemPort;
   readonly sessionActivity?: SessionActivityApplication;
 }
 
@@ -721,13 +757,6 @@ export class CliService {
     return this.options.application.configuration?.setPtcEnabled?.({ enabled });
   }
 
-  getAdvisorEnabled(): Promise<boolean> | undefined {
-    return this.options.application.configuration?.getAdvisorEnabled?.();
-  }
-
-  setAdvisorEnabled(enabled: boolean): Promise<boolean> | undefined {
-    return this.options.application.configuration?.setAdvisorEnabled?.({ enabled });
-  }
 
   listModels(input?: Parameters<NonNullable<LocalRuntimeApplication['models']>['list']>[0]) {
     return this.requireCapability('models', 'Model').list(input);
@@ -962,6 +991,96 @@ export class CliService {
     return mcp.listMcpCapabilities
       ? mcp.listMcpCapabilities({ keyword: input.keyword, context })
       : mcp.listLocalMcpServers(input);
+  }
+
+
+  /** Ensures Bunny exists and returns its (hidden) root Session identity. */
+  async getBunnyRoot(): Promise<{ agentName: string; mainSessionId: string }> {
+    const { bunny } = await this.requireBunny().ensure();
+    return { agentName: bunny.agentName, mainSessionId: bunny.mainSessionId };
+  }
+
+  getBunnyViewState(): CliBunnyViewState | undefined {
+    return this.requireBunny().viewState();
+  }
+
+  reportBunnyViewState(input: { panelOpen: boolean; spaceId?: string }): void {
+    this.requireBunny().reportViewState(
+      input.panelOpen && input.spaceId
+        ? { panelOpen: true, spaceId: input.spaceId }
+        : { panelOpen: false },
+    );
+  }
+
+  async listBunnySpaces(): Promise<CliBunnySpace[]> {
+    const worklines = this.options.worklines;
+    if (!worklines) throw new Error("Runtime does not expose Bunny spaces.");
+    return (await worklines.list()).map(({ id, name }) => ({ id, name }));
+  }
+
+  async listBunnyOpenAssignments(agentName: string, limit = 20): Promise<CliBunnyAssignment[]> {
+    const assignments = this.options.assignments;
+    if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
+    return (await assignments.list(agentName, limit))
+      .filter((status) => !status.assignment?.completion)
+      .map((status) => ({
+        sessionId: status.session.sessionId,
+        title: status.session.title?.trim() || status.session.sessionId,
+        state: status.state,
+        ...(status.worklineId ? { spaceId: status.worklineId } : {}),
+      }));
+  }
+
+  async getDispatchedTaskAssigner(sessionId: string): Promise<string | undefined> {
+    const assignments = this.options.assignments;
+    if (!assignments) return undefined;
+    return assignments.assignerSessionOf(sessionId);
+  }
+
+  async listDispatchedTaskSessions(
+    assignerSessionIds: readonly string[],
+    limit?: number,
+  ): Promise<CliDispatchedTaskSession[]> {
+    const assignments = this.options.assignments;
+    if (!assignments) throw new Error("Runtime does not expose Bunny assignments.");
+    return (await assignments.listDispatched(assignerSessionIds, limit)).map(
+      ({ sessionId, assignerSessionId, session, completionState }) => ({
+        sessionId,
+        assignerSessionId,
+        ...(completionState ? { assignmentCompletionState: completionState } : {}),
+        agentName: session.agentName,
+        ...(session.title ? { title: session.title } : {}),
+        sessionType: session.sessionType,
+        ...(session.sessionKind ? { sessionKind: session.sessionKind } : {}),
+        ...(session.purpose ? { purpose: session.purpose } : {}),
+        ...(session.archived === undefined ? {} : { archived: session.archived }),
+        ...(session.workspaceDir ? { workspaceDir: session.workspaceDir } : {}),
+        createdAtMs: session.createdAtMs,
+        updatedAtMs: session.updatedAtMs,
+        status: session.status,
+        ...(session.errorMessage ? { errorMessage: session.errorMessage } : {}),
+      }),
+    );
+  }
+
+  async listArtifacts(query: CliArtifactQuery = {}): Promise<CliArtifactPage> {
+    const catalog = this.options.sessionSystem?.artifactCatalog;
+    if (!catalog) throw new Error("Runtime does not expose the artifact catalog.");
+    return catalog.list(query);
+  }
+
+  getAdvisorEnabled(): Promise<boolean> | undefined {
+    return this.options.application.configuration?.getAdvisorEnabled?.();
+  }
+
+  setAdvisorEnabled(enabled: boolean): Promise<boolean> | undefined {
+    return this.options.application.configuration?.setAdvisorEnabled?.({ enabled });
+  }
+
+  private requireBunny(): CliBunnyPort {
+    const bunny = this.options.bunny;
+    if (!bunny) throw new Error("Runtime does not expose Bunny.");
+    return bunny;
   }
 
   private requireQuestionnaires(): NonNullable<

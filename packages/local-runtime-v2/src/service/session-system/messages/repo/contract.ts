@@ -1,4 +1,5 @@
 import type { AppDb } from '../../../../infra/db/client.js';
+import type { MessageWriteObservers } from './write-observers.js';
 
 export interface DisplayMessageRecord extends Record<string, unknown> {
   readonly msg_id?: string;
@@ -32,6 +33,12 @@ export interface MessageSourceRecord {
   readonly sourceContext?: Record<string, unknown>;
 }
 
+/** Sources a latest-user-message lookup accepts: exact values or prefixes. */
+export interface LatestUserSourceFilter {
+  readonly sources: readonly string[];
+  readonly sourcePrefixes?: readonly string[];
+}
+
 export interface MessageUpsertInput {
   readonly sessionId: string;
   readonly message: DisplayMessageRecord;
@@ -39,6 +46,15 @@ export interface MessageUpsertInput {
   readonly source?: string;
   readonly sourceContext?: Record<string, unknown>;
 }
+/** Message persistence was cancelled before its write transaction began. */
+export class MessageWriteWaitAbortedError extends Error {
+  override readonly name = 'MessageWriteWaitAbortedError';
+
+  constructor(readonly signal: AbortSignal) {
+    super('Message write wait was cancelled', { cause: signal.reason });
+  }
+}
+
 export interface MessageWriteOptions {
   /** Cancels lock contention waits; immediately available cleanup writes still commit. */
   readonly signal?: AbortSignal;
@@ -54,6 +70,51 @@ export interface UserMessageCommitResult {
   readonly firstUserMessageForSession: boolean;
   readonly message: DisplayMessageRecord;
 }
+/**
+ * One rejected pre-queue channel input and its linked display-safe error.
+ * Neither row has a Turn id, so this record never becomes canonical context.
+ */
+export interface QueueSubmissionRejectionCommitInput {
+  readonly sessionId: string;
+  readonly user: Omit<MessageUpsertInput, 'sessionId' | 'turnId'>;
+  readonly error: Omit<MessageUpsertInput, 'sessionId' | 'turnId'>;
+}
+export interface QueueSubmissionRejectionCommitResult {
+  /** True when this call inserted at least one missing stable display row. */
+  readonly created: boolean;
+  readonly messages: readonly DisplayMessageRecord[];
+}
+/**
+ * Display kind of a user side message the runtime received but could neither
+ * steer into a Turn nor queue while a Goal was active. It has no Turn id, so it
+ * never becomes canonical context; it stays until it is retried or discarded.
+ */
+export const UNDELIVERED_USER_MESSAGE_KIND = 'undelivered_user';
+
+export interface UndeliveredMessageCommitInput {
+  readonly sessionId: string;
+  /** Stable `msg_id`, kind {@link UNDELIVERED_USER_MESSAGE_KIND}, no Turn id. */
+  readonly message: DisplayMessageRecord;
+  readonly source?: string;
+  readonly sourceContext?: Record<string, unknown>;
+}
+export interface UndeliveredMessageCommitResult {
+  /** False when the stable row already existed; it is never rewritten. */
+  readonly created: boolean;
+  readonly message: DisplayMessageRecord;
+}
+/** What one atomic look at an undelivered row decided. */
+export type UndeliveredMessageUpdate =
+  | { readonly kind: 'replace'; readonly message: DisplayMessageRecord }
+  | { readonly kind: 'delete' }
+  | { readonly kind: 'keep' };
+export type UndeliveredMessageUpdateResult =
+  | { readonly status: 'replaced'; readonly message: DisplayMessageRecord }
+  | { readonly status: 'deleted' }
+  | { readonly status: 'kept'; readonly message: DisplayMessageRecord }
+  /** The row exists but is no longer (or never was) undelivered. */
+  | { readonly status: 'not-undelivered'; readonly message: DisplayMessageRecord }
+  | { readonly status: 'missing' };
 export interface MessageReplaceInput {
   readonly sessionId: string;
   readonly messages: readonly DisplayMessageRecord[];
@@ -77,23 +138,63 @@ export interface MessageRewindInput {
   readonly afterMessageId?: string;
 }
 export interface ListMessagesOptions {
+  readonly role?: 'user' | 'assistant';
+  /** One logical user query, including steering across continuation Turns. */
+  readonly queryRootKey?: string;
+  readonly systemEventsOnly?: boolean;
   readonly limit?: number;
   readonly before?: string;
+  /** Display range only; omission keeps internal full-history reads unchanged. */
+  readonly afterMessageId?: string;
 }
+/**
+ * Byte size of the rows one history read returned, measured on the stored
+ * JSON so a slow session switch can be explained without serializing it
+ * again. Counts and sizes only; never content.
+ */
+export interface MessageRowStats {
+  readonly rows: number;
+  readonly bytes: number;
+  readonly maxBytes: number;
+}
+
 export interface ListMessagesResult {
   readonly messages: readonly DisplayMessageRecord[];
   readonly nextCursor?: string;
   readonly hasMore: boolean;
+  readonly rowStats?: MessageRowStats;
 }
 export type MessageReplayResult =
   | { readonly status: 'ok'; readonly messages: readonly DisplayMessageRecord[] }
   | { readonly status: 'missing-anchor'; readonly messages: readonly [] };
 
 export interface MessageRepository {
+  watchWrites?(sessionId: string, listener: (messageId?: string) => void): () => void;
+  upsertManyInTransaction(
+    db: AppDb,
+    inputs: readonly MessageUpsertInput[],
+  ): readonly NormalizedDisplayMessage[];
   get(sessionId: string, msgId: string): Promise<DisplayMessageRecord | undefined>;
   list(sessionId: string, options?: ListMessagesOptions): Promise<ListMessagesResult>;
-  listAfter(sessionId: string, afterMsgId?: string): Promise<MessageReplayResult>;
+  listAfter(
+    sessionId: string,
+    afterMsgId?: string,
+    visibleAfterMessageId?: string,
+  ): Promise<MessageReplayResult>;
   listTurn(sessionId: string, turnId: string): Promise<DisplayMessageRecord[]>;
+  /**
+   * What Message action projection reads for the page `fromMessageId`..`throughMessageId`,
+   * oldest first: every row from the earliest of the page's first row and the first row of each
+   * Turn on the page, through the newest row; before those, at most one earlier non-special
+   * Assistant row for each Turn that has a committed user row after the page with no Assistant
+   * row before it in that range. A missing `fromMessageId` reads the whole Session; a missing
+   * `throughMessageId` takes the page to reach the newest row.
+   */
+  listFromTurnStart(
+    sessionId: string,
+    fromMessageId?: string,
+    throughMessageId?: string,
+  ): Promise<DisplayMessageRecord[]>;
   listRecent(
     sessionId: string,
     options: {
@@ -103,7 +204,29 @@ export interface MessageRepository {
     },
   ): Promise<DisplayMessageRecord[]>;
   commitUserMessage(input: UserMessageCommitInput): Promise<UserMessageCommitResult>;
-  upsert(input: MessageUpsertInput, options?: MessageWriteOptions): Promise<NormalizedDisplayMessage>;
+  commitQueueSubmissionRejection(
+    input: QueueSubmissionRejectionCommitInput,
+  ): Promise<QueueSubmissionRejectionCommitResult>;
+  /** Insert-if-absent of one undelivered user side message row. */
+  commitUndeliveredMessage(
+    input: UndeliveredMessageCommitInput,
+  ): Promise<UndeliveredMessageCommitResult>;
+  /** Every row of the Session that is still undelivered, oldest first. */
+  listUndeliveredMessages(sessionId: string): Promise<readonly DisplayMessageRecord[]>;
+  /**
+   * Decide over one undelivered row inside a single write transaction: the
+   * decision sees the committed row, so concurrent callers serialize on it. A
+   * row that is not undelivered is never handed to `decide`.
+   */
+  updateUndeliveredMessage(
+    sessionId: string,
+    messageId: string,
+    decide: (current: DisplayMessageRecord) => UndeliveredMessageUpdate,
+  ): Promise<UndeliveredMessageUpdateResult>;
+  upsert(
+    input: MessageUpsertInput,
+    options?: MessageWriteOptions,
+  ): Promise<NormalizedDisplayMessage>;
   upsertMany(
     inputs: readonly MessageUpsertInput[],
     options?: MessageWriteOptions,
@@ -113,6 +236,22 @@ export interface MessageRepository {
   rewindInclusive(input: MessageRewindInclusiveInput): Promise<MessageRewindInclusiveResult>;
   rewind(input: MessageRewindInput): Promise<void>;
   resolveTurnSource(sessionId: string, turnId: string): Promise<MessageSourceRecord | undefined>;
+  /**
+   * Source of the Session's newest delivered user row whose source matches the
+   * filter; rejected and undelivered input never counts.
+   */
+  resolveLatestUserSource(
+    sessionId: string,
+    filter: LatestUserSourceFilter,
+  ): Promise<MessageSourceRecord | undefined>;
+  /**
+   * The Session's own oldest delivered user row, after the inherited SideChat prefix when
+   * `afterMessageId` names its boundary; rejected and undelivered input never counts.
+   */
+  findFirstUserMessage(
+    sessionId: string,
+    options?: { readonly afterMessageId?: string },
+  ): Promise<DisplayMessageRecord | undefined>;
   latestDisplayRowId(sessionId: string): Promise<number>;
   delete(sessionId: string): Promise<void>;
   deleteSessionData(sessionId: string): Promise<void>;
@@ -134,6 +273,8 @@ export interface MessageRepository {
 
 export interface MessageRepositoryOptions {
   readonly db: AppDb;
+  /** Called in each write's transaction; shared with the database's other message writers. */
+  readonly writeObservers?: MessageWriteObservers;
   /** Defaults to true; false skips source extraction and projection writes, including forks. */
   readonly sourceProjectionEnabled?: boolean;
   readonly nowMs?: () => number;

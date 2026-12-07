@@ -95,7 +95,6 @@ import {
 const DEFAULT_ACTION_TIMEOUT_MS = 30_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 const MAX_ACTION_TIMEOUT_MS = 120_000;
-/** Actions that can submit a form. */
 const SUBMIT_CAPABLE_ACTIONS: Readonly<Record<string, true>> = {
   click: true,
   click_and_wait_for_navigation: true,

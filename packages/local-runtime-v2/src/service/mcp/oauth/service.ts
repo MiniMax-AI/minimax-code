@@ -334,6 +334,7 @@ class DefaultMcpOAuthService implements McpOAuthService {
       if (attempt) this.emit(state, binding);
       return { state, revoked: false };
     }
+    if (!attempt) this.lastAttempts.delete(key);
     this.observations.set(key, { ...this.observationScope(binding), authState: 'needs_auth' });
     this.watch(binding, key, 0);
     const revoked = removed ? await this.revoke(binding, removed) : false;
@@ -645,24 +646,30 @@ class DefaultMcpOAuthService implements McpOAuthService {
     };
     // Re-checked inside the lock like commitTokens: a cancel / clear that already ended the
     // attempt must not be followed by a late `failed` record.
-    const { result: current } = await this.store.update(attempt.credentialKey, async (record) => {
-      if (this.attempts.get(attempt.id) !== attempt) {
-        return { mutation: { kind: 'keep' }, result: false };
-      }
-      if (record?.tokens) return { mutation: { kind: 'keep' }, result: true };
-      return {
-        mutation: {
-          kind: 'write',
-          record: {
-            ...(record ?? this.identity(attempt.binding, attempt.credentialKey)),
-            state: failed,
-            lastUsedAt: this.now(),
+    const { record: persisted, result: current } = await this.store.update(
+      attempt.credentialKey,
+      async (record) => {
+        if (this.attempts.get(attempt.id) !== attempt) {
+          return { mutation: { kind: 'keep' }, result: false };
+        }
+        if (record?.tokens) return { mutation: { kind: 'keep' }, result: true };
+        return {
+          mutation: {
+            kind: 'write',
+            record: {
+              ...(record ?? this.identity(attempt.binding, attempt.credentialKey)),
+              state: failed,
+              lastUsedAt: this.now(),
+            },
           },
-        },
-        result: true,
-      };
-    });
+          result: true,
+        };
+      },
+    );
     if (!current) return { errorCode };
+    if (persisted?.state && this.watches.has(attempt.credentialKey)) {
+      this.watch(attempt.binding, attempt.credentialKey, persisted.revision);
+    }
     this.logger?.warn('MCP OAuth authorization failed', {
       target: attempt.binding.target.kind,
       errorCode,
@@ -771,6 +778,7 @@ class DefaultMcpOAuthService implements McpOAuthService {
     record: McpCredentialRecord | undefined,
   ): void {
     const key = this.credentialKey(binding);
+    this.lastAttempts.delete(key);
     this.observations.delete(key);
     if (record?.state) this.watch(binding, key, record.revision);
     this.emit(this.viewFor(binding, key, record), binding);
@@ -861,6 +869,7 @@ class DefaultMcpOAuthService implements McpOAuthService {
         if ((record?.revision ?? 0) === watch.revision || this.watches.get(key) !== watch) continue;
         this.watches.delete(key);
         this.observations.delete(key);
+        this.lastAttempts.delete(key);
         if (record?.state?.authState === 'needs_reauth')
           this.watch(watch.binding, key, record.revision);
         this.emit(this.viewFor(watch.binding, key, record), watch.binding);

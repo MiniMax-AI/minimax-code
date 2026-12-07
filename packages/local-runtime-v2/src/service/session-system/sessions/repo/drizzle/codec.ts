@@ -1,3 +1,9 @@
+import {
+  parseAgentShellPreference,
+  parseResolvedAgentShell,
+  type AgentShellPreference,
+  type ResolvedAgentShell,
+} from '../../../../agent-shell/index.js';
 import type { sessions } from '../../../../../infra/db/schema/sessions.js';
 import type { ConversationModelThinkingSelection } from '@mavis/conversation-contract';
 import { canonicalProjectWorkspaceDir } from '../../../shared/workspace.js';
@@ -11,9 +17,13 @@ import {
   type SessionAdvisorSelection,
   type SessionToolCallMode,
   type SessionDataOrigin,
+  type SessionMiniAppOrigin,
   type SessionOrigin,
   type SessionInteractionMode,
+  type SessionBunnyTaskModel,
   type SessionRecord,
+  type SessionTitleSource,
+  type SideChatOrigin,
   type SessionRunLocation,
   type SessionWriteRecord,
 } from '../contract.js';
@@ -25,6 +35,15 @@ export const CURRENT_SESSION_COLUMNAR_VERSION = 3;
 export type SessionStorageRow = typeof sessions.$inferSelect;
 
 export interface SessionExtraData {
+  readonly bunnyModelPlan?: SessionRecord['bunnyModelPlan'];
+  readonly bunnyGreeting?: SessionRecord['bunnyGreeting'];
+  readonly agentShell?: ResolvedAgentShell;
+  readonly agentShellPreference?: AgentShellPreference;
+  readonly titleSource?: SessionTitleSource;
+  readonly titleReviewState?: SessionRecord['titleReviewState'];
+  readonly titleReviewTurnId?: string;
+  readonly titleReviewAttempts?: number;
+  readonly projectWorkspaceDir?: string;
   readonly runLocation?: SessionRunLocation;
   readonly appMode?: AppMode;
   readonly toolCallMode?: SessionToolCallMode;
@@ -41,8 +60,12 @@ export interface SessionExtraData {
   readonly advisor?: SessionAdvisorSelection;
   readonly scratchpadPath?: string;
   readonly origin?: SessionOrigin;
+  readonly sideChatOrigin?: SideChatOrigin;
   readonly sessionDataVersion?: number;
   readonly sessionOrigin?: SessionDataOrigin;
+  readonly miniAppOrigin?: SessionMiniAppOrigin;
+  /** Caller Session recorded by session_create. Absent for every other creator. */
+  readonly createdBySessionId?: string;
 }
 
 export function encodeSessionRow(
@@ -71,8 +94,11 @@ export function encodeSessionRow(
     originCronId: nullable(record.originCronId),
     parentSessionId: nullable(record.parentSessionId),
     workspaceDir: record.workspaceDir,
+    // An explicit Project wins: an assignment running inside a registered Project keeps the
+    // Project root here, so the trigger never registers the sub directory as its own Project.
     projectWorkspaceDir: nullable(
-      canonicalProjectWorkspaceDir(record.workspaceDir, record.runLocation),
+      record.projectWorkspaceDir ??
+        canonicalProjectWorkspaceDir(record.workspaceDir, record.runLocation),
     ),
     isDefaultWorkspace: booleanBit(record.isDefaultWorkspace === true),
     title: nullable(record.title),
@@ -132,6 +158,7 @@ export function decodeSessionRow(row: SessionStorageRow): SessionRecord {
     ...(row.purpose !== null ? { purpose: row.purpose } : {}),
     ...(row.originCronId !== null ? { originCronId: row.originCronId } : {}),
     ...extra,
+    sessionDataVersion: nativeSessionDataVersion(row, extra),
     status: requireEnum(row.status, SESSION_STATUSES, `Session ${row.sessionId}.status`),
     ...(row.errorMessage !== null ? { errorMessage: row.errorMessage } : {}),
     ...(row.errorCode !== null
@@ -148,8 +175,32 @@ export function decodeSessionRow(row: SessionStorageRow): SessionRecord {
   });
 }
 
+function nativeSessionDataVersion(
+  row: SessionStorageRow,
+  extra: SessionExtraData,
+): number | undefined {
+  if (extra.sessionDataVersion !== undefined) return extra.sessionDataVersion;
+  // Early native SideChat records omitted this field but wrote format 4 history.
+  // Keep the historical format fixed when CURRENT_SESSION_DATA_VERSION advances.
+  if (
+    row.runtime === 'pi-agent' &&
+    extra.sessionOrigin === 'local-runtime' &&
+    extra.sideChatOrigin &&
+    row.historyRelativeDir
+  )
+    return 4;
+  return undefined;
+}
+
 export function sessionExtraDataFromRecord(record: SessionRecord): SessionExtraData {
   return compactExtraData({
+    agentShell: record.agentShell,
+    agentShellPreference: record.agentShellPreference,
+    titleSource: record.titleSource,
+    titleReviewState: record.titleReviewState,
+    titleReviewTurnId: record.titleReviewTurnId,
+    titleReviewAttempts: record.titleReviewAttempts,
+    projectWorkspaceDir: record.projectWorkspaceDir,
     runLocation: record.runLocation,
     appMode: record.sessionType === 'branch' ? record.appMode : undefined,
     toolCallMode: record.toolCallMode,
@@ -163,11 +214,17 @@ export function sessionExtraDataFromRecord(record: SessionRecord): SessionExtraD
     effectiveModelThinking: record.effectiveModelThinking,
     effectiveModelContextWindow: record.effectiveModelContextWindow,
     effectiveModelMaxOutputTokens: record.effectiveModelMaxOutputTokens,
+    // `null` is the update clear sentinel; storage keeps only a present selection.
     advisor: record.advisor ?? undefined,
     scratchpadPath: record.scratchpadPath,
     origin: record.origin,
+    sideChatOrigin: record.sideChatOrigin,
     sessionDataVersion: record.sessionDataVersion,
     sessionOrigin: record.sessionOrigin,
+    miniAppOrigin: record.miniAppOrigin,
+    bunnyModelPlan: record.bunnyModelPlan,
+    bunnyGreeting: record.bunnyGreeting,
+    createdBySessionId: record.createdBySessionId,
   });
 }
 
@@ -188,6 +245,17 @@ export function parseSessionExtraData(raw: string): SessionExtraData {
   const runLocation = readRunLocation(record);
   return compactExtraData({
     runLocation,
+    projectWorkspaceDir: readOptionalString(record, 'projectWorkspaceDir', 'extra_data_json'),
+    sideChatOrigin: readSideChatOrigin(record),
+    titleReviewState: readTitleReviewState(record),
+    titleReviewTurnId: readOptionalString(record, 'titleReviewTurnId', 'extra_data_json'),
+    titleReviewAttempts: readOptionalSafeInteger(record, 'titleReviewAttempts', 'extra_data_json'),
+    titleSource: readOptionalEnum(
+      record,
+      'titleSource',
+      ['default', 'auto', 'manual'],
+      'extra_data_json',
+    ),
     appMode: readOptionalEnum(record, 'appMode', ['coding', 'work'], 'extra_data_json'),
     interactionMode: readOptionalEnum(
       record,
@@ -195,6 +263,12 @@ export function parseSessionExtraData(raw: string): SessionExtraData {
       ['plan', 'goal'],
       'extra_data_json',
     ),
+    agentShell:
+      record.agentShell === undefined ? undefined : parseResolvedAgentShell(record.agentShell),
+    agentShellPreference:
+      record.agentShellPreference === undefined
+        ? undefined
+        : parseAgentShellPreference(record.agentShellPreference),
     memoryPolicy: readOptionalSessionMemoryPolicy(record, 'memoryPolicy', 'extra_data_json'),
     errorSource: readOptionalString(record, 'errorSource', 'extra_data_json'),
     errorDetail: readOptionalString(record, 'errorDetail', 'extra_data_json'),
@@ -229,11 +303,95 @@ export function parseSessionExtraData(raw: string): SessionExtraData {
       ['local-runtime', 'legacy-opencode', 'unknown'],
       'extra_data_json',
     ),
+    miniAppOrigin: readMiniAppOrigin(record.miniAppOrigin),
+    bunnyModelPlan: readBunnyModelPlan(record.bunnyModelPlan),
+    bunnyGreeting: readBunnyGreeting(record.bunnyGreeting),
     toolCallMode: readToolCallMode(record.toolCallMode),
     advisor: readAdvisorSelection(record.advisor),
+    createdBySessionId: readOptionalString(record, 'createdBySessionId', 'extra_data_json'),
   });
 }
 
+function readBunnyModelPlan(value: unknown): SessionRecord['bunnyModelPlan'] {
+  if (!isPlainObject(value)) return undefined;
+  const { id, task } = value;
+  if (id !== undefined && typeof id !== 'string') return undefined;
+  const origin = value.automatic === true ? { automatic: true } : {};
+  if (task == null) return { ...origin, id, task };
+  if (
+    !isPlainObject(task) ||
+    typeof task.modelId !== 'string' ||
+    typeof task.providerId !== 'string'
+  )
+    return undefined;
+  return {
+    ...origin,
+    id,
+    task: {
+      providerId: task.providerId,
+      modelId: task.modelId,
+      variant: readOptionalString(task, 'variant', 'bunnyModelPlan'),
+      effort: readOptionalString(task, 'effort', 'bunnyModelPlan'),
+      contextLimit:
+        readOptionalPositiveSafeInteger(task, 'contextLimit', 'bunnyModelPlan') ?? undefined,
+    } satisfies Record<keyof SessionBunnyTaskModel, unknown>,
+  };
+}
+
+function readBunnyGreeting(value: unknown): SessionRecord['bunnyGreeting'] {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) throw new Error('bunnyGreeting must be an object');
+  const result = (data: unknown) => {
+    if (data === undefined) return undefined;
+    if (
+      !isPlainObject(data) ||
+      typeof data.greeting !== 'string' ||
+      !Array.isArray(data.prompts) ||
+      !data.prompts.every((prompt) => typeof prompt === 'string')
+    )
+      throw new Error('Invalid bunnyGreeting result');
+    return { greeting: data.greeting, prompts: data.prompts as string[] };
+  };
+  return {
+    status: requireEnum(
+      readRequiredString(value, 'status', 'bunnyGreeting'),
+      ['queued', 'running', 'ready', 'failed', 'skipped'] as const,
+      'bunnyGreeting.status',
+    ),
+    attempt: requireSafeInteger(value.attempt, 'bunnyGreeting.attempt'),
+    requestId: readOptionalString(value, 'requestId', 'bunnyGreeting'),
+    turnId: readOptionalString(value, 'turnId', 'bunnyGreeting'),
+    error: readOptionalString(value, 'error', 'bunnyGreeting'),
+    result: result(value.result),
+    candidate: result(value.candidate),
+  };
+}
+
+/**
+ * Lenient like the Mini App origin: a value this build does not know (written by a newer
+ * client) reads as absent, i.e. `native`, instead of making the whole Session undecodable.
+ */
+function readToolCallMode(value: unknown): SessionToolCallMode | undefined {
+  return value === 'native' || value === 'ptc' ? value : undefined;
+}
+
+/** Lenient: an unrecognized origin shape means "not a Mini App session", never a decode failure. */
+function readMiniAppOrigin(value: unknown): SessionMiniAppOrigin | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { pluginId, createdAtMs, hostSessionId } = value;
+  if (typeof pluginId !== 'string' || pluginId.length === 0) return undefined;
+  if (typeof createdAtMs !== 'number' || !Number.isSafeInteger(createdAtMs)) return undefined;
+  return {
+    pluginId,
+    createdAtMs,
+    ...(typeof hostSessionId === 'string' && hostSessionId.length > 0 ? { hostSessionId } : {}),
+  };
+}
+
+/**
+ * Lenient like the Mini App origin: a malformed or newer-shaped advisor selection reads as
+ * absent (advisor off) instead of making the whole Session undecodable.
+ */
 function readAdvisorSelection(value: unknown): SessionAdvisorSelection | undefined {
   if (!isPlainObject(value) || !hasAdvisorScalars(value)) return undefined;
   const { enabled, model, contextWindow } = value;
@@ -272,6 +430,7 @@ function validateAdvisorSelection(selection: SessionAdvisorSelection, field: str
   if (selection.thinking) validateModelThinkingSelection(selection.thinking, `${field}.thinking`);
 }
 
+/** `providerId/modelId`; the model id may itself contain `/`. */
 function isAdvisorModelKey(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   const slash = value.indexOf('/');
@@ -282,17 +441,12 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-/**
- * Lenient: a value this build does not know (written by a newer client) reads as absent,
- * i.e. `native`, instead of making the whole Session undecodable.
- */
-function readToolCallMode(value: unknown): SessionToolCallMode | undefined {
-  return value === 'native' || value === 'ptc' ? value : undefined;
-}
-
 function validateExtraData(data: SessionExtraData): void {
   if (data.runLocation) {
     assertSafeInteger(data.runLocation.createdAt, 'extra_data_json.runLocation.createdAt');
+    if (data.runLocation.cleanedAt !== undefined) {
+      assertSafeInteger(data.runLocation.cleanedAt, 'extra_data_json.runLocation.cleanedAt');
+    }
   }
   if (data.sessionDataVersion !== undefined) {
     assertSafeInteger(data.sessionDataVersion, 'extra_data_json.sessionDataVersion');
@@ -397,11 +551,36 @@ function optionalThinkingBudgets(
   return Object.keys(budgets).length > 0 ? { budgets } : {};
 }
 
+function readSideChatOrigin(record: Record<string, unknown>): SideChatOrigin | undefined {
+  const value = readOptionalObject(record, 'sideChatOrigin', 'extra_data_json');
+  if (!value) return undefined;
+  return {
+    mainSessionId: readRequiredString(value, 'mainSessionId', 'sideChatOrigin'),
+    capturedAtMs: requireSafeInteger(value.capturedAtMs, 'sideChatOrigin.capturedAtMs'),
+    historyRevision: readRequiredString(value, 'historyRevision', 'sideChatOrigin'),
+    ...(value.sourceMessageId === undefined
+      ? {}
+      : {
+          sourceMessageId: readRequiredString(value, 'sourceMessageId', 'sideChatOrigin'),
+        }),
+    ...(value.inheritedThroughMessageId === undefined
+      ? {}
+      : {
+          inheritedThroughMessageId: readRequiredString(
+            value,
+            'inheritedThroughMessageId',
+            'sideChatOrigin',
+          ),
+        }),
+  };
+}
+
 function readRunLocation(record: Record<string, unknown>): SessionRunLocation | undefined {
   const value = readOptionalObject(record, 'runLocation', 'extra_data_json');
   if (!value) return undefined;
   const resolvedBranch = readOptionalString(value, 'resolvedBranch', 'extra_data_json.runLocation');
   const parentRepoDir = readOptionalString(value, 'parentRepoDir', 'extra_data_json.runLocation');
+  const cleanedAt = readOptionalSafeInteger(value, 'cleanedAt', 'extra_data_json.runLocation');
   return {
     mode: requireEnum(
       readRequiredString(value, 'mode', 'extra_data_json.runLocation'),
@@ -412,6 +591,11 @@ function readRunLocation(record: Record<string, unknown>): SessionRunLocation | 
     ...(resolvedBranch !== undefined ? { resolvedBranch } : {}),
     ...(parentRepoDir !== undefined ? { parentRepoDir } : {}),
     createdAt: requireSafeInteger(value.createdAt, 'extra_data_json.runLocation.createdAt'),
+    ...(cleanedAt !== undefined ? { cleanedAt } : {}),
+    // Only an explicit false is meaningful; anything else reads as restorable.
+    ...(cleanedAt !== undefined && value.restorable === false
+      ? { restorable: false as const }
+      : {}),
   };
 }
 
@@ -537,6 +721,20 @@ function readOptionalObject(
   if (value === undefined || value === null) return undefined;
   if (!isPlainObject(value)) throw new Error(`${field}.${key} must be an object`);
   return value;
+}
+
+/**
+ * `deferred` was written by the first reply review before clarification deferral was removed;
+ * such a Session still waits for its one review, which is what `pending` means now.
+ */
+function readTitleReviewState(record: Record<string, unknown>): SessionRecord['titleReviewState'] {
+  const state = readOptionalEnum(
+    record,
+    'titleReviewState',
+    ['pending', 'deferred', 'completed'],
+    'extra_data_json',
+  );
+  return state === 'deferred' ? 'pending' : state;
 }
 
 function readOptionalEnum<const T extends string>(

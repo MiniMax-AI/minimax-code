@@ -5,6 +5,7 @@
  */
 import path from 'node:path';
 import {
+  canonicalMavisTrashProgramName,
   isRmCommand,
   parseScriptPlainCommands,
   splitCommand,
@@ -366,8 +367,10 @@ function tokenizePosixCommand(command: string): string[] | undefined {
 }
 
 export function normalizeWindowsProgramName(program: string): string {
-  return path.win32
-    .basename(program)
-    .replace(/\.(?:exe|cmd|bat)$/i, '')
-    .toLowerCase();
+  return canonicalMavisTrashProgramName(
+    path.win32
+      .basename(program)
+      .replace(/\.(?:exe|cmd|bat)$/i, '')
+      .toLowerCase(),
+  );
 }

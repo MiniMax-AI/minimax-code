@@ -88,6 +88,10 @@ export async function createEmbeddedRuntimeHost(
   const { productCapabilities, ...runtimeOptions } = options;
   const configGetter = runtimeOptions.configGetter ?? getDefaultLocalRuntimeConfig;
   const host = await factory({
+    bunnyBuildVariant: {
+      internalBuild: resolveMcodeBuildIdentity().isInternalBuild,
+      insideBuild: false,
+    },
     ...runtimeOptions,
     reviewPromptDir: runtimeOptions.reviewPromptDir ?? resolveTuiReviewPromptDir(),
     configGetter: () =>

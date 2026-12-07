@@ -8,7 +8,7 @@ import {
 } from './result.js';
 
 export interface TuiReviewMessageProjection {
-  readonly status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  readonly status: 'succeeded' | 'failed' | 'cancelled';
   readonly title: string;
   readonly content: string;
   readonly result?: ReviewResultV1;
@@ -17,8 +17,10 @@ export interface TuiReviewMessageProjection {
 export function projectTuiReviewMessage(
   message: TuiMessage,
 ): TuiReviewMessageProjection | undefined {
+  // Hosted review writes its activity row only when the subagent settles so the
+  // review card lands after subagent execution facts; ignore legacy review_start rows.
   if (message.kind === 'review_start') {
-    return { status: 'running', title: 'Reviewing local changes…', content: '' };
+    return undefined;
   }
   if (message.kind === 'review_aborted' || message.kind === 'review_interrupted') {
     return {

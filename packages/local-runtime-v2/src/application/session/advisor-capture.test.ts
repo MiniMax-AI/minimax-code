@@ -136,7 +136,6 @@ async function runTurn(
     },
     resolveModel: async () => ({ agentConfig: {}, llm: advisorLlm }),
     buildPayloadTransform: () => undefined,
-    recordUsage: async () => undefined,
   }) as unknown as RuntimeTool;
   const runtime = await createAgentRuntime({
     base: [requestOnlyReminder, createAdvisorExtension(store)],
@@ -231,6 +230,17 @@ describe('advisor System Prompt guidance', () => {
     expect(bound.systemPromptPrefix).toMatch(/^<advisor>\n[\s\S]*<\/advisor>$/u);
     expect(bound.systemPromptPrefix).toContain('Call advisor BEFORE substantive work');
     expect(bound.systemPromptPrefix).toContain('When you believe the task is complete.');
+    // A result the user looks at is captured before the call, in an earlier step: the advisor
+    // reads the request before the call, not the results of the step that makes it.
+    expect(bound.systemPromptPrefix).toContain(
+      'If the user will look at the result, look at it yourself first, the way the user will: the first screen at a desktop size and at any other screen size the request names',
+    );
+    expect(bound.systemPromptPrefix).toContain(
+      'read the images in a step before the advisor call, because images read in the same step do not reach the advisor',
+    );
+    expect(bound.systemPromptPrefix).toContain(
+      'If you cannot capture the result, say so in your reply.',
+    );
     expect(unbound.systemPromptPrefix).toBe('');
   });
 });

@@ -225,6 +225,9 @@ export class PluginHookRunner {
       event: input.event,
       outcome: eventOutcome(decision, diagnostics),
       durationMs: Date.now() - eventStartedAt,
+      ...(input.event === 'SessionStart' && input.matcherValue
+        ? { source: input.matcherValue }
+        : {}),
     });
     return { decision, diagnostics };
   }

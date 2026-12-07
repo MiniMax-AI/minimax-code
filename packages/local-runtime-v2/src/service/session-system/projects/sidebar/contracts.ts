@@ -6,6 +6,7 @@ export interface SidebarFilter {
   statuses?: string[];
   agentNames?: string[];
   activityDays?: number;
+  showBunnyCreatedSessions?: boolean;
 }
 export interface SidebarScope {
   unreadSessionIds?: string[];

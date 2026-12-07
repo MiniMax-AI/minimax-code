@@ -1,26 +1,33 @@
 /**
- * Desktop mavis subcommand vocabulary: single source of truth.
+ * desktop mavis 的子命令词表 —— 单一来源。
  *
- * A separate module lets `builtin-defs.ts` (definitions) and `local-mavis.ts` (dispatcher) share
- * the command list without an import cycle. `local-mavis.ts` depends on `LocalMavisToolDef` in
- * builtin-defs.ts, so the vocabulary cannot live in the dispatcher.
+ * 拆成独立模块是为了让 `builtin-defs.ts`（工具定义）和 `local-mavis.ts`
+ * （dispatcher 实现）都能引用同一份命令清单而不产生 import 环：
+ * `local-mavis.ts` 依赖 `builtin-defs.ts` 的 `LocalMavisToolDef`，所以
+ * 词表不能反过来住在 dispatcher 里。
  *
- * When adding a subcommand, update:
- * 1. `LOCAL_MAVIS_COMMANDS` here.
- * 2. `LOCAL_MAVIS_COMMAND_SCHEMAS` and `HANDLERS` in `local-mavis.ts`.
- * 3. The command list in `LocalMavisToolDef.schema.properties.command.description` in
- *   `builtin-defs.ts`.
- * 4. Its PTC routing: add an entry to `PTC_MAVIS_CHILD_TOOLS` and describe it in
- *   `local-mavis-ptc.ts`, or keep it top-level (`PTC_MAVIS_DIRECT_COMMANDS`, and
- *   update the top-level description).
+ * 新增子命令需要同时更新：
+ *   1. 本文件 `LOCAL_MAVIS_COMMANDS`
+ *   2. `local-mavis.ts` 的 `LOCAL_MAVIS_COMMAND_SCHEMAS` 和 `HANDLERS`
+ *   3. PTC 回合的去向：`PTC_MAVIS_CHILD_TOOLS` 加一项并在 `local-mavis-ptc.ts` 写说明
  *
- * Type constraints in `local-mavis.ts` cause compilation to fail if 1 and 2 drift, and
- * `local-mavis-ptc.ts`'s unit test fails when 4 is missed.
+ * `local-mavis.ts` 的类型约束会在 1 和 2 不同步时直接编译失败；3 漏掉时
+ * `local-mavis-ptc.ts` 的单测失败。
+ *
+ * 复合 `mavis` 工具已经不在任何 Agent 的清单里，它只是这些命令的执行器。
+ * 协调者（Bunny）自己的空间与任务模型命令不再是 `mavis` 子命令，它们是
+ * `local-bunny-space-tools.ts` 里的独立工具，本文件只保留它们的说明词表。
  */
 
 import type { ToolExecutionContext } from '@mavis/agent-core/tools';
 
 import { normalizeMavisCommand } from '../shared/mavis-operation-classifier.js';
+import {
+  isRegisteredPtcMavisChildToolName,
+  ptcMavisRunCodeCall,
+} from '../shared/ptc-mavis-child.js';
+
+export { ptcMavisRunCodeCall };
 
 export const LOCAL_MAVIS_COMMANDS = [
   'agent list',
@@ -30,23 +37,11 @@ export const LOCAL_MAVIS_COMMANDS = [
   'agent delete',
   'agent help',
 
-  'cron list',
-  'cron get',
-  'cron resolve-model',
-  'cron create',
-  'cron self',
-  'cron once',
-  'cron update',
-  'cron delete',
-  'cron trigger',
-  'cron sessions',
-  'cron help',
-
   'session list',
   'session get',
   'session send',
   'session update',
-  'session delete',
+  'session interrupt',
   'session messages',
   'session help',
 
@@ -57,6 +52,73 @@ export const LOCAL_MAVIS_COMMANDS = [
   'mcp delete',
   'mcp help',
 ] as const;
+
+/**
+ * The task-space coordinator's (Bunny's) own operations. Each one is a
+ * top-level tool of its own (`local-bunny-space-tools.ts`), listed for the
+ * coordinator alone; no other Agent has them.
+ */
+export const BUNNY_MAVIS_COMMANDS = [
+  'space list',
+  'space get',
+  'space create',
+  'space update',
+  'space context read',
+  'space context write',
+  'task model list',
+  'task model set',
+] as const;
+
+/**
+ * What each coordinator operation does and takes: the one source of the tool
+ * descriptions in `local-bunny-space-tools.ts`.
+ */
+export const BUNNY_MAVIS_COMMAND_DOCS: Readonly<
+  Record<
+    (typeof BUNNY_MAVIS_COMMANDS)[number],
+    { readonly args: readonly string[]; readonly summary: string }
+  >
+> = {
+  'space list': {
+    args: [],
+    summary: 'List spaces with ID, name, goal, associated projects and active task count. No arguments.',
+  },
+  'space get': {
+    args: ['space_id'],
+    summary:
+      'Read a space by its required space_id. Returns its goal, projects, directory, context.md summary, active tasks and recent assets.',
+  },
+  'space create': {
+    args: ['name', 'goal?', 'projects? (string[])'],
+    summary:
+      'Create a space and return {space}. Requires name; goal and projects are optional. Available on any turn, including a task report or scheduled wake-up.',
+  },
+  'space update': {
+    args: ['space_id', 'name?', 'goal?', 'projects? (string[])'],
+    summary:
+      'Update only the name, goal or projects for the given space_id. The goal also updates <goal> in context.md. Use bunny_task_space_context_write for agreements, decisions and next steps; instructions, decisions and next_steps are retired arguments.',
+  },
+  'space context read': {
+    args: ['space_id'],
+    summary:
+      'Read context.md for the required space_id. Returns {goal, summary, revision, directory}. The summary contains current progress, suggestions, agreements, decisions, progress history, open questions and next steps.',
+  },
+  'space context write': {
+    args: ['space_id', 'summary', 'sections', 'revision', 'end_turn'],
+    summary:
+      'Replace <summary> in context.md. Update <goal> with bunny_task_space_update. Supply space_id and the full 12-character revision from the latest bunny_task_space_context_read, rather than the abbreviated status version. Supply either the complete summary without tags or sections as [{heading, content}]. Each complete heading line matches a section through the next equal or higher heading. Replace it in full, pass empty content to delete it, or supply a new heading to append it. The two reserved headings “## 最新进展” and “## 推进建议” always appear first in that order. Set end_turn=true to finish after success. SPACE_CONTEXT_CONFLICT means nothing was written. The error returns both revisions and current_sections or current_summary. Incorporate the concurrent changes and retry with the current revision without rereading. A changed summary returns openTasks for this space.',
+  },
+  'task model list': {
+    args: [],
+    summary:
+      'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId and modelId. If the catalog is unavailable, models is empty. No arguments.',
+  },
+  'task model set': {
+    args: ['model'],
+    summary:
+      'Set the task model after the user selects one. Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
+  },
+};
 
 /** Internal command vocabulary reused by the standalone Cron adapters. */
 export const LOCAL_CRON_COMMANDS = [
@@ -77,17 +139,28 @@ export type LocalMavisCommandName =
   | (typeof LOCAL_CRON_COMMANDS)[number];
 
 /**
- * On a PTC Turn every Desktop mavis command except these becomes a run_code
- * tool of its own (`PTC_MAVIS_CHILD_TOOLS`). These two start or continue other
- * work: agent create makes a new Agent with its root Session, session send
- * triggers or continues another Session's Turn. Such spawn and continue calls
- * stay top-level: when v8 kept task and task_append inside run_code only,
- * evals delegated clearly less and never continued a delegated Session, with
- * no score gain, and v9 put them back. session delete is not a command; the
- * mavis tool answers it with a refusal, which is harmless at the top level.
+ * The Desktop mavis commands no `mavis_*` run_code tool is built for
+ * (`PTC_MAVIS_CHILD_TOOLS` holds the rest). The table answers
+ * `isPtcMavisDirectCommand`, which no production caller reads any more: the
+ * composite `mavis` tool left every Agent's catalog and is only the executor
+ * behind the namespaced tools, so there is no top-level `mavis` left for a
+ * command to stay on. It is kept as the record of where each name went.
+ *
+ * - `agent create` and `session send` are owned by the namespaced tools
+ *   `agent_create` (namespace `agent`) and `session_send` (namespace
+ *   `session.dispatch`). On a PTC Turn `agent_create` is a run_code child and
+ *   `session_send` is a top-level tool of its own
+ *   (`PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES`); neither is reached through a
+ *   top-level `mavis`. Both keep their Skill gate.
+ * - `session delete` is not a mavis command at all; the executor answers it
+ *   with a refusal.
+ * - The coordinator's space and task-model commands are standalone top-level
+ *   tools (`local-bunny-space-tools.ts`) listed for the coordinator alone, not
+ *   mavis subcommands, so naming them here decides nothing.
  */
 const PTC_MAVIS_DIRECT_COMMANDS = new Set<string>([
   'agent create',
+  ...BUNNY_MAVIS_COMMANDS,
   'session send',
   'session delete',
 ]);
@@ -106,6 +179,7 @@ export const PTC_MAVIS_CHILD_TOOLS = [
   { name: 'mavis_session_list', command: 'session list' },
   { name: 'mavis_session_get', command: 'session get' },
   { name: 'mavis_session_update', command: 'session update' },
+  { name: 'mavis_session_interrupt', command: 'session interrupt' },
   { name: 'mavis_session_messages', command: 'session messages' },
   { name: 'mavis_mcp_list', command: 'mcp list' },
   { name: 'mavis_mcp_get', command: 'mcp get' },
@@ -123,9 +197,16 @@ export function ptcMavisChildToolName(command: unknown): PtcMavisChildToolName |
   return PTC_MAVIS_CHILD_TOOLS.find((entry) => entry.command === normalized)?.name;
 }
 
-/** True for the names of the mavis_* run_code tools; metrics fold them into `mavis`. */
+/**
+ * True for the names of the mavis_* run_code tools; metrics fold them into
+ * `mavis`. The Desktop list is static; a Host with its own split (cloud)
+ * registers its names when the catalog builds that Turn's mavis_* tools.
+ */
 export function isPtcMavisChildToolName(name: string): boolean {
-  return PTC_MAVIS_CHILD_TOOLS.some((entry) => entry.name === name);
+  return (
+    PTC_MAVIS_CHILD_TOOLS.some((entry) => entry.name === name) ||
+    isRegisteredPtcMavisChildToolName(name)
+  );
 }
 
 /** Desktop mavis commands a PTC Turn runs only through their mavis_* run_code tool. */
@@ -138,11 +219,6 @@ export function isPtcMavisDirectCommand(command: unknown): boolean {
   return (
     typeof command === 'string' && PTC_MAVIS_DIRECT_COMMANDS.has(normalizeMavisCommand(command))
   );
-}
-
-/** The call a model writes inside run_code for a flattened command. */
-export function ptcMavisRunCodeCall(toolName: string, args = '{ ... }'): string {
-  return `await tools.${toolName}(${args})`;
 }
 
 /**
@@ -192,11 +268,8 @@ export function ptcMavisHelpOutput<T extends { readonly ok: boolean; readonly co
 }
 
 /** How to archive a Session, in the form this Turn accepts. */
-export function localMavisArchiveCall(ctx: Pick<ToolExecutionContext, 'ptcExecutor'>): string {
-  const tool = ptcMavisRunCodeTool(ctx, 'session update');
-  return tool
-    ? `${ptcMavisRunCodeCall(tool, '{ session_id, archived: true }')} inside run_code`
-    : 'session update (archived: true)';
+export function localMavisArchiveCall(_ctx: Pick<ToolExecutionContext, 'ptcExecutor'>): string {
+  return 'session_update (archived: true)';
 }
 
 const LOCAL_MAVIS_MUTATION_COMMANDS = new Set([
@@ -215,25 +288,50 @@ const LOCAL_MAVIS_MUTATION_COMMANDS = new Set([
   'mcp create',
   'mcp update',
   'mcp delete',
+  // The coordinator's own tool now, but the rule is the same: a cut response
+  // never replays a write that already landed.
+  'space context write',
 ]);
 
-/** Recovery line of a truncated mavis response; a mutation is never replayed. */
-export function mavisRecoveryInstruction(command: string, runCodeTool?: string): string {
+/**
+ * Recovery line of a truncated mavis response; a mutation is never replayed.
+ * `windowed` is set only for the coordinator, the one caller that reads a long
+ * `session messages` page in windows by offset.
+ *
+ * `callerToolName` is the namespaced tool the call arrived through, when it did:
+ * the model called `session_messages`, not `mavis`, so the line names that tool
+ * again. Inside run_code it is reached as `tools.<name>`.
+ */
+export function mavisRecoveryInstruction(
+  command: string,
+  runCodeTool?: string,
+  windowed = false,
+  callerToolName?: string,
+): string {
   if (LOCAL_MAVIS_MUTATION_COMMANDS.has(command)) {
     return (
       `do not repeat the mutation command ${JSON.stringify(command)} automatically; ` +
       'inspect current state with the corresponding get/list command'
     );
   }
-  // A PTC Turn runs this command as its mavis_* run_code tool, the only form it accepts there.
-  const again = runCodeTool
-    ? `tools.${runCodeTool} again inside run_code`
-    : `mavis again with command=${JSON.stringify(command)}`;
-  return (
+  // A namespaced caller is the tool the model reached for, on either surface.
+  // Otherwise a PTC Turn runs this command as its mavis_* run_code tool, the
+  // only form it accepts there.
+  const again = callerToolName
+    ? runCodeTool
+      ? `tools.${callerToolName} again inside run_code`
+      : `${callerToolName} again`
+    : runCodeTool
+      ? `tools.${runCodeTool} again inside run_code`
+      : `mavis again with command=${JSON.stringify(command)}`;
+  const narrower =
     `call ${again} and narrower args ` +
     '(prefer a smaller limit, tighter search/filter, pagination cursor, or a specific get command); ' +
-    'preserve the same logical query'
-  );
+    'preserve the same logical query';
+  // A long message cannot be narrowed by paging; its page is read in windows by offset.
+  return windowed && command === 'session messages'
+    ? `${narrower}; to read this page in full, call it again with the same args plus offset 0 and continue with the offset each window returns until the end`
+    : narrower;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

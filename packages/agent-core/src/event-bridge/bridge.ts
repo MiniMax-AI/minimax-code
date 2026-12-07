@@ -191,7 +191,6 @@ export class EventBridge {
   /** Resolved context-window size for this turn, captured at construction time. */
   private readonly contextWindow: number;
 
-  /** Active assistant `message_id` for the message currently being streamed. */
   private activeAssistantMessageId: string | undefined;
   /** Per-message chunk index counter. Resets on each new assistant message. */
   private chunkIndex: number = 0;
@@ -301,6 +300,18 @@ export class EventBridge {
     this.toolStartMs = new Map();
     this.preparingToolCalls = new Map();
     this.pendingToolCount = 0;
+  }
+
+  /**
+   * Drop an abandoned streaming attempt whose partial output failed content
+   * review, without materialising its closing frames, and ask the host for a
+   * fresh `msg_id` for the resent attempt that follows. `beginAssistantMessage`
+   * clears `activeAssistantMessageId` so subsequent deltas cannot reuse the
+   * withdrawn message's id.
+   */
+  resetWithdrawnStreamAttempt(): BridgedEvents {
+    this.beginAssistantMessage();
+    return { events: [], requestAssistantMessageId: true };
   }
 
   /**
@@ -1202,6 +1213,9 @@ export class EventBridge {
           child_tool_call_id: record.child_tool_call_id,
         });
       }
+      const taskOutputReads = (ptc.task_output_reads ?? []).filter(
+        (read) => read.child_tool_call_id === record.child_tool_call_id,
+      );
       const closed: RuntimeToolCall = {
         ...started,
         status: 'failed',
@@ -1212,6 +1226,7 @@ export class EventBridge {
               version: 1,
               record: { ...record, is_error: true, outcome_unknown: true },
               retained_facts: retainedFacts,
+              ...(taskOutputReads.length > 0 ? { task_output_reads: taskOutputReads } : {}),
             },
           },
         },
@@ -1357,7 +1372,6 @@ export class EventBridge {
   // dropped. Subsequent debug/terminal events are appended after the
   // flushed completed message.
 
-  /** Emit the terminal `session.status completed` frame. */
   async emitCompleted(): Promise<BridgedEvents> {
     const pending = await this.flushPendingCompletedMessage();
     const events: BridgedEvents['events'] = [];
@@ -1379,7 +1393,6 @@ export class EventBridge {
     return { events };
   }
 
-  /** Emit the terminal `session.status aborted` frame. */
   async emitAborted(): Promise<BridgedEvents> {
     const pending = await this.flushPendingCompletedMessage();
     const events: BridgedEvents['events'] = [];
@@ -1456,8 +1469,6 @@ export class EventBridge {
       }
     }
   }
-
-  // ─── Internals ────────────────────────────────────────────────────────
 
   private nextChunkIndex(): number {
     const idx = this.chunkIndex;

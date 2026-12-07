@@ -1,13 +1,19 @@
 import type * as acp from '@agentclientprotocol/sdk';
 
-import { resolveTuiDefaultEffort } from '../application/model-effort.js';
+import { formatContextWindow } from '../application/context-window.js';
 import {
   formatTuiPermissionMode,
   MINIMAX_CODE_PERMISSION_MODES,
   type TuiPermissionMode,
 } from '../application/permission-mode.js';
 import type { TuiModel, TuiSession, TuiSessionUsage } from '../runtime/port.js';
-import { modelSupportsVariant } from './model-selection.js';
+import {
+  buildAcpModelCatalogEntries,
+  resolveExplicitlySelectedCatalogEntry,
+  resolveSelectedCatalogEntry,
+  type AcpModelCatalogEntry,
+  type AcpModelCatalogMeta,
+} from './model-selection.js';
 import type { TuiAcpRuntime } from './runtime.js';
 
 export const ACP_MODE_DEFAULT = 'default';
@@ -15,9 +21,23 @@ export const ACP_MODE_PLAN = 'plan';
 export const ACP_CONFIG_PERMISSION_MODE = 'permissionMode';
 export const ACP_CONFIG_MODEL = 'model';
 export const ACP_CONFIG_THINKING_EFFORT = 'thinkingEffort';
+export const ACP_CONFIG_CONTEXT_WINDOW = 'contextWindow';
+
+export interface TuiAcpModelInfo {
+  readonly modelId: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly _meta?: { readonly 'minimax-code/model': AcpModelCatalogMeta };
+}
+
+export interface TuiAcpSessionModelState {
+  readonly currentModelId: string;
+  readonly availableModels: TuiAcpModelInfo[];
+}
 
 export interface TuiAcpSessionControlState {
   readonly modes: acp.SessionModeState;
+  readonly models?: TuiAcpSessionModelState;
   readonly configOptions: acp.SessionConfigOption[];
 }
 
@@ -42,9 +62,12 @@ export async function getTuiAcpSessionControlState(
       () => [] as TuiModel[],
     ),
   ]);
+  const entries = buildAcpModelCatalogEntries(models);
+  const modelsCatalog = sessionModelsState(session, models, entries);
   return {
     modes: modeState(session, planCapabilities.entryEnabled),
-    configOptions: configOptions(session, permissionMode, models),
+    ...(modelsCatalog ? { models: modelsCatalog } : {}),
+    configOptions: configOptions(session, permissionMode, models, entries),
   };
 }
 
@@ -70,58 +93,40 @@ export function modeState(session: TuiSession, planEntryEnabled = true): acp.Ses
   };
 }
 
+export function sessionModelsState(
+  session: TuiSession,
+  models: readonly TuiModel[],
+  entries: readonly AcpModelCatalogEntry[] = buildAcpModelCatalogEntries(models),
+): TuiAcpSessionModelState | undefined {
+  const resolved = resolveSelectedCatalogEntry(session, models, entries);
+  if (resolved.kind !== 'selected') return undefined;
+  return {
+    currentModelId: resolved.entry.id,
+    availableModels: entries.map((entry) => ({
+      modelId: entry.id,
+      name: entry.name,
+      ...(entry.description ? { description: entry.description } : {}),
+      _meta: entry.meta,
+    })),
+  };
+}
+
 export function configOptions(
   session: TuiSession,
   permissionMode: TuiPermissionMode | undefined,
   models: readonly TuiModel[],
+  entries: readonly AcpModelCatalogEntry[] = buildAcpModelCatalogEntries(models),
 ): acp.SessionConfigOption[] {
   const options: acp.SessionConfigOption[] = [];
   const permissionOption = permissionModeOption(permissionMode);
   if (permissionOption) options.push(permissionOption);
-  const modelOption = sessionModelOption(session, models);
+  const modelOption = sessionModelOption(session, models, entries);
   if (modelOption) options.push(modelOption);
-  const effortOption = thinkingEffortOption(session, models);
+  const effortOption = thinkingEffortOption(session, models, entries);
   if (effortOption) options.push(effortOption);
+  const windowOption = contextWindowOption(session, models, entries);
+  if (windowOption) options.push(windowOption);
   return options;
-}
-
-export function parseModelConfigValue(value: string): {
-  providerId: string;
-  modelId: string;
-  variant?: string;
-} {
-  const [prefix, provider, model, variantKind, variant, ...extra] = value.split(':');
-  if (
-    prefix !== 'm' ||
-    !provider ||
-    !model ||
-    (variantKind !== 'u' && variantKind !== 'v') ||
-    (variantKind === 'u' && variant !== undefined) ||
-    (variantKind === 'v' && variant === undefined) ||
-    extra.length > 0
-  ) {
-    throw new Error(`Invalid model config value: ${value}`);
-  }
-  return {
-    providerId: decodeURIComponent(provider),
-    modelId: decodeURIComponent(model),
-    ...(variantKind === 'v' ? { variant: decodeURIComponent(variant ?? '') } : {}),
-  };
-}
-
-export function modelConfigValue(selection: {
-  readonly providerId: string;
-  readonly modelId: string;
-  readonly variant?: string;
-}): string {
-  const prefix = [
-    'm',
-    encodeURIComponent(selection.providerId),
-    encodeURIComponent(selection.modelId),
-  ];
-  return selection.variant === undefined
-    ? [...prefix, 'u'].join(':')
-    : [...prefix, 'v', encodeURIComponent(selection.variant)].join(':');
 }
 
 export function usageUpdate(
@@ -168,30 +173,22 @@ function permissionModeOption(
 function sessionModelOption(
   session: TuiSession,
   models: readonly TuiModel[],
+  entries: readonly AcpModelCatalogEntry[],
 ): acp.SessionConfigOption | undefined {
-  const values = uniqueModelValues(models);
-  if (values.length === 0) return undefined;
-  const persistedSelection = selectedModel(session, models);
-  if (
-    persistedSelection &&
-    !values.some(
-      ({ selection }) => modelConfigValue(selection) === modelConfigValue(persistedSelection),
-    )
-  ) {
-    return undefined;
-  }
-  const selected = persistedSelection ?? values[0]?.selection;
-  if (!selected) return undefined;
+  const resolved = resolveSelectedCatalogEntry(session, models, entries);
+  if (resolved.kind !== 'selected') return undefined;
   return {
     type: 'select',
     id: ACP_CONFIG_MODEL,
     name: 'Model',
     description: 'Selects the model used by subsequent turns in this Session.',
     category: 'model',
-    currentValue: modelConfigValue(selected),
-    options: values.map(({ selection, name }) => ({
-      value: modelConfigValue(selection),
-      name,
+    currentValue: resolved.entry.id,
+    options: entries.map((entry) => ({
+      value: entry.id,
+      name: entry.name,
+      ...(entry.description ? { description: entry.description } : {}),
+      _meta: entry.meta,
     })),
   };
 }
@@ -199,20 +196,19 @@ function sessionModelOption(
 function thinkingEffortOption(
   session: TuiSession,
   models: readonly TuiModel[],
+  entries: readonly AcpModelCatalogEntry[],
 ): acp.SessionConfigOption | undefined {
-  const selected = selectedModel(session, models);
-  if (!selected) return undefined;
-  const model = models.find(
-    (candidate) =>
-      candidate.providerId === selected.providerId &&
-      candidate.modelId === selected.modelId &&
-      modelSupportsVariant(candidate, selected.variant),
-  );
-  const efforts = model?.effortOptions ?? [];
+  const resolved = resolveExplicitlySelectedCatalogEntry(session, models, entries);
+  if (resolved.kind !== 'selected') return undefined;
+  const { entry } = resolved;
+  const efforts = entry.efforts;
   if (efforts.length === 0) return undefined;
-  const persistedEffort = session.model?.thinking?.effort;
-  if (persistedEffort && !efforts.includes(persistedEffort)) return undefined;
-  const current = persistedEffort ?? resolveTuiDefaultEffort(model);
+  const persistedEffort = session.model?.thinking?.effort?.trim();
+  const rosterEffort = entry.model.selected ? entry.model.thinking?.effort?.trim() : undefined;
+  const current =
+    (persistedEffort && efforts.includes(persistedEffort) ? persistedEffort : undefined) ??
+    (rosterEffort && efforts.includes(rosterEffort) ? rosterEffort : undefined) ??
+    entry.defaultEffort;
   if (!current) return undefined;
   return {
     type: 'select',
@@ -225,60 +221,36 @@ function thinkingEffortOption(
   };
 }
 
-function uniqueModelValues(models: readonly TuiModel[]): Array<{
-  readonly selection: {
-    readonly providerId: string;
-    readonly modelId: string;
-    readonly variant?: string;
-  };
-  readonly name: string;
-}> {
-  const seen = new Set<string>();
-  const values = [];
-  for (const model of models) {
-    const variants = model.supportedVariants?.length
-      ? model.supportedVariants
-      : [model.variant].filter((variant): variant is string => variant !== undefined);
-    const selections: Array<{ providerId: string; modelId: string; variant?: string }> =
-      variants.length > 0
-        ? variants.map((variant) => ({
-            providerId: model.providerId,
-            modelId: model.modelId,
-            variant,
-          }))
-        : [{ providerId: model.providerId, modelId: model.modelId }];
-    for (const selection of selections) {
-      const value = modelConfigValue(selection);
-      if (seen.has(value)) continue;
-      seen.add(value);
-      values.push({
-        selection,
-        name: `${model.displayName ?? model.modelId}${selection.variant ? ` · ${selection.variant}` : ''}`,
-      });
-    }
-  }
-  return values;
-}
-
-function selectedModel(
+function contextWindowOption(
   session: TuiSession,
   models: readonly TuiModel[],
-): { providerId: string; modelId: string; variant?: string } | undefined {
-  if (session.model?.providerId && session.model.modelId) {
-    return {
-      providerId: session.model.providerId,
-      modelId: session.model.modelId,
-      ...(session.model.variant !== undefined ? { variant: session.model.variant } : {}),
-    };
-  }
-  const selected = models.find((model) => model.selected);
-  return selected
-    ? {
-        providerId: selected.providerId,
-        modelId: selected.modelId,
-        ...(selected.variant !== undefined ? { variant: selected.variant } : {}),
-      }
-    : undefined;
+  entries: readonly AcpModelCatalogEntry[],
+): acp.SessionConfigOption | undefined {
+  const resolved = resolveExplicitlySelectedCatalogEntry(session, models, entries);
+  if (resolved.kind !== 'selected') return undefined;
+  const { entry } = resolved;
+  const windows = entry.contextWindows;
+  if (windows.length <= 1) return undefined;
+  const persistedLimit = session.model?.contextLimit;
+  const rosterLimit = entry.model.selected ? entry.model.contextLimit : undefined;
+  const current = persistedLimit ?? rosterLimit ?? entry.model.contextLimit;
+  if (current === undefined || !windows.includes(current)) return undefined;
+  const hints = entry.model.contextWindowOptionHints;
+  return {
+    type: 'select',
+    id: ACP_CONFIG_CONTEXT_WINDOW,
+    name: 'Context window',
+    description: 'Sets the context window for the selected model in this Session.',
+    category: 'model_config',
+    currentValue: String(current),
+    options: windows.map((tokens) => ({
+      value: String(tokens),
+      name: formatContextWindow(tokens),
+      ...(hints?.[String(tokens)] === 'higher_usage'
+        ? { description: 'Higher usage with this context window.' }
+        : {}),
+    })),
+  };
 }
 
 function labelEffort(value: string): string {

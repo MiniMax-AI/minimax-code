@@ -24,20 +24,24 @@ export function truncateConsoleValue(value: string, maxChars: number): string {
   return value.length <= maxChars ? value : `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
-export function sanitizeConsoleDiagnosticUrl(value: string): string {
-  const withoutSecrets = (() => {
-    try {
-      const url = new URL(value);
-      url.username = '';
-      url.password = '';
-      url.search = '';
-      url.hash = '';
-      return url.toString();
-    } catch {
-      return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1').replace(/[?#].*$/u, '');
-    }
-  })();
-  return truncateConsoleValue(withoutSecrets, MAX_CONSOLE_URL_CHARS);
+export function stripDiagnosticUrlSecrets(value: string): string {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1').replace(/[?#].*$/u, '');
+  }
+}
+
+export function sanitizeConsoleDiagnosticUrl(
+  value: string,
+  maxChars: number = MAX_CONSOLE_URL_CHARS,
+): string {
+  return truncateConsoleValue(stripDiagnosticUrlSecrets(value), maxChars);
 }
 
 function isSensitiveKey(key: string): boolean {

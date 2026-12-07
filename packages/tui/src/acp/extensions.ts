@@ -5,6 +5,12 @@ import * as acp from '@agentclientprotocol/sdk';
 import type { TuiDelegationSnapshot, TuiSession } from '../runtime/port.js';
 import { projectTuiAcpHistoryMessage } from './history-updates.js';
 import type { TuiAcpRuntime } from './runtime.js';
+import {
+  ACP_SIDE_QUESTION_METHOD,
+  MCODE_SIDE_QUESTION_METHOD,
+  parseSideQuestionRequest,
+  type TuiAcpSideQuestionResponse,
+} from './side-question.js';
 import { TuiAcpUpdateProjector } from './updates.js';
 
 export const TUI_ACP_EXTENSION_VERSION = 1;
@@ -23,6 +29,7 @@ export const TUI_ACP_EXTENSION_METHODS = [
   'session/activate',
   'mcode/session/activate',
   'mcode/session/steer',
+  MCODE_SIDE_QUESTION_METHOD,
   'mcode/session/queue/list',
   'mcode/session/queue/enqueue',
   'mcode/session/queue/update',
@@ -79,6 +86,11 @@ export interface RegisterTuiAcpExtensionsOptions {
   readonly activePromptState?: (sessionId: string) => 'none' | 'waiting' | 'steerable' | 'stopping';
   /** Whether a Runtime Turn was started by the last ACP prompt of this Session (or its continuations). */
   readonly isLastPromptTurn?: (sessionId: string, turnId: string) => boolean;
+  readonly askSideQuestion?: (
+    sessionId: string,
+    question: string,
+    signal: AbortSignal,
+  ) => Promise<TuiAcpSideQuestionResponse>;
   readonly createRequestId?: () => string;
 }
 
@@ -116,6 +128,20 @@ export function registerTuiAcpExtensions(options: RegisterTuiAcpExtensionsOption
   options.app.onRequest('mcode/session/activate', parseSessionRequest, ({ params, client }) =>
     activateSession(params.sessionId, client),
   );
+
+  if (options.askSideQuestion) {
+    const runSideQuestion = options.askSideQuestion;
+    options.app.onRequest(
+      ACP_SIDE_QUESTION_METHOD,
+      parseSideQuestionRequest,
+      ({ params, signal }) => runSideQuestion(params.sessionId, params.question, signal),
+    );
+    options.app.onRequest(
+      MCODE_SIDE_QUESTION_METHOD,
+      parseSideQuestionRequest,
+      ({ params, signal }) => runSideQuestion(params.sessionId, params.question, signal),
+    );
+  }
 
   options.app.onRequest('mcode/session/steer', parseTextRequest, async ({ params }) => {
     resolve(params.sessionId);

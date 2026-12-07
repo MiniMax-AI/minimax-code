@@ -15,6 +15,7 @@ import type {
 } from './permission-core.js';
 import { resolvePermissionPath } from './path-resolver.js';
 import { isNonRecursiveWindowsRm, readWindowsTrashExecution } from './windows-trash-execution.js';
+import { isMavisTrashProgramName } from './windows-trash-launcher.js';
 import { isRmCommand, parseRmTargets, resolveRmCommandPaths } from './tools/bash-permission.js';
 import { splitCommand } from './tools/bash-split.js';
 import { shellTokenize, shellTokenizeWithMetadata } from './tools/shell-tokenize.js';
@@ -395,7 +396,7 @@ function readRecoverableDeleteTargets(
   const targets = splitCommand(command).flatMap((segment) => {
     const tokens = shellTokenize(segment);
     const executable = readExecutableBasename(segment, tokens[0]);
-    if (executable !== 'mavis-trash' && executable !== 'mavis-trash.cmd') return [];
+    if (!isMavisTrashProgramName(executable.replace(/\.cmd$/, ''))) return [];
     const executableToken = shellTokenizeWithMetadata(segment)[0];
     return executableToken
       ? parseRmTargets(`rm ${segment.slice(executableToken.end)}`, undefined, shell)

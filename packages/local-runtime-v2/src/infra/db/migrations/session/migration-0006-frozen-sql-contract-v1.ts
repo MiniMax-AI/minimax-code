@@ -1,6 +1,5 @@
 /**
- * SQLite SQL contract tokenizer frozen for m0005. Historical migrations must not depend on
- * production helpers.
+ * m0005 冻结的 SQLite SQL contract tokenizer。历史 migration 不得依赖 production helper。
  */
 
 interface CanonicalToken {

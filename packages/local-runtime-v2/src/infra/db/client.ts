@@ -58,13 +58,23 @@ const RECLAIM_STEP_BYTES = 16 * 1024 * 1024;
 const NEW_DATABASE_PRAGMAS = 'PRAGMA auto_vacuum = INCREMENTAL;';
 
 /**
+ * Applied to runtime SQLite connections (writable and read-only) so temporary B-trees and
+ * statement subjournals stay in process memory instead of opening `etilqs_*` files under the
+ * host OS `%TMP%` / `%TEMP%` / `TMPDIR` directory. `hasValidIntegrity` keeps its isolated
+ * verification connection on the default setting with a bounded 32 MiB page cache.
+ */
+const CONNECTION_PRAGMAS = `
+  PRAGMA busy_timeout = 5000;
+  PRAGMA temp_store = MEMORY;
+`;
+
+/**
  * Connection PRAGMAs shared by the v2 client and the v1 compatibility connection.
  * journal_size_limit truncates the WAL after a checkpoint so one large transaction does not keep
  * its WAL size on disk.
  */
 const WRITABLE_CONNECTION_PRAGMAS = `
   PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
   PRAGMA journal_size_limit = 67108864;
 `;
@@ -76,11 +86,11 @@ export interface DatabaseSpaceReclaimResult {
 
 export interface DatabaseClientOptions {
   readonly dataDir: string;
-  /** Relative database path under dataDir; defaults to `v2/sqlite/runtime-state.sqlite`. */
+  /** 数据库文件相对 dataDir 的路径；默认是桌面端大库 `v2/sqlite/runtime-state.sqlite`。 */
   readonly relativePath?: string;
-  /** Open an existing database read-only without creating files or setting write PRAGMAs. */
+  /** 查询已有数据库，不创建目录、文件或设置写入 PRAGMA。 */
   readonly readonly?: boolean;
-  /** Override the better-sqlite3 module load path. */
+  /** 覆盖 better-sqlite3 加载路径（Electron native rebuild 场景） */
   readonly sqlite3ModulePath?: string;
 }
 
@@ -174,7 +184,6 @@ export class DatabaseClient {
     };
   }
 
-  /** Close the connection and release resources. */
   close(): void {
     if (this.rawDb_) {
       this.rawDb_.close();
@@ -192,7 +201,8 @@ export class DatabaseClient {
       this.options.readonly ? { readonly: true, fileMustExist: true } : undefined,
     );
     try {
-      // v1 and v2 access the same database file through separate connections; keep PRAGMAs aligned.
+      sqlite.exec(CONNECTION_PRAGMAS);
+      // v1 和 v2 暂时通过独立 connection 访问同一数据库文件，PRAGMA 必须保持一致。
       if (!this.options.readonly) {
         if (isNewDatabaseFile) sqlite.exec(NEW_DATABASE_PRAGMAS);
         sqlite.exec(WRITABLE_CONNECTION_PRAGMAS);

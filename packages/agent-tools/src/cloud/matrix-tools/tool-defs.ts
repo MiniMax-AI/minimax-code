@@ -74,10 +74,6 @@ export type MatrixWebSearchInput = Static<typeof MatrixWebSearchToolDef.schema>;
  */
 export const MATRIX_WEB_FETCH_TOOL_NAME = 'web_fetch';
 
-// ────────────────────────────────────────────────────────────────────────────
-// Image understanding / synthesize / search / reverse-search
-// ────────────────────────────────────────────────────────────────────────────
-
 export const MatrixImagesUnderstandToolDef = {
   name: 'images_understand',
   description:
@@ -168,10 +164,6 @@ export const MatrixImageReverseSearchToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type MatrixImageReverseSearchInput = Static<typeof MatrixImageReverseSearchToolDef.schema>;
-
-// ────────────────────────────────────────────────────────────────────────────
-// Video generation
-// ────────────────────────────────────────────────────────────────────────────
 
 export const MAX_VIDEO_GENERATION_PROMPT_LENGTH = 7000;
 export const MAX_H3_REFERENCE_AUDIO_COUNT = 3;
@@ -434,10 +426,6 @@ export const MatrixBatchImageToVideoToolDef = {
 } as const satisfies ToolDefinition;
 export type MatrixBatchImageToVideoInput = Static<typeof MatrixBatchImageToVideoToolDef.schema>;
 
-// ────────────────────────────────────────────────────────────────────────────
-// Voice / Audio
-// ────────────────────────────────────────────────────────────────────────────
-
 export const MatrixGetVoiceListToolDef = {
   name: 'get_voice_list',
   description:
@@ -528,10 +516,6 @@ export const MatrixBatchSynthesizeSpeechToolDef = {
 export type MatrixBatchSynthesizeSpeechInput = Static<
   typeof MatrixBatchSynthesizeSpeechToolDef.schema
 >;
-
-// ────────────────────────────────────────────────────────────────────────────
-// Media understanding
-// ────────────────────────────────────────────────────────────────────────────
 
 export const MatrixAudiosUnderstandToolDef = {
   name: 'audios_understand',

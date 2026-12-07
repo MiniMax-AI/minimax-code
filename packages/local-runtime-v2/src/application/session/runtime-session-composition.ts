@@ -1,3 +1,9 @@
+import { openBunnyStoreLazily, type LazyBunnyStoreClient } from '../../infra/db/bunny-store-open.js';
+import type { BunnyDb } from '../../infra/db/bunny-store.js';
+import { createAssignmentTaskRepository } from '../../service/session-system/assignment-tasks/index.js';
+import { ArtifactLibraryService } from '../../service/session-system/files/library/service.js';
+import { initializeBunnySpaceReview } from '../../service/write-review/index.js';
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { isLocalSourceProvenanceEnabled } from '@mavis/config';
 import type { InternalTurnPromptReadRegistry } from '@mavis/agent-runtime';
 import type { GlobalEventInput } from '@mavis/shared/global-events';
@@ -61,6 +67,8 @@ import { queryCollapseSteeringProjection } from '../conversation/index.js';
 import { createSessionTitlePolicy } from './session-title-policy.js';
 
 export interface ProductionSessionComposition {
+  readonly bunnyStore: LazyBunnyStoreClient;
+  readonly bunnyDb: BunnyDb;
   readonly product: ProductionAgentProductCapabilities;
   readonly preparation: ProductionAgentPreparation;
   readonly modelSystem: ModelSystemOwner;
@@ -142,7 +150,7 @@ export function createProductionSessionComposition(
       return {
         getExecutionSnapshot: (sessionId) =>
           owner.sessions.execution.getExecutionSnapshot(sessionId),
-        recordUsage: (record) => owner.usage.projector.record(record),
+        recordUsage: (record: any) => owner.usage.projector.record(record),
       };
     },
     fileApi: createFileApiRuntime({ db: input.db, nowMs: input.nowMs, product: rawProduct.fileApi }),
@@ -166,8 +174,9 @@ export function createProductionSessionComposition(
   const preparation = createProductionAgentPreparation({
     configBuilder: product.preparation.configBuilder,
     modelResolver: modelSystem.resolver,
-    logger: input.logger,
   });
+  const bunnyStore = openBunnyStoreLazily({ dataDir: input.dataDir, nowMs: input.nowMs });
+  const bunnyDb = bunnyStore.db;
   const facts = createApplicationFactPorts({ publish: input.publishGlobalEvent });
   const archiveTitleModel = createProductionRootArchiveTitleModel(
     { agents: product.agents, preparation, safety: input.safety },
@@ -176,6 +185,16 @@ export function createProductionSessionComposition(
   const importedSessionPin = createImportedSessionPinCallback();
   const sessionSystem = initializeSessionSystem({
     db: input.db,
+    assignmentTasks: createAssignmentTaskRepository({
+      db: bunnyDb,
+      sessions: input.db,
+      storeHasData: () => bunnyStore.hasData(),
+      nowMs: input.nowMs,
+    }),
+    artifactLibrary: new ArtifactLibraryService(input.db, bunnyDb, input.dataDir, {
+      rootAgents: [BUNNY_AGENT_NAME],
+      ...initializeBunnySpaceReview({ review: input.safety }),
+    }),
     sourceProjectionEnabled: isLocalSourceProvenanceEnabled(input.runtimeOwnerKind),
     dataDir: input.dataDir,
     agents: input.agentSessionPorts.directory,
@@ -283,6 +302,8 @@ export function createProductionSessionComposition(
     ...(tuiProductPolicy ? { implicitCustomProviderThinking: true } : {}),
   });
   return {
+    bunnyStore,
+    bunnyDb,
     product,
     preparation,
     modelSystem,

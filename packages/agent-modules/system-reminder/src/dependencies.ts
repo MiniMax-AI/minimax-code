@@ -25,8 +25,6 @@
 
 import type { SessionInfo, MessageRequest, SystemReminderInput } from './types.js';
 
-// ─── DataCollector ─────────────────────────────────────────────────────────
-
 /**
  * Subset of the host data collector consumed by `SystemReminderService`.
  *
@@ -43,8 +41,6 @@ export interface DataCollector {
   ): Promise<SystemReminderInput>;
   onSessionRemoved(sessionId: string): void;
 }
-
-// ─── NudgeRegistry ───────────────────────────────────────────────────────────
 
 /** Pending nudge metadata returned by {@link NudgeRegistry.get}. */
 export interface NudgeInfo {
@@ -66,8 +62,6 @@ export interface NudgeRegistry {
   get(sessionId: string): NudgeInfo | undefined;
   clear(sessionId: string): void;
 }
-
-// ─── Logging ───────────────────────────────────────────────────────────────
 
 /**
  * Per-call request context passed to the logger. Structurally compatible with
@@ -91,8 +85,6 @@ export interface Logger {
   error(ctx: LogContext, msg: string): void;
 }
 
-// ─── ReminderConfig ──────────────────────────────────────────────────────────
-
 /**
  * Config slice read by `SystemReminderService`. The host owns the full config;
  * this is the only field the SR service reads (gates the model-preview path
@@ -102,28 +94,22 @@ export interface ReminderConfig {
   disableModelPrefixes: readonly string[];
 }
 
-// ─── DateFormatter ─────────────────────────────────────────────────────────
-
 /**
  * Host-local datetime formatter. The host owns the timezone; this package only
  * needs to render a timestamp into a human-readable local string.
  */
 export type DateFormatter = (ts: number | Date) => string;
 
-// ─── Diagnostic shapes ─────────────────────────────────────────────────────
-
 /**
  * Per-provider diagnostic emitted alongside the assembled `<system-reminder>`
  * when diagnostics are explicitly requested via the `withDiagnostic` option.
  */
 export interface ProviderDiagnostic {
-  /** Provider name, e.g. "agentContextProvider". */
   name: string;
   /** Whether the provider produced output. */
   fired: boolean;
   /** The block content produced (only when fired=true). */
   output?: string | undefined;
-  /** Execution time in milliseconds. */
   durationMs: number;
   /** Whether this is a critical provider (runs even when full SR is disabled). */
   critical: boolean;
@@ -140,8 +126,6 @@ export interface SystemReminderDiagnostic {
   collectDurationMs: number;
   totalDurationMs: number;
 }
-
-// ─── ModelSelector ───────────────────────────────────────────────────────────
 
 /** Resolved model identifier returned by {@link ModelSelector.resolveForSend}. */
 export interface ModelSelection {

@@ -66,6 +66,11 @@ export const cronRuns = sqliteTable(
     failedAtMs: integer('failed_at_ms'),
     errorCode: text('error_code'),
     error: text('error'),
+    deliveryInputJson: text('delivery_input_json'),
+    retryAtMs: integer('retry_at_ms'),
+    retryAttempt: integer('retry_attempt').notNull().default(0),
+    // Planned firing time; older rows and manual runs have no scheduled time.
+    scheduledForMs: integer('scheduled_for_ms'),
   },
   (table) => [
     uniqueIndex('idx_v2_cron_runs_scheduler_trigger')

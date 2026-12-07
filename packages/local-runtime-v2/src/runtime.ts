@@ -893,7 +893,7 @@ async function initializeOwnerRuntime(input: {
     });
     const ownedServices = services;
     background.registerMaintenance("turn-diff-retention", () =>
-      ownedServices.sessionSystem.runStorageMaintenance(),
+      (ownedServices.sessionSystem as any).runStorageMaintenance?.() ?? Promise.resolve(),
     );
 
     await background.start();

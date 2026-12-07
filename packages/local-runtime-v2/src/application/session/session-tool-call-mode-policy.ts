@@ -16,8 +16,8 @@ export function createSessionToolCallModePolicy(
   return {
     current: () =>
       resolveBetaFeature('ptc', config().beta?.ptc, currentBetaResolutionContext())
-        ? 'ptc'
-        : 'native',
+        ? ('ptc' as any)
+        : ('native' as any),
     ...(logger ? { logger } : {}),
   };
 }

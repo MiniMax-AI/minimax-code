@@ -60,7 +60,10 @@ export interface ResolvedTuiExecInvocation {
   /** `--advisor`: written to the Run's Session before its first Turn, never to the default. */
   advisor?: TuiAdvisorSelection;
   contextMode?: McodeContextMode;
-  /** `--ptc`: PTC for a Session this Run creates; config.yaml is unchanged. */
+  /**
+   * `--ptc` (true) or `--no-ptc` (false): the tool call mode of a Session this Run creates;
+   * config.yaml is unchanged.
+   */
   ptc?: boolean;
   promptMode?: 'tui' | 'coding' | 'work';
   sessionId?: string;
@@ -208,7 +211,7 @@ export async function resolveTuiExecInvocation(
     ...(effort === undefined ? {} : { effort }),
     ...(advisor ? { advisor } : {}),
     ...(contextMode === 'lightweight' ? { contextMode } : {}),
-    ...(options.ptc === true ? { ptc: true } : {}),
+    ...(typeof options.ptc === 'boolean' ? { ptc: options.ptc } : {}),
     ...(options.session?.trim() ? { sessionId: options.session.trim() } : {}),
     continueSession: options.continue === true,
     ...(configPath ? { configPath } : {}),

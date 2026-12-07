@@ -973,6 +973,7 @@ function cancellationTest(cancellation) {
         cli,
         "exec",
         "Reply with the synthetic fixture response.",
+        "--no-ptc",
         "--model",
         "custom_provider:fixture/fixture",
         "--permission",

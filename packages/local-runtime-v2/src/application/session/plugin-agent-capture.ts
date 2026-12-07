@@ -85,8 +85,9 @@ function pluginAgentSelectors(
     ...(agent.tools ? { tools: [...agent.tools] } : {}),
     ...(agent.disallowedTools ? { disallowedTools: [...agent.disallowedTools] } : {}),
     ...(agent.mcpServers ? { mcpServers: [...agent.mcpServers] } : {}),
-    ...(agent.skills ? { skills: [...agent.skills] } : {}),
-    ...(agent.extensionSkills ? { extensionSkills: [...agent.extensionSkills] } : {}),
+    // Both Plugin formats preload `skills`; same-Plugin names are already
+    // runtime names (`<plugin>:<skill>`). `extensionSkills` selects nothing.
+    ...(agent.skills ? { preloadSkills: [...agent.skills] } : {}),
   };
 }
 

@@ -57,6 +57,7 @@ import {
   supportsJsonObjectOutput,
 } from './model-ref.js';
 import {
+  BYOK_FALLBACK_MODEL_LIMITS,
   planCustomProviderResolution,
   planMinimaxApiResolution,
   readStringRecord,

@@ -8,6 +8,12 @@ export interface PtcConfigView {
   readonly explicitPtc?: boolean | undefined;
   /** The build default follows the production build too, so the source stays `build`. */
   readonly productionParity?: boolean | undefined;
+  /**
+   * A host's own default in place of the build default: the interactive TUI and `mcode exec`
+   * turn PTC on for every build. Only an unset `beta.ptc` takes it, and it still reports
+   * `build`, because nobody chose it.
+   */
+  readonly ptcSurfaceDefault?: boolean | undefined;
 }
 
 /**
@@ -22,7 +28,9 @@ export interface PtcConfigView {
 export function resolveEffectivePtc(
   config: PtcConfigView,
 ): ReturnType<typeof resolvePtcToolCallMode> {
-  const buildDefault = resolveBetaFeature('ptc', undefined, betaResolutionContextFor(config));
+  const buildDefault =
+    config.ptcSurfaceDefault ??
+    resolveBetaFeature('ptc', undefined, betaResolutionContextFor(config));
   const configured = config.beta?.ptc;
   return resolvePtcToolCallMode({
     explicit:

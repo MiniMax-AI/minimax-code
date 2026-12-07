@@ -34,7 +34,9 @@ const formatterCache = new Map<string, Intl.DateTimeFormat>();
 export type ProductTimePreset =
   | 'social-precise'
   | 'social-compact'
+  | 'inbox-compact'
   | 'message-divider'
+  | 'bunny-message-divider'
   | 'community-relative'
   | 'task-relative'
   | 'common-precise'
@@ -116,11 +118,11 @@ function formatDate(
   parts: ZonedDateParts,
   locale: ProductTimeLocale,
   includeYear: boolean,
+  separator = locale === 'zh' ? '-' : '/',
 ): string {
-  const month = padTwo(parts.month);
-  const day = padTwo(parts.day);
-  if (!includeYear) return locale === 'zh' ? `${month}-${day}` : `${month}/${day}`;
-  return locale === 'zh' ? `${parts.year}-${month}-${day}` : `${month}/${day}/${parts.year}`;
+  const monthDay = `${padTwo(parts.month)}${separator}${padTwo(parts.day)}`;
+  if (!includeYear) return monthDay;
+  return locale === 'zh' ? `${parts.year}${separator}${monthDay}` : `${monthDay}${separator}${parts.year}`;
 }
 
 function formatDateTime(
@@ -147,14 +149,17 @@ function formatSocialTime(
   timestamp: ZonedDateParts,
   now: ZonedDateParts,
   locale: ProductTimeLocale,
-  precise: boolean,
+  preset: 'social-precise' | 'social-compact' | 'inbox-compact',
 ): string {
-  const sameYear = timestamp.year === now.year;
-  if (timestampMs > nowMs) {
-    return precise
-      ? formatDateTime(timestamp, locale, !sameYear)
-      : formatDate(timestamp, locale, !sameYear);
-  }
+  const precise = preset === 'social-precise';
+  const date = formatDate(
+    timestamp,
+    locale,
+    timestamp.year !== now.year,
+    preset === 'inbox-compact' ? '/' : undefined,
+  );
+  const absoluteLabel = precise ? `${date} ${formatTime(timestamp)}` : date;
+  if (timestampMs > nowMs) return absoluteLabel;
 
   const elapsedMs = nowMs - timestampMs;
   if (elapsedMs < MINUTE_MS) return locale === 'zh' ? '刚刚' : 'Now';
@@ -170,9 +175,7 @@ function formatSocialTime(
     return precise ? `${weekday} ${formatTime(timestamp)}` : weekday;
   }
 
-  return precise
-    ? formatDateTime(timestamp, locale, !sameYear)
-    : formatDate(timestamp, locale, !sameYear);
+  return absoluteLabel;
 }
 
 function formatCommunityTime(
@@ -260,13 +263,17 @@ export function formatProductTime(
 
   switch (options.preset) {
     case 'social-precise':
-      return formatSocialTime(timestampMs, nowMs, timestamp, now, locale, true);
     case 'social-compact':
-      return formatSocialTime(timestampMs, nowMs, timestamp, now, locale, false);
+    case 'inbox-compact':
+      return formatSocialTime(timestampMs, nowMs, timestamp, now, locale, options.preset);
+    case 'bunny-message-divider':
     case 'message-divider': {
       // A divider is rendered once and stays, so it never uses "Now" or weekday-only dates.
       if (isSameDay(timestamp, now)) {
-        return formatTime(timestamp);
+        const clock = formatTime(timestamp);
+        return options.preset === 'bunny-message-divider'
+          ? `${locale === 'zh' ? '今天' : 'Today'} ${clock}`
+          : clock;
       }
       if (calendarDayIndex(now) - calendarDayIndex(timestamp) === 1) {
         const yesterday = locale === 'zh' ? '昨天' : 'Yesterday';

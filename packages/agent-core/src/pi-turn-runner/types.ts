@@ -83,6 +83,14 @@ export interface LLMModelConfig {
    */
   turnPhaseHeader?: string;
   /**
+   * Headers for one logical main-agent call, read once per call outside the
+   * retries, so every physical attempt of the call carries the same values. A
+   * preemption resend is a new logical call and reads them again. Per-call
+   * headers win over `headers`. Auxiliary calls (automatic compaction) never
+   * read it; absent or `undefined` adds nothing.
+   */
+  requestHeaders?: () => Readonly<Record<string, string>> | undefined;
+  /**
    * Per-attempt wait (ms) for the first provider stream event before the
    * request is aborted and reported as a retryable timeout. Absent: the
    * `MCODE_LLM_FIRST_EVENT_TIMEOUT_MS` environment value, else
@@ -443,7 +451,6 @@ export interface RunTurnResult {
  * per pi `AgentEvent` and delegates actual event persistence / fan-out to the caller.
  */
 export interface PiEventWriter {
-  /** Push a single canonical `RuntimeEvent`. */
   pushRuntime(event: RuntimeEvent): void | Promise<void>;
   /** Push a batch atomically when the caller supports it. */
   appendEvents(events: RuntimeEvent[]): void | Promise<void>;

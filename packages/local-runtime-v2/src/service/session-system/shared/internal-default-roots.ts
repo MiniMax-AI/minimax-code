@@ -4,7 +4,7 @@ import type { AppDb } from '../../../infra/db/client.js';
 import { sessions as s } from '../../../infra/db/schema/sessions.js';
 import { isAgentInternalDefaultWorkspaceDir } from './workspace.js';
 
-/** Sidebar and archive share internal default-main-session detection, excluding these sessions before counting and pagination. */
+/** 侧栏与归档共用内部默认主会话识别，在计数与分页前排除。 */
 export function listInternalDefaultRootIds(
   db: AppDb,
   agentInternalWorkspaceDir?: (agentName: string) => string,

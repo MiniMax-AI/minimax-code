@@ -408,12 +408,15 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 		}
 	};
 
-	// A user message opens a new Gemini turn unless its text was folded into the
-	// preceding function responses; the wire then shows no new user text.
+	// A user message opens a new Gemini turn only when its wire content carries no
+	// function responses; folding text into a function response or appending media
+	// beside one leaves Gemini in the existing tool turn.
 	const pushUserMessage = (parts: Part[]) => {
 		if (appendTextToFunctionResponses(contents[contents.length - 1], parts)) return;
 		pushUserParts(parts);
-		currentTurnStart = contents.length;
+		if (!contents[contents.length - 1]?.parts?.some((part) => part.functionResponse)) {
+			currentTurnStart = contents.length;
+		}
 	};
 
 	// Tool media that cannot ride functionResponse.parts. Appended after the run of
@@ -425,8 +428,7 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 		deferredToolMedia = [];
 	};
 
-	// The current turn starts after the content holding the last user message;
-	// that content may also carry the previous turn's function responses.
+	// The current turn starts after the last user content that carries no function responses.
 	let currentTurnStart = 0;
 
 	for (const msg of transformedMessages) {
