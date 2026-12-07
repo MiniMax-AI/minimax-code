@@ -1,9 +1,14 @@
-import { SessionActivityKind, SessionActivityState } from '@mavis/local-runtime-v2/cli-service';
-import type { GetSessionActivityResp } from '@mavis/local-runtime-v2/cli-service';
+import {
+  SessionActivityKind,
+  SessionActivityState,
+  type GetSessionActivityResp,
+} from '@mavis/local-runtime-v2/cli-service';
 
 import type { TuiStreamEvent } from '../runtime/stream-events.js';
 import type { TuiAcpPromptContinuation } from './prompt-continuation.js';
 import type { TuiAcpRuntime } from './runtime.js';
+
+type SessionActivityItem = NonNullable<GetSessionActivityResp['items']>[number];
 
 /** Timing of the wait after the admitted Turn; production uses the defaults. */
 export interface TuiAcpSettleOptions {
@@ -37,6 +42,7 @@ export async function settleTuiAcpSession(options: {
   readonly settle: TuiAcpSettleOptions;
   readonly onSessionEvent: (event: TuiStreamEvent) => void;
   readonly onFollowTurn: (turnId: string | undefined) => void;
+  readonly isIgnoredSessionId?: (sessionId: string) => boolean;
   readonly now?: () => number;
 }): Promise<'end_turn' | 'cancelled'> {
   const now = options.now ?? Date.now;
@@ -66,7 +72,7 @@ export async function settleTuiAcpSession(options: {
         )?.refId;
         if (
           !next &&
-          !outstanding(activity, deadline) &&
+          !outstanding(activity, deadline, options.isIgnoredSessionId) &&
           !options.continuation.hasOpenQuestionnaire()
         ) {
           return 'end_turn';
@@ -107,6 +113,29 @@ async function followTurn(
   }
 }
 
+function itemKeepsPromptOpen(item: SessionActivityItem, deadline: number): boolean {
+  switch (item.kind) {
+    case SessionActivityKind.Turn:
+    case SessionActivityKind.QueuedMessages:
+    case SessionActivityKind.BackgroundTask:
+    case SessionActivityKind.TaskNotification:
+    case SessionActivityKind.ThreadGoal:
+    case SessionActivityKind.TeamPlan:
+    case SessionActivityKind.CronRun:
+    case SessionActivityKind.Questionnaire:
+    case SessionActivityKind.Permission:
+      return true;
+    case SessionActivityKind.CronSchedule:
+      return (
+        item.detail === 'self_reminder' && item.atMs !== undefined && Number(item.atMs) <= deadline
+      );
+    case SessionActivityKind.PausedQueue:
+      return false;
+    default:
+      return true;
+  }
+}
+
 /**
  * Whether the session tree can still move without a new Prompt:
  * - Running (a Turn, queued message, background Task, undelivered Task result, Goal or
@@ -115,11 +144,20 @@ async function followTurn(
  *   resumes the session and whose refusal dismisses it, so the tree moves either way;
  * - a self reminder due before the deadline, whose Turn often carries the final answer.
  * A paused queue waits for a user Continue ACP cannot send, and a user Cron schedule may
- * recur forever; neither keeps the Prompt open.
+ * recur forever; neither keeps the Prompt open. Ephemeral BTW side children run independently
+ * of the main Prompt and are excluded when present.
  */
-function outstanding(activity: GetSessionActivityResp, deadline: number): boolean {
+function outstanding(
+  activity: GetSessionActivityResp,
+  deadline: number,
+  isIgnoredSessionId?: (sessionId: string) => boolean,
+): boolean {
   if (activity.truncated === true) return true;
   const items = activity.items ?? [];
+  if (isIgnoredSessionId && items.some((item) => isIgnoredSessionId(item.sessionId))) {
+    const remaining = items.filter((item) => !isIgnoredSessionId(item.sessionId));
+    return remaining.some((item) => itemKeepsPromptOpen(item, deadline));
+  }
   switch (activity.state) {
     case SessionActivityState.Idle:
       return false;

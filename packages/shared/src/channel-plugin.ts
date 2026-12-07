@@ -15,10 +15,6 @@ import type { ChannelPlatform } from './channel-route.js';
 import type { ChatType } from './channel-context.js';
 import type { AskQuestionnaireRequest, AskQuestionnaireReplyPayload } from './questionnaire.js';
 
-// ============================================================================
-// Core Types
-// ============================================================================
-
 /**
  * Unified parsed event from any channel platform.
  * Produced by ChannelInboundAdapter.parseEvent() from raw platform events.
@@ -28,7 +24,6 @@ export interface ChannelParsedEvent {
   kind: 'message' | 'card_action' | 'reaction';
   /** Source platform */
   platform: ChannelPlatform;
-  /** Chat/conversation type */
   chatType: ChatType;
   /** Chat/conversation unique ID */
   chatId: string;
@@ -73,7 +68,6 @@ export interface ChannelParsedEvent {
 
 /** Attachment descriptor from inbound messages. */
 export interface ChannelAttachment {
-  /** Attachment type */
   type: 'image' | 'file' | 'audio' | 'video';
   /** Platform-specific resource key */
   key: string;
@@ -81,7 +75,6 @@ export interface ChannelAttachment {
   sourceMessageId?: string;
   /** Original filename (if known) */
   name?: string;
-  /** MIME type (if known) */
   mimeType?: string;
   /** File size in bytes (if known) */
   size?: number;
@@ -106,37 +99,28 @@ export interface ChannelOutboundContext {
   clientName: string;
 }
 
-/** Result of a send operation. */
 export interface ChannelSendResult {
-  /** Whether the send was successful */
   success: boolean;
   /** Platform message ID of the sent message */
   messageId?: string;
-  /** Error message if failed */
   error?: string;
 }
 
 /** Media payload for sending media messages. */
 export interface ChannelMediaPayload {
-  /** Media type */
   type: 'image' | 'file' | 'audio' | 'video';
   /** File path or URL */
   source: string;
-  /** MIME type */
   mimeType?: string;
-  /** Caption text */
   caption?: string;
 }
 
 /** Tool call step for rich reply card rendering. */
 export interface ChannelToolStep {
-  /** Tool name */
   name: string;
   /** Human-readable detail (file path, URL, command, etc.) */
   detail?: string;
-  /** Tool call status */
   status: 'running' | 'finished' | 'failed';
-  /** Tool call ID */
   callId: string;
   /** Raw tool arguments (JSON string) */
   args?: string;
@@ -146,9 +130,7 @@ export interface ChannelToolStep {
 export interface ChannelPermissionRequest {
   /** Unique request ID */
   requestId: string;
-  /** Agent session ID */
   sessionId: string;
-  /** Agent name */
   agentName: string;
   /** Human-readable description of what is being requested */
   description: string;
@@ -172,7 +154,6 @@ export interface ChannelPermissionDecision {
   userId: string;
 }
 
-/** Connection probe result. */
 export interface ChannelProbeResult {
   /** Whether the connection is healthy */
   healthy: boolean;
@@ -180,25 +161,17 @@ export interface ChannelProbeResult {
   botName?: string;
   /** Bot platform ID (e.g., open_id for Feishu) */
   botId?: string;
-  /** Auth status */
   authStatus: 'valid' | 'expired' | 'unknown' | 'ok' | 'failed';
   /** Error details if unhealthy */
   error?: string;
 }
 
-// ============================================================================
-// Account Configuration
-// ============================================================================
-
 /** Platform-agnostic account configuration. */
 export interface ChannelAccountConfig {
   /** Account instance name (e.g., "main-bot", "test-bot") */
   name: string;
-  /** Whether this account is enabled */
   enabled: boolean;
-  /** Platform identifier */
   platform: ChannelPlatform;
-  /** Platform-specific credentials */
   credentials: Record<string, string>;
   /** Connection mode */
   mode?: string;
@@ -206,25 +179,18 @@ export interface ChannelAccountConfig {
   options?: Record<string, unknown>;
 }
 
-// ============================================================================
-// Capability Declaration
-// ============================================================================
-
 /**
  * Static capability declaration for a channel platform.
  * ChannelPluginRunner uses this to decide behavior paths instead of
  * platform-specific if/else checks.
  */
 export interface ChannelCapabilities {
-  /** Supported chat types */
   chatTypes: ChatType[];
   /** Supports interactive card messages */
   interactiveCards: boolean;
   /** Supports in-place card content update (streaming) */
   streamingUpdate: boolean;
-  /** Supports emoji reactions */
   reactions: boolean;
-  /** Supports editing sent messages */
   editMessage: boolean;
   /** Supports native threads/topics */
   threads: boolean;
@@ -259,7 +225,6 @@ export interface ChannelCapabilities {
 export interface ChannelMeta {
   /** Human-readable platform name */
   label: string;
-  /** Platform description */
   description?: string;
   /** Platform icon URL or emoji */
   icon?: string;
@@ -318,7 +283,6 @@ export interface ChannelGatewayAdapter {
 
 /** Runtime context provided to the gateway adapter. */
 export interface ChannelGatewayContext {
-  /** Account configuration */
   account: ChannelAccountConfig;
   /** Client instance name */
   clientName: string;
@@ -378,9 +342,7 @@ export interface ChannelInboundAdapter {
 export interface ChannelInboundContext {
   /** Client instance name */
   clientName: string;
-  /** Account configuration */
   account: ChannelAccountConfig;
-  /** Data directory */
   dataDir: string;
   /** Bot's platform user ID (for @mention detection) */
   botId?: string;
@@ -391,9 +353,6 @@ export interface ChannelInboundContext {
  * Handles sending messages to the channel platform.
  */
 export interface ChannelOutboundAdapter {
-  /**
-   * Send a text message to a chat.
-   */
   sendText(ctx: ChannelOutboundContext, text: string): Promise<ChannelSendResult>;
 
   /**
@@ -545,24 +504,12 @@ export interface ChannelAuthAdapter {
  * Handles reactions, message editing, deletion, etc.
  */
 export interface ChannelActionsAdapter {
-  /**
-   * Add an emoji reaction to a message.
-   */
   addReaction?(ctx: ChannelOutboundContext, messageId: string, emoji: string): Promise<void>;
 
-  /**
-   * Remove an emoji reaction from a message.
-   */
   removeReaction?(ctx: ChannelOutboundContext, messageId: string, emoji: string): Promise<void>;
 
-  /**
-   * Edit a previously sent message.
-   */
   editMessage?(ctx: ChannelOutboundContext, messageId: string, newText: string): Promise<void>;
 
-  /**
-   * Delete a message.
-   */
   deleteMessage?(ctx: ChannelOutboundContext, messageId: string): Promise<void>;
 
   /**
@@ -649,14 +596,8 @@ export interface ChannelThreadingAdapter {
    */
   resolveThreadId?(event: ChannelParsedEvent): string | undefined;
 
-  /**
-   * Create a new thread from a message.
-   */
   createThread?(ctx: ChannelOutboundContext, messageId: string, title?: string): Promise<string>;
 
-  /**
-   * Send a message into an existing thread.
-   */
   sendToThread?(
     ctx: ChannelOutboundContext,
     threadId: string,
@@ -679,14 +620,8 @@ export interface ChannelDirectoryAdapter {
    */
   listPeers?(ctx: ChannelInboundContext): Promise<ChannelDirectoryEntry[]>;
 
-  /**
-   * List available groups/channels.
-   */
   listGroups?(ctx: ChannelInboundContext): Promise<ChannelDirectoryEntry[]>;
 
-  /**
-   * List members of a specific group.
-   */
   listGroupMembers?(ctx: ChannelInboundContext, groupId: string): Promise<ChannelDirectoryEntry[]>;
 }
 
@@ -694,11 +629,8 @@ export interface ChannelDirectoryAdapter {
 export interface ChannelDirectoryEntry {
   /** Platform user/group ID */
   id: string;
-  /** Display name */
   name: string;
-  /** Entry type */
   type: 'user' | 'group' | 'bot';
-  /** Avatar URL */
   avatarUrl?: string;
 }
 

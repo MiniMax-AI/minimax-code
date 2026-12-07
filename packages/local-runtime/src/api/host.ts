@@ -1420,11 +1420,15 @@ export class LocalRuntimeApiHost {
   private isUserMemoryCapabilityAvailable(): boolean {
     return this.lockOwner.ownerKind !== "tui";
   }
+  private boundAssignmentTools: Record<string, unknown> | undefined;
+  public bindAssignmentTools(tools: Record<string, unknown>): void {
+    this.boundAssignmentTools = tools;
+  }
   private buildOwnerMavisSessionAdapter() {
     const conversation = this.requireRuntimeConversation(
       "Mavis Session adapter",
     );
-    return buildMavisSessionAdapter({
+    const base = buildMavisSessionAdapter({
       cloudReader: new CloudSessionReader({
         authContextGetter: this.authContextGetter ?? (() => undefined),
         authContextInvalidator: this.authContextInvalidator,
@@ -1449,6 +1453,17 @@ export class LocalRuntimeApiHost {
         this.agentRoutes.clearRootSessionIf(sessionId),
       listDisplayMessages: (sessionId, opts) =>
         this.listDisplayMessages(sessionId, opts),
+    });
+    return new Proxy(base, {
+      get: (target, prop, receiver) => {
+        if (this.boundAssignmentTools && typeof prop === "string" && prop in this.boundAssignmentTools) {
+          return this.boundAssignmentTools[prop];
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      has: (target, prop) =>
+        Boolean(this.boundAssignmentTools && typeof prop === "string" && prop in this.boundAssignmentTools) ||
+        Reflect.has(target, prop),
     });
   }
   public async deleteSession(sessionId: string): Promise<void> {

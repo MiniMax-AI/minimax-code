@@ -164,7 +164,6 @@ export function resolveReportToRoot(cfg: {
 
 export type CronExecutionStatus = 'idle' | 'running' | 'skipped';
 
-/** Runtime state for a registered cron task. */
 export interface CronTaskState {
   agentName: string;
   cronName: string;
@@ -186,7 +185,6 @@ export interface CronTaskState {
   status: CronExecutionStatus;
 }
 
-/** API response type. */
 export interface CronTaskResponse {
   cronName: string;
   agentName: string;

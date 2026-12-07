@@ -110,11 +110,12 @@ describe("createV1AgentHostProductCapabilities", () => {
     );
 
     expect(product.preparation.configBuilder.config).toBe(hosted.config);
-    expect(product.preparation.configBuilder.skills).toBe(hosted.skills);
+    expect(typeof product.preparation.configBuilder.skills.listCatalogEntries).toBe("function");
+    expect(typeof product.preparation.configBuilder.skills.listRuntimeSkills).toBe("function");
     expect(product.preparation.configBuilder.memory).toBe(hosted.memory);
     expect(product.preparation.modelResolver.fetchImpl).toBe(hosted.fetchImpl);
-    expect(product.turnRuntimeFacts).toBe(hosted.turnRuntimeFacts);
-    expect(product.toolSources).toBe(hosted.toolSources);
+    expect(typeof product.turnRuntimeFacts.snapshot).toBe("function");
+    expect(typeof product.toolSources.resolve).toBe("function");
     expect(product.inputPreparation.materializePrompt).toBe(
       websiteDeploy.materializeSources,
     );

@@ -35,8 +35,16 @@ function failedWith(errorMessage: string): AssistantMessage {
   };
 }
 
-async function attributed(errorMessage: string): Promise<AssistantMessage> {
-  const base: StreamFn = () => {
+async function attributed(
+  errorMessage: string,
+  input: {
+    readonly api?: string;
+    readonly providerError?: unknown;
+    readonly onProviderError?: (error: unknown) => void;
+  } = {},
+): Promise<AssistantMessage> {
+  const base: StreamFn = (model, _context, options) => {
+    if (input.providerError !== undefined) options?.onProviderError?.(input.providerError, model);
     const stream = createAssistantMessageEventStream();
     const final = failedWith(errorMessage);
     stream.push({ type: 'error', reason: 'error', error: final });
@@ -44,9 +52,16 @@ async function attributed(errorMessage: string): Promise<AssistantMessage> {
     return stream;
   };
   const streamFn = withByokErrorAttribution({ streamFn: base, providerId: 'custom_provider:p' });
-  const stream = await streamFn({} as never, { messages: [] }, {});
+  const stream = await streamFn(
+    (input.api ? { api: input.api } : {}) as never,
+    { messages: [] },
+    input.onProviderError ? { onProviderError: input.onProviderError } : {},
+  );
   return stream.result();
 }
+
+const BUDGET_BODY =
+  '{"error":{"code":"budget_exceeded","message":"预算不足，请申请或调整预算后重试。","type":"budget_exceeded"}}';
 
 function payloadOf(message: AssistantMessage): Record<string, unknown> {
   const text = message.errorMessage ?? '';
@@ -115,6 +130,51 @@ describe('withByokErrorAttribution', () => {
 
   it('adds nothing to a message without a status', async () => {
     const message = await attributed('Connection error.');
+
+    expect(payloadOf(message).errorDetail).toBe('Connection error.');
+  });
+
+  it('puts the status a Gemini error carries in front of its bare JSON body', async () => {
+    const reported: unknown[] = [];
+    const providerError = Object.assign(new Error(BUDGET_BODY), { status: 403 });
+
+    const message = await attributed(BUDGET_BODY, {
+      api: 'google-generative-ai',
+      providerError,
+      onProviderError: (error) => reported.push(error),
+    });
+
+    expect(payloadOf(message)).toMatchObject({
+      errorCode: LLM_ERROR_CODES.LLM_AUTH_ERROR,
+      errorDetail: '403 预算不足，请申请或调整预算后重试。',
+    });
+    // The caller's own observer still sees the typed error.
+    expect(reported).toEqual([providerError]);
+  });
+
+  it('does not add a status twice to a Gemini error that already starts with it', async () => {
+    const message = await attributed('403 Forbidden', {
+      api: 'google-generative-ai',
+      providerError: { status: 403 },
+    });
+
+    expect(payloadOf(message).errorDetail).toBe('403 Forbidden');
+  });
+
+  it('reads the provider error only for Gemini', async () => {
+    const message = await attributed(BUDGET_BODY, {
+      api: 'openai-completions',
+      providerError: { status: 403 },
+    });
+
+    expect(String(payloadOf(message).errorDetail)).not.toMatch(/^403 /u);
+  });
+
+  it('adds nothing to a Gemini error whose provider error has no HTTP status', async () => {
+    const message = await attributed('Connection error.', {
+      api: 'google-generative-ai',
+      providerError: new Error('fetch failed'),
+    });
 
     expect(payloadOf(message).errorDetail).toBe('Connection error.');
   });

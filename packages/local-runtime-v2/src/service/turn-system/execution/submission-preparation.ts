@@ -1,3 +1,4 @@
+import { currentHeapUsageBucket } from '../../../infra/observability/heap-usage-metrics.js';
 import type { TurnSubmissionPreparation, TurnSubmissionPreparationResult } from '../contracts.js';
 
 type ReadyPreparation = Extract<TurnSubmissionPreparationResult, { readonly status: 'ready' }>;
@@ -39,6 +40,16 @@ export function composeTurnSubmissionPreparations(
       let attemptedCommits = 0;
       return {
         status: 'ready',
+        ...(ready.some((preparation) => preparation.beforeHost)
+          ? {
+              beforeHost: async (signal: AbortSignal) => {
+                for (const preparation of ready) {
+                  signal.throwIfAborted();
+                  await preparation.beforeHost?.(signal);
+                }
+              },
+            }
+          : {}),
         commit: async () => {
           for (const preparation of ready) {
             attemptedCommits += 1;
@@ -63,6 +74,51 @@ export function composeTurnSubmissionPreparations(
       };
     },
   };
+}
+
+/** Sources the memory pressure design treats as automatic work; every other source is the user's. */
+const AUTOMATIC_SUBMISSION_SOURCES = new Set([
+  'task',
+  'background-task',
+  'thread-goal',
+  'cron',
+  'communication',
+  'greeting',
+  'team',
+]);
+
+interface SubmissionMetrics {
+  counter(name: string, value?: number, labels?: Record<string, string>): void;
+}
+
+/**
+ * Counts every admitted submission by origin and JS heap use, without changing admission. The
+ * counts show how much automatic work starts while the heap is already high.
+ */
+export function createSubmissionMemoryMetricsPreparation(
+  metrics: SubmissionMetrics | undefined,
+): TurnSubmissionPreparation | undefined {
+  if (!metrics) return undefined;
+  return {
+    prepare: async (candidate) => {
+      try {
+        metrics.counter('turn_submission_total', 1, {
+          origin: submissionOrigin(candidate),
+          usage_bucket: currentHeapUsageBucket(),
+          mode: 'off',
+          platform: process.platform,
+        });
+      } catch {
+        // Observation only; admission never depends on the metrics sink.
+      }
+      return undefined;
+    },
+  };
+}
+
+function submissionOrigin(candidate: TurnSubmissionCandidate): 'user' | 'auto' {
+  if (candidate.genuineUserQueryText || candidate.userInputResume) return 'user';
+  return AUTOMATIC_SUBMISSION_SOURCES.has(candidate.provenance.source) ? 'auto' : 'user';
 }
 
 /** Adapts the Goal admission participant to the shared Turn preparation contract. */

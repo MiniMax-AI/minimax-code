@@ -1,3 +1,4 @@
+import { stripBunnyLinks } from '@mavis/shared/bunny-links';
 import {
   parseDeliverAssetsContent,
   splitMarkdownProtectedSegments,
@@ -27,7 +28,7 @@ export function simplifyAssistantContentForTerminal(content: string): string {
 
 export function projectAssistantContentForTerminal(rawContent: string): TerminalAssistantContent {
   // Model content is data. Only the renderer may introduce terminal controls.
-  const content = sanitizeTerminalText(rawContent);
+  const content = stripBunnyLinks(sanitizeTerminalText(rawContent));
   if (!content || !RICH_CONTENT_RE.test(content)) return { text: content, assets: [] };
 
   const segments = splitMarkdownProtectedSegments(content);

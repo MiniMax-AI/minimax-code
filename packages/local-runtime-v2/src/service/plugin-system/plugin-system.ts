@@ -3,7 +3,6 @@ import { LOCAL_PLUGIN_MARKETPLACE } from '@mavis/shared';
 import path from 'node:path';
 
 import type {
-  AgentHostTurnCapabilityPreparation,
   AgentHostTurnCapabilityProvider,
   AgentHostTurnCapabilityView,
   AgentHostTurnPublicationPort,
@@ -29,6 +28,7 @@ import {
   ignoreFailure,
   normalizedPluginName,
   preparePluginSystemTurnCapabilities,
+  type AgentHostTurnCapabilityPreparation,
   runAfter,
   scopeKey,
   settleInBackground,
@@ -289,9 +289,9 @@ export class PluginSystem implements AgentHostTurnCapabilityProvider {
   }
 
   captureTurnCapabilities(
-    preparation?: AgentHostTurnCapabilityPreparation,
+    preparation?: AgentHostTurnCapabilityPreparation | { readonly sessionId: string },
   ): AgentHostTurnCapabilityView {
-    return capturePluginSystemTurnCapabilities(this.snapshot.turnCapabilities, preparation);
+    return capturePluginSystemTurnCapabilities(this.snapshot.turnCapabilities, preparation && 'runtimeTools' in preparation ? preparation : undefined);
   }
 
   retainTurnCapabilities(capabilities: AgentHostTurnCapabilityView): void {

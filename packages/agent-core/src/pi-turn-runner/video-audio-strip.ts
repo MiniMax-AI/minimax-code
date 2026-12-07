@@ -1,18 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Api, ImageContent, Message, Model } from '@earendil-works/pi-ai';
-import {
-  ALL_FORMATS,
-  BufferSource,
-  BufferTarget,
-  Conversion,
-  Input,
-  MkvOutputFormat,
-  MovOutputFormat,
-  Mp4OutputFormat,
-  Output,
-  WebMOutputFormat,
-  type OutputFormat,
-} from 'mediabunny';
+import type { OutputFormat } from 'mediabunny';
 
 /**
  * Host extension on the Pi model: set when the model reads audio natively
@@ -144,13 +132,18 @@ function remember(key: string, outcome: StripOutcome): void {
  * no frame is decoded or re-encoded, so it costs about one pass over the bytes.
  */
 async function removeAudioTrack(data: string, container: ContainerKind): Promise<StripOutcome> {
-  const input = new Input({
-    source: new BufferSource(Buffer.from(data, 'base64')),
-    formats: ALL_FORMATS,
+  const media = await import('mediabunny');
+  const input = new media.Input({
+    source: new media.BufferSource(Buffer.from(data, 'base64')),
+    formats: media.ALL_FORMATS,
   });
   try {
     if ((await input.getAudioTracks()).length === 0) return { kind: 'no-audio' };
-    const output = new Output({ format: outputFormat(container), target: new BufferTarget() });
+    const output = new media.Output({
+      format: outputFormat(media, container),
+      target: new media.BufferTarget(),
+    });
+    const Conversion = media.Conversion;
     pinCreationTime(output);
     const conversion = await Conversion.init({
       input,
@@ -176,16 +169,19 @@ async function removeAudioTrack(data: string, container: ContainerKind): Promise
   }
 }
 
-function outputFormat(container: ContainerKind): OutputFormat {
+function outputFormat(
+  media: typeof import('mediabunny'),
+  container: ContainerKind,
+): OutputFormat {
   switch (container) {
     case 'mp4':
-      return new Mp4OutputFormat();
+      return new media.Mp4OutputFormat();
     case 'mov':
-      return new MovOutputFormat();
+      return new media.MovOutputFormat();
     case 'mkv':
-      return new MkvOutputFormat();
+      return new media.MkvOutputFormat();
     case 'webm':
-      return new WebMOutputFormat();
+      return new media.WebMOutputFormat();
   }
 }
 

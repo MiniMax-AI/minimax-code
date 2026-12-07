@@ -142,6 +142,11 @@ export interface ProgrammaticToolResult {
   /** Structured value; always a JSON object and never more than the text output shows. */
   readonly data?: Readonly<Record<string, unknown>>;
   readonly completeness?: ProgrammaticToolCompleteness;
+  /**
+   * Bounded error code owned by a trusted builtin tool on an `isError` result;
+   * surfaced as guest `r.error.code` only when no hook rewrote the result.
+   */
+  readonly errorCode?: string;
   /** Raw protocol or connection error of a third-party call; hosts never branch on it. */
   readonly errorRaw?: unknown;
   /**

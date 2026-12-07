@@ -1,33 +1,25 @@
-export interface SafetyCheckResult {
-  readonly pass: boolean;
-  readonly action?: 'allow' | 'reject' | 'replace' | 'guide';
-  /** Model-only instruction; never project into user-visible events. */
-  readonly guide_prompt?: string;
-  /** Keep retries on V2 after a streaming-window V2 transport failure. */
-  readonly retryWithV2?: boolean;
-  readonly reason?: string;
-  readonly suggestion?: string;
-  readonly errorKind?: 'rejected' | 'api_error' | 'local_error' | 'auth_error';
-}
+import type { MavisBuildEnv, MavisRegion } from '@mavis/config';
+import type { ManagedBackendRoutingContext } from '@mavis/agent-tools/desktop';
+import type { SafetyScene, SafetyAttachment } from '@mavis/shared/local-runtime-safety';
 
-export const SAFETY_SCENE = {
-  MessageOutput: 1,
-  StreamChunk: 2,
-  ThinkingContent: 3,
-  ConfigField: 205,
-  UserInput: 300,
-} as const;
+export {
+  SAFETY_SCENE,
+  type SafetyCheckResult,
+  type SafetyScene,
+  type ContentSafetyReviewPort,
+} from '@mavis/shared/local-runtime-safety';
 
-export type SafetyScene = (typeof SAFETY_SCENE)[keyof typeof SAFETY_SCENE];
+export type { InputSafetyDecision } from '@mavis/harness';
 
-/** Product-owned transport port. The concrete managed HTTP client remains in v1. */
-export type ContentSafetyReviewPort = (
-  content: string,
-  scene: SafetyScene,
-) => Promise<SafetyCheckResult>;
-
-/** A reusable input verdict bound to one immutable Turn input snapshot. */
-export interface InputSafetyDecision {
-  readonly inputDigest: string;
-  readonly outcome: 'approved' | 'degraded';
+export interface SafetyApiInput {
+  content: string;
+  scene: SafetyScene;
+  attachments?: SafetyAttachment[];
+  authContext?: { accessToken?: string };
+  routingContext?: ManagedBackendRoutingContext;
+  fetchImpl: typeof fetch;
+  region?: () => MavisRegion;
+  buildEnv?: () => MavisBuildEnv;
+  /** Loopback-only endpoint used by deterministic external tests in test builds. */
+  testBaseURL?: string;
 }

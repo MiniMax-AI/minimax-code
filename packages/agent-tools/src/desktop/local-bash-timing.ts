@@ -4,6 +4,8 @@ export const DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS = 120;
 export const MAX_FOREGROUND_BASH_TIMEOUT_SECONDS = 300;
 export const MAX_MANAGED_BASH_TIMEOUT_SECONDS = 3_600;
 export const MAX_BASH_TIMEOUT_SECONDS = 2_147_483;
+/** Most seconds an explicit background command runs; a longer request is capped and stated. */
+export const MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS = 86_400;
 export const DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS = 60_000;
 
 export interface LocalBashTiming {
@@ -35,15 +37,17 @@ export function resolveLocalBashTiming(
     normalizedTimeout !== undefined &&
     (!Number.isFinite(normalizedTimeout) ||
       normalizedTimeout <= 0 ||
-      (mode !== 'managed_foreground' && normalizedTimeout > MAX_BASH_TIMEOUT_SECONDS))
+      (mode === 'direct_foreground' && normalizedTimeout > MAX_BASH_TIMEOUT_SECONDS))
   ) {
     throw new Error(
-      `timeout must be a finite positive number of seconds, at most ${MAX_BASH_TIMEOUT_SECONDS}.`,
+      `timeout_ms must be a finite positive number of milliseconds, at most ${MAX_BASH_TIMEOUT_SECONDS * 1000}.`,
     );
   }
   const commandTimeoutSeconds =
     mode === 'explicit_background'
-      ? normalizedTimeout
+      ? normalizedTimeout === undefined
+        ? undefined
+        : Math.min(normalizedTimeout, MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS)
       : mode === 'managed_foreground'
         ? Math.min(normalizedTimeout ?? maxManagedSeconds, maxManagedSeconds)
         : Math.min(
@@ -59,6 +63,14 @@ export function resolveLocalBashTiming(
   };
 }
 
+/**
+ * A timeout held in seconds, written as the model passes it (`timeout_ms`).
+ * Rounded: a fractional second comes from a millisecond request.
+ */
+export function bashTimeoutMs(seconds: number): string {
+  return `${Math.round(seconds * 1000)}ms`;
+}
+
 export function validateBashCommand(command: string): void {
   if (typeof command !== 'string' || command.trim().length === 0) {
     throw new Error('command must be a non-empty shell command.');
@@ -68,7 +80,7 @@ export function validateBashCommand(command: string): void {
 export function withLocalBashTiming(result: ToolResult, timing: LocalBashTiming): ToolResult {
   const text =
     timing.requestedTimeoutSeconds !== undefined
-      ? `${result.text}\n\n[bash timeout: requested ${timing.requestedTimeoutSeconds}s; effective ${timing.commandTimeoutSeconds}s command limit.]`
+      ? `${result.text}\n\n[bash timeout: requested ${bashTimeoutMs(timing.requestedTimeoutSeconds)}; effective ${bashTimeoutMs(timing.commandTimeoutSeconds ?? 0)} command limit.]`
       : result.text;
   return {
     ...result,

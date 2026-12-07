@@ -68,7 +68,7 @@ export interface PluginReferenceReminderOptions {
   /**
    * Subset of `hostCapabilityUnavailablePluginIds`: this Session cannot run the capability itself,
    * but the user's message this turn authorized handing it to a task this Session dispatches (a
-   * coordinator). The line then says so instead of telling the user it is unavailable.
+   * coordinator such as Bunny). The line then says so instead of telling the user it is unavailable.
    */
   readonly hostCapabilityDelegablePluginIds?: readonly string[];
 }

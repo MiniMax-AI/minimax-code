@@ -41,7 +41,6 @@ beta:
   peek: false
   keepAlive: false
   promptOverride: false
-  cuMode: false
   asr: false
   taskHistoryProjectGrouping: false
   threadGoal: false
@@ -54,5 +53,7 @@ beta:
   # The run_code session store follows the same rollout as ptc; this baseline keeps it off too.
   ptcStore: false
   pluginMarketplaces: false
+  modelAccess: false
   advisor: false
   reviewStatus: false
+  compactionModel: false

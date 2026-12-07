@@ -258,8 +258,12 @@ export const LONG_TAIL_HISTOGRAM_BOUNDS = Object.freeze([
   100, 250, 500, 1_000, 2_500, 5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000,
 ] as const);
 const LONG_TAIL_BUCKETS = legacyBuckets(LONG_TAIL_HISTOGRAM_BOUNDS);
-export const AGENT_KIND_LABELS: readonly string[] = [] as const;
-const CONTEXT_COMPACTION_PHASES = ['initial', 'iteration', 'manual'] as const;
+/**
+ * `agentKind` of the turns of Bunny: its own conversation (`bunny_main`) and
+ * the tasks it assigned (`bunny_task`). Other turns carry no `agentKind`;
+ * query them with `agentKind=""`.
+ */
+export const AGENT_KIND_LABELS = ['bunny_main', 'bunny_task'] as const;
 export type AgentKindLabel = (typeof AGENT_KIND_LABELS)[number];
 const AGENT_KIND_LABEL = { agentKind: AGENT_KIND_LABELS } as const;
 /**
@@ -302,6 +306,114 @@ const PTC_STORE_CONSUMER = 'PTC owners, for run_code store adoption watch and st
 /** Who reads the yield and interruption metrics of cloud-harness-server runs. */
 const CHS_CONSUMER =
   'Grafana dashboard CHS / Harness v2 (uid chs-harness-core), for yields and interrupted tool calls across releases';
+/** Who reads every Bunny metric. */
+const BUNNY_CONSUMER =
+  'Grafana dashboard MiniMax Code · Bunny (uid minimax-code-bunny); Bunny owners for rollout watch and investigations';
+/** Copies `BunnySteerOutcome` in local-runtime-v2 application/session/bunny-steer-timing.ts. */
+const BUNNY_STEER_OUTCOMES = [
+  'preempted',
+  'merged',
+  'waited',
+  'preempt_failed',
+  'handed_back',
+  'turn_ended',
+] as const;
+/** Copies `ContextCompactionPhase` in harness compaction/host-contracts.ts. */
+const CONTEXT_COMPACTION_PHASES = ['initial', 'iteration', 'manual'] as const;
+/** Copies `SegmentCompactionTrigger` in local-runtime-v2 compaction/segment/trace.ts. */
+const BUNNY_COMPACTION_TRIGGERS = [
+  'soft_line',
+  'tool_result_watermark',
+  'hard_line',
+  'mid_turn_hard_line',
+  'manual',
+  'model_switch',
+  'provider_recovery',
+] as const;
+/** Compaction outcomes Bunny's telemetry counts: the ends of an attempt, and a skip at the failure limit. */
+const BUNNY_COMPACTION_OUTCOMES = [
+  'committed',
+  'failed',
+  'voided',
+  'merged',
+  'delegated',
+  'skipped',
+] as const;
+/** Close states of a Bunny task; anything else is `other`. */
+const BUNNY_TASK_CLOSE_STATES = ['completed', 'cancelled', 'taken_over', 'other'] as const;
+/**
+ * `code` of `bunny_failure_total`: SQLite result codes (an extended code
+ * counts as its primary one), file system codes and the error classes Bunny's
+ * failures carry, as lower snake_case. Anything else is `other`; the raw code
+ * stays in the warn log.
+ */
+export const BUNNY_FAILURE_CODES = [
+  'sqlite_busy',
+  'sqlite_locked',
+  'sqlite_corrupt',
+  'sqlite_notadb',
+  'sqlite_full',
+  'sqlite_ioerr',
+  'sqlite_cantopen',
+  'sqlite_readonly',
+  'sqlite_constraint',
+  'enoent',
+  'eacces',
+  'eperm',
+  'enospc',
+  'emfile',
+  'enfile',
+  'ebusy',
+  'eexist',
+  'eisdir',
+  'enotdir',
+  'erofs',
+  'eio',
+  'type_error',
+  'range_error',
+  'syntax_error',
+  'abort_error',
+  'bunny_memory_format_error',
+  'bunny_memory_state_error',
+  'conversation_search_scope_error',
+  'other',
+] as const;
+export type BunnyFailureCode = (typeof BUNNY_FAILURE_CODES)[number];
+/**
+ * `event` of `bunny_trace_overhead_ms`: every event Bunny reports through its
+ * trace sink, without the `bunny.` or `bunny_` prefix. Anything else is `other`.
+ */
+export const BUNNY_TRACE_EVENTS = [
+  'state_injected',
+  'turn_ended',
+  'steer_precheck',
+  'compaction',
+  'segment',
+  'idle',
+  'emergency',
+  'context_reset',
+  'context_config',
+  'round_budget_turn_summary',
+  'other',
+] as const;
+export type BunnyTraceEventLabel = (typeof BUNNY_TRACE_EVENTS)[number];
+/** Copies `EmergencyFailureCategory` in local-runtime-v2 compaction/segment/ports.ts. */
+const BUNNY_EMERGENCY_CATEGORIES = [
+  'context_overflow',
+  'request_too_large',
+  'image_limit',
+  'safety',
+  'bad_request',
+  'server_error',
+  'incomplete_stream',
+  'empty_response',
+  'unknown',
+  'host_internal',
+  'output_limit_exhausted',
+  'history_corrupted',
+  'builtin_config_corrupted',
+  'optional_injection',
+] as const;
 
 /** Copies `SidebarSectionsImportStatus` in local-runtime-v2 service/sidebar-sections/contracts.ts. */
 const SIDEBAR_SECTIONS_IMPORT_STATUSES = ['imported', 'merged', 'already_done', 'failed'] as const;
@@ -325,6 +437,7 @@ export const NAMESPACE_METRIC_LABELS = [
   'mcp',
   'cron',
   'memory',
+  'bunny_task',
   'other',
 ] as const;
 export type NamespaceMetricLabel = (typeof NAMESPACE_METRIC_LABELS)[number];
@@ -611,12 +724,21 @@ const SKILL_CATALOG_WINDOW_REASONS = [
 /** Copies the result of `skillCatalogListing` in agent-tools skill-catalog-window. */
 const SKILL_CATALOG_LISTINGS = ['described', 'name_only', 'notice', 'unlisted'] as const;
 
+// Cloud Runtime plugin preparation (cloud-harness-server). Reported through the
+// harness metrics client of the cloud harness server (serviceName cloud-runtime,
+// default label runtime=chs), not through the local runtime.
+const CLOUD_PLUGIN_RESULTS = ['success', 'error'] as const;
+const CLOUD_PLUGIN_PACKAGE_READ_CACHE = ['hit', 'miss', 'joined'] as const;
+const CLOUD_PLUGIN_PREPARE_REASONS = ['plugin', 'skill'] as const;
+const CLOUD_PLUGIN_PREPARE_ERROR_CODES = ['none', 'edquot', 'enospc', 'other'] as const;
+const CLOUD_COMPUTE_READY_TRIGGERS = ['plugin_hook', 'compute'] as const;
+
 export const METRIC_DEFINITIONS = {
   storage_retention_runs_total: {
     type: 'counter',
     unit: 'count',
     help: 'Storage retention policy passes grouped by completion outcome and host platform.',
-    consumer: 'runtime observability',
+    consumer: 'Storage cleanup owners, for retention completion monitoring',
     labels: {
       policy: STORAGE_RETENTION_POLICY_NAMES,
       platform: ['darwin', 'win32', 'linux', 'other'],
@@ -627,7 +749,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Storage retention policy passes grouped by the amount of data removed, not a byte accumulator.',
-    consumer: 'runtime observability',
+    consumer: 'Storage cleanup owners, for retention reclaimed-size distribution',
     labels: {
       policy: STORAGE_RETENTION_POLICY_NAMES,
       platform: ['darwin', 'win32', 'linux', 'other'],
@@ -638,7 +760,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Storage retention policy passes grouped by elapsed-time bucket and host platform.',
-    consumer: 'runtime observability',
+    consumer: 'Storage cleanup owners, for retention latency distribution',
     labels: {
       policy: STORAGE_RETENTION_POLICY_NAMES,
       platform: ['darwin', 'win32', 'linux', 'other'],
@@ -649,7 +771,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Database free-page reclaim passes grouped by outcome and the observed reclaimed-size bucket.',
-    consumer: 'runtime observability',
+    consumer: 'Storage cleanup owners, for database disk-space reclamation monitoring',
     labels: {
       platform: ['darwin', 'win32', 'linux', 'other'],
       outcome: ['reclaimed', 'nothing_to_reclaim', 'not_incremental', 'partial', 'failed'],
@@ -661,14 +783,14 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Browser provider run_script calls, classified by observed keyboard or mouse use.',
-    consumer: 'runtime observability',
+    consumer: 'Browser automation input usage dashboard',
     labels: { input: ['none', 'keyboard_mouse', 'unknown'] },
   },
   browser_write_action_total: {
     type: 'counter',
     unit: 'count',
     help: 'Browser page input actions by their provider outcome.',
-    consumer: 'runtime observability',
+    consumer: 'Browser automation write success dashboard',
     labels: { outcome: ['ok', 'error'] },
   },
   browser_post_action_screenshot_duration_ms: {
@@ -676,7 +798,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: 'From a Browser action result to its automatic screenshot settling, including queueing and compression.',
-    consumer: 'runtime observability',
+    consumer: 'Browser screenshot latency dashboard',
     labels: { outcome: ['attached', 'deduplicated', 'empty', 'failed', 'timeout'] },
   },
   browser_post_action_screenshot_stage_ms: {
@@ -684,7 +806,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: 'Components of the automatic screenshot wait for attached or deduplicated Browser screenshots.',
-    consumer: 'runtime observability',
+    consumer: 'Browser screenshot latency breakdown dashboard',
     labels: { phase: ['queue', 'capture', 'encode', 'transfer', 'compress', 'provider'] },
   },
   browser_turn_opened_tabs_items: {
@@ -692,7 +814,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'items',
     buckets: 'COUNT',
     help: 'Tabs opened by the Agent during a completed Turn with at least one Browser action.',
-    consumer: 'runtime observability',
+    consumer: 'Browser automation tab usage dashboard',
     labels: {},
   },
   // Electron main process: local runtime supervision.
@@ -700,21 +822,21 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Local runtime launch attempts of the Electron main process, by outcome: ready, or a startup failure. Each attempt counts once; nothing is counted while the app quits.',
-    consumer: 'runtime observability',
+    consumer: 'Desktop runtime stability dashboard',
     labels: { result: ['ready', 'startup_failed'], os: SUPERVISOR_OS },
   },
   supervisor_runtime_exit_total: {
     type: 'counter',
     unit: 'count',
     help: 'Launch attempts that ended without the app asking: a startup failure (its reason code), a ready runtime that exited (process_exit) or one the supervisor recycled (memory_pressure, runtime_unresponsive, oom, network_service_lost). Each attempt counts once; nothing is counted while the app quits.',
-    consumer: 'runtime observability',
+    consumer: 'Desktop runtime stability dashboard and alerts',
     labels: { reason: RUNTIME_RECOVERY_REASONS, os: SUPERVISOR_OS },
   },
   supervisor_runtime_restart_total: {
     type: 'counter',
     unit: 'count',
     help: 'Automatic recoveries the supervisor started on a ready runtime (runtime-recovery-started: memory_pressure, runtime_unresponsive, oom, network_service_lost). Crash restarts show as supervisor_runtime_exit_total{reason="process_exit"}.',
-    consumer: 'runtime observability',
+    consumer: 'Desktop runtime stability dashboard',
     labels: { reason: RUNTIME_RECOVERY_REASONS },
   },
 
@@ -723,7 +845,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Failed turns by error source and kind; local_* kinds come from the system error code.',
-    consumer: 'runtime observability',
+    consumer: 'Turn failure dashboard and alerts',
     labels: {
       caller: PI_CALLERS,
       errorSource: TURN_ERROR_SOURCES,
@@ -747,18 +869,34 @@ export const METRIC_DEFINITIONS = {
     labels: { caller: PI_CALLERS, cause: ['yield', 'run_restart'] },
     optionalLabels: AGENT_KIND_LABEL,
   },
+  pi_tool_call_unregistered_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Tool call attempts whose tool name was not registered in the turn catalog; counted instead of pi_tool_call_total and pi_tool_call_error_total so unregistered names do not enter per-tool error rates. Share of all tool calls: pi_tool_call_unregistered_total / (pi_tool_call_total + pi_tool_call_unregistered_total).',
+    consumer: CHS_CONSUMER,
+    labels: { caller: PI_CALLERS },
+    optionalLabels: AGENT_KIND_LABEL,
+  },
+  pi_tool_call_rejected_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Registered tool calls that returned a non-platform rejection (caller validation, expected business status or content-safety block); counted in pi_tool_call_total and excluded from pi_tool_call_error_total.',
+    consumer: CHS_CONSUMER,
+    labels: { caller: PI_CALLERS, reason: ['validation', 'business', 'safety_block'] },
+    optionalLabels: AGENT_KIND_LABEL,
+  },
   pi_turn_busy_ms_total: {
     type: 'counter',
     unit: 'ms',
     help: 'Running turns times elapsed ms, added every report cycle and at turn end; rate()/1000 is the average concurrent turns. Replaces pi_active_turns.',
-    consumer: 'runtime observability',
+    consumer: 'Turn concurrency panels',
     labels: { caller: PI_CALLERS },
   },
   metrics_client_dropped_points_total: {
     type: 'counter',
     unit: 'count',
     help: 'Points the Desktop metrics client dropped: non_retryable_status for a batch the endpoint answered with a status other than 429, 502, 503 or 504; series_limit for new series a failed batch could not put back (maxCarryOverSeries or maxSeries). Sent in a request of its own; like every counter of this client, a request that timed out after the server processed it is sent again and counted twice.',
-    consumer: 'runtime observability',
+    consumer: 'Telemetry completeness checks',
     labels: { reason: METRICS_DROP_REASONS },
   },
 
@@ -767,7 +905,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Physical provider requests started by a turn; every retry attempt counts. route tells the managed Token Plan from BYOK calls.',
-    consumer: 'runtime observability',
+    consumer: 'LLM request success-rate panels',
     labels: LLM_REQUEST_LABELS,
     optionalLabels: AGENT_KIND_LABEL,
   },
@@ -776,7 +914,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: LONG_TAIL_BUCKETS,
     help: 'Physical provider request from start to settlement (done, error or abort), by route.',
-    consumer: 'runtime observability',
+    consumer: 'LLM latency panels',
     labels: LLM_REQUEST_LABELS,
     optionalLabels: AGENT_KIND_LABEL,
   },
@@ -785,7 +923,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: LONG_TAIL_BUCKETS,
     help: 'Deprecated, replaced by pi_llm_first_output_ms. Physical provider request from start to its first text, thinking or tool-call event, block starts included.',
-    consumer: 'runtime observability',
+    consumer: 'Legacy first-token panels until they move to pi_llm_first_output_ms',
     labels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED, caller: PI_CALLERS },
     optionalLabels: AGENT_KIND_LABEL,
     deprecated: 'pi_llm_first_output_ms',
@@ -794,7 +932,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Final outcome of each logical LLM call, after its automatic retries, by route.',
-    consumer: 'runtime observability',
+    consumer: 'LLM success-after-retry panels and alerts',
     labels: {
       ...LLM_REQUEST_LABELS,
       scope: LLM_CALL_SCOPES,
@@ -815,7 +953,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'TTFT',
     help: "From the runtime accepting the user message (durable admission, acceptedAtMs) to the first output of the turn's first model request, any of its retries. compacted: an automatic compaction request was sent before it. wake: user when a person started any input of the turn's starting batch in a client (composer, TUI, ACP, IM, questionnaire answer, edit and resend, Mini App, /review), otherwise system. conversation: new when the session history before the turn's own input holds no user, assistant or compaction summary message (a continuation counts its whole history), otherwise existing.",
-    consumer: 'runtime observability',
+    consumer: 'Desktop first-output dashboard',
     labels: {
       route: MODEL_CALL_ROUTE_LABELS,
       model: INGEST_NORMALIZED,
@@ -831,7 +969,8 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'TOTAL',
     help: 'From the runtime accepting the user message (acceptedAtMs, as pi_turn_first_output_ms) to the first assistant text of the turn the user can see: streamed or settled body text, or delivered send_to_user content, as it leaves output review and the display projection. Text that output review held counts from its release. At most once per turn; a turn that shows no text records nothing. compacted, wake and conversation as pi_turn_first_output_ms.',
-    consumer: 'runtime observability',
+    consumer:
+      'Desktop first-output dashboard; MiniMax Code · Bunny dashboard (uid minimax-code-bunny) for Bunny first visible text',
     labels: {
       route: MODEL_CALL_ROUTE_LABELS,
       model: INGEST_NORMALIZED,
@@ -847,7 +986,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: 'Contiguous runtime stages from the runtime accepting the user message to the first model request: accepted (until the agent host starts the turn), assembling (session, agent and history reads, model and credential resolution, runtime assembly), preparing (plugin hooks, tools, prompt and reminders), persisting (until the running status is written), dispatching (until the first request; dropped when automatic compaction ran first). UI send to runtime acceptance is not timed yet: the UI also marks a send accepted when it keeps a composer steer that never reached the runtime while a Goal runs. wake as pi_turn_first_output_ms.',
-    consumer: 'runtime observability',
+    consumer: 'Turn preparation latency investigation',
     labels: {
       stage: ['accepted', 'assembling', 'preparing', 'persisting', 'dispatching'],
       caller: PI_CALLERS,
@@ -860,7 +999,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'TTFT',
     help: 'Per model request of a turn, every retry included, from its start to its first output. Replaces pi_llm_first_token_ms. Automatic compaction requests are not recorded.',
-    consumer: 'runtime observability',
+    consumer: 'Request-level first output',
     labels: {
       route: MODEL_CALL_ROUTE_LABELS,
       model: INGEST_NORMALIZED,
@@ -874,7 +1013,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'TTFT',
     help: 'Per model request of a turn, from its start to the provider handing over the response headers (onResponse). The Google providers only get the response with the first stream chunk, so theirs ends at that chunk. Automatic compaction requests are not recorded.',
-    consumer: 'runtime observability',
+    consumer: 'Transport time derivation with Server-Timing',
     labels: { route: MODEL_CALL_ROUTE_LABELS, model: INGEST_NORMALIZED, caller: PI_CALLERS },
   },
   pi_llm_transport_ms: {
@@ -882,7 +1021,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: 'Managed Token Plan requests only: pi_llm_response_header_ms of the request minus the Server-Timing gw and up of its response. Not recorded when the header is missing or malformed or the result is negative.',
-    consumer: 'runtime observability',
+    consumer: 'Upload, network and ingress proxy latency',
     labels: { model: INGEST_NORMALIZED, caller: PI_CALLERS },
   },
   output_safety_first_chunk_ms: {
@@ -890,14 +1029,14 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: "The first body-text window of a turn's first attempt under output review: buffer_wait from its first text entering the window to its review starting (80 characters, a boundary or the final message), check for that review.",
-    consumer: 'runtime observability',
+    consumer: 'Output safety impact on first output',
     labels: { stage: ['buffer_wait', 'check'], caller: PI_CALLERS },
   },
   session_title_review_total: {
     type: 'counter',
     unit: 'count',
     help: '回复落库后的会话标题处理结果。mode=review 是自动标题的一次复核；mode=fallback 是对仍显示截断兜底标题的会话按首轮内容补命名，每个会话最多 3 轮。',
-    consumer: 'runtime observability',
+    consumer: '会话标题维护者用于复核效果、补命名成功率与失败率排查',
     labels: {
       outcome: ['kept', 'updated', 'invalid_output', 'failed', 'skipped_race'],
       mode: ['review', 'fallback'],
@@ -908,7 +1047,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'VISIBLE',
     help: 'From pressing send to the first business chunk in the UI; resumed streams are excluded.',
-    consumer: 'runtime observability',
+    consumer: 'User-perceived first output',
     labels: {
       content_type: ['text', 'thinking', 'tool'],
       route: MODEL_CALL_ROUTE_LABELS,
@@ -920,7 +1059,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'FAST',
     help: 'From the first business chunk to the next painted frame (two animation frames; approximate). Not recorded when the window is hidden at the chunk or before those frames: a hidden window does not paint.',
-    consumer: 'runtime observability',
+    consumer: 'UI stalls on first output',
     labels: {},
   },
   ui_first_paint_ms: {
@@ -928,21 +1067,21 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'VISIBLE',
     help: 'Migrated client_first_paint_ms: from send to the first text delta reaching the client.',
-    consumer: 'runtime observability',
+    consumer: 'First paint panels',
     labels: { visibility: ['visible', 'hidden'] },
   },
   ui_axios_401_total: {
     type: 'counter',
     unit: 'count',
     help: 'Migrated axios_401: UI API calls rejected with 401. The raw URL is not a label.',
-    consumer: 'runtime observability',
+    consumer: 'Login health panels',
     labels: {},
   },
   ui_login_modal_total: {
     type: 'counter',
     unit: 'count',
     help: 'Migrated electron_login_modal: the Desktop login modal was opened.',
-    consumer: 'runtime observability',
+    consumer: 'Login health panels',
     labels: {},
   },
 
@@ -952,7 +1091,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'items',
     buckets: 'COUNT',
     help: 'Components in each published plugin snapshot, one observation per component and publication. Replaces plugin_snapshot_component_count.',
-    consumer: 'runtime observability',
+    consumer: 'MiniMax Code dashboard: plugin snapshot capability counts',
     labels: { component: PLUGIN_SNAPSHOT_COMPONENTS },
   },
 
@@ -961,7 +1100,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'ms',
     help: 'In-flight indexing operations times elapsed ms per stage, added every report cycle. Replaces workspace_indexing_inflight.',
-    consumer: 'runtime observability',
+    consumer: 'Workspace indexing dashboards',
     labels: { stage: WORKSPACE_INDEXING_STAGES, os: WORKSPACE_INDEXING_OS },
   },
   workspace_indexing_backlog_items: {
@@ -969,7 +1108,7 @@ export const METRIC_DEFINITIONS = {
     unit: 'items',
     buckets: 'COUNT',
     help: 'Durable remote indexing queue depth, observed once per report cycle. Replaces workspace_indexing_backlog.',
-    consumer: 'runtime observability',
+    consumer: 'Workspace indexing dashboards',
     labels: { os: WORKSPACE_INDEXING_OS },
   },
   workspace_indexing_backlog_head_age_ms: {
@@ -977,8 +1116,225 @@ export const METRIC_DEFINITIONS = {
     unit: 'ms',
     buckets: 'AGE',
     help: 'Age of the oldest due revision in the durable queue, observed once per report cycle. Replaces workspace_indexing_backlog_oldest_age_ms.',
-    consumer: 'runtime observability',
+    consumer: 'Workspace indexing dashboards',
     labels: { os: WORKSPACE_INDEXING_OS },
+  },
+
+  // Bunny. Its first output and first visible text are the shared turn metrics
+  // above with agentKind; these are what only Bunny has.
+  bunny_enabled_state_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Bunny's switch as the host config boundary resolves it, by the rule that decided it: once at the first resolution of a runtime, then on every change of (enabled, source).",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      enabled: BOOLEAN_VALUES,
+      source: ['force_disabled', 'local', 'rollout', 'default', 'build'],
+    },
+  },
+  background_task_delivery_foreign_chat_wait_attempts_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Background completion delivery attempts held because the running Bunny Turn replies to a different chat.',
+    consumer: BUNNY_CONSUMER,
+    labels: {},
+  },
+  bunny_store_open_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "The Bunny store's first open in a runtime process: ok, rebuilt from a damaged or mismatched file (reason), or unavailable and replaced by an empty in-memory store.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      outcome: ['ok', 'rebuilt', 'unavailable'],
+      reason: ['none', 'integrity_check_failed', 'schema_mismatch', 'open_error'],
+    },
+  },
+  bunny_turn_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Turns of Bunny's main conversation at their end. primary_wake: the first of user, user_answer, task_report, cron, self_reminder, background_task, peer among the Turn's wake reasons, none without one. silent: the Turn ended silent. model: the model ID it ran on, unknown when it resolved none.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      primary_wake: [
+        'user',
+        'user_answer',
+        'task_report',
+        'cron',
+        'self_reminder',
+        'background_task',
+        'peer',
+        'none',
+      ],
+      silent: BOOLEAN_VALUES,
+      model: INGEST_NORMALIZED,
+    },
+  },
+  bunny_compaction_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Compactions of Bunny's main conversation that ended (committed, failed, voided, merged, delegated) or were skipped at the failure limit, by trigger and outcome.",
+    consumer: BUNNY_CONSUMER,
+    labels: { trigger: BUNNY_COMPACTION_TRIGGERS, outcome: BUNNY_COMPACTION_OUTCOMES },
+  },
+  bunny_compaction_run_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TOTAL',
+    help: "Duration of a compaction of Bunny's main conversation counted in bunny_compaction_total, when it has one, by outcome. Replaces bunny_compaction_duration_ms.",
+    consumer: BUNNY_CONSUMER,
+    labels: { outcome: BUNNY_COMPACTION_OUTCOMES },
+  },
+  bunny_turn_compaction_wait_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TOTAL',
+    help: "How long a Bunny Turn's model request was held for a foreground compaction it had to wait for: from the before-request decision to the request going out or the Turn giving up. phase: initial (the Turn's first request) or iteration (a later one). result: replaced, continued, skipped, aborted, other, or error when the decision threw. Replaces bunny_compaction_wait_ms.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      phase: ['initial', 'iteration'],
+      result: ['replaced', 'continued', 'skipped', 'aborted', 'other', 'error'],
+    },
+  },
+  bunny_compaction_before_tokens_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Tokens of the conversation before each committed Bunny compaction that reported both its tokens before (above 0) and after. Saved share: 1 - after / before.',
+    consumer: BUNNY_CONSUMER,
+    labels: {},
+  },
+  bunny_compaction_after_tokens_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Tokens of the conversation after each compaction counted in bunny_compaction_before_tokens_total.',
+    consumer: BUNNY_CONSUMER,
+    labels: {},
+  },
+  bunny_memory_write_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Writes to Bunny's memory that finished: remember's add, update and forget, the user's edit in settings, background capture and lint.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      op: ['add', 'update', 'forget', 'edit', 'capture', 'lint'],
+      outcome: ['ok', 'duplicate', 'skipped', 'failed'],
+    },
+  },
+  bunny_conversation_tool_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'FAST',
+    help: 'One conversation_search or conversation_read call of Bunny, called directly or from run_code. Replaces bunny_search_duration_ms.',
+    consumer: BUNNY_CONSUMER,
+    labels: { tool: ['conversation_search', 'conversation_read'] },
+  },
+  bunny_failure_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Failures of Bunny's modules by scope and code, from a closed list (BUNNY_FAILURE_CODES); anything else is other and the raw code is in the bunny.failure warn line.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      scope: ['memory', 'ledger', 'search', 'delivery_baseline', 'first_use'],
+      code: BUNNY_FAILURE_CODES,
+    },
+  },
+  bunny_trace_overhead_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'FAST',
+    help: 'Building and reporting one Bunny trace event, by event (BUNNY_TRACE_EVENTS). Most take well under 5 ms; read the total overhead from the sum. Replaces bunny_trace_cost_ms.',
+    consumer: BUNNY_CONSUMER,
+    labels: { event: BUNNY_TRACE_EVENTS },
+  },
+  bunny_assignment_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Bunny's assignment calls that succeeded, other than creates (bunny_task_created_total): a send admitted by its task (reason rework, supplement or decision, none otherwise), a cancel of its own task, a stop that took effect. Direct or from run_code.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      action: ['send', 'cancel', 'stop'],
+      reason: ['rework', 'supplement', 'decision', 'none'],
+    },
+  },
+  bunny_task_created_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Tasks Bunny created, from their task.opened history event, by where and why they were dispatched; unknown when the history lacks it. Bunny's task count.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      exec_location: ['project', 'space', 'unknown'],
+      trigger: ['user', 'cron', 'task_report', 'other', 'unknown'],
+    },
+  },
+  bunny_task_abnormal_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Bunny's tasks that went wrong, one per history event: error (a round failed), network (failed on a lost connection), stopped, restart (the app's restart cut a round off), stalled.",
+    consumer: BUNNY_CONSUMER,
+    labels: { kind: ['error', 'network', 'stopped', 'restart', 'stalled'] },
+  },
+  bunny_task_tokens_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Input plus output tokens of each closed Bunny task that recorded them, by close state. Divided by bunny_task_closed_total: the average tokens per task.',
+    consumer: BUNNY_CONSUMER,
+    labels: { state: BUNNY_TASK_CLOSE_STATES },
+  },
+  bunny_task_closed_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Bunny tasks closed, one per task.closed history event, by close state.',
+    consumer: BUNNY_CONSUMER,
+    labels: { state: BUNNY_TASK_CLOSE_STATES },
+  },
+  bunny_steer_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "User messages typed from a client composer into a running Turn of Bunny's main conversation, one each: when the Turn takes it, or when the Turn ends without taking it (handed_back, turn_ended).",
+    consumer: BUNNY_CONSUMER,
+    labels: { outcome: BUNNY_STEER_OUTCOMES },
+  },
+  bunny_steer_pickup_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: "From a running Bunny Turn admitting a typed message to processing it starting: the Turn's next model request taking it, or for handed_back the follow-up Turn starting. turn_ended messages have none. Replaces bunny_steer_wait_ms.",
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      outcome: ['preempted', 'merged', 'waited', 'preempt_failed', 'handed_back'],
+    },
+  },
+  bunny_emergency_rebuild_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Emergency handlings of a Bunny Turn that was about to fail, once each result is known, by failure category, action, rebuild level and result.',
+    consumer: BUNNY_CONSUMER,
+    labels: {
+      category: BUNNY_EMERGENCY_CATEGORIES,
+      action: ['resend', 'rebuild', 'history_repair', 'config_rewrite'],
+      level: ['standard', 'image', 'tight', 'safety', 'none'],
+      result: [
+        'recovered',
+        'retry_failed',
+        'rebuild_failed',
+        'stopped',
+        'limit_reached',
+        'fixed_prefix_over_limit',
+      ],
+    },
+  },
+  bunny_context_reset_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Context resets the user asked for in Bunny's main conversation, by result; forced: the running Turn did not stop in time and was ended by force.",
+    consumer: BUNNY_CONSUMER,
+    labels: { result: ['completed', 'failed'], forced: BOOLEAN_VALUES },
+  },
+  bunny_telemetry_dropped_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Bunny task telemetry facts the outbox dropped, by why: outbox_full for rows deleted past the outbox row limit, write_failed for a telemetry write that threw and was contained so the task mutation still succeeded.',
+    consumer: BUNNY_CONSUMER,
+    labels: { reason: ['outbox_full', 'write_failed'] },
   },
 
   // Skill catalog: system prompt prefix stability, the per-window catalog freeze and skill loads.
@@ -1108,8 +1464,29 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Compactions that ran on a history whose tool calls and results did not pair (legacy v1 histories, interrupted turns) and summarized only the paired part instead of failing, one per compaction. phase: initial or iteration for automatic compaction before a model request of the turn, manual for /compact.',
-    consumer: 'runtime observability',
+    consumer: 'Context compaction owners, for legacy history repair watch',
     labels: { phase: CONTEXT_COMPACTION_PHASES },
+  },
+
+  // Context compaction model selection: which model ran one compaction, and why.
+  compact_model_selection_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction\'s own failure and is recorded by the compaction failure log.',
+    consumer: 'Context compaction owners, for the dedicated compaction model rollout watch',
+    labels: {
+      use: ['turn', 'dedicated'],
+      reason: [
+        'mode_off',
+        'no_model',
+        'same_model',
+        'always',
+        'isolated_request',
+        'cache_expired',
+        'model_changed',
+        'cache_warm',
+      ],
+    },
   },
 
   // PTC (run_code) session store. The other ptc_* metrics predate the registry
@@ -1196,7 +1573,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Attempts to import the sidebar sections the renderer kept in localStorage, by status: imported (the Runtime had none), merged (it had some), already_done (the import marker was already set) or failed (it threw, so the next launch retries).',
-    consumer: 'runtime observability',
+    consumer: 'Desktop sidebar owners, for the localStorage import outcome mix',
     labels: { status: SIDEBAR_SECTIONS_IMPORT_STATUSES },
   },
 
@@ -1205,7 +1582,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'tool_search calls that carried a namespace argument, one per call. namespace: the builtin namespace it resolved to, or other. match: exact names an indexed namespace, prefix only reaches the groups below it, none reaches neither. with_query: the same call also ranked by keyword; without both, a rising count cannot tell discovery from guessing.',
-    consumer: 'runtime observability',
+    consumer: 'Tool search owners, for namespace discovery adoption and guessing watch',
     labels: {
       namespace: NAMESPACE_METRIC_LABELS,
       match: TOOL_SEARCH_NAMESPACE_MATCHES,
@@ -1219,21 +1596,21 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Gate decisions for an on-demand namespaced builtin tool, one per call attempt. namespace: the tool builtin namespace, or other. outcome: blocked (no Skill receipt unlocked it), receipt (its own Skill was loaded) or shared_read (another namespace Skill listing it in sharedReads was).',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for Skill gate adoption and blocked-call watch',
     labels: { namespace: NAMESPACE_METRIC_LABELS, outcome: MANAGED_SKILL_GATE_OUTCOMES },
   },
   managed_skill_append_total: {
     type: 'counter',
     unit: 'count',
     help: 'Skill reads whose result carried the unlocked-tools block, one per read of a Skill that owns a namespace. namespace: the namespace that Skill owns. outcome: appended (the block listed tools), already_loaded (the namespace only has default-loaded tools) or no_tools (this turn has no tool of that namespace).',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for the unlocked-tools append outcome mix',
     labels: { namespace: NAMESPACE_METRIC_LABELS, outcome: MANAGED_SKILL_APPEND_OUTCOMES },
   },
   managed_tool_call_total: {
     type: 'counter',
     unit: 'count',
     help: 'Calls of a namespaced builtin tool, one per attempt, the ones the Skill gate refused included. namespace: the tool builtin namespace, or other. tool: the tool, or other when its name is not registered. status: skill_required (the gate refused it), ok or failed. mode: ptc when the Turn ran run_code.',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for per-tool call volume and gate refusals',
     labels: {
       namespace: NAMESPACE_METRIC_LABELS,
       tool: MANAGED_TOOL_LABELS,
@@ -1245,7 +1622,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Failed calls of a namespaced builtin tool, one per failure, counted beside managed_tool_call_total{status="failed"}. namespace and tool match that metric. error_code: the stable desktop tool code in lower snake_case.',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for the per-tool failure mix',
     labels: {
       namespace: NAMESPACE_METRIC_LABELS,
       tool: MANAGED_TOOL_LABELS,
@@ -1256,7 +1633,7 @@ export const METRIC_DEFINITIONS = {
     type: 'histogram',
     unit: 'ms',
     help: 'Wall time of a namespaced builtin tool call the Skill gate let through, from the gate decision to the result. namespace and status match managed_tool_call_total.',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for per-namespace call latency',
     labels: { namespace: NAMESPACE_METRIC_LABELS, status: ['ok', 'failed'] },
     buckets: 'TOOL_CALL',
   },
@@ -1266,7 +1643,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Legacy mavis({ command }) calls answered with the moved-command refusal, one per call. group: which group the model still reached for through mavis.',
-    consumer: 'runtime observability',
+    consumer: 'Namespaced tool owners, for the mavis migration tail',
     labels: { group: MAVIS_TOOL_MOVED_GROUPS },
   },
 
@@ -1275,14 +1652,14 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'ui.request round trips the Runtime settled, one per request. operation: what it asked the UI to do, with the dot of a dotted operation written as an underscore. status: ok, timeout (nothing answered before the deadline) or failed.',
-    consumer: 'runtime observability',
+    consumer: 'Desktop UI channel owners, for the ui.request outcome mix',
     labels: { operation: UI_REQUEST_OPERATIONS, status: UI_REQUEST_STATUSES },
   },
   ui_request_duration_ms: {
     type: 'histogram',
     unit: 'ms',
     help: 'Wall time of one ui.request round trip, from publishing the event to the first reply that settled it. operation matches ui_request_total.',
-    consumer: 'runtime observability',
+    consumer: 'Desktop UI channel owners, for ui.request latency',
     labels: { operation: UI_REQUEST_OPERATIONS },
     buckets: 'TOOL_CALL',
   },
@@ -1295,7 +1672,7 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Settled content-safety checks of the harness, retries included, so a stage that retried an unavailable review counts each attempt. stage: the stage that ran. verdict: pass, block, regenerate, or unavailable when the review service gave none. host: the Host that ran it, unknown when it names none.',
-    consumer: 'runtime observability',
+    consumer: 'Content-safety owners, for verdict-rate and stage-coverage panels',
     labels: {
       stage: SAFETY_METRIC_STAGES,
       verdict: SAFETY_METRIC_VERDICTS,
@@ -1306,22 +1683,130 @@ export const METRIC_DEFINITIONS = {
     type: 'counter',
     unit: 'count',
     help: 'Stages that failed closed because the review service stayed unavailable through every retry, by stage and Host; the subset of safety_check_total{verdict="unavailable"} whose retries ran out.',
-    consumer: 'runtime observability',
+    consumer: 'Content-safety owners, for review-service availability alerts',
     labels: { stage: SAFETY_METRIC_STAGES, host: SAFETY_METRIC_HOSTS },
   },
   ptc_child_review_skipped_total: {
     type: 'counter',
     unit: 'count',
     help: 'run_code child calls whose tool stage the harness deliberately did not send for review, by the stage (tool_args or tool_result) and the Host. Only a stage the safety policy enables is counted, so this is the review a PTC child call does not get.',
-    consumer: 'runtime observability',
+    consumer: 'Content-safety owners, for the PTC child review coverage gap',
     labels: { stage: TOOL_REVIEW_METRIC_STAGES, host: SAFETY_METRIC_HOSTS },
   },
   ptc_child_bash_full_output_total: {
     type: 'counter',
     unit: 'count',
     help: 'Bash calls of a run_code child by what happened to their full output: restored (the child got all of it), over_limit (past PTC_CHILD_FULL_OUTPUT_MAX_BYTES, so it keeps the capped preview), or unavailable (nothing could be read back).',
-    consumer: 'runtime observability',
+    consumer: 'PTC owners, for full-output restore rate and limit investigations',
     labels: { outcome: PTC_CHILD_FULL_OUTPUT_OUTCOMES },
+  },
+  cloud_runtime_plugin_reconcile_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Cloud runs with at least one plugin that resolved their plugin view (stage one of plugin preparation, before the first turn): every package of agent_config.plugins read, verified and parsed in the harness process. Runs without plugins record nothing. result: error only when the plugin refs are invalid; a package that fails on its own is skipped and the run still counts as success.',
+    consumer: 'Cloud plugin preparation owners, for first-token cost before the first turn',
+    labels: { result: CLOUD_PLUGIN_RESULTS },
+  },
+  cloud_runtime_plugin_reconcile_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: 'Duration of the stage-one plugin view of a cloud run, as cloud_runtime_plugin_reconcile_total, from the first package read to the parsed view. Remote MCP tool listing is timed separately.',
+    consumer: 'Cloud plugin preparation owners, for first-token cost before the first turn',
+    labels: { result: CLOUD_PLUGIN_RESULTS },
+  },
+  cloud_runtime_plugin_reconcile_refs_items: {
+    type: 'histogram',
+    unit: 'items',
+    buckets: 'COUNT',
+    help: 'Plugin refs in agent_config.plugins of a cloud run, observed with cloud_runtime_plugin_reconcile_total.',
+    consumer: 'Cloud plugin preparation owners, to read reconcile durations by plugin count',
+    labels: { result: CLOUD_PLUGIN_RESULTS },
+  },
+  cloud_runtime_plugin_package_read_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Plugin package reads of the cloud harness process (stage one), one per package per run. cache: hit when the instance cache held the verified package, joined when it waited for another run's read of the same archive, miss when it fetched and verified the archive from the object store.",
+    consumer:
+      'Cloud plugin preparation owners, for package cache efficiency and object store reads',
+    labels: { result: CLOUD_PLUGIN_RESULTS, cache: CLOUD_PLUGIN_PACKAGE_READ_CACHE },
+  },
+  cloud_runtime_plugin_package_read_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'FAST',
+    help: "Duration of one plugin package read of the cloud harness process as the run waits for it, labelled as cloud_runtime_plugin_package_read_total. A miss includes waiting for the instance's byte budget for archive reads, a joined read waits for the read it joined.",
+    consumer:
+      'Cloud plugin preparation owners, for package cache efficiency and object store reads',
+    labels: { result: CLOUD_PLUGIN_RESULTS, cache: CLOUD_PLUGIN_PACKAGE_READ_CACHE },
+  },
+  cloud_runtime_plugin_package_prepare_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Plugin and skill package deliveries into the cloud sandbox (stage two), one per attempt. cache_hit: the package was already in place and verified, so nothing was downloaded. error_code: edquot or enospc when the sandbox storage was full, other for any other failure, none on success.',
+    consumer:
+      'Cloud plugin preparation owners, for sandbox write failures and first tool result cost',
+    labels: {
+      result: CLOUD_PLUGIN_RESULTS,
+      reason: CLOUD_PLUGIN_PREPARE_REASONS,
+      cache_hit: BOOLEAN_VALUES,
+      error_code: CLOUD_PLUGIN_PREPARE_ERROR_CODES,
+    },
+  },
+  cloud_runtime_plugin_package_prepare_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'FAST',
+    help: 'Duration of one package delivery into the cloud sandbox, labelled as cloud_runtime_plugin_package_prepare_total.',
+    consumer:
+      'Cloud plugin preparation owners, for sandbox write failures and first tool result cost',
+    labels: {
+      result: CLOUD_PLUGIN_RESULTS,
+      reason: CLOUD_PLUGIN_PREPARE_REASONS,
+      cache_hit: BOOLEAN_VALUES,
+      error_code: CLOUD_PLUGIN_PREPARE_ERROR_CODES,
+    },
+  },
+  cloud_runtime_plugin_mcp_list_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Connections and tools/list of the remote MCP servers of a cloud run's plugins, started as soon as each plugin package is parsed. Also counts servers the run listed but did not use: one that gets no valid tool name, or one whose result the run ended before taking. result: error when it failed or timed out, which leaves the server out of that run's tools.",
+    consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+    labels: { result: CLOUD_PLUGIN_RESULTS },
+  },
+  cloud_runtime_plugin_mcp_list_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: 'Duration of the connection and tools/list of one remote MCP server of a cloud plugin, labelled as cloud_runtime_plugin_mcp_list_total.',
+    consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+    labels: { result: CLOUD_PLUGIN_RESULTS },
+  },
+  cloud_runtime_plugin_mcp_list_tools_items: {
+    type: 'histogram',
+    unit: 'items',
+    buckets: 'COUNT',
+    help: 'Tools a remote MCP server of a cloud plugin listed, for each successful cloud_runtime_plugin_mcp_list_total.',
+    consumer: 'Cloud plugin preparation owners, for MCP tool list stability',
+    labels: {},
+  },
+  cloud_runtime_compute_first_ready_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: "From the cloud run scope being created to the preparation of the run's first sandbox call being done: workspace sync and the packages that call waits for delivered, which reaches the sandbox whenever there is something to deliver. The call itself is not included. trigger: plugin_hook when a plugin Hook made the first call (it waits only for its own package), compute for any other call (it waits for every pending package). Runs that never use the sandbox record nothing.",
+    consumer:
+      'Cloud plugin preparation owners, for sandbox cold start and delivery cost before the first sandbox call',
+    labels: { trigger: CLOUD_COMPUTE_READY_TRIGGERS },
+  },
+  cloud_runtime_compute_first_call_wait_duration_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: "How long the run's first sandbox call waited for the gate: from the call reaching the gate (after the model decided to call a tool) to its preparation being done. Same preparation as cloud_runtime_compute_first_ready_duration_ms, which additionally counts the time from the run scope being created until that call arrives (model time to the first tool call) and therefore cannot be read as sandbox latency. The call itself is not included, so a sandbox launch that the first RPC triggers on demand is not counted here. trigger: plugin_hook when a plugin Hook made the first call, compute for any other call. Runs that never use the sandbox record nothing.",
+    consumer:
+      'Cloud plugin preparation owners: gate preparation cost on its own (workspace sync and pending package delivery, which reaches the sandbox only when something is pending), and, subtracted from cloud_runtime_compute_first_ready_duration_ms, the model time to its first tool call',
+    labels: { trigger: CLOUD_COMPUTE_READY_TRIGGERS },
   },
 } as const satisfies Readonly<Record<string, MetricDefinition>>;
 

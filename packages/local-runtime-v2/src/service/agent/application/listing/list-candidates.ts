@@ -2,7 +2,10 @@ import { isTrustedBuiltinCreationSource } from '@mavis/agent-tools/desktop/subag
 
 import { canonicalBuiltinName } from '../../builtin/catalog.js';
 import type { AgentListOptions, AgentStoreMeta, BuiltinAgentDefinition } from '../../contracts.js';
+import { DETACHABLE_LEGACY_BUILTIN_NAMES } from '../../domain/names.js';
 import type { AgentListCandidate } from './view.js';
+
+const PENDING_DETACH_NAMES: ReadonlySet<string> = new Set(DETACHABLE_LEGACY_BUILTIN_NAMES);
 
 export function collectAgentListCandidates(
   definitions: readonly BuiltinAgentDefinition[],
@@ -57,9 +60,24 @@ function collectCustomCandidates(
   const search = options.search?.trim().toLowerCase();
   return metas.flatMap((meta) => {
     if (consumed.has(meta.name)) return [];
+    if (isRetiredBuiltin(meta)) return [];
     if (search && !meta.name.toLowerCase().includes(search)) return [];
     return [
       { meta, canonicalViewName: canonicalBuiltinName(meta.name), exactOwnerName: meta.name },
     ];
   });
+}
+
+/**
+ * A trusted builtin row that no shipped definition consumed belongs to a
+ * retired built-in (for example the pre-rename `momo` row behind Bunny). It
+ * has no packaged definition and no Custom agent.md, so projecting it would
+ * duplicate the current built-in in pickers and make content reads fail with
+ * AGENT_CONFIG_NOT_FOUND. The row, its files and Sessions stay untouched; only
+ * the roster omits it. General/Coder stay listed until startup detaches them.
+ */
+function isRetiredBuiltin(meta: AgentStoreMeta): boolean {
+  return (
+    isTrustedBuiltinCreationSource(meta.creationSource) && !PENDING_DETACH_NAMES.has(meta.name)
+  );
 }

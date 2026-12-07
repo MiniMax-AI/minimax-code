@@ -6,6 +6,7 @@ import type {
   TuiSession,
   TuiSessionMcpServer,
 } from '../runtime/port.js';
+import { resolveEffectiveModelSelection } from './model-selection.js';
 import type { TuiAcpRuntime } from './runtime.js';
 
 /**
@@ -120,24 +121,54 @@ async function createReservedSession(
 export function bufferPendingModel(
   attachment: ReservedSessionAttachment,
   selection: TuiModelSelection,
+  allowedEfforts?: readonly string[],
+  allowedContextWindows?: readonly number[],
 ): void {
   if (!attachment.pending) return;
-  attachment.pending.model = selection;
+  const previous = attachment.pending.model;
+  const sameModel =
+    previous?.providerId === selection.providerId && previous.modelId === selection.modelId;
+  const thinkingOff = selection.variant === '' || selection.variant === 'none-thinking';
+  const previousEffort = previous?.thinking?.effort?.trim();
+  const canKeepPreviousEffort =
+    !thinkingOff &&
+    selection.thinking === undefined &&
+    sameModel &&
+    Boolean(previousEffort) &&
+    (allowedEfforts === undefined || allowedEfforts.includes(previousEffort ?? ''));
+  const preservedThinking = canKeepPreviousEffort ? previous?.thinking : selection.thinking;
+  const canKeepPreviousLimit =
+    selection.contextLimit === undefined &&
+    sameModel &&
+    previous?.contextLimit !== undefined &&
+    (allowedContextWindows === undefined || allowedContextWindows.includes(previous.contextLimit));
+  const preservedLimit = canKeepPreviousLimit ? previous?.contextLimit : selection.contextLimit;
+  const nextSelection: TuiModelSelection = {
+    providerId: selection.providerId,
+    modelId: selection.modelId,
+    ...(selection.variant !== undefined ? { variant: selection.variant } : {}),
+    ...(preservedLimit !== undefined ? { contextLimit: preservedLimit } : {}),
+    ...(preservedThinking ? { thinking: preservedThinking } : {}),
+  };
+  attachment.pending.model = nextSelection;
   attachment.session = {
     ...attachment.session,
     model: {
-      providerId: selection.providerId,
-      modelId: selection.modelId,
-      ...(selection.variant !== undefined ? { variant: selection.variant } : {}),
-      ...(selection.thinking ? { thinking: selection.thinking } : {}),
+      providerId: nextSelection.providerId,
+      modelId: nextSelection.modelId,
+      ...(nextSelection.variant !== undefined ? { variant: nextSelection.variant } : {}),
+      ...(nextSelection.contextLimit !== undefined
+        ? { contextLimit: nextSelection.contextLimit }
+        : {}),
+      ...(nextSelection.thinking ? { thinking: nextSelection.thinking } : {}),
     },
   };
 }
 
-/** A reserved Session without its own choice uses the globally selected model, as creation will. */
+/** A reserved Session without its own choice uses the effective roster model, as creation will. */
 export function withRosterModel(session: TuiSession, models: readonly TuiModel[]): TuiSession {
   if (session.model?.providerId && session.model.modelId) return session;
-  const selected = models.find((model) => model.selected);
+  const selected = resolveEffectiveModelSelection(session, models);
   if (!selected) return session;
   return {
     ...session,

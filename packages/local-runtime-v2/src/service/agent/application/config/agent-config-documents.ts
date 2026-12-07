@@ -475,7 +475,7 @@ function asConfigDocumentWriteError(error: unknown): Error {
   if (error instanceof BuiltinAgentConfigModelOnlyError) {
     return new AgentServiceError(
       'BUILTIN_AGENT_IMMUTABLE',
-      'Built-in Agent configuration may only change its model selection.',
+      'Built-in Agent configuration may only change its system prompt and model selection.',
     );
   }
   if (error instanceof AgentConfigRevisionConflictError) {

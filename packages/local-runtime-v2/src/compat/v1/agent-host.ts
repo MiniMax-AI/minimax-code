@@ -155,14 +155,32 @@ export function createV1AgentHostProductCapabilities(
       configBuilder: {
         config: hosted.config,
         memory: hosted.memory,
-        skills: hosted.skills,
+        skills: {
+          listRuntimeSkills: (scope) => hosted.skills.listRuntimeSkills(scope),
+          listCatalogEntries: async (scope) =>
+            (await hosted.skills.listRuntimeSkills(scope)).skills.map((skill) => ({
+              name: skill.name,
+              description: skill.description ?? "",
+              builtin: skill.sourceKind === "builtin",
+            })),
+        },
         modelRepairLogger: hosted.runnerLogger,
       },
       modelResolver: createV1ModelResolver(hosted),
     },
-    turnRuntimeFacts: hosted.turnRuntimeFacts,
+    turnRuntimeFacts: {
+      snapshot: () => ({
+        computerUseGloballyEnabled: hosted.turnRuntimeFacts.snapshot().cuModeActive,
+      }),
+    },
     checkpointState: hosted.checkpointState,
-    toolSources: hosted.toolSources,
+    toolSources: {
+      resolve: (input) =>
+        hosted.toolSources.resolve({
+          ...input,
+          cuModeActive: input.computerUseActive,
+        }),
+    },
     inputPreparation: {
       assets: hosted.attachments,
       materializePrompt: hosted.websiteDeploy.materializeSources,

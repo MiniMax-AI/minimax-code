@@ -5,6 +5,7 @@ import {
   toAgentRequestRef,
 } from '@mavis/agent-tools/desktop/subagent-roles';
 import type { PromptReadScope } from '@mavis/agent-runtime';
+import { usesSegmentContextProfile } from '@mavis/shared/agent-coordination';
 
 import {
   BuiltinAgentCatalog,
@@ -34,16 +35,21 @@ import {
   parseCanonicalAgentMarkdown,
   type CanonicalAgentConfig,
 } from '../storage/canonical-agent-config.js';
+import { readOwnerDispatchable, readOwnerSurfaceFlags } from './config/surface-flags.js';
+import { deleteAgentAllowingInvalidConfig } from './agent-delete-recovery.js';
 import {
   rebuildBuiltinCanonicalFiles,
+  repairCorruptedBuiltinCanonicalFileAtUseTime,
   reseedMissingBuiltinCanonicalFile,
   type BuiltinAgentConfigRepairReporter,
   type BuiltinModelGroup,
   type BuiltinModelGroupResolver,
+  type BuiltinUseTimeRepair,
 } from './config/builtin-canonical-files.js';
 import { AgentConfigDocuments } from './config/agent-config-documents.js';
 import { toConfiguredModelSelection } from './config/config-document.js';
 import {
+  convergeLegacyPrimaryProfile,
   detachLegacyBuiltinIdentities,
   type LegacyIdentityDetachEvent,
 } from './_migration-legacy-identity-detach.js';
@@ -85,7 +91,6 @@ import {
   assertTrustedPrimaryFamily,
   isPrimaryFamilyName,
   legacyPrimaryWriteForbiddenError,
-  planLegacyProfileOverlay,
   resolvePrimaryExecutionIdentity as resolvePrimaryExecutionIdentityPlan,
   toPrimaryFamilyMembers,
   type PrimaryExecutionIdentity,
@@ -97,7 +102,6 @@ import type {
   AgentExecutionProfile,
   AgentListOptions,
   AgentNameCompatIntent,
-  AgentPrimaryProfileOverlayOutcome,
   AgentProfileRequest,
   AgentPromptMode,
   AgentReadScope,
@@ -173,8 +177,8 @@ export class LocalAgentService extends AgentConfigDocuments {
     readonly request: AgentConfigPutInput;
   }): Promise<void> {
     // Parse once, before any early return. The model gate below applies to
-    // Builtin Agents too (a Builtin Config PUT is *only* allowed to change the
-    // model, so it is the one thing that must be validated), and it must also
+    // Builtin Agents too (a Builtin Config PUT may change its prompt and
+    // model, so it is the one selection that must be validated), and it must also
     // run when the display name is unchanged — both used to `return` first.
     let candidate: CanonicalAgentConfig;
     try {
@@ -283,19 +287,24 @@ export class LocalAgentService extends AgentConfigDocuments {
     const now = input.nowMs ?? this.nowMs();
     const insert = toAgentInsert(input, name, now);
     try {
-      await this.withDisplayNameLock(async () => {
-        const existing = await this.options.repository.get(name);
-        if (existing) {
-          if (await this.options.repository.reconcileCanonicalCustomAgent?.(insert)) return;
-          throw new AgentServiceError('AGENT_NAME_CONFLICT', `Agent name "${name}" already exists`);
-        }
-        await this.assertDisplayNameIsAvailable(insert.displayName ?? name);
-        await this.options.repository.insert(insert);
+      return await this.options.repository.withCreationLock(name, async () => {
+        await this.withDisplayNameLock(async () => {
+          const existing = await this.options.repository.get(name);
+          if (existing) {
+            if (await this.options.repository.reconcileCanonicalCustomAgent?.(insert)) return;
+            throw new AgentServiceError(
+              'AGENT_NAME_CONFLICT',
+              `Agent name "${name}" already exists`,
+            );
+          }
+          await this.assertDisplayNameIsAvailable(insert.displayName ?? name);
+          await this.options.repository.insert(insert);
+        });
+        return this.get(name);
       });
     } catch (error) {
       throw asAgentConfigServiceError(error);
     }
-    return this.get(name);
   }
 
   async update(input: AgentUpdateInput): Promise<AgentView> {
@@ -346,15 +355,17 @@ export class LocalAgentService extends AgentConfigDocuments {
   }
 
   async delete(requestRef: string): Promise<void> {
-    const exactOwnerName = await this.requireExactAgentKey(requestRef);
-    const meta = await this.requireMeta(exactOwnerName);
-    if (this.isBuiltin(meta)) {
-      throw new AgentServiceError(
-        'BUILTIN_AGENT_DELETE_FORBIDDEN',
-        'Built-in Agents cannot be deleted.',
-      );
-    }
-    await this.options.repository.delete(meta.name);
+    // Flow and rationale live in agent-delete-recovery.ts; closures expose
+    // the protected lookups without widening the class surface.
+    await deleteAgentAllowingInvalidConfig(
+      {
+        repository: this.options.repository,
+        requireExactAgentKey: (ref) => this.requireExactAgentKey(ref),
+        requireMeta: (name) => this.requireMeta(name),
+        isBuiltin: (meta) => this.isBuiltin(meta),
+      },
+      requestRef,
+    );
   }
 
   async getLegacyHistoryNotice(requestRef: string): Promise<string | undefined> {
@@ -724,6 +735,13 @@ export class LocalAgentService extends AgentConfigDocuments {
     return exact;
   }
 
+  /** Read from the current canonical `agent.md`, so a user edit applies without a restart. */
+  async resolveAgentDispatchable(exactOwnerName: string): Promise<boolean> {
+    return readOwnerDispatchable(this.options.repository, exactOwnerName, (meta) =>
+      this.isBuiltin(meta),
+    );
+  }
+
   async resolveAgentExecutionTarget(exactOwnerName: string): Promise<string> {
     try {
       const exact = parseExplicitNameOrStable(exactOwnerName);
@@ -789,7 +807,7 @@ export class LocalAgentService extends AgentConfigDocuments {
     });
   }
 
-  /** Renders a Task snapshot without consulting the current Agent file. */
+  /** Renders a Task from its saved prompt, owner, model, and capability snapshot. */
   async renderFrozenProfile(
     input: AgentProfileRequest,
     definition: FrozenAgentExecutionDefinition,
@@ -815,6 +833,23 @@ export class LocalAgentService extends AgentConfigDocuments {
     const definition = await this.definitionFor(name);
     if (!definition) return;
     await reseedMissingBuiltinCanonicalFile({ ...this.builtinSeedInput(), definition });
+  }
+
+  /**
+   * Emergency rebuild spec 8: the Turn system calls this when a Turn's
+   * preparation failed with `BUILTIN_AGENT_CONFIG_BROKEN` naming `name`, then
+   * prepares the Turn again. Archives and rewrites the corrupted Builtin source
+   * of a coordinator whose root conversations use the segment profile, keeping
+   * its valid model group. No other Builtin has a use-time repair
+   * (`not_coordinator`); see renderBuiltinProfile.
+   */
+  async repairCorruptedCoordinatorConfig(name: string): Promise<BuiltinUseTimeRepair> {
+    const definition = await this.definitionFor(name);
+    if (!definition) throw notFound(name);
+    if (!usesSegmentContextProfile(definition.coordination)) {
+      return { status: 'skipped', reason: 'not_coordinator' };
+    }
+    return repairCorruptedBuiltinCanonicalFileAtUseTime({ ...this.builtinSeedInput(), definition });
   }
 
   listBuiltinDefinitions(): Promise<readonly BuiltinAgentDefinition[]> {
@@ -915,7 +950,14 @@ export class LocalAgentService extends AgentConfigDocuments {
       }
       await this.insertBuiltinDefinition(definition, now);
     }
-    await this.convergeLegacyPrimaryProfile(definitions, now);
+    await convergeLegacyPrimaryProfile({
+      repository: this.options.repository,
+      definitions,
+      primaryAgentName: this.primaryAgentName,
+      primaryDisplayName: this.primaryDisplayName,
+      nowMs: now,
+      report: (fact) => this.options.facts?.onPrimaryProfileOverlay?.(fact),
+    });
     await this.rebuildBuiltinDefinitions(definitions);
     return this.list();
   }
@@ -979,74 +1021,6 @@ export class LocalAgentService extends AgentConfigDocuments {
       ...(this.options.reportIdentityDetach ? { report: this.options.reportIdentityDetach } : {}),
     });
     return this.legacyIdentityDetachPromise;
-  }
-
-  /**
-   * Single idempotent overlay pass, run right after the canonical seed and
-   * before `mavis` first becomes execution owner. Persona / system prompt keep
-   * using the Mavis builtin package and Owner / ACL are out of scope.
-   */
-  private async convergeLegacyPrimaryProfile(
-    definitions: readonly BuiltinAgentDefinition[],
-    nowMs: number,
-  ): Promise<void> {
-    const displayNameLocked = this.primaryDisplayName !== undefined;
-    // Standalone V1 compatibility: `main` IS the primary, so there is no
-    // canonical row to overlay onto and the legacy row keeps its own profile.
-    if (this.primaryAgentName === LEGACY_PRIMARY_AGENT_NAME) {
-      this.reportPrimaryProfileOverlay('skipped_no_canonical_primary', [], displayNameLocked);
-      return;
-    }
-    const members = this.primaryFamilyMembers(await this.options.repository.list());
-    assertTrustedPrimaryFamily(members);
-    const present = new Set(members.map((member) => member.name));
-    // A fresh install (no `main`) or a pre-seed call (no `mavis`) has nothing
-    // to converge. Reported so it is distinguishable from "converged to zero
-    // fields" below.
-    if (!present.has(this.primaryAgentName) || !present.has(LEGACY_PRIMARY_AGENT_NAME)) {
-      this.reportPrimaryProfileOverlay('skipped_family_incomplete', [], displayNameLocked);
-      return;
-    }
-    const [canonicalIdentity, canonicalConfig, legacyIdentity, legacyConfig] = await Promise.all([
-      this.options.repository.getIdentity(this.primaryAgentName),
-      this.options.repository.getConfig(this.primaryAgentName),
-      this.options.repository.getIdentity(LEGACY_PRIMARY_AGENT_NAME),
-      this.options.repository.getConfig(LEGACY_PRIMARY_AGENT_NAME),
-    ]);
-    const plan = planLegacyProfileOverlay({
-      canonicalIdentity,
-      canonicalConfig,
-      legacyIdentity,
-      legacyConfig,
-      seedIdentity:
-        definitions.find((definition) => definition.name === this.primaryAgentName)?.identity ?? {},
-      primaryDisplayNameLocked: displayNameLocked,
-    });
-    // Expected on every boot after the first: the canonical row already won,
-    // or the legacy row never had a non-default value worth adopting.
-    if (!plan) {
-      this.reportPrimaryProfileOverlay('no_op', [], displayNameLocked);
-      return;
-    }
-    await this.options.repository.updateAssets({
-      name: this.primaryAgentName,
-      ...plan,
-      updatedAtMs: nowMs,
-    });
-    this.reportPrimaryProfileOverlay('applied', Object.keys(plan), displayNameLocked);
-  }
-
-  /** Bounded overlay fact: outcome + adopted field names, never field values. */
-  private reportPrimaryProfileOverlay(
-    outcome: AgentPrimaryProfileOverlayOutcome,
-    adoptedFields: readonly string[],
-    displayNameLocked: boolean,
-  ): void {
-    this.options.facts?.onPrimaryProfileOverlay?.({
-      outcome,
-      adoptedFields,
-      displayNameLocked,
-    });
   }
 
   async getGreetingState(
@@ -1183,6 +1157,14 @@ export class LocalAgentService extends AgentConfigDocuments {
     );
     const resolvedAgentName =
       canonicalOwner && this.isBuiltin(canonicalOwner) ? canonical : exactOwnerName;
+    const builtin = this.isBuiltin(meta);
+    // Never a startup snapshot: a user edit must reach the next list. The
+    // physical owner resolves the row; readOwnerSurfaceFlags canonicalises the file.
+    const surfaceFlags = await readOwnerSurfaceFlags(
+      this.options.repository,
+      exactOwnerName,
+      (owner) => this.isBuiltin(owner),
+    );
     return toAgentView({
       meta,
       canonical,
@@ -1191,10 +1173,11 @@ export class LocalAgentService extends AgentConfigDocuments {
       identity,
       config,
       definition,
-      builtin: this.isBuiltin(meta),
+      builtin,
       primary: this.isPrimary(meta),
       primaryDisplayName: this.primaryDisplayName,
       agentConfigDir: this.options.repository.getAgentDir(meta.name),
+      surfaceFlags,
     });
   }
 

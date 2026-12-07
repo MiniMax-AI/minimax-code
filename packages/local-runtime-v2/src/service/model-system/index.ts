@@ -133,3 +133,10 @@ export { buildMessagesVideoPatcher } from './stream/messages-video-patcher.js';
 export { buildOpenPlatformThinkingPatcher } from './stream/openplatform-thinking-patcher.js';
 
 export { parseByokErrorStatus } from './resolution/byok-error-attribution.js';
+
+export * from './subagent-model-rules.js';
+
+
+export { resolveRuntimeModelKey } from './resolution/model-resolver-byok.js';
+
+export { createCommonConfigStore, type CommonConfigStore, type CommonConfigValue } from './common-config-store.js';

@@ -35,6 +35,8 @@ export interface CoreToolFs {
   stat(path: string): Promise<CoreToolStats>;
   writeFile(path: string, data: string | Uint8Array): Promise<void>;
   mkdir(path: string, options: { recursive: true }): Promise<unknown>;
+  /** True when writeFile creates missing parent directories itself, so callers can skip mkdir. */
+  readonly writesCreateParents?: boolean;
 }
 
 export interface CoreRgOptions {

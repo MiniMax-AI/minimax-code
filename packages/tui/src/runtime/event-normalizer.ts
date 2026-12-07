@@ -47,6 +47,7 @@ export function normalizeTuiRuntimeEvent(event: RawTuiRuntimeEvent): TuiRuntimeE
       errorSource: readString(payload, ['errorSource', 'error_source']),
       errorDetail: readString(payload, ['errorDetail', 'error_detail']),
       errorProviderId: readString(payload, ['errorProviderId', 'error_provider_id']),
+      silent: event.type === 'session.finish' && payload.silent === true ? true : undefined,
     });
   }
   if (event.type === 'session.queue.updated') {

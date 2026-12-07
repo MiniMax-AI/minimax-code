@@ -1,3 +1,5 @@
+import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '@mavis/config';
+
 import type { TuiConfigurationPort, TuiInspectionPort, TuiSessionPort } from '../runtime/port.js';
 import type { TuiMessage } from '../runtime/stream-events.js';
 import type { TuiModel, TuiSessionUsageRow } from '../types/runtime-models.js';
@@ -7,7 +9,6 @@ import {
   sumResponseUsage,
   upsertResponseUsage,
 } from './response-usage.js';
-import type { ExecAdvisorSummary } from './advisor-calls.js';
 import type {
   TuiModelReplacement,
   TuiTurnRunModel,
@@ -76,7 +77,7 @@ export async function resolveTurnExecutionFacts(
       controller.signal,
     ),
   ]).finally(() => clearTimeout(timer));
-  const rows = mainModelUsageRows(usage?.rows, turnId, outcome.advisor);
+  const rows = mainModelUsageRows(usage?.rows, turnId);
   const model = resolveTurnModelIdentity(rows, models, outcome);
   const requested = requestedModel
     ? resolveModelIdentity(
@@ -157,7 +158,7 @@ export async function resolveTurnModelFacts(
     readExecutionFact(() => runtime.getSessionUsage(sessionId), undefined, controller.signal),
     readExecutionFact(() => runtime.listModels(sessionId), [], controller.signal),
   ]).finally(() => clearTimeout(timer));
-  const rows = mainModelUsageRows(usage?.rows, turnId, outcome.advisor);
+  const rows = mainModelUsageRows(usage?.rows, turnId);
   const model = resolveTurnModelIdentity(rows, models, outcome);
   const requested = resolveModelIdentity(
     `${requestedModel.providerId}/${requestedModel.modelId}`,
@@ -173,23 +174,15 @@ export async function resolveTurnModelFacts(
 }
 
 /**
- * This Turn's usage rows of the main model. An advisor call records its usage on the Turn as well,
- * since its cost is the Turn's, so the rows of this Turn's advisor models are left out here. When
- * the advisor is the main model, its rows go too and the Turn's own model identity is used.
+ * This Turn's usage rows. An advisor call or proactive review writes no row of its own into the
+ * Session's usage table (the Runtime records the main conversation's requests alone), so every
+ * row of this Turn is a main-model request and no row has to be guessed away by its model name.
  */
 function mainModelUsageRows(
   rows: readonly TuiSessionUsageRow[] | undefined,
   turnId: string,
-  advisor: ExecAdvisorSummary | undefined,
 ): TuiSessionUsageRow[] {
-  const advisorModels = new Set(
-    (advisor?.calls ?? []).flatMap((call) =>
-      call.providerId && call.modelId ? [`${call.providerId}/${call.modelId}`] : [],
-    ),
-  );
-  return (rows ?? []).filter(
-    (row) => row.turnId === turnId && !advisorModels.has(row.model?.trim() ?? ''),
-  );
+  return (rows ?? []).filter((row) => row.turnId === turnId);
 }
 
 export async function loadTurnHistory(
@@ -327,6 +320,15 @@ function resolveModelIdentity(
   };
 }
 
+/**
+ * `minimax` and `minimax_api` are the managed Token Plan and the user's MiniMax API key routes
+ * to the same official MiniMax models, so switching between them is not a model replacement.
+ */
+function isSameProvider(left: string, right: string): boolean {
+  const minimaxRoutes: readonly string[] = [MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID];
+  return left === right || (minimaxRoutes.includes(left) && minimaxRoutes.includes(right));
+}
+
 function detectModelReplacement(
   requestedInput: TuiTurnRunModel | undefined,
   requested: TuiTurnModelIdentity,
@@ -335,7 +337,8 @@ function detectModelReplacement(
 ): TuiModelReplacement | undefined {
   if (
     !requestedInput ||
-    (requested.providerId === actual.providerId && requested.modelId === actual.modelId)
+    (isSameProvider(requested.providerId, actual.providerId) &&
+      requested.modelId === actual.modelId)
   ) {
     return undefined;
   }

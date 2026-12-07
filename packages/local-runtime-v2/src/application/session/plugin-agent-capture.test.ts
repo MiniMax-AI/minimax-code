@@ -110,7 +110,8 @@ describe('Plugin Agent Task capture', () => {
       }),
       {
         systemPrompt: 'Run /plugins/review/scan.sh',
-        capabilities: { tools: ['read'], skills: [] },
+        // The Plugin Agent `skills` is its preload list.
+        capabilities: { tools: ['read'], preloadSkills: [] },
       },
     );
     expect(definition).toMatchObject({
@@ -125,8 +126,10 @@ describe('Plugin Agent Task capture', () => {
         scopedName: 'review:security',
         packageDigest: 'sha256:review',
       },
-      capabilities: { tools: ['read'], skills: [] },
+      // `skills` keeps the ready Skills for older releases; an empty preload list is not stored.
+      capabilities: { tools: ['read'], skills: ['global-skill'] },
     });
+    expect(definition.capabilities).not.toHaveProperty('preloadSkills');
     expect(definition).not.toHaveProperty('ownerInstanceId');
     const roundTrip = decodeSessionAgentDefinition({
       sessionId: 'task-session',
@@ -179,7 +182,10 @@ describe('Plugin Agent Task capture', () => {
     expect(capabilities.disallowedTools).toEqual(['mcp__docs_2__search']);
     // No tools list: a native snapshot that bounds internal tools only.
     expect(capabilities).toMatchObject({ mcpServers: [], selectorVersion: 2 });
-    expect(capabilities.tools).toEqual(['read', 'write']);
+    // `save_run_code_script` is created by PTC on top of the filtered inventory, so
+    // the snapshot has to name it explicitly or the Task child could never
+    // save a script the Agent's rules allow.
+    expect(capabilities.tools).toEqual(['save_run_code_script', 'read', 'write']);
   });
 
   // Rebinding leaves no `mcp__*` name: the tools are unavailable, and only the marker keeps an all list.

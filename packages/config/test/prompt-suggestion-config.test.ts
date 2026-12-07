@@ -4,7 +4,6 @@ import {
   parsePromptSuggestionRemotePolicy,
   resolveNextStepBoxEnabled,
   resolvePromptSuggestionEnabled,
-  resolveTaskSuggestionEnabled,
   withEffectivePromptSuggestion,
 } from '../src/prompt-suggestion-config.js';
 afterEach(() => {
@@ -55,13 +54,11 @@ describe('prompt suggestion effective opt-in', () => {
       dataDir: '/tmp/x',
       promptSuggestion: { enabled: false },
       nextStepBox: { enabled: true },
-      taskSuggestion: { enabled: true },
     });
     expect(withEffectivePromptSuggestion({ dataDir: '/tmp/x' }, undefined)).toEqual({
       dataDir: '/tmp/x',
       promptSuggestion: { enabled: true },
       nextStepBox: { enabled: true },
-      taskSuggestion: { enabled: true },
     });
   });
 });
@@ -69,13 +66,12 @@ describe('prompt suggestion effective opt-in', () => {
 describe('prompt suggestion remote policy', () => {
   it('reads the Apollo snake_case fields', () => {
     expect(
-      parsePromptSuggestionRemotePolicy({ kill_switch: true, sample_rate: 0.25, default_enabled: true, next_step_default_enabled: false, task_suggestion_default_enabled: false }),
+      parsePromptSuggestionRemotePolicy({ kill_switch: true, sample_rate: 0.25, default_enabled: true, next_step_default_enabled: false }),
     ).toEqual({
       killSwitch: true,
       sampleRate: 0.25,
       defaultEnabled: true,
       nextStepDefaultEnabled: false,
-      taskSuggestionDefaultEnabled: false,
     });
   });
   it.each([
@@ -91,7 +87,6 @@ describe('prompt suggestion remote policy', () => {
     { default_enabled: 'true' },
     { default_enabled: 1 },
     { next_step_default_enabled: 'false' },
-    { task_suggestion_default_enabled: 'false' },
   ])('treats %j as no override instead of throwing', (raw) => {
     expect(parsePromptSuggestionRemotePolicy(raw)).toEqual({});
   });
@@ -126,38 +121,10 @@ describe('Next Step card opt-in', () => {
   it('keeps the two defaults independent', () => {
     // Turning the suggestion default off leaves the card on, and the reverse.
     const suggestionOff = withEffectivePromptSuggestion({}, { defaultEnabled: false, killSwitch: true });
-    expect(suggestionOff).toEqual({ promptSuggestion: { enabled: false }, nextStepBox: { enabled: true }, taskSuggestion: { enabled: true } });
+    expect(suggestionOff).toEqual({ promptSuggestion: { enabled: false }, nextStepBox: { enabled: true } });
     const cardOff = withEffectivePromptSuggestion({}, { nextStepDefaultEnabled: false });
-    expect(cardOff).toEqual({ promptSuggestion: { enabled: true }, nextStepBox: { enabled: false }, taskSuggestion: { enabled: true } });
+    expect(cardOff).toEqual({ promptSuggestion: { enabled: true }, nextStepBox: { enabled: false } });
     // A user's explicit choice still wins over the remote default.
     expect(withEffectivePromptSuggestion({ nextStepBox: { enabled: true } }, { nextStepDefaultEnabled: false }).nextStepBox).toEqual({ enabled: true });
-  });
-});
-
-describe('task suggestion opt-in', () => {
-  it.each([undefined, null, [], { enabled: 'true' }])('keeps %j as unset', (value) => {
-    expect(resolveConfigFromRaw({ taskSuggestion: value }, '/tmp/task-suggestion-config').taskSuggestion.enabled).toBeUndefined();
-  });
-  it.each([true, false])('keeps the explicit choice %s', (enabled) => {
-    expect(resolveConfigFromRaw({ taskSuggestion: { enabled } }, '/tmp/task-suggestion-config').taskSuggestion.enabled).toBe(enabled);
-  });
-  it.each([
-    // explicit, remote task suggestion default, expected
-    [true, false, true],
-    [false, true, false],
-    [undefined, undefined, true],
-    [undefined, true, true],
-    [undefined, false, false],
-  ] as const)('explicit %s, remote default %s → %s', (explicit, taskSuggestionDefaultEnabled, expected) => {
-    const remote = taskSuggestionDefaultEnabled === undefined ? {} : { taskSuggestionDefaultEnabled };
-    expect(resolveTaskSuggestionEnabled(explicit, remote)).toBe(expected);
-  });
-  it('keeps the task suggestion default independent of the other two', () => {
-    expect(withEffectivePromptSuggestion({}, { taskSuggestionDefaultEnabled: false })).toEqual({
-      promptSuggestion: { enabled: true },
-      nextStepBox: { enabled: true },
-      taskSuggestion: { enabled: false },
-    });
-    expect(withEffectivePromptSuggestion({ taskSuggestion: { enabled: true } }, { taskSuggestionDefaultEnabled: false }).taskSuggestion).toEqual({ enabled: true });
   });
 });

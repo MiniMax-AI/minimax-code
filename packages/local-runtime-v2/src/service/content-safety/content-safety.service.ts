@@ -1,28 +1,48 @@
-import { createHash } from 'node:crypto';
+import { reviewBlocks } from '@mavis/shared/local-runtime-safety';
 
 import {
   type ContentSafetyReviewPort,
-  type InputSafetyDecision,
   type SafetyCheckResult,
   type SafetyScene,
 } from './contracts.js';
 
 export interface ContentSafetyServiceOptions {
   readonly review: ContentSafetyReviewPort;
+  /** 服务端审核开关，见 `transport/review-mode.ts`；不给就一直在本地送审。 */
+  readonly serverReviewEnabled?: () => boolean;
+  readonly close?: () => Promise<void>;
 }
 
 /**
  * Shared safety policy service. Business owners decide when a review is
- * required; the product compatibility layer owns how the verdict is fetched.
+ * required; the v2 initializer owns the transport and borrowed legacy ports.
  */
 export class ContentSafetyService {
+  private closed = false;
+  private closePromise?: Promise<void>;
+  close(): Promise<void> {
+    this.closed = true;
+    this.closePromise ??= this.options.close?.() ?? Promise.resolve();
+    return this.closePromise;
+  }
   constructor(private readonly options: ContentSafetyServiceOptions) {}
 
   readonly review = async (content: string, scene: SafetyScene): Promise<SafetyCheckResult> => {
+    if (this.closed) return { pass: false, errorKind: 'local_error' };
     try {
       return await this.options.review(content, scene);
     } catch {
       return { pass: false, errorKind: 'local_error' };
+    }
+  };
+
+  /** 这一轮托管模型的审核是否交给网关；服务关闭后、开关实现抛错时按本地送审处理，开关取值的默认见 `transport/review-mode.ts`。 */
+  readonly serverReviewEnabled = (): boolean => {
+    if (this.closed) return false;
+    try {
+      return this.options.serverReviewEnabled?.() === true;
+    } catch {
+      return false;
     }
   };
 
@@ -32,48 +52,5 @@ export class ContentSafetyService {
   }
 }
 
-/** One fail policy: rejected/local failures block; gateway degradation passes. */
-export function reviewBlocks(result: SafetyCheckResult): boolean {
-  return !result.pass && result.errorKind !== 'api_error';
-}
-
-/** Review can be regenerated and a valid fixed answer can be delivered without the model. */
-export function reviewBlocksInput(result: SafetyCheckResult): boolean {
-  if (result.action === 'guide') return false;
-  if (result.action === 'replace' && result.suggestion?.trim()) return false;
-  return reviewBlocks(result);
-}
-
-export function digestSafetyInput(input: unknown): string {
-  const serialized = JSON.stringify(canonicalValue(input)) ?? 'undefined';
-  return `sha256:${createHash('sha256').update(serialized).digest('hex')}`;
-}
-
-export function isInputSafetyDecision(value: unknown): value is InputSafetyDecision {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const decision = value as Readonly<Record<string, unknown>>;
-  return (
-    typeof decision.inputDigest === 'string' &&
-    /^sha256:[a-f0-9]{64}$/.test(decision.inputDigest) &&
-    (decision.outcome === 'approved' || decision.outcome === 'degraded') &&
-    Object.keys(decision).every((key) => key === 'inputDigest' || key === 'outcome')
-  );
-}
-
-export function isInputSafetyDecisionFor(
-  decision: unknown,
-  inputDigest: string,
-): decision is InputSafetyDecision {
-  return isInputSafetyDecision(decision) && decision.inputDigest === inputDigest;
-}
-
-function canonicalValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalValue);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entry]) => [key, canonicalValue(entry)]),
-  );
-}
+export { reviewBlocks } from '@mavis/shared/local-runtime-safety';
+export { digestSafetyInput, isInputSafetyDecision } from '@mavis/harness';

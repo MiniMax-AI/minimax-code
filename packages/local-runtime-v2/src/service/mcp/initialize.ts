@@ -46,6 +46,8 @@ export interface InitializeMcpServiceOptions {
   readonly diagnostics?: ObservabilityLogger;
   readonly metrics?: Pick<MetricsClient, 'counter' | 'histogram'>;
   readonly fetchImpl?: typeof fetch;
+  /** Bounds concurrent standalone GET SSE streams per origin when using Chromium's 6-socket pool. */
+  readonly maxStandaloneSsePerOrigin?: number;
   /** OAuth for remote user, project and plugin servers; the MCP owner closes it last. */
   readonly oauth?: McpOAuthService;
   readonly publishGlobalEvent?: (
@@ -57,26 +59,13 @@ export interface InitializeMcpServiceOptions {
 
 export function initializeMcpService(options: InitializeMcpServiceOptions): InitializedMcpService {
   let runtime: LocalMcpService;
-  const metrics = options.metrics;
   const logger = createMcpRuntimeLogger(options.diagnostics, options.logger);
   const pool = options.enableLiveMcp
     ? new McpConnectionPool(
         {
           getResolvedServer: (name) => runtime.getServerLookup().getResolvedServer(name),
         },
-        {
-          ...(logger ? { logger } : {}),
-          ...(metrics
-            ? {
-                metrics: {
-                  incr: (name: AllowedMetricName, tags) => metrics.counter(name, 1, tags),
-                  latency: (name: AllowedMetricName, value, tags) =>
-                    metrics.histogram(name, value, tags),
-                },
-              }
-            : {}),
-          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-        },
+        buildLivePoolOptions(options, logger),
       )
     : undefined;
   runtime = new LocalMcpService(() => options.dataDir, {
@@ -137,6 +126,28 @@ export function initializeMcpService(options: InitializeMcpServiceOptions): Init
       })();
       return closePromise;
     },
+  };
+}
+
+function buildLivePoolOptions(
+  options: InitializeMcpServiceOptions,
+  logger: McpRuntimeLogger | undefined,
+): ConstructorParameters<typeof McpConnectionPool>[1] {
+  const { metrics } = options;
+  return {
+    ...(logger ? { logger } : {}),
+    ...(metrics
+      ? {
+          metrics: {
+            incr: (name: AllowedMetricName, tags) => metrics.counter(name, 1, tags),
+            latency: (name: AllowedMetricName, value, tags) => metrics.histogram(name, value, tags),
+          },
+        }
+      : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.maxStandaloneSsePerOrigin !== undefined
+      ? { maxStandaloneSsePerOrigin: options.maxStandaloneSsePerOrigin }
+      : {}),
   };
 }
 

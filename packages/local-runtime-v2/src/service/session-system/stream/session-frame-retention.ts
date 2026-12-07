@@ -1,4 +1,8 @@
-import type { BoundedRingOptions, RingRetentionSnapshot } from '../../../infra/sse/index.js';
+import type {
+  BoundedRingOptions,
+  RingRetentionSnapshot,
+  SubscriberRegistryOptions,
+} from '../../../infra/sse/index.js';
 import type { SessionFrame } from './session-frame.js';
 
 const SESSION_STREAM_MAX_FRAMES = 2_000;
@@ -84,6 +88,23 @@ export class SessionFrameRetention {
 }
 
 export function sessionRingOptions(options: BoundedRingOptions | undefined): BoundedRingOptions {
+  return {
+    ...options,
+    maxItems: cappedLimit(options?.maxItems, SESSION_STREAM_MAX_FRAMES),
+    maxBytes: cappedLimit(options?.maxBytes, SESSION_STREAM_MAX_BYTES),
+  };
+}
+
+/**
+ * Live Session subscriber backlog limits. A remote transport drains under
+ * credit flow control, so a 512 KiB / 128-frame backlog overflowed on a single
+ * multi-megabyte tool result or a short burst of token frames and forced a full
+ * history reload. The backlog uses the replay ring's budget instead; it is an
+ * absolute per-subscriber bound, independent of what the ring still retains.
+ */
+export function sessionSubscriberOptions(
+  options: SubscriberRegistryOptions | undefined,
+): SubscriberRegistryOptions {
   return {
     ...options,
     maxItems: cappedLimit(options?.maxItems, SESSION_STREAM_MAX_FRAMES),

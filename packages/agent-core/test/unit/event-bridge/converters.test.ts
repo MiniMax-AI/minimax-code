@@ -840,12 +840,10 @@ function fakeStreamResp(respData: object): StreamRespEvent {
 describe('extractFinalAssistantText (buffer-walk helper)', () => {
   it('returns the AgentMessage msg_content even when followed by tool-call chunks', () => {
     const buffered: RuntimeEvent[] = [
-      // [0] AgentMessageChunk with partial text
       fakeStreamResp({
         type: RespDataType.AgentMessageChunk,
         agent_message_chunk: { msg_id: 'msg-1', chunk_index: 0, msg_content: 'partial' },
       }),
-      // [1] Completed AgentMessage with final text
       fakeStreamResp({
         type: RespDataType.AgentMessage,
         agent_message: {
@@ -865,7 +863,6 @@ describe('extractFinalAssistantText (buffer-walk helper)', () => {
           tool_calls: [{ tool_name: 'bash', tool_call_id: 'tc-1', tool_call_status: 1 }],
         },
       }),
-      // [3] terminal session.status
       {
         schema: RUNTIME_EVENT_SCHEMA,
         event_id: 'ev-term',

@@ -9,6 +9,7 @@ import type {
   TuiMessage,
   TuiBackgroundTask,
   TuiBackgroundTaskCapability,
+  TuiBunnyPort,
 } from '../../runtime/port.js';
 import { isActiveTuiDelegatedAgent, isTuiDelegatedSession } from '../../runtime/delegation.js';
 import { TuiAgentTeamProjection, type TuiAgentTeamSnapshot } from '../agent-team/model.js';
@@ -53,7 +54,10 @@ type AgentTeamRuntime = TuiDelegationPort &
   TuiBackgroundTaskCapability &
   Pick<TuiSessionPort, 'getMessages' | 'getSession'> &
   TuiSessionTurnPort &
-  Pick<TuiActiveRunControlPort, 'getActiveRun'>;
+  Pick<TuiActiveRunControlPort, 'getActiveRun'> &
+  // Only a Bunny-backed Runtime can name the files a dispatched Task delivered, or say which
+  // of them are blocked on the user and which finished their round.
+  Partial<Pick<TuiBunnyPort, 'listBunnyArtifacts'>>;
 
 interface ChildWatcher {
   readonly sessionId: string;
@@ -76,6 +80,12 @@ export interface TuiDelegationFlowOptions {
    * never read those counts and skip the notification ledger.
    */
   readonly machineStatus?: boolean;
+  /**
+   * Bunny as the default Agent. Only then does the flow adopt dispatched Tasks the snapshot
+   * has not seen yet, keep polling after the root settles, let `/tasks` open a Task's Session
+   * and list its delivered files; every other Agent keeps the previous behaviour.
+   */
+  readonly bunny?: boolean;
   readonly onChanged: () => void;
   readonly onError?: (error: unknown) => void;
 }
@@ -304,12 +314,42 @@ export class TuiDelegationFlow {
     await this.refresh();
     if (this.stopped || this.tasksScreen?.isActive()) return;
     const screenGeneration = ++this.tasksScreenGeneration;
+    const listBunnyArtifacts = this.options.bunny
+      ? this.options.runtime.listBunnyArtifacts
+      : undefined;
     let handle: TuiFeatureScreenHandle | undefined;
     const panel = new TuiBackgroundWorkPanel({
       agentTeam: () => this.projection.snapshot(),
       backgroundTasks: () => this.rootBackgroundTasks(),
       activeSessionId: () => this.options.currentSession()?.sessionId,
       onOpenAgent: (sessionId) => this.openAgentTranscript(sessionId, screenGeneration),
+      ...(this.options.bunny && this.options.openSession
+        ? {
+            onEnterSession: async (sessionId: string) => {
+              await this.options.openSession?.(sessionId);
+              // The Session layer refuses to switch during a live Run and redirects an
+              // internal sub-Agent to its parent; in both cases the panel is still the
+              // surface the user is looking at, so only close it on a real handover.
+              if (this.options.currentSession()?.sessionId !== sessionId) return;
+              if (handle?.close()) {
+                this.tasksScreen = undefined;
+                if (this.tasksScreenGeneration === screenGeneration) {
+                  this.tasksScreenGeneration += 1;
+                }
+              }
+            },
+          }
+        : {}),
+      // Without Bunny's library the panel does not advertise the entry.
+      ...(listBunnyArtifacts
+        ? {
+            loadDeliveredFiles: (sessionId: string) =>
+              listBunnyArtifacts.call(this.options.runtime, {
+                sessionId,
+                limit: DELIVERED_FILES_PAGE_LIMIT,
+              }),
+          }
+        : {}),
       onCancel: () => {
         if (handle?.close()) {
           this.tasksScreen = undefined;
@@ -436,17 +476,52 @@ export class TuiDelegationFlow {
       this.scheduleBackgroundTaskPoll(current.sessionId);
     }
     if (event.type === 'session.created' && event.sessionType === 'branch') {
+      // Parentless branches created while the root runs or within its settle grace window may be Bunny tasks.
       const knownParent =
         event.parentSessionId === current.sessionId ||
         event.parentSessionId === this.rootSessionId ||
         (event.parentSessionId !== undefined && this.memberIds.has(event.parentSessionId));
-      if (event.sessionKind === 'task' && knownParent) {
+      if (
+        (event.sessionKind === 'task' && knownParent) ||
+        (this.options.bunny &&
+          event.sessionKind !== 'task' &&
+          (this.rootRunActive ||
+            (event.parentSessionId === undefined && this.withinDispatchAdoptGrace())))
+      ) {
         await this.refresh();
         return;
       }
     }
     if (!event.sessionId) return;
-    if (!this.memberIds.has(event.sessionId)) return;
+    if (!this.memberIds.has(event.sessionId)) {
+      // A dispatched task joins the snapshot only on the next refresh, so its first
+      // approval request would read as an unknown Session and be dropped. Refresh
+      // and re-check rather than discard the interaction.
+      if (
+        this.options.bunny &&
+        (event.type === 'permission.ask' || event.type === 'questionnaire.ask')
+      ) {
+        await this.refresh();
+        // Waiting is only worth it for a question, and only for a Session that could
+        // still join. The root's own decisions are never members, and a dropped approval
+        // is still recoverable because `listPendingPermissions()` is re-read by scope on
+        // activation. A question has no such list and nothing re-delivers its event, so
+        // losing it strands the Task on a question nobody can answer.
+        const adoptable =
+          event.type === 'questionnaire.ask' &&
+          event.sessionId !== current.sessionId &&
+          event.sessionId !== this.rootSessionId;
+        for (
+          let attempt = 0;
+          adoptable && attempt < INTERACTION_ADOPT_RETRIES && !this.memberIds.has(event.sessionId);
+          attempt += 1
+        ) {
+          if (await this.waitBeforeInteractionAdoptRetry()) return;
+          await this.refresh();
+        }
+      }
+      if (!this.memberIds.has(event.sessionId)) return;
+    }
     if (event.type === 'permission.ask') {
       this.projection.markWaiting(event.sessionId, 'Waiting for approval', event.timestampMs);
       this.publishProjection();
@@ -696,7 +771,7 @@ export class TuiDelegationFlow {
         !hasPendingBackgroundTaskAttention(this.backgroundTasks) &&
         !this.backgroundTaskTerminalPollPending &&
         this.backgroundTaskListBarrier === undefined &&
-        true) ||
+        (!this.options.bunny || this.agentCounts().active === 0)) ||
       !this.options.runtime.listBackgroundTasks
     ) {
       return;
@@ -714,6 +789,17 @@ export class TuiDelegationFlow {
     this.backgroundTaskPollInFlight = true;
     this.backgroundTaskTerminalPollPending = false;
     try {
+      // A dispatched member can settle without a lifecycle event reaching us, and the
+      // root Turn is already over, so nothing else would re-read the snapshot.
+      if (
+        this.options.bunny &&
+        this.agentCounts().active > 0 &&
+        Date.now() - this.memberSettlePollAtMs >= MEMBER_SETTLE_POLL_MS
+      ) {
+        this.memberSettlePollAtMs = Date.now();
+        await this.refresh();
+        return;
+      }
       const backgroundTasksChanged = await this.refreshBackgroundTasks(
         rootSessionId,
         ownerSessionId,

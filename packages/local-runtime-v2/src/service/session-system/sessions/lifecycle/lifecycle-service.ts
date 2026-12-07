@@ -1,4 +1,8 @@
-import type { SessionRecord } from '../repo/contract.js';
+import type {
+  SessionModelSnapshot,
+  SessionRecord,
+  SessionTitleExpectation,
+} from '../repo/contract.js';
 import type { SessionMutationFields } from './lifecycle-contract.js';
 import type { MaintenanceMutationLane, SessionMaintenanceService } from './maintenance-service.js';
 import type {
@@ -25,7 +29,12 @@ export interface SessionLifecycleRecordPort {
     readonly workspaceDir?: string;
     readonly isDefaultWorkspace?: boolean;
   }): Promise<SessionRecord>;
-  mutateSession(sessionId: string, fields: SessionMutationFields): Promise<SessionRecord>;
+  mutateSession(
+    sessionId: string,
+    fields: SessionMutationFields,
+    expectedModel?: SessionModelSnapshot,
+    expectedTitle?: SessionTitleExpectation & { readonly signal?: AbortSignal },
+  ): Promise<SessionRecord>;
 }
 
 export interface SessionLifecycleServiceOptions {
@@ -69,6 +78,22 @@ export class SessionLifecycleService
     return this.options.maintenance.runExclusive(sessionId, (lane) =>
       this.archiveSessionInMaintenanceLane(sessionId, lane),
     );
+  }
+
+  /** 在持久化时核对原标题，保留并发写入的用户名称。 */
+  async renameSession(
+    sessionId: string,
+    title: string,
+    expectedTitle: string | null,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const updated = await this.options.records.mutateSession(
+      sessionId,
+      { title, titleSource: 'auto' },
+      undefined,
+      { title: expectedTitle, ...(signal ? { signal } : {}) },
+    );
+    this.emitMutationFacts(updated, { title });
   }
 
   async archiveSessionInMaintenanceLane(

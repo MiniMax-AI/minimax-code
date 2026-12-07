@@ -6,7 +6,7 @@ import type {
   AgentHostTurnPluginAgent as DesktopTurnPluginAgent,
   AgentHostTurnRuntimeToolBinding as DesktopTurnRuntimeToolBinding,
 } from '../../../turn-system/index.js';
-import type { AgentHostTurnHostBinding as DesktopTurnHostBinding } from '../../../turn-system/agent-host/assembly/turn-capability-lifecycle.js';
+import type { AgentHostTurnHostBinding as DesktopTurnHostBinding } from '@mavis/harness';
 import { McpNameRegistry, configuredMcpNameKey, pluginMcpNameKey } from '@mavis/mcp';
 import { buildPluginSkillRuntimeName } from '@mavis/shared';
 

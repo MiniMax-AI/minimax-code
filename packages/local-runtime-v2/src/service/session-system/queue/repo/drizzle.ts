@@ -23,6 +23,7 @@ import {
   type QueueDispatchItem,
   type QueueExecutionSnapshot,
   type QueueEnqueueInput,
+  type QueueEnqueueBatchInput,
   type QueueCommittedFact,
   type QueueEnqueueResult,
   type QueueRequeueFact,
@@ -38,12 +39,16 @@ import {
   type QueuePauseInput,
 } from './contract.js';
 import { decodeQueueRow, encodeQueueItem, isQueueItem } from './codec.js';
+import { enqueueBatchInTransaction, writeQueuePause } from './enqueue-batch.js';
 import {
   completePermutation,
+  groupRecoverable,
+  transferExpired,
   makeQueued,
   routingFingerprint,
   validEnqueue,
   validUpdate,
+  replaceItemMessage,
 } from './policy.js';
 import { ensureQueueRowsReadyInTransaction } from './readiness.js';
 import { queueExecutionSource, queueRoutingProvenance } from '../routing.js';
@@ -99,18 +104,7 @@ class DrizzleQueueRepository implements QueueRepository {
       const expiredItems = this.deleteExpired(db, input.sessionId, nowMs);
       this.reconcilePause(db, input.sessionId);
       const inserted =
-        this.pendingCount(db, input.sessionId) > 0
-          ? db
-              .insert(queuePauses)
-              .values({
-                sessionId: input.sessionId,
-                cause: input.cause,
-                triggerTurnId: input.triggerTurnId,
-                pausedAtMs: nowMs,
-              })
-              .onConflictDoNothing({ target: queuePauses.sessionId })
-              .run().changes > 0
-          : false;
+        this.pendingCount(db, input.sessionId) > 0 ? writeQueuePause(db, input, nowMs) : false;
       return committed(this.executionSnapshot(db, input.sessionId), [
         ...expiredItems.map((item) => removalFact(item, 'expired', nowMs)),
         ...(inserted ? [executionStateFact(input.sessionId, true)] : []),
@@ -192,6 +186,20 @@ class DrizzleQueueRepository implements QueueRepository {
     if (!validEnqueue(input)) return committed(undefined);
     return this.mutationTransaction(input.session.sessionId, (db) =>
       this.enqueueInTransaction(db, input),
+    );
+  }
+
+  async enqueueBatch(
+    input: QueueEnqueueBatchInput,
+  ): Promise<CommittedQueueResult<readonly QueueEnqueueResult[]>> {
+    const sessionId = input.inputs[0]?.session.sessionId;
+    if (sessionId === undefined) return committed([]);
+    return this.mutationTransaction(sessionId, (db) =>
+      enqueueBatchInTransaction(db, input, {
+        nowMs: this.nowMs,
+        enqueueInTransaction: (txDb, one) => this.enqueueInTransaction(txDb, one),
+        pendingCount: (txDb, id) => this.pendingCount(txDb, id),
+      }),
     );
   }
 
@@ -317,6 +325,55 @@ class DrizzleQueueRepository implements QueueRepository {
       });
       return committed(dispatchItem(claimed, claimSelection(input)), facts);
     });
+  }
+
+  renewClaim(sessionId: string, claimId: string): boolean {
+    return this.options.db.transaction(
+      (db) => {
+        const nowMs = this.nowMs();
+        const claimed = this.claimRows(db, sessionId, claimId);
+        if (
+          claimed.length === 0 ||
+          claimed.some(
+            (item) =>
+              item.claimOwnerId !== this.claimOwnerId || (item.claimLeaseExpiresAt ?? 0) <= nowMs,
+          )
+        )
+          return false;
+        claimed.forEach((item) =>
+          this.write(db, { ...item, claimLeaseExpiresAt: nowMs + this.claimLeaseMs }),
+        );
+        return true;
+      },
+      { behavior: 'immediate' },
+    );
+  }
+
+  consumeTransferClaimInTransaction(
+    db: AppDb,
+    claim: QueueDispatchItem,
+  ): CommittedQueueResult<QueueItem> {
+    const item = this.find(db, claim.sessionId, claim.item.itemId);
+    const nowMs = this.nowMs();
+    if (
+      !item ||
+      item.status !== 'claimed' ||
+      item.claimId !== claim.claimId ||
+      item.claimOwnerId !== this.claimOwnerId ||
+      item.claimOwnerId !== claim.claimOwnerId ||
+      (item.claimLeaseExpiresAt ?? 0) <= nowMs ||
+      transferExpired(item, nowMs)
+    ) {
+      throw new QueueClaimNotFoundError(claim.sessionId, claim.claimId);
+    }
+    this.deleteItem(db, item.sessionId, item.itemId);
+    const wasPaused = Boolean(this.pause(db, item.sessionId));
+    this.reconcilePause(db, item.sessionId);
+    return withPauseRemovalFact(
+      committed(item, [removalFact(item, 'accepted', nowMs)]),
+      item.sessionId,
+      wasPaused && !this.pause(db, item.sessionId),
+    );
   }
 
   async prepareDelivery(input: {
@@ -611,10 +668,13 @@ class DrizzleQueueRepository implements QueueRepository {
     if (rejection) throw new QueueEnqueueAdmissionError(sessionId, rejection);
   }
 
-  private enqueueInTransaction(
+  enqueueInTransaction(
     db: AppDb,
     input: QueueEnqueueInput,
   ): CommittedQueueResult<QueueEnqueueResult | undefined> {
+    if (!validEnqueue(input)) return committed(undefined);
+    this.assertMutationAdmitted(db, input.session.sessionId);
+    ensureQueueRowsReadyInTransaction(db, input.session.sessionId, this.nowMs());
     const nowMs = this.nowMs();
     const expiredItems = this.deleteExpired(db, input.session.sessionId, nowMs);
     const expiredFacts = expiredItems.map((item) => removalFact(item, 'expired', nowMs));
@@ -1126,56 +1186,9 @@ function withoutClaim(item: QueueItem): QueueItem {
   void claimLeaseExpiresAt;
   return { ...rest, status: 'queued' };
 }
-function groupRecoverable(items: readonly QueueItem[], liveness: ClaimLiveness) {
-  const grouped = new Map<string, QueueItem[]>();
-  items.forEach((item) => {
-    if (item.status !== 'claimed' || !item.claimId) return;
-    grouped.set(item.claimId, [...(grouped.get(item.claimId) ?? []), item]);
-  });
-  return new Map(
-    [...grouped].filter(([, claimed]) => !claimed.some((item) => activeClaim(item, liveness))),
-  );
-}
 function expired(item: QueueItem, nowMs: number) {
   return item.expiresAt !== undefined && item.expiresAt <= nowMs;
 }
 function positiveInteger(value: number | undefined, fallback: number) {
   return value !== undefined && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
-}
-
-function replaceItemMessage(item: QueueItem, message: QueueItem['message']): QueueItem {
-  const { channelContext, ...withoutContext } = item;
-  void channelContext;
-  const replacement = {
-    ...message,
-    ...(item.message.clientIntent !== undefined ? { clientIntent: item.message.clientIntent } : {}),
-  };
-  return {
-    ...withoutContext,
-    message: replacement,
-    ...(replacement.channelContext ? { channelContext: replacement.channelContext } : {}),
-  };
-}
-
-interface ClaimLiveness {
-  readonly nowMs: number;
-  readonly isOwnerAlive: (ownerId: string) => boolean;
-  readonly claimLeaseMs: number;
-  readonly scope?: QueueClaimRecoveryScope;
-}
-
-function activeClaim(item: QueueItem, liveness: ClaimLiveness): boolean {
-  if (
-    liveness.scope?.claimedAtOrBeforeMs !== undefined &&
-    item.claimedAt !== undefined &&
-    item.claimedAt <= liveness.scope.claimedAtOrBeforeMs
-  ) {
-    return false;
-  }
-  return (
-    Boolean(item.claimOwnerId) &&
-    item.claimedAt !== undefined &&
-    (item.claimLeaseExpiresAt ?? item.claimedAt + liveness.claimLeaseMs) > liveness.nowMs &&
-    liveness.isOwnerAlive(item.claimOwnerId as string)
-  );
 }

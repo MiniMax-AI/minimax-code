@@ -60,6 +60,7 @@ export const BASE_EXTENSION_METHODS = [
   'session/activate',
   'mcode/session/activate',
   'mcode/session/steer',
+  'mcode/session/btw',
   'mcode/session/queue/list',
   'mcode/session/queue/enqueue',
   'mcode/session/queue/update',
@@ -157,6 +158,7 @@ function resolveBundledNpmCliJs(execPath = process.execPath, platform = process.
         ]
       : [
           join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+          join(nodeDir, '..', 'lib64', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
           join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
         ];
   for (const candidate of candidates) {
@@ -264,6 +266,7 @@ function resolveOfficialInstallerRelease() {
   const releaseRoot = join(installDir, 'releases', releaseKey);
   const pkgCandidates = [
     join(releaseRoot, 'lib', 'node_modules', ...targetPackage.split('/'), 'package.json'),
+    join(releaseRoot, 'lib64', 'node_modules', ...targetPackage.split('/'), 'package.json'),
     join(releaseRoot, 'node_modules', ...targetPackage.split('/'), 'package.json'),
   ];
   const matchedPkgPath = pkgCandidates.find((candidate) => existsSync(candidate));
@@ -500,6 +503,36 @@ function buildIsolatedNpmEnvironment() {
   return cleanEnv;
 }
 
+const MAX_NPM_DIAGNOSTIC_CHARS = 16384;
+
+function appendBoundedTail(current, chunkText, maxChars = MAX_NPM_DIAGNOSTIC_CHARS) {
+  const combined = current + chunkText;
+  return combined.length <= maxChars ? combined : combined.slice(-maxChars);
+}
+
+export function isNpmTargetNotFoundError(output) {
+  if (typeof output !== 'string' || !output) return false;
+  return /\b(?:ETARGET|notarget)\b/iu.test(output);
+}
+
+function buildBootstrapNpmArgs(cacheFlag, isolatedNpmrc, registry) {
+  return [
+    'install',
+    `${targetPackage}@${targetVersion}`,
+    '--no-save',
+    '--no-package-lock',
+    '--no-audit',
+    '--no-fund',
+    cacheFlag,
+    '--include=optional',
+    '--ignore-scripts=false',
+    '--userconfig',
+    isolatedNpmrc,
+    '--registry',
+    registry,
+  ];
+}
+
 function resolveNpmSpawnInvocation(npmArgs) {
   const explicitNpm = process.env.MCODE_ACP_NPM_BIN?.trim();
   if (explicitNpm) {
@@ -514,6 +547,117 @@ function resolveNpmSpawnInvocation(npmArgs) {
     };
   }
   return buildSpawnInvocation(process.platform === 'win32' ? 'npm.cmd' : 'npm', npmArgs);
+}
+
+function runNpmInstall(npmArgs, { cwd, env, signal }) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('ACP bootstrap cancelled'));
+  }
+  const npmSpec = resolveNpmSpawnInvocation(npmArgs);
+  return new Promise((resolveInstall, rejectInstall) => {
+    const npmChild = spawn(npmSpec.command, npmSpec.args, {
+      ...npmSpec.options,
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let stdoutEnded = !npmChild.stdout;
+    let stderrEnded = !npmChild.stderr;
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = null;
+    let settled = false;
+    let drainTimer = null;
+
+    const finalize = () => {
+      if (settled) return;
+      settled = true;
+      if (drainTimer) clearTimeout(drainTimer);
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) {
+        rejectInstall(new Error('ACP bootstrap cancelled'));
+        return;
+      }
+      if (exitCode !== 0) {
+        const detail = stderr.trim() || stdout.trim();
+        const error = new Error(
+          `npm install ${targetPackage}@${targetVersion} exited with code ${exitCode ?? exitSignal ?? 'unknown'}${detail ? `: ${detail}` : ''}`,
+        );
+        error.npmStderr = stderr;
+        error.npmStdout = stdout;
+        error.exitCode = exitCode;
+        rejectInstall(error);
+        return;
+      }
+      resolveInstall();
+    };
+
+    const maybeFinalizeAfterStreams = () => {
+      if (!exited) return;
+      if (
+        (stdoutEnded || npmChild.stdout?.readableEnded) &&
+        (stderrEnded || npmChild.stderr?.readableEnded)
+      ) {
+        finalize();
+      }
+    };
+
+    npmChild.stdout?.on('data', (chunk) => {
+      stdout = appendBoundedTail(stdout, chunk.toString('utf8'));
+    });
+    npmChild.stderr?.on('data', (chunk) => {
+      stderr = appendBoundedTail(stderr, chunk.toString('utf8'));
+    });
+    npmChild.stdout?.once('end', () => {
+      stdoutEnded = true;
+      maybeFinalizeAfterStreams();
+    });
+    npmChild.stdout?.once('close', () => {
+      stdoutEnded = true;
+      maybeFinalizeAfterStreams();
+    });
+    npmChild.stderr?.once('end', () => {
+      stderrEnded = true;
+      maybeFinalizeAfterStreams();
+    });
+    npmChild.stderr?.once('close', () => {
+      stderrEnded = true;
+      maybeFinalizeAfterStreams();
+    });
+
+    const onAbort = () => {
+      try {
+        npmChild.kill('SIGTERM');
+      } catch {}
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    npmChild.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      if (drainTimer) clearTimeout(drainTimer);
+      signal?.removeEventListener('abort', onAbort);
+      rejectInstall(
+        new Error(`Failed to run npm for ${targetPackage}@${targetVersion}: ${err.message}`),
+      );
+    });
+
+    npmChild.on('exit', (code, childSignal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = childSignal;
+      if (
+        (stdoutEnded || npmChild.stdout?.readableEnded) &&
+        (stderrEnded || npmChild.stderr?.readableEnded)
+      ) {
+        finalize();
+        return;
+      }
+      drainTimer = setTimeout(finalize, 250);
+    });
+  });
 }
 
 async function bootstrapMcodeIntoCache(signal) {
@@ -537,63 +681,27 @@ async function bootstrapMcodeIntoCache(signal) {
     writeFileSync(join(stagingDir, 'package.json'), JSON.stringify({ private: true }));
 
     const registry = process.env.MCODE_ACP_NPM_REGISTRY?.trim() || DEFAULT_PUBLIC_REGISTRY;
-    const npmArgs = [
-      'install',
-      `${targetPackage}@${targetVersion}`,
-      '--no-save',
-      '--no-package-lock',
-      '--no-audit',
-      '--no-fund',
-      '--prefer-offline',
-      '--include=optional',
-      '--ignore-scripts=false',
-      '--userconfig',
-      isolatedNpmrc,
-      '--registry',
-      registry,
-    ];
-    const npmSpec = resolveNpmSpawnInvocation(npmArgs);
-
-    await new Promise((resolveInstall, rejectInstall) => {
-      const npmChild = spawn(npmSpec.command, npmSpec.args, {
-        ...npmSpec.options,
+    const isolatedEnv = buildIsolatedNpmEnvironment();
+    const runAttempt = (cacheFlag) =>
+      runNpmInstall(buildBootstrapNpmArgs(cacheFlag, isolatedNpmrc, registry), {
         cwd: stagingDir,
-        env: buildIsolatedNpmEnvironment(),
-        stdio: ['ignore', 'pipe', 'pipe'],
+        env: isolatedEnv,
+        signal,
       });
-      let stderr = '';
-      npmChild.stderr.on('data', (chunk) => {
-        if (stderr.length < 16384) stderr += chunk.toString();
-      });
-      const onAbort = () => {
-        try {
-          npmChild.kill('SIGTERM');
-        } catch {}
-      };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      npmChild.on('error', (err) => {
-        signal?.removeEventListener('abort', onAbort);
-        rejectInstall(
-          new Error(`Failed to run npm for ${targetPackage}@${targetVersion}: ${err.message}`),
-        );
-      });
-      npmChild.on('exit', (code) => {
-        signal?.removeEventListener('abort', onAbort);
-        if (signal?.aborted) {
-          rejectInstall(new Error('ACP bootstrap cancelled'));
-          return;
-        }
-        if (code !== 0) {
-          rejectInstall(
-            new Error(
-              `npm install ${targetPackage}@${targetVersion} exited with code ${code}${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
-            ),
-          );
-          return;
-        }
-        resolveInstall();
-      });
-    });
+
+    try {
+      await runAttempt('--prefer-offline');
+    } catch (err) {
+      const combinedOutput = `${err?.npmStderr ?? ''}\n${err?.npmStdout ?? ''}`;
+      if (signal?.aborted || !isNpmTargetNotFoundError(combinedOutput)) {
+        throw err;
+      }
+      // `--prefer-offline` answers from cached packument metadata without revalidating
+      // against the registry, which fails with ETARGET right after a new release publishes.
+      // Wipe any partial staging modules and retry once with `--prefer-online`.
+      rmSync(join(stagingDir, 'node_modules'), { recursive: true, force: true });
+      await runAttempt('--prefer-online');
+    }
 
     const stagedEntry = resolveBinEntryFromPkgJson(
       packageJsonInPrefix(stagingDir, targetPackage),
@@ -640,20 +748,143 @@ export function readThreadGoalEnabledFromConfig(
   }
 }
 
-export function buildBootstrapInitializeResponse(
-  id,
-  params,
-  { version = targetVersion, goalEnabled = readThreadGoalEnabledFromConfig() } = {},
-) {
+const BOOTSTRAP_PROFILE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+const BOOTSTRAP_WINDOWS_RESERVED_DEVICE_PATTERN =
+  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu;
+const BOOTSTRAP_ACP_BOOLEAN_FLAGS = new Set(['--ptc', '--no-ptc']);
+const BOOTSTRAP_ACP_VALUE_FLAGS = new Set([
+  '--profile',
+  '--system-prompt',
+  '--system-prompt-file',
+  '--append-system-prompt',
+  '--append-system-prompt-file',
+]);
+
+function validateBootstrapProfileName(raw, sourceLabel = '--profile') {
+  if (
+    !BOOTSTRAP_PROFILE_NAME_PATTERN.test(raw) ||
+    raw.includes('..') ||
+    raw.endsWith('.') ||
+    BOOTSTRAP_WINDOWS_RESERVED_DEVICE_PATTERN.test(raw)
+  ) {
+    throw new Error(
+      `Invalid ${sourceLabel} name: use 1-64 letters, numbers, dot, underscore, or hyphen (must start with a letter or number).`,
+    );
+  }
+  return raw;
+}
+
+function resolveBootstrapProfileSelection(cliArgs = args, env = process.env) {
+  let cliProfile;
+  for (let i = 0; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (arg === '--') break;
+    if (arg === '--profile' && typeof cliArgs[i + 1] === 'string') {
+      cliProfile = validateBootstrapProfileName(cliArgs[i + 1], '--profile');
+      i += 1;
+      continue;
+    }
+    if (typeof arg === 'string' && arg.startsWith('--profile=')) {
+      cliProfile = validateBootstrapProfileName(arg.slice('--profile='.length), '--profile');
+      continue;
+    }
+    if (BOOTSTRAP_ACP_VALUE_FLAGS.has(arg) && i + 1 < cliArgs.length) {
+      i += 1;
+    }
+  }
+  const hasExplicitUserDataDir =
+    Boolean(env.MINIMAX_DATA_DIR?.trim() || env.MAVIS_DATA_DIR?.trim()) &&
+    !(cliProfile !== undefined && env.__MAVIS_RUNTIME_MANAGED === '1');
+  if (cliProfile !== undefined) {
+    if (hasExplicitUserDataDir) {
+      return { explicitProfile: null, normalizedProfile: null };
+    }
+    return {
+      explicitProfile: cliProfile,
+      normalizedProfile: cliProfile === 'default' ? null : cliProfile,
+    };
+  }
+  const envProfile =
+    env.MINIMAX_PROFILE !== undefined && env.MINIMAX_PROFILE !== ''
+      ? validateBootstrapProfileName(env.MINIMAX_PROFILE, 'MINIMAX_PROFILE')
+      : undefined;
+  if (hasExplicitUserDataDir) {
+    return { explicitProfile: null, normalizedProfile: null };
+  }
+  return {
+    explicitProfile: envProfile ?? null,
+    normalizedProfile: !envProfile || envProfile === 'default' ? null : envProfile,
+  };
+}
+
+export function resolveBootstrapProfile(cliArgs = args, env = process.env) {
+  return resolveBootstrapProfileSelection(cliArgs, env).normalizedProfile;
+}
+
+export function resolveBootstrapDataDir(cliArgs = args, env = process.env, homeDir = os.homedir()) {
+  const hasExplicitCli = cliArgs.some((a) => a === '--profile' || a?.startsWith('--profile='));
+  const override = env.MINIMAX_DATA_DIR?.trim() || env.MAVIS_DATA_DIR?.trim();
+  if (override && !(hasExplicitCli && env.__MAVIS_RUNTIME_MANAGED === '1')) {
+    return override;
+  }
+  const selection = resolveBootstrapProfileSelection(cliArgs, env);
+  return selection.normalizedProfile
+    ? join(homeDir, `.minimax-${selection.normalizedProfile}`)
+    : join(homeDir, '.minimax');
+}
+
+export function isBootstrapAcpServerArgs(cliArgs = args) {
+  if (cliArgs.length === 0 || cliArgs[0] !== 'acp') return false;
+  for (let i = 1; i < cliArgs.length; i += 1) {
+    const arg = cliArgs[i];
+    if (typeof arg !== 'string' || !arg.startsWith('-') || arg === '--') return false;
+    if (BOOTSTRAP_ACP_BOOLEAN_FLAGS.has(arg)) continue;
+    if (BOOTSTRAP_ACP_VALUE_FLAGS.has(arg)) {
+      if (typeof cliArgs[i + 1] !== 'string' || cliArgs[i + 1] === '') return false;
+      i += 1;
+      continue;
+    }
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx > 0 && BOOTSTRAP_ACP_VALUE_FLAGS.has(arg.slice(0, eqIdx))) {
+      if (arg.slice(eqIdx + 1) === '') return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function buildBootstrapInitializeResponse(id, params, options = {}) {
+  const version = options.version ?? targetVersion;
+  const selection =
+    options.profile !== undefined
+      ? {
+          explicitProfile: options.profile ? validateBootstrapProfileName(options.profile) : null,
+          normalizedProfile:
+            options.profile && options.profile !== 'default'
+              ? validateBootstrapProfileName(options.profile)
+              : null,
+        }
+      : resolveBootstrapProfileSelection();
+  const dataDir = options.dataDir ?? resolveBootstrapDataDir();
+  const goalEnabled = options.goalEnabled ?? readThreadGoalEnabledFromConfig(dataDir);
+  const profileLabel = selection.normalizedProfile ?? 'default';
   const clientCapabilities = params?.clientCapabilities ?? {};
   const supportsTerminalAuth =
     clientCapabilities?.auth?.terminal === true ||
     clientCapabilities?._meta?.['terminal-auth'] === true;
+  const authMethods = selection.explicitProfile
+    ? BOOTSTRAP_AUTH_METHODS.map((method) =>
+        method.type === 'terminal'
+          ? { ...method, args: [...method.args, '--profile', selection.explicitProfile] }
+          : method,
+      )
+    : BOOTSTRAP_AUTH_METHODS;
   const methods = goalEnabled
     ? [
-        ...BASE_EXTENSION_METHODS.slice(0, 8),
+        ...BASE_EXTENSION_METHODS.slice(0, 9),
         ...GOAL_EXTENSION_METHODS,
-        ...BASE_EXTENSION_METHODS.slice(8),
+        ...BASE_EXTENSION_METHODS.slice(9),
       ]
     : BASE_EXTENSION_METHODS;
   const notifications = goalEnabled
@@ -676,13 +907,16 @@ export function buildBootstrapInitializeResponse(
         promptCapabilities: { image: true, audio: false, embeddedContext: false },
         sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} },
       },
-      ...(supportsTerminalAuth ? { authMethods: BOOTSTRAP_AUTH_METHODS } : {}),
+      ...(supportsTerminalAuth ? { authMethods } : {}),
       agentInfo: {
         name: 'minimax-code',
         title: 'MiniMax Code',
         version,
       },
       _meta: {
+        'minimax-code/profile': profileLabel,
+        promptQueueing: { supported: true },
+        sideQuestion: { supported: true },
         'minimax-code/extensions': {
           version: 1,
           methods,
@@ -952,7 +1186,14 @@ async function main() {
     return;
   }
 
-  if (args.length === 1 && args[0] === 'acp') {
+  if (isBootstrapAcpServerArgs(args)) {
+    try {
+      resolveBootstrapProfile(args, process.env);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`code-acp: ${message}`);
+      process.exit(1);
+    }
     await bootstrapAndBridgeAcp();
     return;
   }

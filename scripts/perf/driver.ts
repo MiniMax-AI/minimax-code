@@ -36,7 +36,11 @@ const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
   });
 } });
 writeFileSync(join(data, 'config.yaml'), [
-  'logLevel: info', 'custom_provider:', '  llm-mock:', '    name: llm-mock',
+  'logLevel: info',
+  // The pinned upstream benchmark replays direct top-level bash tool_calls, so pin
+  // native tool mode across base (0.8.0, default off) and head (0.8.5+, default on).
+  'beta:', '  ptc: false', '  ptcScripts: false', '  ptcStore: false',
+  'custom_provider:', '  llm-mock:', '    name: llm-mock',
   '    kind: custom', '    enabled: true', '    api: openai-completions',
   '    options:', '      apiKey: mock-key', `      baseURL: http://127.0.0.1:${proxy.port}/v1`,
   '      authMode: api-key', '    models:', '      llm-mock:', '        reasoning: true',

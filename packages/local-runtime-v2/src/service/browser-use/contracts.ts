@@ -5,6 +5,20 @@ import type { LocalBrowserAdapter, LocalBrowserToolExposure } from '@mavis/agent
 
 import type { BrowserUseMetricsClient } from './browser-use-metrics.js';
 
+export const OFFICIAL_BROWSER_USE_PLUGIN_NAME = 'browser-use';
+
+export function isOfficialBrowserUseHostBinding(
+  pluginName: string,
+  capability: { readonly id: string; readonly version: number },
+): boolean {
+  return (
+    pluginName.trim().normalize('NFKC').toLocaleLowerCase('en-US') ===
+      OFFICIAL_BROWSER_USE_PLUGIN_NAME &&
+    capability.id === 'browser.use' &&
+    capability.version === 1
+  );
+}
+
 export interface BrowserUseConfigSnapshot {
   readonly filePanelBrowserEnabled?: boolean;
   readonly browserUseToolingEnabled?: boolean;
@@ -94,6 +108,8 @@ export interface BrowserUseBoundSkill {
   readonly content?: string;
   readonly location?: string;
   readonly sourceKind?: string;
+  /** True when the bound Skill belongs to an OFFICIAL Browser Use Plugin. */
+  readonly official?: boolean;
 }
 
 /** Package-owned standalone Skill used only by explicit CLI/TUI Browser mode. */
@@ -118,6 +134,10 @@ export interface BrowserUseTurnCapabilityInput {
    */
   readonly ptc?: boolean;
   readonly desktopCapabilities?: {
+    readonly plugins?: readonly {
+      readonly name: string;
+      readonly source: string;
+    }[];
     readonly hostBindings?: readonly {
       readonly pluginName: string;
       readonly hostCapability: { readonly id: string; readonly version: number };

@@ -176,7 +176,6 @@ export class CDPPageScanner {
     logPhase('attached');
 
     try {
-      // 启用必要的 CDP 域
       await Promise.all([
         this.sendCommand('DOM.enable', undefined, BROWSER_TIMEOUTS.cdpCommand, signal).catch(
           (error) => {
@@ -208,7 +207,6 @@ export class CDPPageScanner {
       throwIfAborted(signal);
       logPhase('domains-enabled');
 
-      // 1. 并行获取三个数据源 + JS 事件监听器检测
       const [
         snapshotResult,
         domTreeResult,
@@ -224,7 +222,6 @@ export class CDPPageScanner {
           return null;
         }),
 
-        // DOM.getDocument - 获取完整 DOM 树
         this.sendCommand(
           'DOM.getDocument',
           { depth: -1, pierce: true },
@@ -236,7 +233,6 @@ export class CDPPageScanner {
           return null;
         }) as Promise<{ root: DOMNode } | null>,
 
-        // Accessibility.getFullAXTree - 获取可访问性树
         this.sendCommand(
           'Accessibility.getFullAXTree',
           undefined,
@@ -248,7 +244,6 @@ export class CDPPageScanner {
           return null;
         }) as Promise<{ nodes: AXNode[] } | null>,
 
-        // 检测 JS 事件监听器
         this.detectJSEventListeners(signal).catch((error) => {
           rethrowBrowserInterruption(error);
           return new Set<number>();
@@ -317,7 +312,7 @@ export class CDPPageScanner {
         jsListenerCount: jsListenerBackendIds.size,
       });
 
-      // 2. DOMSnapshot bounds 是各 Document 的文档坐标；统一 legacy 单位、滚动量和 viewport。
+      // DOMSnapshot bounds 是各 Document 的文档坐标；统一 legacy 单位、滚动量和 viewport。
       const mainFrameId = domTreeResult?.root?.frameId ?? 'main';
       const snapshotLookup = this.buildSnapshotLookup(
         snapshotResult,
@@ -326,7 +321,6 @@ export class CDPPageScanner {
         this.collectFormState,
       );
 
-      // 3. 构建 AX tree lookup（backendDOMNodeId -> AX 节点）
       const axTreeLookup = new Map<number, AXNode>();
       if (axTreeResult?.nodes) {
         for (const node of axTreeResult.nodes) {
@@ -336,7 +330,6 @@ export class CDPPageScanner {
         }
       }
 
-      // 4. 遍历 DOM 树，收集可交互元素
       const elements: InteractiveElement[] = [];
       const processedBackendIds = new Set<number>();
 
@@ -355,20 +348,17 @@ export class CDPPageScanner {
         );
       }
 
-      // 5. 如果 DOM 树遍历没有找到元素，使用 JavaScript 补充扫描
       if (elements.length === 0) {
         const jsElements = await this.scanInteractiveElementsViaJS(viewportInfo, signal);
         elements.push(...jsElements);
       }
 
-      // 6. 按位置排序（从上到下，从左到右）
       elements.sort((a, b) => {
         const yDiff = a.boundingBox.y - b.boundingBox.y;
         if (Math.abs(yDiff) > 10) return yDiff;
         return a.boundingBox.x - b.boundingBox.x;
       });
 
-      // 7. 重新分配索引
       elements.forEach((el, idx) => {
         el.index = idx;
       });
@@ -438,9 +428,6 @@ export class CDPPageScanner {
     }
   }
 
-  /**
-   * 使用 DOMSnapshot.captureSnapshot 获取页面快照
-   */
   private async captureSnapshot(signal?: AbortSignal): Promise<DOMSnapshotResult | null> {
     const result = (await this.sendCommand(
       'DOMSnapshot.captureSnapshot',
@@ -524,7 +511,6 @@ export class CDPPageScanner {
       if (!nodes?.backendNodeId) continue;
       const formStates = collectFormState ? readSnapshotFormStates(nodes, strings) : undefined;
 
-      // 构建 nodeIndex -> layoutIndex 映射
       const layoutIndexMap = new Map<number, number>();
       if (layout?.nodeIndex) {
         for (let i = 0; i < layout.nodeIndex.length; i++) {
@@ -535,17 +521,14 @@ export class CDPPageScanner {
         }
       }
 
-      // 遍历所有节点
       for (let i = 0; i < nodes.backendNodeId.length; i++) {
         const backendNodeId = nodes.backendNodeId[i];
 
-        // 检查是否可点击
         let isClickable = false;
         if (nodes.isClickable?.index) {
           isClickable = nodes.isClickable.index.includes(i);
         }
 
-        // 获取布局信息
         let bounds: { x: number; y: number; width: number; height: number } | null = null;
         const computedStyles: Record<string, string> = {};
         let paintOrder: number | null = null;
@@ -566,7 +549,6 @@ export class CDPPageScanner {
             }
           }
 
-          // 解析计算样式
           if (layout.styles && layoutIdx < layout.styles.length) {
             const styleIndices = layout.styles[layoutIdx];
             if (styleIndices) {
@@ -585,7 +567,6 @@ export class CDPPageScanner {
             }
           }
 
-          // 解析 paint order
           if (layout.paintOrders && layoutIdx < layout.paintOrders.length) {
             paintOrder = layout.paintOrders[layoutIdx] ?? null;
           }
@@ -769,7 +750,6 @@ export class CDPPageScanner {
       const objectId = result?.result?.objectId;
       if (!objectId) return backendIds;
 
-      // 获取数组属性
       const propsResult = (await this.sendCommand(
         'Runtime.getProperties',
         { objectId, ownProperties: true },
@@ -777,7 +757,6 @@ export class CDPPageScanner {
         signal,
       )) as { result?: Array<{ name: string; value?: { objectId?: string } }> };
 
-      // 获取每个元素的 backendNodeId
       const elementObjectIds: string[] = [];
       for (const prop of propsResult.result || []) {
         if (prop.name && /^\d+$/.test(prop.name) && prop.value?.objectId) {
@@ -785,7 +764,6 @@ export class CDPPageScanner {
         }
       }
 
-      // 并行获取 backendNodeId
       const nodePromises = elementObjectIds.map(async (objId) => {
         try {
           const nodeInfo = (await this.sendCommand(
@@ -808,7 +786,6 @@ export class CDPPageScanner {
         }
       }
 
-      // 释放对象
       try {
         await this.sendCommand(
           'Runtime.releaseObject',
@@ -818,7 +795,6 @@ export class CDPPageScanner {
         );
       } catch (error) {
         rethrowBrowserInterruption(error);
-        // 忽略释放错误
       }
     } catch (error) {
       rethrowBrowserInterruption(error);
@@ -828,9 +804,6 @@ export class CDPPageScanner {
     return backendIds;
   }
 
-  /**
-   * 遍历 DOM 树，收集可交互元素
-   */
   private axBooleanProperty(axNode: AXNode | undefined, name: string): boolean {
     return (
       axNode?.properties?.some(
@@ -935,7 +908,6 @@ export class CDPPageScanner {
     signal?: AbortSignal,
   ): Promise<void> {
     if (signal?.aborted) return;
-    // 跳过已处理的节点
     if (processedBackendIds.has(node.backendNodeId)) return;
     processedBackendIds.add(node.backendNodeId);
 
@@ -958,13 +930,10 @@ export class CDPPageScanner {
     const isContainer = CONTAINER_TAGS.has(tagName) && !hasJSEventListener;
 
     if (!isContainer) {
-      // 获取快照信息
       let snapshotNode = snapshotLookup.get(node.backendNodeId);
 
-      // 获取 AX 节点信息
       const axNode = axTreeLookup.get(node.backendNodeId);
 
-      // 检查元素是否可交互
       const isInteractive = this.isElementInteractive(
         node,
         snapshotNode,
@@ -990,10 +959,8 @@ export class CDPPageScanner {
             };
       }
 
-      // 检查元素是否可见
       const isVisible = this.isElementVisible(snapshotNode, viewportInfo);
 
-      // 如果可见且可交互，添加到结果
       if (isVisible && isInteractive) {
         const element = this.createInteractiveElement(
           node,
@@ -1052,7 +1019,6 @@ export class CDPPageScanner {
       }
     }
 
-    // 递归处理子节点
     if (node.children) {
       for (const child of node.children) {
         await this.traverseDOMTree(
@@ -1070,7 +1036,6 @@ export class CDPPageScanner {
       }
     }
 
-    // 处理 shadow DOM
     if (node.shadowRoots) {
       for (const shadowRoot of node.shadowRoots) {
         await this.traverseDOMTree(
@@ -1088,7 +1053,6 @@ export class CDPPageScanner {
       }
     }
 
-    // 处理 iframe 的 contentDocument
     if (node.contentDocument) {
       await this.traverseDOMTree(
         node.contentDocument,
@@ -1105,9 +1069,6 @@ export class CDPPageScanner {
     }
   }
 
-  /**
-   * 检查元素是否可见
-   */
   isElementVisible(
     snapshotNode: SnapshotNode | undefined,
     viewportInfo: { width: number; height: number; scrollX: number; scrollY: number },
@@ -1116,10 +1077,8 @@ export class CDPPageScanner {
 
     const { bounds, computedStyles } = snapshotNode;
 
-    // 检查尺寸
     if (bounds.width <= 0 || bounds.height <= 0) return false;
 
-    // 检查 CSS 可见性
     const display = computedStyles.display?.toLowerCase();
     const visibility = computedStyles.visibility?.toLowerCase();
     const opacity = computedStyles.opacity;
@@ -1164,11 +1123,7 @@ export class CDPPageScanner {
     'searchbox',
   ]);
 
-  /**
-   * 检查元素是否是搜索相关元素
-   */
   private isSearchElement(node: DOMNode): boolean {
-    // 检查 class
     const className = this.getNodeAttribute(node, 'class')?.toLowerCase() || '';
     const classList = className.split(/\s+/);
     for (const cls of classList) {
@@ -1177,13 +1132,11 @@ export class CDPPageScanner {
       }
     }
 
-    // 检查 id
     const id = this.getNodeAttribute(node, 'id')?.toLowerCase() || '';
     for (const indicator of CDPPageScanner.SEARCH_INDICATORS) {
       if (id.includes(indicator)) return true;
     }
 
-    // 检查 data 属性
     if (node.attributes) {
       for (let i = 0; i < node.attributes.length; i += 2) {
         const attrName = node.attributes[i];
@@ -1207,12 +1160,10 @@ export class CDPPageScanner {
 
     const { width, height } = snapshotNode.bounds;
 
-    // 检查是否是图标大小（10-50px）
     if (width < 10 || width > 50 || height < 10 || height > 50) {
       return false;
     }
 
-    // 检查是否有交互相关的属性
     const hasInteractiveAttr =
       this.getNodeAttribute(node, 'class') !== null ||
       this.getNodeAttribute(node, 'role') !== null ||
@@ -1261,26 +1212,21 @@ export class CDPPageScanner {
   ): boolean {
     const tagName = node.nodeName?.toLowerCase() || '';
 
-    // 0. 排除文本节点和非元素节点
     if (tagName === '#text' || tagName === '#comment' || node.nodeType !== 1) {
       return false;
     }
 
-    // 1. 检查 JS 事件监听器（最高优先级）
     if (hasJSClickListener) return true;
 
-    // 1.1 AX ignored only means the accessibility tree does not expose the
+    // AX ignored only means the accessibility tree does not expose the
     // node; it cannot override positive Runtime listener evidence above.
     if (axNode?.ignored) return false;
 
-    // 2. 检查原生可交互标签
     if (INTERACTIVE_TAGS.has(tagName)) return true;
 
-    // 3. 检查 ARIA role
     const role = this.getNodeAttribute(node, 'role')?.toLowerCase();
     if (role && INTERACTIVE_ROLES.has(role)) return true;
 
-    // 4. 检查 AX tree role（排除 generic 和 none）
     if (axNode?.role?.value) {
       const axRole = axNode.role.value.toLowerCase();
       // generic 和 none 不是真正的可交互 role
@@ -1289,14 +1235,11 @@ export class CDPPageScanner {
       }
     }
 
-    // 5. 检查 contenteditable
     if (this.getNodeAttribute(node, 'contenteditable') === 'true') return true;
 
-    // 6. 检查 tabindex（非 -1）
     const tabindex = this.getNodeAttribute(node, 'tabindex');
     if (tabindex !== null && tabindex !== '-1') return true;
 
-    // 7. 检查 onclick 等事件属性
     const eventAttrs = [
       'onclick',
       'onmousedown',
@@ -1309,13 +1252,12 @@ export class CDPPageScanner {
       if (this.getNodeAttribute(node, attr) !== null) return true;
     }
 
-    // 8. 检查搜索元素（参考 browser-use）
+    // 检查搜索元素（参考 browser-use）
     if (this.isSearchElement(node)) return true;
 
-    // 9. 检查可交互图标（10-50px 小元素）
     if (this.isInteractiveIcon(node, snapshotNode)) return true;
 
-    // 9.1 检查点击后才挂载/聚焦真实输入代理的富文本编辑器表面。
+    // 检查点击后才挂载/聚焦真实输入代理的富文本编辑器表面。
     if (
       this.isTextEntryActivationSurface(node, snapshotNode, axNode) &&
       (snapshotNode?.isClickable === true ||
@@ -1325,14 +1267,12 @@ export class CDPPageScanner {
       return true;
     }
 
-    // 10. 检查 cursor: pointer 样式（但需要有其他交互信号）
+    // 检查 cursor: pointer 样式（但需要有其他交互信号）
     const hasCursorPointer = snapshotNode?.computedStyles?.cursor === 'pointer';
 
-    // 11. 检查 snapshot 的 isClickable 标志
     // 注意：isClickable 可能误报，需要结合其他信号
     const isClickable = snapshotNode?.isClickable === true;
 
-    // 12. 检查 AX 属性
     let hasInteractiveAxProp = false;
     if (axNode?.properties) {
       for (const prop of axNode.properties) {
@@ -1351,7 +1291,6 @@ export class CDPPageScanner {
 
     // 对于 div/span 等通用元素，需要多个信号才认为是可交互的
     if (tagName === 'div' || tagName === 'span') {
-      // 需要至少两个信号，或者有明确的交互属性
       const signals = [hasCursorPointer, isClickable, hasInteractiveAxProp].filter(Boolean).length;
       if (signals >= 2 || hasInteractiveAxProp) {
         return true;
@@ -1359,19 +1298,17 @@ export class CDPPageScanner {
       return false;
     }
 
-    // 其他元素，有任一信号即可
     if (hasCursorPointer || isClickable || hasInteractiveAxProp) {
       return true;
     }
 
-    // 13. 检查 label 包含表单控件
     if (tagName === 'label') {
       // 跳过有 for 属性的 label（避免重复）
       if (this.getNodeAttribute(node, 'for')) return false;
       if (this.hasFormControlDescendant(node)) return true;
     }
 
-    // 14. 检查 iframe（大于 100x100 的 iframe 可能需要交互）
+    // 检查 iframe（大于 100x100 的 iframe 可能需要交互）
     if ((tagName === 'iframe' || tagName === 'frame') && snapshotNode?.bounds) {
       if (snapshotNode.bounds.width > 100 && snapshotNode.bounds.height > 100) {
         return true;
@@ -1381,9 +1318,6 @@ export class CDPPageScanner {
     return false;
   }
 
-  /**
-   * 获取节点属性
-   */
   private getNodeAttribute(node: DOMNode, name: string): string | null {
     if (!node.attributes) return null;
     for (let i = 0; i < node.attributes.length; i += 2) {
@@ -1394,9 +1328,6 @@ export class CDPPageScanner {
     return null;
   }
 
-  /**
-   * 检查节点是否包含表单控件子元素
-   */
   private hasFormControlDescendant(node: DOMNode, maxDepth = 2): boolean {
     if (maxDepth <= 0) return false;
     if (!node.children) return false;
@@ -1413,9 +1344,6 @@ export class CDPPageScanner {
     return false;
   }
 
-  /**
-   * 创建可交互元素对象
-   */
   private createInteractiveElement(
     node: DOMNode,
     snapshotNode: SnapshotNode | undefined,
@@ -1436,7 +1364,6 @@ export class CDPPageScanner {
       axNode,
     );
 
-    // 获取元素类型
     let type = tagName;
     if (textEntryActivationSurface) {
       type = 'textbox';
@@ -1446,7 +1373,6 @@ export class CDPPageScanner {
       const role = this.getNodeAttribute(node, 'role');
       if (role) type = role.toLowerCase();
     }
-    // 获取元素文本
     let text = '';
     if (axNode?.name?.value) {
       text = axNode.name.value;
@@ -1464,7 +1390,6 @@ export class CDPPageScanner {
     // 过滤空的 generic 元素（没有文本、没有有意义的属性）
     // 这些通常是容器 div，对 LLM 没有交互价值
     if (!runtimeDiscovered && (type === 'generic' || type === 'none') && !text) {
-      // 检查是否有有意义的属性
       const meaningfulAttrs = [
         'aria-label',
         'title',
@@ -1481,16 +1406,13 @@ export class CDPPageScanner {
       // 检查是否是小尺寸元素（可能是图标按钮）
       const isSmallElement = bounds.width <= 60 && bounds.height <= 60;
 
-      // 如果没有有意义的属性，且不是小元素，则过滤掉
       if (!hasMeaningfulAttr && !isSmallElement) {
         return null;
       }
     }
 
-    // 生成选择器（优先使用 backendNodeId）
     const selector = `[data-backend-node-id="${node.backendNodeId}"]`;
 
-    // 计算归一化坐标
     const centerX = bounds.x + bounds.width / 2;
     const centerY = bounds.y + bounds.height / 2;
     const hasViewportCoordinates = snapshotNode?.coordinateSpace === 'main-frame-viewport';
@@ -1501,7 +1423,6 @@ export class CDPPageScanner {
       ? Math.round((centerY / viewportInfo.height) * 1000) / 1000
       : 0;
 
-    // 检查是否在视口内
     const isInViewport =
       hasViewportCoordinates &&
       bounds.y < viewportInfo.height &&
@@ -1509,7 +1430,6 @@ export class CDPPageScanner {
       bounds.x < viewportInfo.width &&
       bounds.x + bounds.width > 0;
 
-    // 收集属性
     const attributes: Record<string, string> = {};
     const attrNames = [
       'id',
@@ -1538,7 +1458,6 @@ export class CDPPageScanner {
       if (val) attributes[attrName] = val;
     }
 
-    // 检查是否禁用
     const isDisabled =
       this.getNodeAttribute(node, 'disabled') !== null ||
       this.getNodeAttribute(node, 'aria-disabled') === 'true';
@@ -1598,37 +1517,29 @@ export class CDPPageScanner {
     return text.replace(/\s+/gu, ' ').trim();
   }
 
-  /**
-   * 生成唯一选择器
-   */
   private generateSelector(node: DOMNode): string {
     const tagName = node.nodeName?.toLowerCase() || 'div';
 
-    // 优先使用 id
     const id = this.getNodeAttribute(node, 'id');
     if (id && /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(id)) {
       return `#${id}`;
     }
 
-    // 使用 data-testid
     const testId = this.getNodeAttribute(node, 'data-testid');
     if (testId) {
       return `[data-testid="${testId}"]`;
     }
 
-    // 使用 aria-label
     const ariaLabel = this.getNodeAttribute(node, 'aria-label');
     if (ariaLabel) {
       return `${tagName}[aria-label="${ariaLabel.replace(/[\\"]/g, '\\$&')}"]`;
     }
 
-    // 使用 name
     const name = this.getNodeAttribute(node, 'name');
     if (name) {
       return `${tagName}[name="${name}"]`;
     }
 
-    // 使用 backendNodeId 作为后备
     return `[data-backend-node-id="${node.backendNodeId}"]`;
   }
 

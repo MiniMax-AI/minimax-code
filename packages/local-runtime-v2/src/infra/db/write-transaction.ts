@@ -82,5 +82,7 @@ function throwIfWaitAborted(signal: AbortSignal | undefined): void {
 }
 
 function isBusy(error: unknown): boolean {
-  return error instanceof Error && Reflect.get(error, 'code') === 'SQLITE_BUSY';
+  if (!(error instanceof Error)) return false;
+  const code = Reflect.get(error, 'code');
+  return code === 'SQLITE_BUSY' || code === 'SQLITE_BUSY_RECOVERY';
 }

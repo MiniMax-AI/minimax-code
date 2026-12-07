@@ -539,6 +539,73 @@ importers:
         specifier: ^5
         version: 5.9.3
 
+  packages/harness:
+    dependencies:
+      '@earendil-works/pi-agent-core':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/agent
+      '@earendil-works/pi-ai':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/ai
+      '@earendil-works/pi-coding-agent':
+        specifier: workspace:*
+        version: link:../../third_party/pi-mono/packages/coding-agent
+      '@mavis/agent-core':
+        specifier: workspace:*
+        version: link:../agent-core
+      '@mavis/agent-extension':
+        specifier: workspace:*
+        version: link:../agent-extension
+      '@mavis/agent-runtime':
+        specifier: workspace:*
+        version: link:../agent-runtime
+      '@mavis/agent-tools':
+        specifier: workspace:*
+        version: link:../agent-tools
+      '@mavis/config':
+        specifier: workspace:*
+        version: link:../config
+      '@mavis/context-manager':
+        specifier: workspace:^
+        version: link:../agent-modules/context-manager
+      '@mavis/conversation-contract':
+        specifier: workspace:*
+        version: link:../agent-modules/conversation-contract
+      '@mavis/plugin-hooks':
+        specifier: workspace:^
+        version: link:../agent-modules/plugin-hooks
+      '@mavis/protocol':
+        specifier: workspace:^
+        version: link:../protocol
+      '@mavis/shared':
+        specifier: workspace:^
+        version: link:../shared
+      '@mavis/system-reminder':
+        specifier: workspace:^
+        version: link:../agent-modules/system-reminder
+      '@sinclair/typebox':
+        specifier: ^0.34.0
+        version: 0.34.52
+      quickjs-emscripten:
+        specifier: 0.31.0
+        version: 0.31.0
+    devDependencies:
+      '@mavis/goal':
+        specifier: workspace:^
+        version: link:../agent-modules/goal
+      '@mavis/permission':
+        specifier: workspace:^
+        version: link:../agent-modules/permission
+      '@types/node':
+        specifier: ^20.19.0
+        version: 20.19.43
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 4.1.11
+        version: 4.1.11(@opentelemetry/api@1.9.0)(@types/node@20.19.43)(@vitest/coverage-v8@4.1.11)(vite@7.3.6(@types/node@20.19.43)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/local-runtime:
     dependencies:
       '@earendil-works/pi-agent-core':
@@ -696,6 +763,9 @@ importers:
       '@mavis/goal':
         specifier: workspace:^
         version: link:../agent-modules/goal
+      '@mavis/harness':
+        specifier: workspace:*
+        version: link:../harness
       '@mavis/local-runtime':
         specifier: workspace:*
         version: link:../local-runtime

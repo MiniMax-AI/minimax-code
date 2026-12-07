@@ -4,6 +4,7 @@ interface ContextMessageView {
   readonly kind?: string;
   readonly timestamp?: number | bigint;
   readonly rawJson?: string;
+  readonly raw_json?: string;
 }
 
 interface ContextModelView {
@@ -23,7 +24,7 @@ export function projectTuiContextSnapshot(input: {
     const message = input.messages[index];
     if (!message) continue;
     if (!compaction) compaction = projectCompaction(message);
-    if (!latestUsage) latestUsage = readContextUsage(message.rawJson);
+    if (!latestUsage) latestUsage = readContextUsage(message.rawJson ?? message.raw_json);
     if (compaction && latestUsage) break;
   }
   const model = projectContextModel(input.model);
@@ -56,6 +57,10 @@ function projectContextModel(
   };
 }
 
+/**
+ * Assistant replies persist wire snake_case (`decorateEvent`), while manual `compaction` rows and
+ * older history rows persist in-memory camelCase.
+ */
 function readContextUsage(
   rawJson: string | undefined,
 ): NonNullable<TuiContextSnapshotResponse['contextUsage']> | undefined {
@@ -70,11 +75,14 @@ function readContextUsage(
   }
   const rawUsage = message.contextUsage ?? message.context_usage;
   if (!isRecord(rawUsage)) return undefined;
-  const contextWindowTokens = nonNegativeNumber(rawUsage.contextWindowTokens);
-  const usedTokens = nonNegativeNumber(rawUsage.usedTokens);
-  const totalCountSource = rawUsage.totalCountSource;
+  const contextWindowTokens = nonNegativeNumber(
+    rawUsage.context_window_tokens ?? rawUsage.contextWindowTokens,
+  );
+  const usedTokens = nonNegativeNumber(rawUsage.used_tokens ?? rawUsage.usedTokens);
+  const totalCountSource = rawUsage.total_count_source ?? rawUsage.totalCountSource;
   if (
     contextWindowTokens === undefined ||
+    contextWindowTokens <= 0 ||
     usedTokens === undefined ||
     (totalCountSource !== 'LOCAL_ESTIMATE' && totalCountSource !== 'PROVIDER_USAGE_ANCHORED')
   ) {

@@ -21,6 +21,10 @@ import {
   type AssistantMessageEvent,
   type AssistantMessageEventStream,
 } from '@earendil-works/pi-ai';
+import {
+  LLM_AWAIT_PARTIAL_STREAM_RESET,
+  LLM_IN_FLIGHT_REQUEST_HEADERS,
+} from '../protocol/stream-reset.js';
 
 /** action=4 时同一次模型调用默认最多重发几次（沿用 outputSafetyMaxRegenerations）。 */
 export const DEFAULT_CONTENT_REVIEW_MAX_REGENERATIONS = 3;
@@ -88,6 +92,15 @@ export interface ContentReviewTurnOptions {
   readonly defaultGuidePrompt: string;
   /** 每次有回复被打回时调用（重发前、结束本轮前都会调）；抛错只记日志，不改变处理。 */
   readonly onRejected?: (rejection: ContentReviewRejection) => void | Promise<void>;
+  /**
+   * 宿主提供的模型回复内容审核（用于请求不经模型网关审核的宿主，如云端）。
+   * 只在主对话轮次上审核已产出的思考与正文（含正常完成、断流续跑放弃的半截输出、取消或报错留下的半截输出），
+   * 辅助压缩请求不经过这里。返回 undefined 表示放行（含审核不可用时的 fail-open）。
+   */
+  readonly reviewResponse?: (input: {
+    readonly stage: 'thinking' | 'output';
+    readonly content: string;
+  }) => Promise<ContentReviewError | undefined>;
 }
 
 export interface ContentReviewRegeneration {
@@ -107,6 +120,8 @@ export interface ContentReviewTurnState {
   pending?: ContentReviewRegeneration;
   /** 交给下一次真实 provider 调用的重发参数。 */
   active?: ContentReviewRegeneration;
+  /** 当前逻辑调用断流续跑时，把半截输出判出的重发参数写入同一次调用的后续物理请求。 */
+  inFlight?: (regeneration: ContentReviewRegeneration) => void;
   /** 本轮因 content_error 结束时的结果。 */
   outcome?: ContentReviewOutcome;
   /** 本轮因 content_error 结束时的失败文案，取自网关的 `message`。 */
@@ -213,16 +228,35 @@ export function withContentReviewRequests(
 ): StreamFn {
   if (!state.options) return inner;
   return ((model, context, options) => {
-    const regeneration = state.active;
+    const initial = state.active;
     delete state.active;
-    if (!regeneration) return inner(model, context, options);
+    const hasHostReview = Boolean(state.options?.reviewResponse);
+    if (!initial && !hasHostReview) {
+      delete state.inFlight;
+      return inner(model, context, options);
+    }
+    let current = initial;
+    state.inFlight = (next) => {
+      current = next;
+    };
     const callerOnPayload = options?.onPayload;
     return inner(model, context, {
       ...(options ?? {}),
-      headers: { ...(options?.headers ?? {}), ...regenerationHeaders(regeneration) },
+      ...(hasHostReview
+        ? {
+            [LLM_AWAIT_PARTIAL_STREAM_RESET]: true,
+            [LLM_IN_FLIGHT_REQUEST_HEADERS]: () =>
+              current ? regenerationHeaders(current) : undefined,
+          }
+        : {}),
+      ...(initial
+        ? { headers: { ...(options?.headers ?? {}), ...regenerationHeaders(initial) } }
+        : {}),
       onPayload: async (payload, payloadModel) => {
         const shaped = (await callerOnPayload?.(payload, payloadModel)) ?? payload;
-        return withTextAppendedToLastUserMessage(shaped, guideReminder(regeneration.guidePrompt));
+        return current
+          ? withTextAppendedToLastUserMessage(shaped, guideReminder(current.guidePrompt))
+          : shaped;
       },
     });
   }) as StreamFn;

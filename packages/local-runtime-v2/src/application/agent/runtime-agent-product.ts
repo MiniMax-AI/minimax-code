@@ -1,15 +1,28 @@
 import type { InternalTurnPromptReadRegistry } from '@mavis/agent-runtime';
 
+import { createCoordinatorConfigRepair } from './coordinator-config-repair.js';
 import { createV2AgentExecutionSource } from './execution-source.js';
 import { createV2AgentProfileSource } from './profile-source.js';
+import { ownsDesktopConversationCapabilities } from './runtime-browser-use-composition.js';
 import type { SessionAgentDefinition } from '../../service/session-system/index.js';
 import type { LocalAgentService } from '../../service/agent/index.js';
 import type { ComposedInspector } from '../../service/llm-context-inspector/index.js';
 import type { ModelSystemConfigPort } from '../../service/model-system/index.js';
 import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
 import type { BrowserUseService } from '../../service/browser-use/index.js';
+import {
+  createComputerUseTurnToolSafetyGuard,
+  type ComputerUseTurnToolSafetyGuard,
+} from '../../service/computer-use/index.js';
 import { isGitRepo } from '../../service/workspace/index.js';
 import {
+  createModelAccessAuthoring,
+  withCapabilityOwnedSkills,
+} from './capability-owned-skills.js';
+import type { RuntimeTool } from '@mavis/agent-core/tools';
+import { isPtcTurnEnabled } from '@mavis/config';
+import {
+  readPromptOverrideTurnFacts,
   resolveAgentPromptSurface,
   createLocalStaticPromptReader,
   type GlobalInstructions,
@@ -29,6 +42,7 @@ export interface CreateRuntimeAgentProductOptions {
   readonly runtimeOwnerKind: string | undefined;
   readonly capabilityProfile: 'cli' | undefined;
   readonly miniappAvailable: boolean;
+  readonly pptPreviewAvailable?: boolean;
   readonly implicitCustomProviderThinking: boolean;
   readonly systemPromptOverrides?: SystemPromptOverrides;
   readonly agentReferenceProjection: NonNullable<
@@ -39,6 +53,11 @@ export interface CreateRuntimeAgentProductOptions {
   readonly internalTurnPromptReads: InternalTurnPromptReadRegistry;
   readonly browserUse: BrowserUseService;
   readonly globalInstructions: Pick<GlobalInstructions, 'readForPrompt'>;
+  /**
+   * The model access extension authoring tool. Offered on Electron-owned interactive turns only:
+   * it needs the Desktop approval surface and runs on the local runtime (never over SSH).
+   */
+  readonly modelAccessExtensionTool?: () => RuntimeTool | undefined;
 }
 
 /** Decorates product-owned AgentHost capabilities with process-local runtime adapters. */
@@ -54,6 +73,7 @@ export function createRuntimeAgentProduct(
     runtimeOwnerKind,
     capabilityProfile,
     miniappAvailable,
+    pptPreviewAvailable,
     implicitCustomProviderThinking,
     systemPromptOverrides,
     agentReferenceProjection,
@@ -64,13 +84,24 @@ export function createRuntimeAgentProduct(
     globalInstructions,
   } = options;
   const baseSkills = baseProduct.preparation.configBuilder.skills;
+  const authoring = createModelAccessAuthoring(options.modelAccessExtensionTool, runtimeOwnerKind);
+  // Same condition as the search_plugins / request_plugin extension (Desktop conversations,
+  // local or served by the SSH app-server).
+  const pluginRecommendationHost = ownsDesktopConversationCapabilities(runtimeOwnerKind);
   return {
     ...baseProduct,
+    coordinatorConfigRepair: createCoordinatorConfigRepair(agentService),
     toolSources: {
       resolve: async (turnInput) => {
         const base = await baseProduct.toolSources.resolve({
           ...turnInput,
           miniappAvailable,
+          pptPreviewAvailable,
+          ...(pluginRecommendationHost &&
+          turnInput.session.sessionKind === 'conversation' &&
+          !turnInput.session.miniAppOrigin
+            ? { pluginRecommendationAvailable: true }
+            : {}),
         });
         if (turnInput.toolsDisabled) return base;
         const capability = browserUse.resolveTurnCapability({
@@ -79,14 +110,16 @@ export function createRuntimeAgentProduct(
           surface: resolveAgentPromptSurface(turnInput.session, runtimeOwnerKind),
           workspaceRoot: turnInput.session.workspaceDir,
           baseTools: base.nativeTools,
-          ...(turnInput.allowedExtensionSkillNames === undefined
-            ? {}
-            : { allowedExtensionSkillNames: turnInput.allowedExtensionSkillNames }),
+          // The same decision and Session mode as the PTC prompt section and catalog.
+          ptc: isPtcTurnEnabled({ requested: turnInput.session.toolCallMode === 'ptc' }),
           ...(turnInput.desktopCapabilities
             ? { desktopCapabilities: turnInput.desktopCapabilities }
             : {}),
         });
-        return { ...base, nativeTools: capability.tools };
+        return {
+          ...base,
+          nativeTools: authoring.tools(capability.tools, turnInput.session),
+        };
       },
     },
     inputPreparation: {
@@ -96,19 +129,21 @@ export function createRuntimeAgentProduct(
         ...baseProduct.inputPreparation.reminders,
         buildSystem: async (input) => {
           const base = await baseProduct.inputPreparation.reminders.buildSystem(input);
-          const browser = browserUse.reminders.buildTurnReminder({
-            sessionId: input.session.sessionId,
-            turnId: input.turnId,
-            surface: resolveAgentPromptSurface(input.session, runtimeOwnerKind),
-            userPrompt: input.promptText,
-            ...allowedExtensionSkillNames(input.agentConfig),
-            ...(input.desktopCapabilities
-              ? { desktopCapabilities: input.desktopCapabilities }
-              : {}),
-          });
+          const off = readPromptOverrideTurnFacts(input.agentConfig).remindersOff;
+          const browser = off.has('browserTurnReminder')
+            ? { content: '', diagnostic: undefined }
+            : browserUse.reminders.buildTurnReminder({
+                sessionId: input.session.sessionId,
+                turnId: input.turnId,
+                surface: resolveAgentPromptSurface(input.session, runtimeOwnerKind),
+                userPrompt: input.promptText,
+                ...(input.desktopCapabilities
+                  ? { desktopCapabilities: input.desktopCapabilities }
+                  : {}),
+              });
           const diagnostic = mergeReminderDiagnostic(base.diagnostic, browser.diagnostic);
           return {
-            content: combineSystemReminderContent(base.content, browser.content),
+            content: combineSystemReminderContent(base.content, [browser.content]),
             ...diagnostic,
             ...(base.finalizeTelemetry ? { finalizeTelemetry: base.finalizeTelemetry } : {}),
           };
@@ -128,43 +163,15 @@ export function createRuntimeAgentProduct(
         isGitRepository:
           baseProduct.preparation.configBuilder.isGitRepository ??
           ((workspaceDir) => isGitRepo(workspaceDir, AbortSignal.timeout(2_000))),
-        skills: {
-          listRuntimeSkills: async (scope) => {
-            const base = await baseSkills.listRuntimeSkills(scope);
-            const skill = browserUse.builtinSkillDescriptor();
-            if (!skill) return base;
-            return {
-              ...base,
-              skills: [
-                ...base.skills.filter(
-                  (candidate) =>
-                    normalizedSkillName(candidate.name) !== normalizedSkillName(skill.name),
-                ),
-                {
-                  name: skill.name,
-                  description: skill.description,
-                  selectionScope: 'capability-owned',
-                },
-              ],
-            };
-          },
-          renderCatalog: (scope) => {
-            const skill = browserUse.builtinSkillDescriptor();
-            if (!skill) return baseSkills.renderCatalog(scope);
-            return baseSkills.renderCatalog({
-              ...scope,
-              additionalSkills: [
-                ...(scope.additionalSkills ?? []).filter(
-                  (candidate) =>
-                    normalizedSkillName(candidate.name) !== normalizedSkillName(skill.name),
-                ),
-                { name: skill.name, description: skill.description, builtin: true },
-              ],
-            });
-          },
-        },
+        skills: withCapabilityOwnedSkills(baseSkills, (surface) =>
+          [browserUse.builtinSkillDescriptor(), authoring.skillFor(surface)].filter(
+            (skill) => skill !== undefined,
+          ),
+        ),
         nowMs,
         miniappAvailable,
+        pptPreviewAvailable,
+        pluginRecommendationAvailable: pluginRecommendationHost,
         modelRepairLogger: logger,
         staticPrompts: createLocalStaticPromptReader({ logger, globalInstructions }),
         tuiProductPolicy: runtimeOwnerKind === 'tui',
@@ -208,7 +215,13 @@ export function createRuntimeAgentProduct(
     },
     executor: {
       ...baseProduct.executor,
-      createTurnToolSafetyGuard: () => browserUse.createTurnToolSafetyGuard(),
+      // Browser and Computer Use each keep their own per-turn state; neither
+      // replaces the other. The first guard that blocks a call decides.
+      createTurnToolSafetyGuard: () =>
+        combineTurnToolSafetyGuards([
+          browserUse.createTurnToolSafetyGuard() as unknown as ComputerUseTurnToolSafetyGuard,
+          createComputerUseTurnToolSafetyGuard(),
+        ]),
       // PTC state logs name the product surface. The TUI exec entry point is
       // known only to the host process, so exec reads `tui` here.
       ptcSurface: ptcSurfaceOf(runtimeOwnerKind),
@@ -222,20 +235,40 @@ function ptcSurfaceOf(runtimeOwnerKind: string | undefined): 'desktop' | 'tui' |
   return runtimeOwnerKind === 'tui' ? 'tui' : 'other';
 }
 
-function normalizedSkillName(value: string): string {
-  return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
+/** The first guard that blocks decides; every guard observes every result. */
+function combineTurnToolSafetyGuards(
+  guards: readonly ComputerUseTurnToolSafetyGuard[],
+): ComputerUseTurnToolSafetyGuard {
+  return {
+    async beforeToolCall(input, signal) {
+      for (const guard of guards) {
+        const decision = await guard.beforeToolCall(input, signal);
+        if (decision) return decision;
+      }
+      return undefined;
+    },
+    async afterToolCall(input, signal) {
+      for (const guard of guards) await guard.afterToolCall(input, signal);
+    },
+  };
 }
 
-function combineSystemReminderContent(baseContent: string, browserContent: string): string {
-  const browser = browserContent.trim();
-  if (!browser) return baseContent;
+function combineSystemReminderContent(
+  baseContent: string,
+  extraContent: readonly string[],
+): string {
+  const extra = extraContent
+    .map((content) => content.trim())
+    .filter(Boolean)
+    .join('\n');
+  if (!extra) return baseContent;
   const base = baseContent.trim();
-  if (!base) return `<system-reminder>\n${browser}\n</system-reminder>`;
+  if (!base) return `<system-reminder>\n${extra}\n</system-reminder>`;
   const opening = '<system-reminder>';
   const closing = '</system-reminder>';
   if (!base.startsWith(opening) || !base.endsWith(closing)) return baseContent;
   const body = base.slice(opening.length, -closing.length).trim();
-  return [opening, body, browser, closing].filter(Boolean).join('\n');
+  return [opening, body, extra, closing].filter(Boolean).join('\n');
 }
 
 function mergeReminderDiagnostic(
@@ -283,15 +316,4 @@ function browserReminderEventAttributes(
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function allowedExtensionSkillNames(agentConfig: Readonly<Record<string, unknown>>): {
-  readonly allowedExtensionSkillNames?: readonly string[];
-} {
-  const profile = isRecord(agentConfig.agent_profile) ? agentConfig.agent_profile : undefined;
-  const selection = isRecord(profile?.config_selection) ? profile.config_selection : undefined;
-  const value = selection?.extensionSkills;
-  return Array.isArray(value) && value.every((entry) => typeof entry === 'string')
-    ? { allowedExtensionSkillNames: value }
-    : {};
 }

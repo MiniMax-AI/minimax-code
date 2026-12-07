@@ -1072,15 +1072,21 @@ export class TuiRuntimeEventFlow {
     const automationResultEnabled = runtimeSettlement.enabled();
     // A Turn stopped by content review has no answer; its notice is already shown.
     const settledStatus = reviewStop ? 'failed' : terminalTurnStatus(event);
-    const continuationPending =
+    const projectedContinuationPending =
       event.type === 'session.finish' &&
       event.turnId !== undefined &&
       this.options.interactionFlow.continuesTurn(sessionId, event.turnId) &&
       !interactionHandled;
     const deferredSettlement =
       ownsTerminal && event.turnId && automationResultEnabled
-        ? runtimeSettlement.prepare(sessionId, event.turnId, settledStatus)
+        ? runtimeSettlement.prepare(sessionId, event.turnId, settledStatus, event.silent === true)
         : undefined;
+    const continuationPending =
+      projectedContinuationPending ||
+      Boolean(
+        deferredSettlement &&
+          (await runtimeSettlement.requiresQuestionnaireContinuation(deferredSettlement)),
+      );
     if (ownsTerminal && event.turnId && !automationResultEnabled) {
       await runtimeSettlement.settle(sessionId, event.turnId, settledStatus, liveTurnDurationMs);
     }

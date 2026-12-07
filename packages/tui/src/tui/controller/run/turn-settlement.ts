@@ -6,8 +6,10 @@ export function createTuiSettledTurn(
   sessionId: string | undefined,
   turnId: string,
   status: TuiSettledTurn['status'],
+  silent = false,
 ): TuiSettledTurn | undefined {
-  return sessionId ? { sessionId, turnId, status } : undefined;
+  if (!sessionId) return undefined;
+  return silent ? { sessionId, turnId, status, silent: true } : { sessionId, turnId, status };
 }
 
 export function settleTuiRuntimeTurnProjection(

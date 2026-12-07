@@ -1,25 +1,19 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 
-import yaml from 'yaml';
 import {
   BROWSER_PROGRAM_API,
   BROWSER_PROGRAM_EXAMPLES,
   CONTROL_IN_APP_BROWSER_SKILL_NAME,
 } from '@mavis/agent-tools/desktop';
 
+import { readBuiltinMavisSkillFile } from '../../../infra/util/mavis-skill-asset.js';
 import type { BrowserUseBuiltinSkillDescriptor } from '../contracts.js';
 
 /** The Skill's part that `run_script` makes untrue on a Browser program turn. */
 const SCRIPT_SECTION_HEADING = '## Scripted Input With run_script\n';
 const AFTER_SCRIPT_SECTION_HEADING = '## Screenshot Visibility Boundary\n';
 const PROGRAM_SECTION_BEFORE_HEADING = '## Start With Inspect\n';
-/**
- * The end of the program section: the library declarations and examples, from
- * the constants the guest library is checked against. The Browser description
- * leaves them to this Skill.
- */
 const PROGRAM_LIBRARY_REFERENCE = `### Library Declarations
 
 \`\`\`ts
@@ -54,12 +48,10 @@ matching option from that observation, and read the form back. Check`,
     `Single-step Browser calls inside \`run_code\` run one at a time; Browser Programs above says what
 belongs in one program. Check`,
   ],
-  // The Mini App section: on a program turn run_script is the program, not the page script API.
   [
     'Use [run_script](#scripted-input-with-run_script)\nfor multi-step input or page checks.',
     'Use a `run_script` program (Browser Programs below)\nfor multi-step input or page checks.',
   ],
-  // Tab control: a program takes control of its own pages by writing them (Browser Programs says how).
   [
     'including\nthe writes of a Browser program)',
     'including\nthe writes of a Browser program; a program takes control as "Pages And Control" in\nBrowser Programs says)',
@@ -70,108 +62,107 @@ belongs in one program. Check`,
   ],
 ];
 
-/**
- * The Browser Use Plugin's Skill rule that a program turn's page JavaScript
- * makes untrue (Plugin 1.0.11, in production, carries it). A Plugin Skill
- * without it is left as is.
- */
-const PLUGIN_NO_JAVASCRIPT_RULE =
-  '- Arbitrary JavaScript execution is unavailable and must not be simulated through another tool.\n';
+interface BrowserSkillCacheEntry {
+  readonly skillDir: string;
+  readonly base: BrowserUseBuiltinSkillDescriptor;
+  short?: BrowserUseBuiltinSkillDescriptor;
+  program?: BrowserUseBuiltinSkillDescriptor;
+  shortProgram?: BrowserUseBuiltinSkillDescriptor;
+  programSection?: string;
+}
 
-/**
- * Appended to the Browser Use Plugin's Skill (desktop): the Plugin-bound Browser
- * loads on demand, and Plugin Skills before 1.0.16 say it is listed in `tools[]`,
- * that control is unavailable when it is not, or that the client must be updated.
- *
- * @internal Exported only for focused tests.
- */
-export const BROWSER_PLUGIN_ON_DEMAND_NOTE =
-  'Host note for this app: `mcp_browser` is loaded on demand and is not in your tool list. Load it with `tool_search` using the exact name `mcp_browser`, then call it through `mcp_invoke` (inside `run_code`: `await tools.mcp_browser({ action, input })`). This note overrides any statement above that `mcp_browser` is in `tools[]`, that Browser control is unavailable when it is not listed, or that the client must be updated.';
+const cacheByEnv = new Map<string, BrowserSkillCacheEntry>();
 
-let cached: BrowserUseBuiltinSkillDescriptor | undefined;
-let cachedShort: BrowserUseBuiltinSkillDescriptor | undefined;
-let cachedProgram: BrowserUseBuiltinSkillDescriptor | undefined;
-let cachedShortProgram: BrowserUseBuiltinSkillDescriptor | undefined;
-let cachedProgramSection: string | undefined;
+function currentCacheEntry(): BrowserSkillCacheEntry {
+  const envKey = process.env.MAVIS_BUILTIN_AGENTS_V2_DIR?.trim() ?? '';
+  const existing = cacheByEnv.get(envKey);
+  if (existing) return existing;
+  const loaded = readBuiltinMavisSkillFile(CONTROL_IN_APP_BROWSER_SKILL_NAME, {
+    label: 'Browser Use',
+  });
+  const entry: BrowserSkillCacheEntry = {
+    skillDir: loaded.skillDir,
+    base: Object.freeze({
+      name: CONTROL_IN_APP_BROWSER_SKILL_NAME,
+      description: loaded.description,
+      content: loaded.content,
+      location: loaded.locationUri,
+      sourceKind: 'builtin',
+    }),
+  };
+  cacheByEnv.set(envKey, entry);
+  return entry;
+}
 
 /** Reads the package-owned Browser Skill and fails closed when packaging is incomplete. */
 export function readBrowserUseBuiltinSkillAsset(): BrowserUseBuiltinSkillDescriptor {
-  cached ??= loadBrowserUseBuiltinSkillAsset();
-  return cached;
+  return currentCacheEntry().base;
 }
 
-/**
- * `browser.compactInspect`: the same Skill in its short form, for the
- * compact page format: SKILL.md with the sections `references/skill-short.md`
- * words differently. `references/browser-details.md` holds what it left out.
- */
 export function readBrowserUseShortSkillAsset(): BrowserUseBuiltinSkillDescriptor {
-  cachedShort ??= loadBrowserUseShortSkillAsset();
-  return cachedShort;
+  const entry = currentCacheEntry();
+  entry.short ??= loadBrowserUseShortSkillAsset(entry.base, entry.skillDir);
+  return entry.short;
 }
 
-/**
- * The same Skill for a turn whose `run_script` is a Browser program. Only the
- * content differs: the program section, with the library declarations and
- * examples, stands in for the page script section, so the other turns keep
- * SKILL.md byte for byte. `short` starts from the short Skill.
- */
 export function readBrowserUseProgramSkillAsset(short = false): BrowserUseBuiltinSkillDescriptor {
+  const entry = currentCacheEntry();
   if (short) {
-    cachedShortProgram ??= loadBrowserUseProgramSkillAsset(readBrowserUseShortSkillAsset());
-    return cachedShortProgram;
+    entry.shortProgram ??= loadBrowserUseProgramSkillAsset(
+      readBrowserUseShortSkillAsset(),
+      readBrowserProgramSection(entry),
+    );
+    return entry.shortProgram;
   }
-  cachedProgram ??= loadBrowserUseProgramSkillAsset(readBrowserUseBuiltinSkillAsset());
-  return cachedProgram;
+  entry.program ??= loadBrowserUseProgramSkillAsset(entry.base, readBrowserProgramSection(entry));
+  return entry.program;
 }
 
 /**
- * The Browser Use Plugin's Skill (desktop) on a Browser program turn: the
- * program section goes before its "Start With Inspect" section (else at the
- * end), and its no-JavaScript rule, when it has one, names the program's page
- * JavaScript. The Plugin Skill has no page script section. The section's calls
- * name `toolName`, the tool the Plugin-bound Browser is listed as. Missing
- * assets fail the load instead of returning an incomplete program guide.
+ * Maps the built-in Browser Skill's tool-call references from `browser` to `toolName`
+ * (for example `mcp_browser` on Desktop Host Binding turns), while keeping guest
+ * program library globals such as `browser.page()` unchanged.
  */
-export function withBrowserProgramSection(content: string, toolName: string): string {
-  const section = readBrowserProgramSection()
-    .replaceAll('`browser({', `\`${toolName}({`)
+export function withBrowserToolName(content: string, toolName: string): string {
+  if (toolName === 'browser') return content;
+  return content
+    .replaceAll('native `browser` tool', `\`${toolName}\` tool`)
+    .replaceAll(
+      'When `browser` is not in your tool list',
+      `When \`${toolName}\` is not in your tool list`,
+    )
+    .replaceAll('directly as\n`browser`,', `directly as\n\`${toolName}\`,`)
+    .replaceAll('Call `browser` with', `Call \`${toolName}\` with`)
+    .replaceAll('"query": "browser"', `"query": "${toolName}"`)
+    .replaceAll('"select:browser"', `"select:${toolName}"`)
+    .replaceAll('tool_name: "browser"', `tool_name: "${toolName}"`)
     .replaceAll('tools.browser(', `tools.${toolName}(`)
-    .replaceAll('"query": "browser"', `"query": "${toolName}"`);
-  const insertAt = content.indexOf(PROGRAM_SECTION_BEFORE_HEADING);
-  const withProgram =
-    insertAt < 0
-      ? `${content.trimEnd()}\n\n${section}`
-      : `${content.slice(0, insertAt)}${section}\n${content.slice(insertAt)}`;
-  return withProgram.replace(PLUGIN_NO_JAVASCRIPT_RULE, PROGRAM_JAVASCRIPT_RULE);
+    .replaceAll('`browser({', `\`${toolName}({`)
+    .replace(/(^|\n)( *?)browser\(\{/gu, `$1$2${toolName}({`)
+    .replaceAll(
+      'Read that file when a task needs a part named below; do not read it up front.',
+      `Read that file when a task needs a part named below (examples written as \`browser({ ... })\` in that reference call \`${toolName}({ ... })\` in this session); do not read it up front.`,
+    );
 }
 
-/** The Plugin's Skill (desktop) with {@link BROWSER_PLUGIN_ON_DEMAND_NOTE} at its end. */
-export function withBrowserOnDemandNote(content: string): string {
-  return `${content.trimEnd()}\n\n${BROWSER_PLUGIN_ON_DEMAND_NOTE}\n`;
-}
-
-/** `references/browser-programs.md` followed by the library declarations and examples. */
-function readBrowserProgramSection(): string {
-  cachedProgramSection ??= `${readFileSync(
-    join(dirname(resolveBrowserUseSkillAssetPath()), 'references', 'browser-programs.md'),
+function readBrowserProgramSection(entry: BrowserSkillCacheEntry): string {
+  entry.programSection ??= `${readFileSync(
+    join(entry.skillDir, 'references', 'browser-programs.md'),
     'utf8',
   ).trimEnd()}\n\n${PROGRAM_LIBRARY_REFERENCE}`;
-  return cachedProgramSection;
+  return entry.programSection;
 }
 
-function loadBrowserUseShortSkillAsset(): BrowserUseBuiltinSkillDescriptor {
-  const skill = readBrowserUseBuiltinSkillAsset();
-  const shortSections = readFileSync(
-    join(dirname(resolveBrowserUseSkillAssetPath()), 'references', 'skill-short.md'),
-    'utf8',
-  )
+function loadBrowserUseShortSkillAsset(
+  skill: BrowserUseBuiltinSkillDescriptor,
+  skillDir: string,
+): BrowserUseBuiltinSkillDescriptor {
+  const shortSections = readFileSync(join(skillDir, 'references', 'skill-short.md'), 'utf8')
     .split(/^(?=## )/mu)
     .filter((section) => section.startsWith('## '));
   const content = shortSections.reduce((text, section) => {
     const heading = section.slice(0, section.indexOf('\n') + 1);
     const start = requiredIndex(text, `\n${heading}`) + 1;
-    // Every replaced section has a next one, so the blank line before it stays SKILL.md's.
     const end = requiredIndex(text.slice(start), '\n## ') + start;
     return `${text.slice(0, start)}${section.trimEnd()}\n${text.slice(end)}`;
   }, skill.content);
@@ -180,8 +171,8 @@ function loadBrowserUseShortSkillAsset(): BrowserUseBuiltinSkillDescriptor {
 
 function loadBrowserUseProgramSkillAsset(
   skill: BrowserUseBuiltinSkillDescriptor,
+  programSection: string,
 ): BrowserUseBuiltinSkillDescriptor {
-  const programSection = readBrowserProgramSection();
   const scriptStart = requiredIndex(skill.content, SCRIPT_SECTION_HEADING);
   const scriptEnd = requiredIndex(skill.content, AFTER_SCRIPT_SECTION_HEADING);
   const withoutScript = skill.content.slice(0, scriptStart) + skill.content.slice(scriptEnd);
@@ -198,55 +189,4 @@ function requiredIndex(content: string, text: string): number {
   const index = content.indexOf(text);
   if (index < 0) throw new Error(`Browser Use built-in Skill has no "${text.trim()}".`);
   return index;
-}
-
-function loadBrowserUseBuiltinSkillAsset(): BrowserUseBuiltinSkillDescriptor {
-  const location = resolveBrowserUseSkillAssetPath();
-  const content = readFileSync(location, 'utf8');
-  const frontmatter = parseFrontmatter(content);
-  if (frontmatter.name !== CONTROL_IN_APP_BROWSER_SKILL_NAME) {
-    throw new Error('Browser Use built-in Skill has an invalid name.');
-  }
-  const description =
-    typeof frontmatter.description === 'string' ? frontmatter.description.trim() : '';
-  if (!description) throw new Error('Browser Use built-in Skill has no description.');
-  return Object.freeze({
-    name: CONTROL_IN_APP_BROWSER_SKILL_NAME,
-    description,
-    content,
-    location: pathToFileURL(location).href.replace(/^file:/u, 'files:'),
-    sourceKind: 'builtin',
-  });
-}
-
-function resolveBrowserUseSkillAssetPath(): string {
-  const relative = join('mavis', 'skills', CONTROL_IN_APP_BROWSER_SKILL_NAME, 'SKILL.md');
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    // Both src/service/browser-use/assets and dist/service/browser-use/assets
-    // sit four levels below the package root.
-    resolve(here, '../../../../assets/agents', relative),
-    resolve(here, 'assets/agents', relative),
-    resolve(process.cwd(), 'packages/local-runtime-v2/assets/agents', relative),
-    resolve(process.cwd(), 'assets/agents', relative),
-  ];
-  for (const candidate of candidates) {
-    try {
-      readFileSync(candidate);
-      return candidate;
-    } catch {
-      // Continue through source, compiled package, and bundled package layouts.
-    }
-  }
-  throw new Error('Browser Use built-in Skill asset is missing.');
-}
-
-function parseFrontmatter(content: string): Readonly<Record<string, unknown>> {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content);
-  if (!match) throw new Error('Browser Use built-in Skill has no frontmatter.');
-  const value: unknown = yaml.parse(match[1] ?? '');
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('Browser Use built-in Skill frontmatter is invalid.');
-  }
-  return value as Readonly<Record<string, unknown>>;
 }

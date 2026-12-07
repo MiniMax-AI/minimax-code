@@ -218,8 +218,6 @@ function serializeRequestAccounting(
   };
 }
 
-// ─── create_goal ───────────────────────────────────────────────────────
-
 @bindTool(CreateGoalToolDef)
 export class CreateGoalTool implements ToolImpl<
   typeof CreateGoalToolDef.schema,
@@ -280,8 +278,6 @@ export class CreateGoalTool implements ToolImpl<
     }
   }
 }
-
-// ─── update_goal ───────────────────────────────────────────────────────
 
 @bindTool(UpdateGoalToolDef)
 export class UpdateGoalTool implements ToolImpl<
@@ -448,8 +444,6 @@ export class UpdateGoalTool implements ToolImpl<
     });
   }
 }
-
-// ─── get_goal ──────────────────────────────────────────────────────────
 
 @bindTool(GetGoalToolDef)
 export class GetGoalTool implements ToolImpl<typeof GetGoalToolDef.schema, ToolExecutionContext> {

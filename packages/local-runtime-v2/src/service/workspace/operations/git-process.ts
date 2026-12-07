@@ -149,3 +149,8 @@ function isAbortFailure(error: unknown, signal: AbortSignal | undefined): boolea
 function bufferToString(value: string | Buffer | undefined): string {
   return Buffer.isBuffer(value) ? value.toString('utf-8') : String(value ?? '');
 }
+
+export async function gitRoot(cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+  const result = await git(['rev-parse', '--show-toplevel'], cwd, signal ? { signal } : {});
+  return result.code === 0 ? result.stdout.trim() || undefined : undefined;
+}

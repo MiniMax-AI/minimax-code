@@ -1,7 +1,6 @@
 import type { PermissionRuleMatcher } from '@mavis/permission';
 import type { GlobalEventPayloadMap } from '@mavis/shared/global-events';
 
-// ─── Permission enums + request types ──────────────────────────────────
 export type LocalPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'off';
 
 export type LocalPermissionDecision = 'allowAlways' | 'allowOnce' | 'deny';
@@ -107,10 +106,12 @@ function permissionReason(item: LocalPermissionRequest): string {
  */
 export interface ChannelPermissionOutboundPort {
   onPermissionAsk(event: ChannelPermissionAskEvent): Promise<void>;
+  onPermissionResolved?(requestId: string): void;
 }
 
 /** @internal Exported only for focused tests. */
 export interface ChannelPermissionAskEvent {
+  isPending?: () => boolean;
   requestId: string;
   sessionId: string;
   agentName: string | null;
@@ -121,6 +122,18 @@ export interface ChannelPermissionAskEvent {
    * out to IM bindings (the desktop `permission.ask` Global Event covers them).
    */
   origin?: ChannelPermissionOrigin;
+  /**
+   * The Session whose IM Binding may carry this ask, when that is not the asking
+   * Session. A task Bunny dispatched from an IM chat runs in its own Session while
+   * the Bot's Binding points at Bunny's main conversation; the trusted owner of that
+   * Binding is named here. The asking session id is left alone, so a reply settles its
+   * request and clearing it drops exactly its pending entries.
+   */
+  routeOwnerSessionId?: string;
+  /** Which task is asking; rendered as a task prefix on the outgoing copy only. */
+  taskTitle?: string;
+  /** The Turn that raised the ask; lets a host resolve that Turn's own IM origin. */
+  turnId?: string;
 }
 
 /**
@@ -132,6 +145,14 @@ export interface ChannelPermissionOrigin {
   platform: string;
   clientName: string;
   chatId: string;
+  /** Originating chat type ('group' | 'p2p' | 'private'); defaults to 'p2p' when omitted. */
+  chatType?: string;
+  /**
+   * The IM user whose message started the turn. The delivery gate checks a
+   * coordinator chat's verified creator by it, so an origin without one cannot
+   * deliver to a Bunny chat.
+   */
+  senderId?: string;
   /**
    * Thread/topic the originating inbound message lived in (Telegram forum
    * topic / Feishu thread). Delivery metadata ONLY — binding matching stays

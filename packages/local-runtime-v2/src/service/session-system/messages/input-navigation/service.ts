@@ -36,6 +36,7 @@ interface MessageHead extends SessionInputSummaryMessageHead {
 
 interface MutableSummary {
   readonly userInput: MessageHead;
+  readonly steeredInputs: MessageHead[];
   assistantResponse?: MessageHead;
   readonly artifactsByKey: Map<string, AssetOccurrence>;
   readonly fileChangePaths: Set<string>;
@@ -194,7 +195,7 @@ function buildSummaries(
     completed: [],
   });
   const all = state.current ? [...state.completed, state.current] : state.completed;
-  return all.map(finishSummary);
+  return all.flatMap(finishSummary);
 }
 
 function reduceMessageRow(
@@ -205,12 +206,17 @@ function reduceMessageRow(
 ): { readonly completed: MutableSummary[]; current?: MutableSummary } {
   const message = parseMessage(row);
   if (!message) return state;
-  const next = isNavigableUserInput(message)
-    ? {
-        completed: state.current ? [...state.completed, state.current] : state.completed,
-        current: newMutableSummary(messageHead(row)),
-      }
-    : state;
+  const navigable = isNavigableUserInput(message);
+  const continuesQuery =
+    navigable && message.kind === 'steered_user' && state.current !== undefined;
+  if (continuesQuery) state.current?.steeredInputs.push(messageHead(row));
+  const next =
+    navigable && !continuesQuery
+      ? {
+          completed: state.current ? [...state.completed, state.current] : state.completed,
+          current: newMutableSummary(messageHead(row)),
+        }
+      : state;
   if (!next.current) return next;
   if (message.role === 'assistant') {
     updateAssistantBoundary(next.current, row, message);
@@ -234,6 +240,7 @@ function updateAssistantBoundary(
 function newMutableSummary(userInput: MessageHead): MutableSummary {
   return {
     userInput,
+    steeredInputs: [],
     artifactsByKey: new Map(),
     fileChangePaths: new Set(),
   };
@@ -293,15 +300,19 @@ function messageHead(row: MessageRow): MessageHead {
   };
 }
 
-function finishSummary(summary: MutableSummary): BuiltSummary {
-  return {
-    userInput: summary.userInput,
+function finishSummary(summary: MutableSummary): BuiltSummary[] {
+  // Every steer keeps its own navigation anchor and shares the query result.
+  const result = {
     ...(summary.assistantResponse ? { assistantResponse: summary.assistantResponse } : {}),
     artifacts: [...summary.artifactsByKey.values()].sort(
       (left, right) => left.messageRowId - right.messageRowId || left.assetIndex - right.assetIndex,
     ),
     fileChangeCount: summary.fileChangePaths.size,
   };
+  return [summary.userInput, ...summary.steeredInputs].map((userInput) => ({
+    userInput,
+    ...result,
+  }));
 }
 
 function toPage(

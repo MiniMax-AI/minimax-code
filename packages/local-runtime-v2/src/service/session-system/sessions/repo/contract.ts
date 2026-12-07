@@ -1,3 +1,4 @@
+import type { AgentShellPreference, ResolvedAgentShell } from '../../../agent-shell/index.js';
 import type { AppDb } from '../../../../infra/db/client.js';
 import type { ConversationModelThinkingSelection } from '@mavis/conversation-contract';
 import type {
@@ -34,6 +35,15 @@ export type SessionKind = (typeof SESSION_KINDS)[number];
 export type SessionRunLocationMode = (typeof SESSION_RUN_LOCATION_MODES)[number];
 export type SessionDataOrigin = 'local-runtime' | 'legacy-opencode' | 'unknown';
 export type SessionOrigin = 'user' | 'root-repair';
+export type SessionTitleSource = 'default' | 'auto' | 'manual';
+export type SessionTitleReviewState = 'pending' | 'completed';
+
+export interface SessionTitleExpectation {
+  readonly title: string | null;
+  readonly source?: SessionTitleSource;
+  readonly reviewState?: SessionTitleReviewState;
+  readonly reviewTurnId?: string | null;
+}
 export type AppMode = 'coding' | 'work';
 /**
  * How a Session calls tools: `ptc` hides ordinary tools behind run_code, `native` calls them
@@ -42,35 +52,109 @@ export type AppMode = 'coding' | 'work';
 export type SessionToolCallMode = 'native' | 'ptc';
 export type SessionInteractionMode = 'plan' | 'goal';
 
-export interface SessionAdvisorSelection {
-  readonly enabled: boolean;
-  readonly model?: string;
-  readonly thinking?: ConversationModelThinkingSelection;
-  readonly contextWindow?: number;
-}
-
 export interface SessionRunLocation {
   readonly mode: SessionRunLocationMode;
   readonly resolvedDir: string;
   readonly resolvedBranch?: string;
   readonly parentRepoDir?: string;
   readonly createdAt: number;
+  /** Unix ms when automatic cleanup removed this worktree; absent while it exists. */
+  readonly cleanedAt?: number;
+  /** False once restore found the cleanup snapshot gone; absent means restorable. */
+  readonly restorable?: false;
+}
+
+export interface SessionMiniAppOrigin {
+  readonly pluginId: string;
+  readonly createdAtMs: number;
+  /** Chat session whose side panel opened the Mini App; absent for Node-initiated sessions. */
+  readonly hostSessionId?: string;
+}
+
+export interface SideChatOrigin {
+  readonly mainSessionId: string;
+  readonly capturedAtMs: number;
+  readonly historyRevision: string;
+  readonly sourceMessageId?: string;
+  readonly inheritedThroughMessageId?: string;
+}
+
+export interface SessionBunnyGreeting {
+  readonly status: 'queued' | 'running' | 'ready' | 'failed' | 'skipped';
+  readonly attempt: number;
+  readonly requestId?: string;
+  readonly turnId?: string;
+  readonly result?: { readonly greeting: string; readonly prompts: string[] };
+  readonly candidate?: { readonly greeting: string; readonly prompts: string[] };
+  readonly error?: string;
+}
+
+/**
+ * Per-Session second-opinion model selection. The runtime resolves it on every Turn and never
+ * persists anything derived from it.
+ */
+export interface SessionAdvisorSelection {
+  readonly enabled: boolean;
+  /** `providerId/modelId`. */
+  readonly model?: string;
+  readonly thinking?: ConversationModelThinkingSelection;
+  /** The advisor's own window choice; absent uses the catalog default. */
+  readonly contextWindow?: number;
+}
+
+export interface SessionBunnyTaskModel {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant?: string;
+  readonly effort?: string;
+  readonly contextLimit?: number;
 }
 
 export interface SessionRecord {
+  /** Bunny stores both halves of an applied preset in one root-session update. */
+  readonly bunnyModelPlan?: {
+    readonly automatic?: boolean;
+    readonly id?: string;
+    /** Absent inherits the task setting; null records an explicit clear. */
+    readonly task?: SessionBunnyTaskModel | null;
+  };
+  readonly bunnyGreeting?: SessionBunnyGreeting;
+  readonly agentShell?: ResolvedAgentShell;
+  /**
+   * Frozen Shell preference snapshot captured at Session create time.
+   * Independent of any later global preference change so historical Sessions
+   * keep their originally selected Shell even after the user toggles it.
+   */
+  readonly agentShellPreference?: AgentShellPreference;
   readonly sessionId: string;
   readonly agentName: string;
   readonly workspaceDir: string;
+  /**
+   * The registered Project this Session belongs to, when the creator knows it and the
+   * execution directory alone would say something else: an assignment asked to run in a
+   * directory inside a Project records the Project root here, so neither the record service
+   * nor the database trigger registers the sub directory as a Project of its own. Absent for
+   * every other creator, which keeps the `workspaceDir`-derived behaviour unchanged.
+   */
+  readonly projectWorkspaceDir?: string;
   readonly isDefaultWorkspace?: boolean;
   readonly runtime: SessionRuntime;
   readonly sessionType: SessionType;
   readonly sessionKind: SessionKind;
   readonly archived: boolean;
   readonly title?: string | null;
+  readonly titleSource?: SessionTitleSource;
+  /** Only newly generated automatic titles opt in; terminal claims survive restarts. */
+  readonly titleReviewState?: SessionTitleReviewState;
+  readonly titleReviewTurnId?: string;
+  /** Claimed naming attempts for a Session that still shows a fallback title; bounds the retries. */
+  readonly titleReviewAttempts?: number;
   readonly parentSessionId?: string | null;
   readonly visibility?: SessionVisibility;
   readonly purpose?: string;
   readonly originCronId?: string;
+  /** Mini App that owns this hidden Agent session; immutable after create. */
+  readonly miniAppOrigin?: SessionMiniAppOrigin;
   readonly runLocation?: SessionRunLocation;
   readonly appMode?: AppMode;
   /**
@@ -92,11 +176,15 @@ export interface SessionRecord {
   readonly effectiveModelThinking?: ConversationModelThinkingSelection | null;
   readonly effectiveModelContextWindow?: number | null;
   readonly effectiveModelMaxOutputTokens?: number | null;
+  /** `null` clears the selection on update; a persisted read returns it as absent. */
   readonly advisor?: SessionAdvisorSelection | null;
   readonly scratchpadPath?: string;
   readonly origin?: SessionOrigin;
+  readonly sideChatOrigin?: SideChatOrigin;
   readonly sessionDataVersion?: number;
   readonly sessionOrigin?: SessionDataOrigin;
+  /** Caller Session recorded by session_create. Absent for every other creator. */
+  readonly createdBySessionId?: string;
   /** Directory relative to <dataDir>/v2/sessions; assigned once by the history owner. */
   readonly historyRelativeDir?: string;
   readonly createdAtMs: number;
@@ -114,6 +202,8 @@ export type SessionHistoryIdentity = Pick<
 >;
 
 export interface SessionCreateInput {
+  readonly agentShell?: ResolvedAgentShell;
+  readonly agentShellPreference?: AgentShellPreference;
   readonly sessionId: string;
   readonly agentName: string;
   readonly workspaceDir: string;
@@ -126,10 +216,13 @@ export interface SessionCreateInput {
   readonly archived?: boolean;
   readonly visibility?: 'visible' | 'hidden';
   readonly title?: string | null;
+  readonly titleSource?: SessionTitleSource;
   readonly parentSessionId?: string | null;
   readonly purpose?: string;
   readonly originCronId?: string;
+  readonly miniAppOrigin?: SessionMiniAppOrigin;
   readonly isDefaultWorkspace?: boolean;
+  readonly projectWorkspaceDir?: SessionRecord['projectWorkspaceDir'];
   readonly runLocation?: SessionRecord['runLocation'];
   readonly appMode?: SessionRecord['appMode'];
   readonly toolCallMode?: SessionRecord['toolCallMode'];
@@ -146,8 +239,11 @@ export interface SessionCreateInput {
   readonly advisor?: SessionAdvisorSelection | null;
   readonly memoryPolicy?: SessionMemoryPolicy;
   readonly origin?: SessionOrigin;
+  readonly sideChatOrigin?: SideChatOrigin;
   readonly sessionOrigin?: SessionDataOrigin;
   readonly sessionDataVersion?: number;
+  /** Caller Session recorded by session_create. Other creators leave it unset. */
+  readonly createdBySessionId?: string;
   readonly scratchpadPath?: string;
   /** Immutable execution authority, written atomically with every new Task Session row. */
   readonly agentDefinition?: SessionAgentDefinitionCreate;
@@ -175,9 +271,11 @@ type CanonicalSessionUpdateFields = Partial<
     | 'runtime'
     | 'sessionOrigin'
     | 'originCronId'
+    | 'miniAppOrigin'
     | 'sessionKind'
     | 'sessionDataVersion'
     | 'historyRelativeDir'
+    | 'agentShellPreference'
   >
 >;
 
@@ -186,13 +284,28 @@ export type SessionUpdateFields = Omit<CanonicalSessionUpdateFields, 'sessionTyp
   readonly modelParameterSnapshot?: FrozenAgentExecutionDefinition['model']['parameterSnapshot'];
 };
 
+/** The folder a Session works in after it moves to another Project. */
+export interface SessionWorkspaceRebind {
+  readonly workspaceDir: string;
+  readonly isDefaultWorkspace: boolean;
+}
+
 export interface SessionListOptions {
   readonly excludeInternalDefaultRoots?: boolean;
+  /** 默认为最近更新优先；后台回填使用最旧更新优先及对应游标。 */
+  readonly order?: 'recent' | 'oldest-updated';
   readonly agentName?: string;
   readonly runtime?: SessionRuntime;
   readonly workspaceDir?: string;
+  /** 落在其中任一工作目录的 Session；空列表不限。 */
+  readonly workspaceDirs?: readonly string[];
+  /** 工作目录是其中某个目录、或在它之下的 Session；空列表不限。 */
+  readonly workspaceRoots?: readonly string[];
+  /** 属于其中任一项目的 Session，取值同项目 key（`default` 或 `workspace:<项目目录>`）；空列表不限。 */
+  readonly projectKeys?: readonly string[];
   readonly requireWorkspaceDir?: boolean;
-  readonly originCronId?: string;
+  /** `null` lists only sessions without a cron origin. */
+  readonly originCronId?: string | null;
   readonly parentSessionId?: string | null;
   readonly archived?: boolean;
   readonly includeHidden?: boolean;
@@ -217,6 +330,17 @@ export interface SessionPage {
   readonly sessions: readonly SessionRecord[];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
+  /** 只有搜索时才有：本页正文命中关键词的 Session 每个一条，标题命中的也算。 */
+  readonly messageMatches?: readonly SessionSearchMessageMatch[];
+  /** 只有搜索时才有：本页每个 Session 所属项目的 key，键是 sessionId。 */
+  readonly projectKeys?: Readonly<Record<string, string>>;
+}
+
+/** 正文命中关键词的 Session 里最新的一条命中消息，`snippet` 是它正文里关键词前后的一小段。 */
+export interface SessionSearchMessageMatch {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly snippet: string;
 }
 
 export interface SessionSearchOptions {
@@ -224,6 +348,11 @@ export interface SessionSearchOptions {
   readonly agentName?: string;
   readonly limit?: number;
   readonly cursor?: string;
+  /** 只要这些工作目录里的 Session；不传或空列表不限。传了 `projectKeys` 时以它为准。 */
+  readonly workspaceDirs?: readonly string[];
+  /** 只要这些项目里的 Session，项目 key 和侧栏一致（`default` 或 `workspace:<项目目录>`）。 */
+  readonly projectKeys?: readonly string[];
+  readonly includeArchived?: boolean;
 }
 
 export interface SessionCronOriginPageOptions {
@@ -287,6 +416,7 @@ export interface StaleSessionCandidate {
 }
 
 export interface SessionRootSwapInput {
+  readonly visibility?: SessionVisibility;
   readonly agentName: string;
   readonly nextRootSessionId: string;
   readonly archivedRootTitle: string;
@@ -299,6 +429,12 @@ export interface SessionRootSwapResult {
 }
 
 export type AgentSessionTerminalOutcome = 'completed' | 'failed' | 'aborted';
+
+/** The Turn a Session's last Agent terminal write belongs to, and its outcome. */
+export interface AgentTurnTerminal {
+  readonly turnId: string;
+  readonly outcome: AgentSessionTerminalOutcome;
+}
 
 export interface AgentSessionStateMutation {
   readonly sessionId: string;
@@ -333,6 +469,7 @@ export const SESSION_REPOSITORY_CAPABILITIES = [
   'swapRoot',
   'reparentChildren',
   'applyAgentState',
+  'readAgentTurnTerminal',
   'list',
   'count',
   'listPage',
@@ -368,12 +505,21 @@ export interface SessionRepository {
   ): Promise<TaskSessionBinding>;
   upsertImportedLegacy(record: SessionWriteRecord): Promise<void>;
   upsert(record: SessionWriteRecord): Promise<void>;
-  /** Expectations are checked atomically with the write; undefined skips title checks, null expects no title. */
+  /** Title text and optional provenance are checked atomically with the write. */
   update(
     sessionId: string,
     fields: SessionUpdateFields,
     expectedModel?: SessionModelSnapshot,
-    expectedTitle?: string | null,
+    expectedTitle?: SessionTitleExpectation,
+  ): Promise<SessionRecord | undefined>;
+  /**
+   * Points an existing Session at another folder in one transaction and keeps its activity
+   * time. Drops the old folder's Project hint and run location and rebinds a V2 frozen Agent
+   * definition's Project; the Project triggers move the association.
+   */
+  rebindWorkspace(
+    sessionId: string,
+    target: SessionWorkspaceRebind,
   ): Promise<SessionRecord | undefined>;
   /** Remove scheduled-task ownership while preserving the conversation and its content. */
   detachCronSessions(originCronId: string, targetSessionId?: string): Promise<SessionRecord[]>;
@@ -382,6 +528,13 @@ export interface SessionRepository {
   swapRoot(input: SessionRootSwapInput): Promise<SessionRootSwapResult>;
   reparentChildren(parentSessionId: string, nextParentSessionId: string | null): Promise<void>;
   applyAgentState(input: AgentSessionStateMutation): Promise<AgentSessionStateWriteResult>;
+  /**
+   * Turn and terminal outcome the AgentHost last reported for this Session.
+   * Starting a Turn clears the outcome, so `failed` means the Turn named by
+   * `turnId` ended as a runtime failure and not as a Queue rejection or a
+   * crash recovery.
+   */
+  readAgentTurnTerminal(sessionId: string): Promise<AgentTurnTerminal | undefined>;
   /** First writer wins; returns the authoritative persisted directory. */
   bindHistoryRelativeDir(sessionId: string, relativeDir: string): Promise<string | undefined>;
   listHistoryIdentities(): Promise<SessionHistoryIdentity[]>;
@@ -439,4 +592,4 @@ export type SessionModelSnapshot = Pick<
   | 'effectiveModelThinking'
   | 'effectiveModelContextWindow'
   | 'effectiveModelMaxOutputTokens'
->;
+> & { readonly bunnyModelPlan?: SessionRecord['bunnyModelPlan'] | null };

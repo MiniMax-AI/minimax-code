@@ -1,5 +1,6 @@
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 
+import { SPACE_REMOTE_WRITE_TOOL_NAMES } from '../space/tool-names.js';
 import { isCanonicalSubagentRole } from './subagent-roles.js';
 
 /**
@@ -9,6 +10,7 @@ import { isCanonicalSubagentRole } from './subagent-roles.js';
 export const DELEGATION_TOOL_NAMES: ReadonlySet<string> = new Set(['task', 'task_append']);
 const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
   'write',
+  'ppt_preview',
   'edit',
   'website_deploy',
   'todowrite',
@@ -17,6 +19,9 @@ const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
   'memory',
   'ask_user',
   'request_feature_enable',
+  'request_plugin',
+  // Explore and Verifier may read Space but never change it.
+  ...SPACE_REMOTE_WRITE_TOOL_NAMES,
 ]);
 
 /** Computer-use tools share the computer_* namespace across native and MCP paths. */

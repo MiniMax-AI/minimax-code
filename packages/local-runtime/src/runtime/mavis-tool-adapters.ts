@@ -93,6 +93,12 @@ export function buildMavisSessionAdapter(deps: HostMavisSessionDeps): LocalMavis
       });
       return { session: await deps.serializeSession(updated ?? current), success: true };
     },
+    createSession: async () => {
+      throw new Error('session_create is not supported by the legacy v1 session adapter');
+    },
+    interruptSession: async () => {
+      throw new Error('session_interrupt is not supported by the legacy v1 session adapter');
+    },
     deleteSession: async (req) => {
       const session = await deps.getSessionById(req.sessionId);
       if (!session) {

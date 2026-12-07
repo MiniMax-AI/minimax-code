@@ -1,19 +1,20 @@
+import type { AgentShellCapture } from '../../../agent-shell/index.js';
 import { randomUUID } from 'node:crypto';
 import {
   hasConversationTaskModelSelection,
-  type ConversationModelThinkingSelection,
   type ConversationModelSelection,
   type ConversationPluginAgentDefinition,
   type ConversationTaskModelSelection,
+  type ConversationTaskToolEntry,
 } from '@mavis/conversation-contract';
 
 import type {
   SessionKind,
-  SessionOrigin,
   SessionAgentDefinitionBackfill,
   SessionPage,
   SessionRecord,
   SessionModelSnapshot,
+  SessionTitleExpectation,
   SessionTaskAgentBindingBackfill,
 } from '../repo/contract.js';
 import {
@@ -22,106 +23,78 @@ import {
   type FrozenAgentExecutionDefinition,
   type LegacyFrozenAgentExecutionDefinition,
   type SessionAgentDefinition,
-  type SessionAgentDefinitionCreate,
   type TaskSessionBinding,
-  type TaskSessionBindingCreate,
 } from '../repo/agent-binding.js';
 import { isTaskSession } from '../repo/drizzle/normalization.js';
-import { AgentServiceError } from '../../../agent/errors.js';
+import {
+  isAgentNotFoundError,
+  reportDeletedAgentBackfillSkip,
+  type SessionBackfillDiagnostics,
+} from './backfill-diagnostics.js';
+
 import { SessionServiceError } from '../errors.js';
 import { isDefaultProjectWorkspace } from '../../shared/project-workspace.js';
-import type { SessionToolCallModePolicy } from '../support/tool-call-mode.js';
+import { decideToolCallMode, type SessionToolCallModePolicy } from '../support/tool-call-mode.js';
 import type {
+  SessionFactSink,
   SessionMutationFields,
   SessionMetadataCreateInput,
   SessionMetadataWriter,
 } from './lifecycle-contract.js';
 import {
-  appModeFields,
   assertNativeMutation,
+  assertPluginAgentTaskSession,
   assertTaskParent,
   createDefaultWorkspaceIdentity,
   errorMessage,
   internalDefaultWorkspaceIdentity,
   internalExplicitWorkspaceDir,
+  resolveRequestedRunLocation,
   modelKey,
   nonEmpty,
   normalizeAppMode,
-  normalizeMemoryPolicyMutation,
+  normalizeSessionMutation,
   optionalModelVariant,
   sessionCaptureCandidate,
   sessionNotFound,
   taskAdvisorFor,
   taskMemoryPolicyFor,
+  taskProjectWorkspaceFor,
   taskWorkspaceFor,
+  toInternalMetadataCreateInput,
+  toMetadataCreateInput,
   visibilityForInternalKind,
   visibilityForKind,
-  whenDefined,
   whenPresent,
+  type CapturedTaskAgentBinding,
+  type CreateMetadataContext,
+  type InternalMetadataContext,
+  type InternalSessionCreateInput,
+  type ResolvedCreateWorkspace,
+  type ResolvedWorkspace,
   type SessionAppMode,
+  type SessionCreateInput,
 } from './record-service-fields.js';
 
-export type { SessionMetadataCreateInput, SessionMetadataWriter } from './lifecycle-contract.js';
-
-/** Immutable execution payload captured before Session+definition persistence begins. */
-export interface CapturedTaskAgentBinding {
-  readonly agentDefinition: SessionAgentDefinitionCreate;
-  /** Downlevel Task-only mirror used by rollback-compatible persistence. */
-  readonly taskAgentBinding: TaskSessionBindingCreate;
-  readonly effectiveModel: string;
-  readonly effectiveModelVariant?: string;
-  readonly effectiveModelThinking?: ConversationModelThinkingSelection;
-  readonly effectiveModelContextWindow?: number;
-  readonly effectiveModelMaxOutputTokens?: number;
-}
-
-export interface SessionCreateInput {
-  readonly sessionId?: string;
-  readonly agentName: string;
-  readonly workspaceDir?: string;
-  readonly title?: string | null;
-  readonly parentSessionId?: string | null;
-  readonly visibility?: 'visible' | 'hidden';
-  readonly purpose?: string;
-  readonly sessionKind?: SessionKind;
-  readonly appMode?: SessionAppMode;
-  readonly isDefaultWorkspace?: boolean;
-  readonly runLocation?: unknown;
-  readonly model?: ConversationModelSelection;
-  readonly effectiveModelContextWindow?: number;
-  readonly effectiveModelMaxOutputTokens?: number;
-}
-
-export interface InternalSessionCreateInput {
-  readonly agentName: string;
-  readonly workspaceDir?: string;
-  readonly sessionType?: 'root' | 'branch';
-  readonly sessionKind?: SessionKind;
-  readonly title?: string | null;
-  readonly parentSessionId?: string | null;
-  readonly visibility?: 'visible' | 'hidden';
-  readonly purpose?: string;
-  readonly originCronId?: string;
-  readonly runLocation?: SessionRecord['runLocation'];
-  readonly appMode?: SessionAppMode;
-  /** Set by creators that copy a source's history (Fork); everyone else gets the policy mode. */
-  readonly toolCallMode?: SessionRecord['toolCallMode'];
-  readonly effectiveModel?: string | null;
-  readonly effectiveModelVariant?: string | null;
-  readonly effectiveModelThinking?: ConversationModelThinkingSelection | null;
-  readonly effectiveModelContextWindow?: number | null;
-  readonly effectiveModelMaxOutputTokens?: number | null;
-  readonly advisor?: SessionRecord['advisor'];
-  readonly taskModelSelection?: ConversationTaskModelSelection;
-  readonly isDefaultWorkspace?: boolean;
-  /** Preserve an owner-supplied Project identity even when Fork adds a run location. */
-  readonly preserveDefaultWorkspaceIdentity?: boolean;
-  /** Trusted Fork-only snapshot; its owner, prompt, capabilities and model remain immutable. */
-  readonly forkedAgentDefinition?: SessionAgentDefinitionCreate;
-  /** Trusted Task-only Plugin Agent copied from the parent Turn's capability lease. */
-  readonly pluginAgentDefinition?: ConversationPluginAgentDefinition;
-  readonly origin?: SessionOrigin;
-}
+export type {
+  SessionAgentDefinitionBackfillSkip,
+  SessionBackfillDiagnostics,
+} from './backfill-diagnostics.js';
+export type {
+  SessionCommittedFact,
+  SessionFactSink,
+  SessionMetadataCreateInput,
+  SessionMetadataWriter,
+} from './lifecycle-contract.js';
+export type {
+  CapturedTaskAgentBinding,
+  CreateMetadataContext,
+  InternalMetadataContext,
+  InternalSessionCreateInput,
+  ResolvedCreateWorkspace,
+  ResolvedWorkspace,
+  SessionCreateInput,
+} from './record-service-fields.js';
 
 export interface SessionInternalCreationCapability {
   createInternalSession(input: InternalSessionCreateInput): Promise<SessionRecord>;
@@ -133,46 +106,6 @@ export interface SessionRootCreationCapability {
     readonly workspaceDir?: string;
     readonly isDefaultWorkspace?: boolean;
   }): Promise<SessionRecord>;
-}
-
-export type SessionCommittedFact =
-  | { readonly kind: 'created'; readonly session: SessionRecord }
-  | { readonly kind: 'visibility-updated'; readonly session: SessionRecord }
-  | { readonly kind: 'title-updated'; readonly session: SessionRecord; readonly title: string }
-  | { readonly kind: 'model-updated'; readonly session: SessionRecord }
-  | { readonly kind: 'interaction-mode-updated'; readonly session: SessionRecord }
-  | { readonly kind: 'archive-changed'; readonly sessionId: string; readonly archived: boolean }
-  | { readonly kind: 'deleted'; readonly sessionId: string };
-
-export interface SessionFactSink {
-  handle(fact: SessionCommittedFact): void;
-}
-
-/**
- * Stable, narrow entry emitted when the startup full-Session-definition backfill
- * deliberately skips a single Session because the historical Agent name no longer
- * resolves. The set of fields is frozen so the runtime / product can rely on
- * them for log filtering and post-incident triage; consumers MUST NOT add
- * `systemPrompt`, captured definition bodies, or any on-disk path content.
- */
-export interface SessionAgentDefinitionBackfillSkip {
-  readonly code: 'AGENT_NOT_FOUND';
-  readonly reason: 'startup-backfill-deleted-agent-skip';
-  readonly sessionId: string;
-  readonly agentName: string;
-  readonly status: SessionRecord['status'];
-  readonly sessionKind: SessionKind;
-}
-
-export interface SessionBackfillDiagnostics {
-  /**
-   * One Session in the startup backfill threw AGENT_NOT_FOUND. The Session is
-   * intentionally left without a captured definition; subsequent pages continue.
-   * Per-Session `ensureSessionAgentDefinition` keeps failing closed so the
-   * same dead reference surfaces again the moment the owner explicitly reopens
-   * the Session. The hook MUST be best-effort; throwing aborts the backfill.
-   */
-  reportAgentDefinitionSkip(entry: SessionAgentDefinitionBackfillSkip): void;
 }
 
 export interface SessionRecordServiceDeps {
@@ -212,8 +145,17 @@ export interface SessionRecordServiceDeps {
   readonly agents: {
     getDefaults(agentName: string): Promise<{ readonly defaultWorkspaceDir?: string } | undefined>;
   };
+  readonly agentSurfaces?: { hidesRootSessions(agentName: string): Promise<boolean> };
   readonly runLocation: {
-    resolve(input: unknown, workspaceDir: string): Promise<SessionRecord['runLocation']>;
+    /**
+     * `workspaceDirImplicit` marks `workspaceDir` as a default the caller never
+     * named, so an existing worktree is matched against its own repository.
+     */
+    resolve(
+      input: unknown,
+      workspaceDir: string,
+      options?: { readonly workspaceDirImplicit?: boolean },
+    ): Promise<SessionRecord['runLocation']>;
   };
   readonly titlePolicy: { blocks(title: string, session: SessionRecord): Promise<boolean> };
   readonly artifacts?: {
@@ -244,6 +186,7 @@ export interface SessionRecordServiceDeps {
       readonly parent?: SessionRecord;
       readonly appMode?: SessionRecord['appMode'];
       readonly taskModelSelection?: ConversationTaskModelSelection;
+      readonly taskToolEntry?: ConversationTaskToolEntry;
       readonly requestedModel?: ConversationModelSelection;
       readonly parentModel?: FrozenAgentExecutionDefinition['model'];
       readonly pluginAgent?: ConversationPluginAgentDefinition;
@@ -265,10 +208,12 @@ export interface SessionRecordServiceDeps {
 
 const RUNTIME_SESSION_ID_PATTERN = /^mvs_[0-9a-f]{32}$/u;
 
+/** The identity Runtime gives every Session it creates without a creator-supplied one. */
 export function createRuntimeSessionId(): string {
   return `mvs_${randomUUID().replaceAll('-', '')}`;
 }
 
+/** Whether a creator-reserved Session identity has the shape {@link createRuntimeSessionId} returns. */
 export function isRuntimeSessionId(value: string): boolean {
   return RUNTIME_SESSION_ID_PATTERN.test(value);
 }
@@ -276,6 +221,12 @@ export function isRuntimeSessionId(value: string): boolean {
 export class SessionRecordService
   implements SessionRootCreationCapability, SessionInternalCreationCapability
 {
+  private captureAgentShell?: (parent?: string | null) => Promise<AgentShellCapture>;
+
+  bindAgentShellCapture(capture: (parent?: string | null) => Promise<AgentShellCapture>): void {
+    this.captureAgentShell = capture;
+  }
+
   private readonly makeSessionId: () => string;
   private taskAgentBindingCapture: SessionRecordServiceDeps['taskAgentBindingCapture'];
 
@@ -368,36 +319,9 @@ export class SessionRecordService
       // Startup backfill sweep tolerates a deleted historical Agent so one dead
       // reference does not stop the runtime from reaching `ready()`. Explicit
       // Session reopen still fails closed through ensureSessionAgentDefinition.
-      if (!this.isAgentNotFoundError(error)) throw error;
-      this.reportDeletedAgentBackfillSkip(session);
+      if (!isAgentNotFoundError(error)) throw error;
+      reportDeletedAgentBackfillSkip(session, this.deps.backfillDiagnostics);
     }
-  }
-
-  private reportDeletedAgentBackfillSkip(session: SessionRecord): void {
-    // Telemetry delivery MUST stay best-effort here. The capture layer has
-    // already decided this is a deleted-Agent skip and the sweep must continue.
-    try {
-      this.deps.backfillDiagnostics?.reportAgentDefinitionSkip({
-        code: 'AGENT_NOT_FOUND',
-        reason: 'startup-backfill-deleted-agent-skip',
-        sessionId: session.sessionId,
-        agentName: session.agentName,
-        status: session.status,
-        sessionKind: session.sessionKind,
-      });
-    } catch (sinkError) {
-      // A failing logger or network sink cannot re-escalate the skipped row.
-      void sinkError;
-    }
-  }
-
-  /**
-   * True only when the error is an `AgentServiceError` carrying the stable
-   * `AGENT_NOT_FOUND` code. Other `AgentServiceError` codes, Session-level
-   * errors, plain Errors, and any wrapped error keep failing the sweep.
-   */
-  private isAgentNotFoundError(error: unknown): boolean {
-    return error instanceof AgentServiceError && error.code === 'AGENT_NOT_FOUND';
   }
 
   /** Backfills only the frozen definition of a historical Task, once. */
@@ -449,7 +373,9 @@ export class SessionRecordService
     return { ...input, model: this.deps.resolveRequestedModel(input.model) };
   }
 
-  private async prepareSessionCreate(requested: SessionCreateInput): Promise<CreateMetadataContext> {
+  private async prepareSessionCreate(
+    requested: SessionCreateInput,
+  ): Promise<CreateMetadataContext> {
     const sessionId = requested.sessionId ?? this.makeSessionId();
     const agent = await this.requireAgentDefaults(requested.agentName);
     const parent = await this.resolveParent(requested.parentSessionId);
@@ -468,7 +394,8 @@ export class SessionRecordService
     const runLocation = await this.resolveCreateRunLocation(
       input.runLocation,
       appMode,
-      workspace.workspaceDir,
+      workspace,
+      explicitWorkspaceDir,
     );
     const isDefaultWorkspace = createDefaultWorkspaceIdentity({
       taskWorkspace: workspace.taskWorkspace,
@@ -476,6 +403,7 @@ export class SessionRecordService
       runLocation,
       explicitWorkspaceDir,
       requested: input.isDefaultWorkspace,
+      preserveRequested: input.preserveDefaultWorkspaceIdentity === true,
     });
     const taskCapture = await this.captureSessionAgentDefinition({
       agentName: input.agentName,
@@ -499,12 +427,18 @@ export class SessionRecordService
       parent,
       appMode,
     });
+    const projectWorkspaceDir = taskProjectWorkspaceFor(
+      sessionKind,
+      parent,
+      input.projectWorkspaceDir,
+    );
     return {
       input,
       sessionId,
       requestedWorkspaceDir: workspace.workspaceDir,
       appMode,
       runLocation,
+      ...whenPresent('projectWorkspaceDir', projectWorkspaceDir),
       taskWorkspace: workspace.taskWorkspace,
       isDefaultWorkspace,
       parentVisibility: parent?.visibility,
@@ -515,15 +449,15 @@ export class SessionRecordService
   }
 
   private async prepareInternalSessionCreate(
-    input: InternalSessionCreateInput,
+    requested: InternalSessionCreateInput,
   ): Promise<InternalMetadataContext> {
     const sessionId = this.makeSessionId();
-    const agent = await this.requireAgentDefaults(input.agentName);
-    const parent = await this.resolveParent(input.parentSessionId);
-    const sessionKind = input.sessionKind ?? 'conversation';
+    const agent = await this.requireAgentDefaults(requested.agentName);
+    const parent = await this.resolveParent(requested.parentSessionId);
+    const sessionKind = requested.sessionKind ?? 'conversation';
     assertTaskParent(sessionKind, parent);
     const taskWorkspace = taskWorkspaceFor(sessionKind, parent);
-    const explicitWorkspaceDir = taskWorkspace ?? internalExplicitWorkspaceDir(input);
+    const explicitWorkspaceDir = taskWorkspace ?? internalExplicitWorkspaceDir(requested);
     const workspace = await this.resolveCreateWorkspace({
       sessionId,
       sessionKind,
@@ -531,6 +465,12 @@ export class SessionRecordService
       explicitWorkspaceDir,
       agent,
     });
+    const runLocation = await resolveRequestedRunLocation(
+      requested,
+      workspace.workspaceDir,
+      (r, dir) => this.resolveRunLocation(r, dir, explicitWorkspaceDir === undefined),
+    );
+    const input = { ...requested, ...whenPresent('runLocation', runLocation) };
     const appMode = input.appMode ?? parent?.appMode;
     const sessionType = input.sessionType ?? 'branch';
     const isDefaultWorkspace =
@@ -558,6 +498,7 @@ export class SessionRecordService
       workspace,
       taskMemoryPolicy: taskMemoryPolicyFor(sessionKind, parent),
       taskAdvisor: taskAdvisorFor(sessionKind, parent),
+      ...whenPresent('projectWorkspaceDir', taskProjectWorkspaceFor(sessionKind, parent)),
       workspaceDir,
       isDefaultWorkspace,
       ...definition,
@@ -618,6 +559,7 @@ export class SessionRecordService
         ...(hasConversationTaskModelSelection(input.taskModelSelection)
           ? { taskModelSelection: input.taskModelSelection }
           : {}),
+        ...(input.input.taskToolEntry ? { taskToolEntry: input.input.taskToolEntry } : {}),
         pluginAgent: input.input.pluginAgentDefinition,
       }),
     };
@@ -649,10 +591,12 @@ export class SessionRecordService
   private async resolveCreateRunLocation(
     requested: unknown,
     appMode: SessionAppMode,
-    workspaceDir: string,
+    workspace: { readonly workspaceDir: string; readonly taskWorkspace?: unknown },
+    explicitWorkspaceDir: string | undefined,
   ): Promise<SessionRecord['runLocation']> {
     if (!requested || appMode !== 'coding') return undefined;
-    return this.resolveRunLocation(requested, workspaceDir);
+    const implicit = explicitWorkspaceDir === undefined && workspace.taskWorkspace === undefined;
+    return this.resolveRunLocation(requested, workspace.workspaceDir, implicit);
   }
 
   async createRootSession(input: {
@@ -670,6 +614,7 @@ export class SessionRecordService
       requested: input.isDefaultWorkspace,
       workspace,
     });
+    const hidden = await this.deps.agentSurfaces?.hidesRootSessions(input.agentName);
     return this.createRecord({
       sessionId,
       agentName: input.agentName,
@@ -678,9 +623,22 @@ export class SessionRecordService
       sessionType: 'root',
       sessionKind: 'conversation',
       title: 'Main',
+      visibility: hidden ? 'hidden' : 'visible',
+      titleSource: 'auto',
       parentSessionId: null,
       origin: 'root-repair',
     });
+  }
+
+  /**
+   * The folder a new Session of this Agent gets without a Project, keyed by the given Session:
+   * the Agent's configured default directory, else that Session's own runtime directory.
+   */
+  async resolveNoProjectWorkspaceDir(
+    session: Pick<SessionRecord, 'sessionId' | 'agentName'>,
+  ): Promise<string> {
+    const agent = await this.requireAgentDefaults(session.agentName);
+    return (await this.resolveWorkspace(session.sessionId, undefined, agent)).workspaceDir;
   }
 
   private async resolveWorkspace(
@@ -736,6 +694,7 @@ export class SessionRecordService
     readonly parent: SessionRecord | undefined;
     readonly appMode?: SessionRecord['appMode'];
     readonly taskModelSelection?: ConversationTaskModelSelection;
+    readonly taskToolEntry?: ConversationTaskToolEntry;
     readonly requestedModel?: ConversationModelSelection;
     readonly pluginAgent?: ConversationPluginAgentDefinition;
   }): Promise<CapturedTaskAgentBinding | undefined> {
@@ -758,13 +717,7 @@ export class SessionRecordService
     return capture.capture({
       agentName: input.agentName,
       session: input.session,
-      ...(input.parent ? { parent: input.parent } : {}),
-      ...(input.appMode ? { appMode: input.appMode } : {}),
-      ...(parentModel?.parameterSnapshot ? { parentModel } : {}),
-      ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
-      ...(hasConversationTaskModelSelection(input.taskModelSelection)
-        ? { taskModelSelection: input.taskModelSelection }
-        : {}),
+      ...optionalTaskCaptureFields(input, parentModel),
       pluginAgent: input.pluginAgent,
     });
   }
@@ -834,9 +787,12 @@ export class SessionRecordService
     sessionId: string,
     fields: SessionMutationFields,
     expectedModel?: SessionModelSnapshot,
-    expectedTitle?: string | null,
+    expectedTitle?: SessionTitleExpectation & { readonly signal?: AbortSignal },
   ): Promise<SessionRecord> {
+    const signal = expectedTitle?.signal;
+    signal?.throwIfAborted();
     const current = await this.requireSession(sessionId);
+    signal?.throwIfAborted();
     assertNativeMutation(current);
     if (
       fields.title !== undefined &&
@@ -845,7 +801,10 @@ export class SessionRecordService
     ) {
       throw new SessionServiceError('content-policy-rejected', 'Content validation failed');
     }
-    const normalizedFields = normalizeMemoryPolicyMutation(current, fields);
+    const normalizedFields = normalizeSessionMutation(current, fields);
+    // Policy checks may involve remote I/O. Revocation must be checked at the
+    // durable write boundary, not only before starting that request.
+    signal?.throwIfAborted();
     if (Object.keys(normalizedFields).length === 0) return current;
     const updated = await this.deps.metadata.update(
       sessionId,
@@ -882,10 +841,15 @@ export class SessionRecordService
   }
 
   private async createRecord(input: SessionMetadataCreateInput): Promise<SessionRecord> {
-    const toolCallMode = input.toolCallMode ?? this.deps.toolCallMode?.current();
+    const capture = await this.captureAgentShell?.(input.parentSessionId);
+    const toolCallMode = decideToolCallMode(this.deps.toolCallMode, input.toolCallMode);
     const created = await this.deps.metadata.create({
       ...input,
-      ...(toolCallMode ? { toolCallMode } : {}),
+      ...(capture?.agentShell ? { agentShell: capture.agentShell } : {}),
+      ...(capture?.agentShellPreference
+        ? { agentShellPreference: capture.agentShellPreference }
+        : {}),
+      ...toolCallMode.fields,
     });
     try {
       await this.deps.artifacts?.initialize(created.sessionId);
@@ -893,7 +857,7 @@ export class SessionRecordService
       await this.compensateCreate(created.sessionId, error);
     }
     this.deps.facts.handle({ kind: 'created', session: created });
-    return created;
+    return toolCallMode.recorded(created);
   }
 
   private async compensateCreate(sessionId: string, original: unknown): Promise<never> {
@@ -939,9 +903,10 @@ export class SessionRecordService
   private async resolveRunLocation(
     input: unknown,
     workspaceDir: string,
+    workspaceDirImplicit = false,
   ): Promise<SessionRecord['runLocation']> {
     try {
-      return await this.deps.runLocation.resolve(input, workspaceDir);
+      return await this.deps.runLocation.resolve(input, workspaceDir, { workspaceDirImplicit });
     } catch (error) {
       const code =
         error && typeof error === 'object' && typeof Reflect.get(error, 'code') === 'string'
@@ -952,287 +917,25 @@ export class SessionRecordService
   }
 }
 
-interface CreateMetadataContext {
-  readonly input: SessionCreateInput;
-  readonly sessionId: string;
-  readonly requestedWorkspaceDir: string;
-  readonly appMode: SessionAppMode;
-  readonly runLocation: SessionRecord['runLocation'];
-  /** Task Sessions retain the parent workspace even when a run location is present. */
-  readonly taskWorkspace?: string;
-  readonly isDefaultWorkspace: boolean;
-  readonly parentVisibility: SessionRecord['visibility'];
-  readonly taskMemoryPolicy?: SessionRecord['memoryPolicy'];
-  readonly taskAdvisor?: NonNullable<SessionRecord['advisor']>;
-  readonly taskCapture?: CapturedTaskAgentBinding;
-}
-
-interface ResolvedWorkspace {
-  readonly workspaceDir: string;
-  readonly implicitDefaultWorkspace: boolean;
-  readonly agentDefaultWorkspaceDir?: string;
-}
-
-interface ResolvedCreateWorkspace extends ResolvedWorkspace {
-  readonly taskWorkspace?: string;
-}
-
-interface InternalMetadataContext {
-  readonly input: InternalSessionCreateInput;
-  readonly sessionId: string;
-  readonly parent: SessionRecord | undefined;
-  readonly sessionKind: SessionKind;
-  readonly taskWorkspace?: string;
-  readonly workspace: ResolvedCreateWorkspace;
-  readonly taskMemoryPolicy?: SessionRecord['memoryPolicy'];
-  readonly taskAdvisor?: NonNullable<SessionRecord['advisor']>;
-  readonly workspaceDir: string;
-  readonly isDefaultWorkspace: boolean;
-  readonly taskCapture?: CapturedTaskAgentBinding;
-  readonly forkedAgentDefinition?: CurrentSessionAgentDefinitionCreate;
-}
-
-type CurrentSessionAgentDefinitionCreate = ReturnType<
-  typeof withCurrentSessionAgentDefinitionProject
->;
-
-function toMetadataCreateInput(context: CreateMetadataContext): SessionMetadataCreateInput {
-  const requestedKind = metadataSessionKind(context.input);
+/** Only the fields this creator actually supplied; capture never invents one. */
+function optionalTaskCaptureFields(
+  input: {
+    readonly parent: SessionRecord | undefined;
+    readonly appMode?: SessionRecord['appMode'];
+    readonly taskModelSelection?: ConversationTaskModelSelection;
+    readonly taskToolEntry?: ConversationTaskToolEntry;
+    readonly requestedModel?: ConversationModelSelection;
+  },
+  parentModel: FrozenAgentExecutionDefinition['model'] | undefined,
+) {
   return {
-    ...metadataIdentityFields(context, requestedKind),
-    sessionType: 'branch',
-    sessionKind: requestedKind,
-    ...whenDefined('memoryPolicy', context.taskMemoryPolicy),
-    ...metadataModelFields(context.input, context.taskCapture),
-    ...metadataBindingFields(context.taskCapture),
-    ...whenPresent('advisor', context.taskAdvisor),
-    origin: 'user',
-  };
-}
-
-function toInternalMetadataCreateInput(
-  context: InternalMetadataContext,
-): SessionMetadataCreateInput {
-  const sessionType = context.input.sessionType ?? 'branch';
-  return {
-    ...internalIdentityFields(context),
-    sessionType,
-    sessionKind: context.sessionKind,
-    ...whenDefined('memoryPolicy', context.taskMemoryPolicy),
-    ...internalMetadataFields(context, sessionType),
-    ...internalModelFields(context.input, context.taskCapture, context.forkedAgentDefinition),
-    ...internalBindingFields(context.taskCapture, context.forkedAgentDefinition),
-    origin: context.input.origin ?? 'user',
-    ...whenPresent('toolCallMode', context.input.toolCallMode),
-    ...whenPresent('advisor', context.input.advisor ?? context.taskAdvisor),
-  };
-}
-
-function metadataSessionKind(input: SessionCreateInput): SessionKind {
-  const requestedKind = input.sessionKind ?? 'conversation';
-  if (requestedKind === 'unknown') {
-    throw new SessionServiceError(
-      'invalid-session-kind',
-      `Unsupported Session kind: ${requestedKind}`,
-    );
-  }
-  if ((requestedKind === 'task' || requestedKind === 'peek') && !input.parentSessionId) {
-    throw new SessionServiceError(
-      'parent-required',
-      `${requestedKind} Session requires a parent Session`,
-    );
-  }
-  return requestedKind;
-}
-
-function metadataIdentityFields(
-  context: CreateMetadataContext,
-  sessionKind: SessionKind,
-): Pick<
-  SessionMetadataCreateInput,
-  | 'sessionId'
-  | 'agentName'
-  | 'workspaceDir'
-  | 'isDefaultWorkspace'
-  | 'title'
-  | 'parentSessionId'
-  | 'visibility'
-  | 'purpose'
-  | 'runLocation'
-  | 'appMode'
-> {
-  const { input, taskWorkspace, runLocation } = context;
-  return {
-    sessionId: context.sessionId,
-    agentName: input.agentName,
-    workspaceDir: taskWorkspace ?? runLocation?.resolvedDir ?? context.requestedWorkspaceDir,
-    isDefaultWorkspace: context.isDefaultWorkspace,
-    title: input.title ?? null,
-    parentSessionId: input.parentSessionId ?? null,
-    visibility:
-      visibilityForKind(sessionKind, input.visibility, context.parentVisibility) ?? 'visible',
-    ...whenPresent('purpose', nonEmpty(input.purpose)),
-    ...whenPresent('runLocation', runLocation),
-    appMode: context.appMode,
-  };
-}
-
-function metadataModelFields(
-  input: SessionCreateInput,
-  taskCapture: CapturedTaskAgentBinding | undefined,
-): Pick<
-  SessionMetadataCreateInput,
-  | 'effectiveModel'
-  | 'effectiveModelVariant'
-  | 'effectiveModelThinking'
-  | 'effectiveModelContextWindow'
-  | 'effectiveModelMaxOutputTokens'
-> {
-  const effectiveModel = modelKey(input.model?.providerId, input.model?.modelId);
-  return {
-    ...whenPresent('effectiveModel', taskCapture?.effectiveModel ?? effectiveModel),
-    ...metadataVariantField(input, taskCapture),
-    ...whenDefined(
-      'effectiveModelThinking',
-      taskCapture ? taskCapture.effectiveModelThinking : input.model?.thinking,
-    ),
-    ...whenDefined(
-      'effectiveModelContextWindow',
-      taskCapture?.effectiveModelContextWindow ??
-        input.model?.contextLimit ??
-        input.effectiveModelContextWindow,
-    ),
-    ...whenDefined(
-      'effectiveModelMaxOutputTokens',
-      taskCapture?.effectiveModelMaxOutputTokens ?? input.effectiveModelMaxOutputTokens,
-    ),
-  };
-}
-
-function metadataVariantField(
-  input: SessionCreateInput,
-  taskCapture: CapturedTaskAgentBinding | undefined,
-): Pick<SessionMetadataCreateInput, 'effectiveModelVariant'> {
-  if (taskCapture) return whenDefined('effectiveModelVariant', taskCapture.effectiveModelVariant);
-  return whenDefined('effectiveModelVariant', optionalModelVariant(input.model?.variant));
-}
-
-function metadataBindingFields(
-  taskCapture: CapturedTaskAgentBinding | undefined,
-): Pick<SessionMetadataCreateInput, 'agentDefinition' | 'taskAgentBinding'> {
-  if (!taskCapture) return {};
-  return {
-    agentDefinition: taskCapture.agentDefinition,
-    taskAgentBinding: taskCapture.taskAgentBinding,
-  };
-}
-
-function internalIdentityFields(
-  context: InternalMetadataContext,
-): Pick<
-  SessionMetadataCreateInput,
-  'sessionId' | 'agentName' | 'workspaceDir' | 'isDefaultWorkspace' | 'title' | 'parentSessionId'
-> {
-  const { input } = context;
-  return {
-    sessionId: context.sessionId,
-    agentName: input.agentName,
-    workspaceDir: context.workspaceDir,
-    isDefaultWorkspace: context.isDefaultWorkspace,
-    title: input.title ?? null,
-    parentSessionId: input.parentSessionId ?? null,
-  };
-}
-
-function internalMetadataFields(
-  context: InternalMetadataContext,
-  sessionType: 'root' | 'branch',
-): Pick<
-  SessionMetadataCreateInput,
-  'visibility' | 'purpose' | 'originCronId' | 'runLocation' | 'appMode'
-> {
-  const { input, parent, sessionKind } = context;
-  const visibility = visibilityForInternalKind(sessionKind, input.visibility, parent?.visibility);
-  return {
-    ...whenPresent('visibility', visibility),
-    ...whenPresent('purpose', input.purpose),
-    ...whenPresent('originCronId', input.originCronId),
-    ...whenPresent('runLocation', input.runLocation),
-    ...appModeFields(sessionType, input.appMode ?? parent?.appMode),
-  };
-}
-
-function internalModelFields(
-  input: InternalSessionCreateInput,
-  taskCapture: CapturedTaskAgentBinding | undefined,
-  forkedAgentDefinition: CurrentSessionAgentDefinitionCreate | undefined,
-): Pick<
-  SessionMetadataCreateInput,
-  | 'effectiveModel'
-  | 'effectiveModelVariant'
-  | 'effectiveModelThinking'
-  | 'effectiveModelContextWindow'
-  | 'effectiveModelMaxOutputTokens'
-> {
-  if (forkedAgentDefinition) return modelFieldsFromDefinition(forkedAgentDefinition.definition);
-  return {
-    ...whenPresent('effectiveModel', taskCapture?.effectiveModel ?? input.effectiveModel),
-    ...internalVariantField(input, taskCapture),
-    ...whenDefined(
-      'effectiveModelThinking',
-      taskCapture?.effectiveModelThinking ?? input.effectiveModelThinking,
-    ),
-    ...whenDefined(
-      'effectiveModelContextWindow',
-      taskCapture?.effectiveModelContextWindow ?? input.effectiveModelContextWindow,
-    ),
-    ...whenDefined(
-      'effectiveModelMaxOutputTokens',
-      taskCapture?.effectiveModelMaxOutputTokens ?? input.effectiveModelMaxOutputTokens,
-    ),
-  };
-}
-
-function internalVariantField(
-  input: InternalSessionCreateInput,
-  taskCapture: CapturedTaskAgentBinding | undefined,
-): Pick<SessionMetadataCreateInput, 'effectiveModelVariant'> {
-  if (taskCapture) return whenDefined('effectiveModelVariant', taskCapture.effectiveModelVariant);
-  return whenDefined('effectiveModelVariant', input.effectiveModelVariant);
-}
-
-function assertPluginAgentTaskSession(
-  session: SessionRecord,
-  pluginAgent: ConversationPluginAgentDefinition | undefined,
-): void {
-  if (pluginAgent && !isTaskSession(session)) {
-    throw new SessionServiceError('invalid-session-kind', 'Plugin Agent requires a Task Session');
-  }
-}
-
-function internalBindingFields(
-  taskCapture: CapturedTaskAgentBinding | undefined,
-  forkedAgentDefinition: CurrentSessionAgentDefinitionCreate | undefined,
-): Pick<SessionMetadataCreateInput, 'agentDefinition' | 'taskAgentBinding'> {
-  if (forkedAgentDefinition) return { agentDefinition: forkedAgentDefinition };
-  return metadataBindingFields(taskCapture);
-}
-
-function modelFieldsFromDefinition(
-  definition: FrozenAgentExecutionDefinition,
-): Pick<
-  SessionMetadataCreateInput,
-  | 'effectiveModel'
-  | 'effectiveModelVariant'
-  | 'effectiveModelThinking'
-  | 'effectiveModelContextWindow'
-  | 'effectiveModelMaxOutputTokens'
-> {
-  return {
-    effectiveModel: `${definition.model.providerId}/${definition.model.modelId}`,
-    ...whenDefined('effectiveModelVariant', definition.model.variant),
-    ...whenDefined('effectiveModelThinking', definition.model.thinking),
-    ...whenDefined('effectiveModelContextWindow', definition.model.contextWindow),
-    ...whenDefined('effectiveModelMaxOutputTokens', definition.model.maxOutputTokens),
+    ...(input.parent ? { parent: input.parent } : {}),
+    ...(input.appMode ? { appMode: input.appMode } : {}),
+    ...(parentModel?.parameterSnapshot ? { parentModel } : {}),
+    ...(input.requestedModel ? { requestedModel: input.requestedModel } : {}),
+    ...(hasConversationTaskModelSelection(input.taskModelSelection)
+      ? { taskModelSelection: input.taskModelSelection }
+      : {}),
+    ...(input.taskToolEntry ? { taskToolEntry: input.taskToolEntry } : {}),
   };
 }

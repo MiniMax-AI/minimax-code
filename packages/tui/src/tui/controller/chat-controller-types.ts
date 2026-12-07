@@ -18,6 +18,8 @@ export interface TuiSettledTurn {
   readonly sessionId: string;
   readonly turnId: string;
   readonly status: 'succeeded' | 'failed' | 'blocked' | 'cancelled';
+  /** The Runtime judged the finished Turn silent (see `TuiSessionLifecycleEvent.silent`). */
+  readonly silent?: true;
 }
 
 export interface TuiChatSnapshot {
@@ -67,7 +69,6 @@ export interface CreateTuiChatControllerOptions {
   prepareCreatedSession?: (session: TuiSession) => Promise<void>;
   /** Refresh and count the current root's unsettled delegated Agents and pending reports. */
   refreshActiveDelegatedAgentCount?: () => number | Promise<number>;
-  /** Optional automation result sink. */
   writeAutomationResult?: (result: ExecResultV1) => void | Promise<void>;
   /** Runs only after the optional automation result sink has completed successfully. */
   onAutomationResultPublished?: (result: ExecResultV1) => void;

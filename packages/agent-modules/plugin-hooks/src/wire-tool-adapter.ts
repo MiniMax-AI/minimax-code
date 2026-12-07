@@ -80,9 +80,9 @@ export function restoreNativeToolInput(
     return isValidCompatibleFileToolInput(nativeName, value) ? value : undefined;
   if (nativeName === 'bash') {
     if (!isValidCompatibleBashInput(value)) return undefined;
-    return value.timeout === undefined
-      ? value
-      : { ...value, timeout: (value.timeout as number) / 1_000 };
+    // Both sides count milliseconds; only the key differs (Compatible `timeout`, native `timeout_ms`).
+    const { timeout, ...rest } = value;
+    return timeout === undefined ? rest : { ...rest, timeout_ms: timeout };
   }
   if (nativeName === 'task') {
     const original = input.payload?.tool_input;
@@ -141,8 +141,8 @@ function adaptToolInput(
   if (sourceFormat === 'CLAUDE' && !isLosslesslyAdaptableCompatibleToolInput(nativeName, value))
     return value;
   if (nativeName === 'bash' && sourceFormat === 'CLAUDE') {
-    if (value.timeout !== undefined && !isFiniteNumber(value.timeout)) return value;
-    return value.timeout === undefined ? value : { ...value, timeout: value.timeout * 1_000 };
+    const { timeout_ms: timeoutMs, ...rest } = value;
+    return timeoutMs === undefined ? rest : { ...rest, timeout: timeoutMs };
   }
   if ((nativeName === 'read' || nativeName === 'write') && typeof value.path === 'string') {
     const { path, ...rest } = value;
@@ -257,16 +257,24 @@ function isLosslesslyAdaptableCompatibleToolInput(
 }
 
 function isValidNativeBashInput(value: Readonly<Record<string, unknown>>): boolean {
-  return (
-    hasOnlyKeys(value, ['command', 'timeout', 'run_in_background']) &&
-    typeof value.command === 'string' &&
-    (value.timeout === undefined || isFiniteNumber(value.timeout)) &&
-    (value.run_in_background === undefined || typeof value.run_in_background === 'boolean')
-  );
+  return isValidBashInput(value, 'timeout_ms');
 }
 
 function isValidCompatibleBashInput(value: Readonly<Record<string, unknown>>): boolean {
-  return isValidNativeBashInput(value);
+  return isValidBashInput(value, 'timeout');
+}
+
+/** Native and Compatible Bash inputs differ only in the key of the millisecond timeout. */
+function isValidBashInput(
+  value: Readonly<Record<string, unknown>>,
+  timeoutKey: 'timeout' | 'timeout_ms',
+): boolean {
+  return (
+    hasOnlyKeys(value, ['command', timeoutKey, 'run_in_background']) &&
+    typeof value.command === 'string' &&
+    (value[timeoutKey] === undefined || isFiniteNumber(value[timeoutKey])) &&
+    (value.run_in_background === undefined || typeof value.run_in_background === 'boolean')
+  );
 }
 
 function isValidNativeReadInput(value: Readonly<Record<string, unknown>>): boolean {

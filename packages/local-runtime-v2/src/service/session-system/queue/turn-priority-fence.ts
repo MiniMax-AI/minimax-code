@@ -1,17 +1,4 @@
-import {
-  and,
-  asc,
-  eq,
-  gt,
-  inArray,
-  isNull,
-  lte,
-  lt,
-  min,
-  notInArray,
-  or,
-  sql,
-} from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, lte, lt, min, notInArray, or, sql } from 'drizzle-orm';
 
 import type { AppDb } from '../../../infra/db/client.js';
 import { queueItems, queuePauses } from '../../../infra/db/schema/queue.js';
@@ -247,9 +234,7 @@ function bypassesQueuePause(priority: TurnAdmissionPriority): boolean {
   );
 }
 
-function bypassesQueueOrder(
-  priority: TurnAdmissionPriority,
-): priority is Extract<
+function bypassesQueueOrder(priority: TurnAdmissionPriority): priority is Extract<
   TurnAdmissionPriority,
   {
     readonly kind:

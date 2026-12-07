@@ -1,5 +1,6 @@
-Goal recovery and status audit: This Goal is resuming after a retracted Turn or Runtime recovery at
-a scheduled five-Turn checkpoint. The conversation excerpt may be incomplete or stale.
+Goal recovery and status audit: This Goal is resuming after a user resume, a budget change, a
+retracted Turn, or Runtime recovery at a scheduled five-Turn checkpoint. The conversation excerpt
+may be incomplete or stale.
 
 - Before taking any other action, call get_goal once and use its returned goal id, objective, and
   status as the durable source of truth.

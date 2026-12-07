@@ -6,6 +6,10 @@ import type { SessionLLMRetryEventPayload } from "./llm-retry-event.js";
 export const GLOBAL_EVENT_TYPES = [
   "agent.created",
   "agent.updated",
+  "background_task.updated",
+  "bunny.greeting.updated",
+  "assignment.updated",
+  "workline.updated",
   "session.created",
   "session.visibility_updated",
   "session.deleted",
@@ -109,8 +113,11 @@ type SessionTerminalPayload<
   turnId: string;
   status: Status;
   goalId?: string;
+  silent?: true;
   waitingForUser?: boolean;
   hasNextStepCard?: true;
+  bunnyNotification?: { messageId: string };
+  backgroundProgress?: true;
   taskId?: string;
   source?: SessionTerminalSource;
   date?: string;
@@ -235,6 +242,10 @@ export type PromptSuggestionAttempt = {
 };
 
 export type GlobalEventPayloadMap = {
+  "background_task.updated": Record<string, unknown>;
+  "bunny.greeting.updated": { greeting: Record<string, unknown> };
+  "assignment.updated": { assignment: Record<string, unknown> };
+  "workline.updated": { workline: Record<string, unknown> };
   "agent.created": { agentName: string };
   "agent.updated": {
     agentName: string;
@@ -285,6 +296,8 @@ export type GlobalEventPayloadMap = {
     sessionId: string;
     agentName: string;
     turnId?: string;
+    turnSequence?: number;
+    goalId?: string;
     taskId?: string;
     source?: SessionStartSource;
     queueItemIds?: string[];
@@ -389,6 +402,7 @@ export type GlobalEventPayloadMap = {
     sessionId: string;
     agentName?: string;
     request: AskQuestionnaireRequest;
+    deliveryReason?: string;
   };
   "questionnaire.dismiss": {
     requestId: string;
@@ -576,4 +590,54 @@ export function publishBestEffort(
       // A committed business result remains primary.
     }
   }
+}
+
+export type GlobalUiRequestTarget =
+  | { operation: 'session.open'; target: { sessionId: string } }
+  | { operation: 'session.mark_read'; target: { sessionId: string; read: boolean } }
+  | {
+      operation: 'sidebar.preferences.update';
+      target: { agentName: string; viewMode: 'recents' | 'projects' };
+    }
+  | { operation: 'usage.get'; target: Record<string, never> }
+  | { operation: 'app.update_check'; target: Record<string, never> }
+  | {
+      operation: 'panel.open_file';
+      target: { path: string; line?: number; lineEnd?: number };
+    }
+  | {
+      operation: 'panel.open_review';
+      target: { path?: string; line?: number };
+    };
+
+
+export type WorktreeCreationStepKind = 'workspace' | 'fetch' | 'checkout';
+
+export type WorktreeCreationStepStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+export interface SessionBackgroundTaskWait {
+  turnId: string;
+  turnSequence: number;
+  revision: number;
+  waiting: boolean;
+}
+
+
+
+export interface WorktreeCreationProgressStep {
+  kind: WorktreeCreationStepKind;
+  status: WorktreeCreationStepStatus;
+  /** Percentage reported by Git (0-100) while the step runs; absent otherwise. */
+  percent?: number;
+}
+
+/** Full snapshot of a worktree creation; every event replaces the previous one. */
+export interface WorktreeCreationProgress {
+  /** Repository the worktree is created from, as requested by the caller. */
+  workspace: string;
+  /** Branch created for the new worktree; identifies one creation attempt. */
+  branch: string;
+  steps: WorktreeCreationProgressStep[];
+  /** Bounded tail of the Git output, with carriage-return progress collapsed. */
+  output: string;
 }

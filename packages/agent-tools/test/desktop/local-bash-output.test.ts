@@ -107,7 +107,7 @@ describe('LocalBashTool — foreground output truncation', () => {
     });
     piBashExecute.override = innerExecute;
 
-    const result = await tool.execute(SESSION_CTX, { command: 'ignored', timeout: 1 });
+    const result = await tool.execute(SESSION_CTX, { command: 'ignored', timeout_ms: 1000 });
 
     expect(innerExecute).toHaveBeenCalledOnce();
     expect(result.isError).toBe(true);

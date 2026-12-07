@@ -131,8 +131,6 @@ export async function sortFilesByMtime(
     .map(([file]) => file);
 }
 
-// ─── 工具编排 ──────────────────────────────────────────────────────────
-
 export interface CoreSearchToolOptions {
   /** Runner overrides (byte cap / timeouts) — used by tests; production uses defaults. */
   readonly rgOptions?: Pick<CoreRgOptions, 'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'>;

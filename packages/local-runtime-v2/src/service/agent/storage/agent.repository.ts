@@ -19,7 +19,7 @@ import {
   type PublishedCustomConfig,
   unsupportedCustomLegacyAsset,
 } from './agent-create-publication.js';
-import { LegacyCustomAgentIdentityReceipt } from './legacy-custom-identity-receipt.js';
+import { LegacyCustomAgentIdentityReceipt } from './legacy-migration/legacy-custom-identity-receipt.js';
 import {
   canonicalCustomRuntimeFields,
   canonicalCustomTimestamps,
@@ -27,7 +27,7 @@ import {
   runtimeUpdateValues,
   type RuntimeIndexInput,
 } from './runtime-index.js';
-import { resolveFrozenLegacyHistoryNotice } from './_migration-legacy-agents.js';
+import { resolveFrozenLegacyHistoryNotice } from './legacy-migration/_migration-legacy-agents.js';
 import { AgentServiceError } from '../errors.js';
 import {
   AgentConfigError,
@@ -119,6 +119,10 @@ export class DrizzleAgentRepository implements AgentStorePort {
 
   withDisplayNameLock<T>(operation: () => Promise<T>): Promise<T> {
     return this.files.withLock(DISPLAY_NAME_LOCK_KEY, operation);
+  }
+
+  withCreationLock<T>(name: string, operation: () => Promise<T>): Promise<T> {
+    return this.files.withCreationLock(name, operation);
   }
 
   normalizePrimaryFamilyRows(): Promise<number> {
@@ -332,7 +336,7 @@ export class DrizzleAgentRepository implements AgentStorePort {
 
   async getConfig(name: string): Promise<AgentStoreConfig | null> {
     const builtin = await this.getTrustedBuiltinMeta(name);
-    if (builtin) return this.files.getConfig(name);
+    if (builtin) return this.builtinFiles.config(name);
     const config = await this.readCanonicalCustomConfigIfPresent(name);
     if (config) {
       return config.xMavis?.defaultWorkspaceDir

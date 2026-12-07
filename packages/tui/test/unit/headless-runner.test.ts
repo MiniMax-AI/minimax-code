@@ -471,8 +471,9 @@ describe('runTuiExec response usage', () => {
     expect(result.usage).not.toHaveProperty('outputTokens');
   });
 
-  it("keeps the advisor's usage rows out of the Turn's model and analytics fallback", async () => {
-    // The Turn stopped right after an advisor call, so the advisor's row is the Turn's last one.
+  it("reads the Turn's model and analytics fallback from the main model's rows alone", async () => {
+    // The Turn stopped right after an advisor call. The advisor writes no usage row of its own,
+    // so the ledger holds the main model's request alone.
     const advisorCall: TuiMessage = {
       id: 'advisor-step',
       turnId: 'turn-1',
@@ -489,10 +490,7 @@ describe('runTuiExec response usage', () => {
     const final: TuiMessage = { id: 'final', turnId: 'turn-1', role: 'assistant', kind: 'final', content: 'fixed' };
     const runtime = usageRuntime([advisorCall, final]);
     runtime.getSessionUsage.mockResolvedValue({
-      rows: [
-        { id: 1, turnId: 'turn-1', model: 'default-provider/default-model', inputTokens: 10 },
-        { id: 2, turnId: 'turn-1', model: 'custom_provider:acme/critic', inputTokens: 900 },
-      ],
+      rows: [{ id: 1, turnId: 'turn-1', model: 'default-provider/default-model', inputTokens: 10 }],
     } as never);
 
     const result = await resultFor(runtime);
@@ -500,6 +498,101 @@ describe('runTuiExec response usage', () => {
     expect(result.model).toMatchObject({ providerId: 'default-provider', modelId: 'default-model' });
     expect(result).toMatchObject({ usage: { inputTokens: 10 }, usageSource: 'analytics_fallback' });
   });
+
+  it('keeps every main-model row of a Turn whose advisor is the main model', async () => {
+    // Nothing is guessed away by model name: the advisor records no row, so both rows of this
+    // Turn are its own requests even though the advisor answers with the same model.
+    const advisorCall: TuiMessage = {
+      id: 'advisor-step',
+      turnId: 'turn-1',
+      role: 'assistant',
+      toolCalls: [
+        {
+          id: 'call-advisor',
+          name: 'advisor',
+          arguments: '{}',
+          advisor: { providerId: 'default-provider', modelId: 'default-model', outcome: 'advice' },
+        },
+      ],
+    } as TuiMessage;
+    const final: TuiMessage = { id: 'final', turnId: 'turn-1', role: 'assistant', kind: 'final', content: 'fixed' };
+    const runtime = usageRuntime([advisorCall, final]);
+    runtime.getSessionUsage.mockResolvedValue({
+      rows: [
+        { id: 1, turnId: 'turn-1', model: 'default-provider/default-model', inputTokens: 10 },
+        { id: 2, turnId: 'turn-1', model: 'default-provider/default-model', inputTokens: 20 },
+      ],
+    } as never);
+
+    const result = await resultFor(runtime);
+
+    expect(result.model).toMatchObject({ providerId: 'default-provider', modelId: 'default-model' });
+    expect(result).toMatchObject({ usage: { inputTokens: 30 }, usageSource: 'analytics_fallback' });
+  });
+
+  it('reads the main model from a Turn a proactive review ran in, and lists the review', async () => {
+    // The runtime reviewed after the first step and the Turn stopped before the next request.
+    const step: TuiMessage = {
+      id: 'step-1',
+      turnId: 'turn-1',
+      role: 'assistant',
+      toolCalls: [{ id: 'call-read', name: 'read', arguments: '{}' }],
+    } as TuiMessage;
+    const review: TuiMessage = {
+      id: 'review-1',
+      turnId: 'turn-1',
+      role: 'assistant',
+      kind: 'advisor_review',
+      toolCalls: [
+        {
+          id: 'call-review',
+          name: 'advisor_review',
+          advisor: { providerId: 'custom_provider:acme', modelId: 'critic', outcome: 'advice' },
+        },
+      ],
+    } as TuiMessage;
+    const runtime = usageRuntime([step, review]);
+    // The review writes no usage row of its own; the step's row is the Turn's only one.
+    runtime.getSessionUsage.mockResolvedValue({
+      rows: [{ id: 1, turnId: 'turn-1', model: 'default-provider/default-model', inputTokens: 10 }],
+    } as never);
+
+    const result = await resultFor(runtime);
+
+    expect(result.model).toMatchObject({ providerId: 'default-provider', modelId: 'default-model' });
+    expect(result).toMatchObject({ usage: { inputTokens: 10 }, usageSource: 'analytics_fallback' });
+    expect(result.advisor).toMatchObject({
+      calls: [],
+      reviews: [{ toolCallId: 'call-review', afterStep: 1, modelId: 'critic', outcome: 'advice' }],
+    });
+  });
+
+  it.each(['stream', 'history'] as const)(
+    'keeps usage complete when a proactive review row arrives through %s',
+    async (source) => {
+      // The review reports its own usage in the advisor summary; its row is no model response.
+      const review: TuiMessage = {
+        id: 'review-1',
+        turnId: 'turn-1',
+        role: 'assistant',
+        kind: 'advisor_review',
+        toolCalls: [
+          {
+            id: 'call-review',
+            name: 'advisor_review',
+            advisor: { providerId: 'custom_provider:acme', modelId: 'critic', outcome: 'no_concerns' },
+          },
+        ],
+      } as TuiMessage;
+      const runtime = usageRuntime(source === 'stream' ? [review, completed] : [completed]);
+      runtime.listMessagePage.mockResolvedValue({ messages: [review, completed], hasMore: false } as never);
+
+      const result = await resultFor(runtime);
+
+      expect(result).toMatchObject({ usageSource: 'completed_responses', usageIncomplete: false });
+      expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 4, cacheReadTokens: 50, reasoningTokens: 2, totalTokens: 64 });
+    },
+  );
 
   it('leaves unavailable usage absent instead of fabricating zero', async () => {
     const result = await resultFor(runtimeWith());

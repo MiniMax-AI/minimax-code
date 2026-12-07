@@ -11,10 +11,6 @@
 import { randomUUID, getRandomValues } from 'node:crypto';
 import type { ChannelPlatform, SessionStrategy } from './channel-route.js';
 
-// ---------------------------------------------------------------------------
-// TraceContext
-// ---------------------------------------------------------------------------
-
 /**
  * Distributed tracing context for a single message processing chain.
  *
@@ -36,10 +32,6 @@ export interface TraceContext {
   readonly startedAt: number;
 }
 
-// ---------------------------------------------------------------------------
-// ChannelContext
-// ---------------------------------------------------------------------------
-
 /** Chat type across IM platforms. */
 export type ChatType = 'p2p' | 'group' | 'channel' | 'thread';
 
@@ -50,14 +42,12 @@ export type ChatType = 'p2p' | 'group' | 'channel' | 'thread';
  * with a single object that contains identity, message, routing, and tracing info.
  */
 export interface ChannelContext {
-  // ── Identity (where the message came from) ──
   /** IM platform identifier. */
   readonly platform: ChannelPlatform;
   /** Client instance name as defined in config (e.g. "main-bot", "test-bot"). */
   readonly clientName: string;
   /** Chat/channel ID (Feishu chat_id, Telegram chat_id, etc.). */
   readonly chatId: string;
-  /** Chat type. */
   readonly chatType: ChatType;
   /** Sender's platform user ID. */
   readonly senderId: string;
@@ -70,7 +60,6 @@ export interface ChannelContext {
    */
   readonly locale?: string;
 
-  // ── Message identification ──
   /** Platform-native message ID. */
   readonly platformMessageId: string;
   /** Thread/topic ID (Feishu root_id, Slack thread_ts, etc.). */
@@ -88,18 +77,12 @@ export interface ChannelContext {
   /** Routing strategy used. */
   sessionStrategy?: SessionStrategy;
 
-  // ── Tracing ──
   /** End-to-end trace context. */
   readonly trace: TraceContext;
 
-  // ── Timestamps ──
   /** Message receive time (Unix ms). */
   readonly receivedAt: number;
 }
-
-// ---------------------------------------------------------------------------
-// Factory: TraceContext
-// ---------------------------------------------------------------------------
 
 /**
  * Generate a 32-char hex trace ID (UUID without dashes).
@@ -116,7 +99,6 @@ function generateSpanId(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** Create a root TraceContext for a new inbound message. */
 export function createTraceContext(
   platform: ChannelPlatform,
   clientName: string,
@@ -144,10 +126,6 @@ export function childSpan(parent: TraceContext): TraceContext {
     startedAt: Date.now(),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Factory: ChannelContext
-// ---------------------------------------------------------------------------
 
 /** Minimal input for constructing a ChannelContext from a parsed IM event. */
 export interface ChannelContextParams {
@@ -205,7 +183,6 @@ export function toRequestContext(ctx: ChannelContext): { traceId: string } {
   return { traceId: ctx.trace.traceId };
 }
 
-/** Convert a standalone TraceContext to RequestContext. */
 export function traceToRequestContext(trace: TraceContext): { traceId: string } {
   return { traceId: trace.traceId };
 }
@@ -229,7 +206,6 @@ export interface InboundContext {
   // ── Trusted metadata (system-level, cache-friendly) ──
   /** Source platform identifier. */
   platform: ChannelPlatform;
-  /** Chat type. */
   chatType: ChatType;
   /** Whether this is a group chat (convenience flag). */
   isGroupChat: boolean;
@@ -248,14 +224,12 @@ export interface InboundContext {
   /** Message timestamp (Unix ms). */
   timestamp: number;
 
-  // ── Source discriminator ──
   /** Message source type for conditional injection. */
   sourceType: 'channel' | 'cron' | 'cron-report' | 'api' | 'delegation' | 'internal-cron';
 
   // ── Cron-specific fields (only when sourceType === 'cron' or 'cron-report') ──
   /** Cron task name. */
   cronName?: string;
-  /** Cron schedule expression. */
   cronSchedule?: string;
 
   // ── Reply context (only when the message is a reply to another message) ──

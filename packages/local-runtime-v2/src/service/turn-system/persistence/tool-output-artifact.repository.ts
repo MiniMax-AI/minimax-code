@@ -4,17 +4,17 @@ import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 
 import { READ_MAX_LINE_CHARS } from '@mavis/agent-tools/read-contract';
+import {
+  TOOL_OUTPUT_READABLE_FORMAT,
+  boundedTextChunks,
+  hasLineExceedingReadLimit,
+  readableArtifactLines,
+  toolOutputArtifactNames,
+  toolOutputImageArtifactName,
+} from '@mavis/harness/compaction';
 
 const TOOL_OUTPUT_DIRECTORY = 'tool-outputs';
-// A worst-case JSON escape uses six characters (for example, "\u0000").
-// 240 code points plus the JSONL envelope therefore stays below the read cap.
-const READABLE_CHUNK_CODE_POINTS = 240;
 const READABLE_WRITE_BATCH_BYTES = 64 * 1_024;
-const READABLE_FORMAT_VERSION = 1;
-const READABLE_FORMAT = `chunked_jsonl_v${READABLE_FORMAT_VERSION}`;
-// At most 64 KiB for one UTF-8 conversion even if every UTF-16 code unit is
-// encoded independently as a three-byte replacement character.
-const RAW_WRITE_CHUNK_CODE_UNITS = 16 * 1_024;
 
 interface ArtifactDescription {
   readonly bytes: number;
@@ -23,6 +23,8 @@ interface ArtifactDescription {
 
 export interface ToolOutputArtifactRepositoryOptions {
   readonly resolveSessionReportsDirectory: (sessionId: string) => string | Promise<string>;
+  /** The directory under `reports/` the artifacts go into; `tool-outputs` by default. */
+  readonly directoryName?: string;
   /**
    * Read-only lookup of the Session reports directory: must not bind history,
    * create directories or write manifests. Used to publish the Session's read
@@ -50,6 +52,8 @@ export interface ToolOutputArtifactWriteInput {
   readonly text: string;
   readonly originalBytes: number;
   readonly sensitive: boolean;
+  /** One of several artifacts of the same call (for example `result-01`). */
+  readonly part?: string;
 }
 
 export interface ToolOutputImageWriteInput {
@@ -65,15 +69,19 @@ export interface ToolOutputImageWriteInput {
 export class ToolOutputArtifactRepository {
   private readonly readableDirectories = new Map<string, ReadableDirectoryLocation>();
 
-  constructor(private readonly options: ToolOutputArtifactRepositoryOptions) {}
+  private readonly directoryName: string;
+
+  constructor(private readonly options: ToolOutputArtifactRepositoryOptions) {
+    this.directoryName = options.directoryName ?? TOOL_OUTPUT_DIRECTORY;
+  }
 
   async write(input: ToolOutputArtifactWriteInput) {
     const canonicalDirectory = await this.resolveDirectory(input.sessionId);
-    const identity = artifactIdentity(input);
+    const identity = toolOutputArtifactNames(input);
     const artifactPath = join(canonicalDirectory, identity.fileName);
     await ensureRawArtifact(artifactPath, input.text, identity.contentSha256);
 
-    if (hasLineExceedingReadLimit(input.text)) {
+    if (hasLineExceedingReadLimit(input.text, READ_MAX_LINE_CHARS)) {
       const readablePath = join(canonicalDirectory, identity.readableFileName);
       await ensureReadableArtifact(readablePath, input.text, {
         originalBytes: Buffer.byteLength(input.text),
@@ -85,7 +93,7 @@ export class ToolOutputArtifactRepository {
           artifact_kind: 'tool_output',
           sensitive: input.sensitive,
           content_sha256: identity.contentSha256,
-          read_format: READABLE_FORMAT,
+          read_format: TOOL_OUTPUT_READABLE_FORMAT,
           raw_reference: artifactPath,
         },
       };
@@ -108,7 +116,7 @@ export class ToolOutputArtifactRepository {
     const contentSha256 = createHash('sha256').update(bytes).digest('hex');
     const artifactPath = join(
       canonicalDirectory,
-      `${callDigest(input)}-${contentSha256}.${imageExtension(input.mimeType)}`,
+      toolOutputImageArtifactName({ ...input, contentSha256 }),
     );
     const expected = { bytes: bytes.length, sha256: contentSha256 };
     const existing = await readSafeFileInfo(artifactPath, 'Existing tool output image');
@@ -129,10 +137,7 @@ export class ToolOutputArtifactRepository {
 
   /** Where this Session's tool output is written; it may not exist yet. */
   async directory(sessionId: string): Promise<string> {
-    return join(
-      await this.options.resolveSessionReportsDirectory(sessionId),
-      TOOL_OUTPUT_DIRECTORY,
-    );
+    return join(await this.options.resolveSessionReportsDirectory(sessionId), this.directoryName);
   }
 
   /**
@@ -176,7 +181,7 @@ export class ToolOutputArtifactRepository {
     const inspect = this.options.inspectSessionReportsDirectory;
     if (!inspect) return undefined;
     const reports = await inspect(sessionId);
-    return reports ? { reports, directory: join(reports, TOOL_OUTPUT_DIRECTORY) } : undefined;
+    return reports ? { reports, directory: join(reports, this.directoryName) } : undefined;
   }
 
   private rememberReadableDirectory(sessionId: string, location: ReadableDirectoryLocation): void {
@@ -192,7 +197,7 @@ export class ToolOutputArtifactRepository {
 
   private async resolveDirectory(sessionId: string): Promise<string> {
     const reportsDirectory = await this.options.resolveSessionReportsDirectory(sessionId);
-    const directory = join(reportsDirectory, TOOL_OUTPUT_DIRECTORY);
+    const directory = join(reportsDirectory, this.directoryName);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const [canonicalReportsDirectory, canonicalDirectory] = await Promise.all([
       realpath(reportsDirectory),
@@ -207,21 +212,6 @@ export class ToolOutputArtifactRepository {
     }
     return canonicalDirectory;
   }
-}
-
-function imageExtension(mimeType: string): string {
-  const subtype = mimeType.toLowerCase().split('/')[1]?.split(/[;+]/u)[0];
-  if (subtype === 'jpeg') return 'jpg';
-  return subtype && /^[a-z0-9]{1,8}$/u.test(subtype) ? subtype : 'bin';
-}
-
-function callDigest(input: { readonly toolCallId: string; readonly toolName: string }): string {
-  return createHash('sha256')
-    .update(input.toolCallId)
-    .update('\0')
-    .update(input.toolName)
-    .digest('hex')
-    .slice(0, 24);
 }
 
 function isPathInside(candidate: string, parent: string): boolean {
@@ -254,25 +244,8 @@ async function isSafeExistingDirectory(
 }
 
 function isMissingPathError(error: unknown): boolean {
-  const code =
-    typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
+  const code = typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
   return code === 'ENOENT' || code === 'ENOTDIR';
-}
-
-function artifactIdentity(input: ToolOutputArtifactWriteInput): {
-  readonly fileName: string;
-  readonly readableFileName: string;
-  readonly contentSha256: string;
-} {
-  // The reports directory already scopes artifacts to a Session. Exclude the
-  // projecting turn so the same historical tool result keeps one stable path.
-  const contentSha256 = sha256Text(input.text);
-  const baseName = `${callDigest(input)}-${contentSha256}`;
-  return {
-    fileName: `${baseName}.txt`,
-    readableFileName: `${baseName}.readable.v${READABLE_FORMAT_VERSION}.jsonl`,
-    contentSha256,
-  };
 }
 
 async function ensureRawArtifact(
@@ -290,19 +263,6 @@ async function ensureRawArtifact(
   await publishArtifactAtomically(artifactPath, 'Existing tool output artifact', (handle) =>
     writeRawArtifact(handle, text),
   );
-}
-
-function hasLineExceedingReadLimit(text: string): boolean {
-  let lineCodePoints = 0;
-  for (const char of text) {
-    if (char === '\n') {
-      lineCodePoints = 0;
-      continue;
-    }
-    lineCodePoints += 1;
-    if (lineCodePoints > READ_MAX_LINE_CHARS) return true;
-  }
-  return false;
 }
 
 async function ensureReadableArtifact(
@@ -413,69 +373,6 @@ function describeReadableArtifact(
     bytes += Buffer.byteLength(line);
   }
   return { bytes, sha256: hash.digest('hex') };
-}
-
-function* readableArtifactLines(
-  text: string,
-  identity: { readonly originalBytes: number; readonly contentSha256: string },
-): Generator<string> {
-  yield `${JSON.stringify({
-    type: 'tool_output_chunks',
-    version: READABLE_FORMAT_VERSION,
-    original_bytes: identity.originalBytes,
-    content_sha256: identity.contentSha256,
-    instruction: "Concatenate each chunk row's text field in index order.",
-  })}\n`;
-
-  let index = 0;
-  let byteOffset = 0;
-  let chunk = '';
-  let chunkCodePoints = 0;
-  for (const char of text) {
-    chunk += char;
-    chunkCodePoints += 1;
-    if (chunkCodePoints < READABLE_CHUNK_CODE_POINTS) continue;
-    yield encodeReadableChunk(index, byteOffset, chunk);
-    byteOffset += Buffer.byteLength(chunk);
-    index += 1;
-    chunk = '';
-    chunkCodePoints = 0;
-  }
-  if (chunk || text === '') yield encodeReadableChunk(index, byteOffset, chunk);
-}
-
-function encodeReadableChunk(index: number, byteOffset: number, text: string): string {
-  return `${JSON.stringify({ type: 'chunk', index, byte_offset: byteOffset, text })}\n`;
-}
-
-function sha256Text(text: string): string {
-  const hash = createHash('sha256');
-  for (const chunk of boundedTextChunks(text)) hash.update(chunk);
-  return hash.digest('hex');
-}
-
-function* boundedTextChunks(text: string): Generator<string> {
-  let start = 0;
-  while (start < text.length) {
-    let end = Math.min(start + RAW_WRITE_CHUNK_CODE_UNITS, text.length);
-    if (
-      end < text.length &&
-      isHighSurrogate(text.charCodeAt(end - 1)) &&
-      isLowSurrogate(text.charCodeAt(end))
-    ) {
-      end -= 1;
-    }
-    yield text.slice(start, end);
-    start = end;
-  }
-}
-
-function isHighSurrogate(codeUnit: number): boolean {
-  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
-}
-
-function isLowSurrogate(codeUnit: number): boolean {
-  return codeUnit >= 0xdc00 && codeUnit <= 0xdfff;
 }
 
 async function verifyArtifact(

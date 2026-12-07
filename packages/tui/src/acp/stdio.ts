@@ -15,6 +15,7 @@ export interface ServeTuiAcpStdioOptions {
   readonly switchRegion?: (region: MavisRegion) => Promise<TuiAcpRuntime>;
   readonly rememberRegion?: (region: MavisRegion) => void;
   readonly authApiKey?: string;
+  readonly profile?: string | null;
 }
 
 export async function serveTuiAcpStdio(options: ServeTuiAcpStdioOptions): Promise<void> {
@@ -25,6 +26,7 @@ export async function serveTuiAcpStdio(options: ServeTuiAcpStdioOptions): Promis
     ...(options.switchRegion ? { switchRegion: options.switchRegion } : {}),
     ...(options.rememberRegion ? { rememberRegion: options.rememberRegion } : {}),
     ...(options.authApiKey ? { authApiKey: options.authApiKey } : {}),
+    ...(options.profile !== undefined ? { profile: options.profile } : {}),
   }).connect(stream);
   const close = () => connection.close(options.signal?.reason);
   options.signal?.addEventListener('abort', close, { once: true });

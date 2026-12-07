@@ -1,37 +1,62 @@
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, lstat, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+
+import { validateRetractTurnInput } from '@mavis/harness';
 
 import {
   canonicalActiveHistoryRevision,
-  canonicalHistoryRevision,
+  copyCanonicalHistorySnapshotFile,
   inspectCanonicalHistorySequence,
+  verifyCanonicalHistorySnapshotFile,
   type CanonicalHistoryEnvelope,
 } from '../../../sessions/representation/canonical-history-contract.js';
 import { createCanonicalHistoryFileAdapter } from '../../../sessions/representation/canonical-history.js';
-import { scanCanonicalHistoryArtifacts } from './canonical-history-scanner.js';
-import type { SessionRepository } from '../../../sessions/repo/contract.js';
+import {
+  ensureCanonicalHistoryMaterialized,
+  type CanonicalHistoryLegacyMigration,
+} from '../canonical-history-materializer.js';
+import {
+  assertPlannedLineage,
+  scanCanonicalHistoryArtifacts,
+} from './canonical-history-scanner.js';
+import { removeSupersededHistoryMutationReceipts } from '../../../retention/history-mutation-receipt-retention.js';
+import type { SessionRecord, SessionRepository } from '../../../sessions/repo/contract.js';
 import {
   createSessionHistoryLocationResolver,
   type SessionHistoryLocationResolver,
 } from '../session-history-location.js';
-import type { SessionHistoryPaths } from '../session-history-paths.js';
 import {
+  ensureResolvedSessionHistoryPaths,
+  resolveSessionHistoryPaths,
+  utcSessionHistoryRelativeDir,
+  type SessionHistoryPaths,
+} from '../session-history-paths.js';
+import {
+  assertCurrentHistoryRewind,
+  readCurrentHistoryRewind,
+  commitHistoryRewindOwnership,
+  resumeHistoryRewindOwnership,
+  isTurnRetraction,
   decodeHistoryMutationStagingManifest,
   historyMutationStagingPaths,
+  markHistoryMutationPublished,
   toHistoryMutationStagingManifest,
 } from './session-history-staging.js';
 import {
   createSessionHistoryIoLane,
+  createSessionHistoryCompactionBarrier,
+  type SessionHistoryCompactionBarrier,
   type SessionHistoryActivity,
   type SessionHistoryIoLane,
 } from './session-history-coordination.js';
 import {
   planRetractTurn,
   planSettleTurnTail,
+  retractTurnArtifactIndex,
   toTurnHistoryMutationCommit,
-  validateRetractTurnInput,
   type RetractTurnInput,
   type SessionHistorySnapshot,
+  type SessionHistorySnapshotFile,
   type SessionTurnHistoryMutationCommit,
   type SettleTurnTailInput,
 } from './session-turn-history-mutation.js';
@@ -40,9 +65,14 @@ export type {
   RetractTurnInput,
   RetractTurnReason,
   SessionHistorySnapshot,
+  SessionHistorySnapshotFile,
   SessionTurnHistoryMutationCommit,
   SettleTurnTailInput,
 } from './session-turn-history-mutation.js';
+export {
+  canonicalHistoryRecordEntry,
+  type CanonicalHistoryRecordEntry,
+} from './canonical-history-scanner.js';
 
 const SNAPSHOT_NAME = /^g(\d{12})--[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/u;
 
@@ -50,13 +80,17 @@ export interface StagedSessionHistoryRewind {
   readonly sourceGeneration?: number;
   readonly generation: number;
   readonly active: readonly CanonicalHistoryEnvelope[];
-  readonly snapshots: readonly SessionHistorySnapshot[];
+  readonly snapshots: readonly SessionHistorySnapshotFile[];
   readonly sourceRevision: string;
   readonly targetRevision: string;
   readonly operationData?: unknown;
   publish(options?: { readonly allowRevisionChange?: true }): Promise<void>;
 }
 
+/**
+ * The active history in full plus every reachable snapshot as a reference with record entries.
+ * Snapshot records stay on disk; load one generation with `readSnapshotRecords`.
+ */
 export interface SessionHistoryMutationRead {
   readonly activeGeneration: number;
   readonly active: readonly CanonicalHistoryEnvelope[];
@@ -65,8 +99,49 @@ export interface SessionHistoryMutationRead {
   readonly activeSettled: boolean;
 }
 
+/** Reads snapshot records of one Session; each read verifies the revision while streaming. */
+export interface SessionHistorySnapshotReader {
+  read(snapshot: SessionHistorySnapshotFile): Promise<readonly CanonicalHistoryEnvelope[]>;
+  forEach(
+    snapshot: SessionHistorySnapshotFile,
+    visit: (record: CanonicalHistoryEnvelope, index: number) => void | Promise<void>,
+  ): Promise<void>;
+}
+
 export interface SessionHistoryMutationCapability {
+  readonly compactionBarrier: SessionHistoryCompactionBarrier;
   read(sessionId: string): Promise<SessionHistoryMutationRead>;
+  /** Loads one snapshot's records; the revision is checked while the file is streamed. */
+  readSnapshotRecords(
+    sessionId: string,
+    snapshot: SessionHistorySnapshotFile,
+  ): Promise<readonly CanonicalHistoryEnvelope[]>;
+  /** `snapshots` reads inside the frozen section only; it must not be used after capture. */
+  readFrozen<T>(
+    sessionId: string,
+    capture: (
+      history: SessionHistoryMutationRead,
+      snapshots: SessionHistorySnapshotReader,
+    ) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T>;
+  /**
+   * Publishes a new Session's history: snapshots are copied byte for byte from `source`.
+   */
+  stageUnpersisted(input: {
+    readonly target: Pick<SessionRecord, 'sessionId' | 'createdAtMs' | 'historyRelativeDir'>;
+    readonly generation: number;
+    readonly active: readonly CanonicalHistoryEnvelope[];
+    readonly snapshots: readonly SessionHistorySnapshotFile[];
+    readonly source: {
+      readonly sessionId: string;
+    };
+  }): Promise<{
+    readonly historyRelativeDir: string;
+    /** Revision of the active history as written. */
+    readonly targetRevision: string;
+    rollback(): Promise<void>;
+  }>;
   settleTurnTail?(input: SettleTurnTailInput): Promise<SessionTurnHistoryMutationCommit>;
   retractTurn?(input: RetractTurnInput): Promise<SessionTurnHistoryMutationCommit>;
   readForUserMessage?(input: {
@@ -80,7 +155,7 @@ export interface SessionHistoryMutationCapability {
     readonly operationId: string;
     readonly generation: number;
     readonly active: readonly CanonicalHistoryEnvelope[];
-    readonly snapshots: readonly SessionHistorySnapshot[];
+    readonly snapshots: readonly SessionHistorySnapshotFile[];
   }): Promise<{ publish(): Promise<void> }>;
   stageRewind(input: {
     readonly sessionId: string;
@@ -89,7 +164,7 @@ export interface SessionHistoryMutationCapability {
     readonly sourceGeneration?: number;
     readonly generation: number;
     readonly active: readonly CanonicalHistoryEnvelope[];
-    readonly snapshots: readonly SessionHistorySnapshot[];
+    readonly snapshots: readonly SessionHistorySnapshotFile[];
     readonly operationData?: unknown;
   }): Promise<StagedSessionHistoryRewind>;
   resumeRewind?(input: {
@@ -103,6 +178,7 @@ export interface SessionHistoryMutationAdapterOptions {
   readonly sessions: Pick<SessionRepository, 'get'> &
     Partial<Pick<SessionRepository, 'bindHistoryRelativeDir'>>;
   readonly locations?: SessionHistoryLocationResolver;
+  readonly legacyHistory?: CanonicalHistoryLegacyMigration;
   readonly ioLane?: SessionHistoryIoLane;
   readonly activity?: SessionHistoryActivity;
   readonly onRewindCommitted?: (input: {
@@ -124,13 +200,33 @@ export function createSessionHistoryMutationAdapter(
 ): SessionHistoryMutationCapability {
   const files = createCanonicalHistoryFileAdapter();
   const ioLane = options.ioLane ?? createSessionHistoryIoLane();
+  const compactionBarrier = createSessionHistoryCompactionBarrier();
   const locations =
     options.locations ??
     createSessionHistoryLocationResolver({ dataDir: options.dataDir, sessions: options.sessions });
   const context: MutationAdapterContext = { files, ioLane, locations, options };
+  const read = (sessionId: string, cleanupOrphans = true) =>
+    readHistory(context, sessionId, cleanupOrphans);
 
   return {
+    compactionBarrier,
     read: (sessionId) => ioLane.run(sessionId, () => read(sessionId)),
+    readSnapshotRecords: (sessionId, snapshot) =>
+      ioLane.run(sessionId, async () => (await snapshotReader(context, sessionId)).read(snapshot)),
+    readFrozen: (sessionId, capture, signal) =>
+      compactionBarrier.run(
+        sessionId,
+        () =>
+          ioLane.run(sessionId, async () => {
+            signal?.throwIfAborted();
+            const frozen = await read(sessionId, false);
+            signal?.throwIfAborted();
+            return capture(frozen, await snapshotReader(context, sessionId));
+          }),
+        signal,
+      ),
+    stageUnpersisted: (input) =>
+      ioLane.run(input.target.sessionId, () => stageUnpersisted(context, input)),
     settleTurnTail: (input) => ioLane.run(input.sessionId, () => settleTurnTail(input)),
     retractTurn: (input) => ioLane.run(input.sessionId, () => retractTurn(input)),
     readForUserMessage: (input) => readForUserMessageBoundary(context, read, input),
@@ -167,34 +263,6 @@ export function createSessionHistoryMutationAdapter(
     resumeRewind: (input) => ioLane.run(input.sessionId, () => resumeStagedRewind(context, input)),
   };
 
-  async function read(sessionId: string) {
-    const session = await requireSession(options, sessionId);
-    const paths = await locations.ensure(session);
-    const scanned = await scan(paths, sessionId);
-    await cleanupOrphansBestEffort(paths, scanned.orphans);
-    const active = await files.readActiveStrict(paths.messages);
-    const snapshots = await Promise.all(
-      scanned.catalog.artifacts
-        .filter((artifact) => artifact.kind === 'snapshot')
-        .sort((left, right) => left.generation - right.generation)
-        .map(
-          async (artifact): Promise<SessionHistorySnapshot> => ({
-            generation: artifact.generation,
-            fileName: artifact.fileName,
-            revision: artifact.revision,
-            records: await files.readStrict(join(paths.snapshots, artifact.fileName)),
-          }),
-        ),
-    );
-    return {
-      activeGeneration: scanned.catalog.activeGeneration,
-      active,
-      snapshots,
-      revision: canonicalActiveHistoryRevision(active),
-      activeSettled: inspectCanonicalHistorySequence(active).status === 'settled',
-    };
-  }
-
   async function settleTurnTail(
     input: SettleTurnTailInput,
   ): Promise<SessionTurnHistoryMutationCommit> {
@@ -227,7 +295,15 @@ export function createSessionHistoryMutationAdapter(
     const resumed = await resumeTurnRetraction(context, input);
     if (resumed) return resumed;
     const history = await read(input.sessionId);
-    const plan = planRetractTurn(history, input);
+    const targetIndex = retractTurnArtifactIndex(history, input.turnId);
+    const targetSnapshot = history.snapshots[targetIndex];
+    const plan = planRetractTurn(
+      history,
+      input,
+      targetSnapshot
+        ? await (await snapshotReader(context, input.sessionId)).read(targetSnapshot)
+        : undefined,
+    );
     if (plan.status === 'already-retracted') {
       return toTurnHistoryMutationCommit({
         status: plan.status,
@@ -267,38 +343,55 @@ export function createSessionHistoryMutationAdapter(
     });
   }
 
+  /**
+   * A Rewind receipt holds only the new active history and a manifest naming the snapshots it
+   * keeps; snapshots never change after publication, so they stay where they are. A Fork stages
+   * nothing: publication copies the source snapshot files into the target.
+   */
   async function stage(input: StageInput) {
     validatePlan(input.generation, input.active, input.snapshots);
+    assertPlannedLineage(input.generation, input.active, input.snapshots);
     const target = await requireSession(options, input.sessionId);
     const targetPaths = await locations.ensure(target);
-    const staging = await createStaging(targetPaths, input.operationId);
-    try {
-      await writeBundle(staging, input.active, input.snapshots);
-      const stagedScan = await scan(staging, input.sessionId);
-      if (
-        stagedScan.orphans.length > 0 ||
-        stagedScan.catalog.activeGeneration !== input.generation
-      ) {
-        throw new Error('Staged canonical history generation is not reachable');
-      }
-      if (input.kind === 'rewind') {
-        await writeFile(staging.manifest, JSON.stringify(toHistoryMutationStagingManifest(input)), {
+    const sourcePaths =
+      input.kind === 'fork'
+        ? await locations.ensure(await requireSession(options, input.sourceSessionId))
+        : undefined;
+    if (input.kind === 'rewind') {
+      if (!isTurnRetraction(input.operationData))
+        await assertReusedRewindIsCurrent(targetPaths, input.operationId);
+      const previousRewindHash = !isTurnRetraction(input.operationData)
+        ? ((await readCurrentHistoryRewind(targetPaths.sessionDir)) ?? null)
+        : undefined;
+      const staging = await createStaging(targetPaths, input.operationId);
+      try {
+        await writeStagedActive(files, staging.messages, input.active);
+        const manifest = toHistoryMutationStagingManifest({
+          ...input,
+          ...(previousRewindHash === undefined ? {} : { previousRewindHash }),
+        });
+        await writeFile(staging.manifest, JSON.stringify(manifest), {
           encoding: 'utf8',
           mode: 0o600,
         });
+        // An abort retraction may happen while this rewind is recovering; it does not
+        // replace the owning rewind. A new user rewind does.
+        if (!isTurnRetraction(input.operationData))
+          await commitHistoryRewindOwnership(targetPaths.sessionDir, staging.sessionDir, manifest);
+      } catch (error) {
+        await cleanup(staging);
+        throw error;
       }
-    } catch (error) {
-      await cleanup(staging);
-      throw error;
+      await removeSupersededHistoryMutationReceipts(targetPaths.sessionDir, input.operationId);
     }
     let published = false;
     return {
-      staging,
       publish: (publishOptions?: { readonly allowRevisionChange?: true }) =>
         ioLane.run(input.sessionId, async () => {
           if (published) return;
           if (input.kind === 'fork') {
-            await publishFork(context, targetPaths, input);
+            if (!sourcePaths) throw new Error('Fork source history location is missing');
+            await publishFork(context, sourcePaths, targetPaths, input);
             await observeForkCommittedBestEffort(options, input);
           } else {
             await publishRewind(context, targetPaths, input, publishOptions);
@@ -306,10 +399,111 @@ export function createSessionHistoryMutationAdapter(
           }
           published = true;
           options.activity?.notify(input.sessionId);
-          if (input.kind === 'fork') await cleanup(staging);
         }),
     };
   }
+}
+
+async function readHistory(
+  { files, locations, options }: MutationAdapterContext,
+  sessionId: string,
+  cleanupOrphans = true,
+) {
+  const session = await requireSession(options, sessionId);
+  const paths = await locations.ensure(session);
+  let active = await files.readTargetStrict(paths.messages);
+  if (active === undefined) {
+    if ((await readDirectoryIfPresent(paths.snapshots)).length > 0) {
+      throw new Error('Canonical history active file is missing while snapshots exist');
+    }
+    if (options.legacyHistory) {
+      await ensureCanonicalHistoryMaterialized({
+        sessionId,
+        paths,
+        files,
+        legacyHistory: options.legacyHistory,
+        nowMs: Date.now,
+      });
+      active = await files.readActiveStrict(paths.messages);
+    } else {
+      return {
+        activeGeneration: 0,
+        active: [],
+        snapshots: [],
+        revision: canonicalActiveHistoryRevision([]),
+        activeSettled: true,
+      };
+    }
+  }
+  const scanned = await scan(paths, sessionId, { collectEntries: true });
+  if (cleanupOrphans) await cleanupOrphansBestEffort(paths, scanned.orphans);
+  const snapshots = scanned.catalog.artifacts
+    .filter((artifact) => artifact.kind === 'snapshot')
+    .sort((left, right) => left.generation - right.generation)
+    .map(
+      (artifact): SessionHistorySnapshot => ({
+        generation: artifact.generation,
+        fileName: artifact.fileName,
+        revision: artifact.revision,
+        entries: scanned.snapshotEntries?.get(artifact.fileName) ?? [],
+      }),
+    );
+  return {
+    activeGeneration: scanned.catalog.activeGeneration,
+    active,
+    snapshots,
+    revision: canonicalActiveHistoryRevision(active),
+    activeSettled: inspectCanonicalHistorySequence(active).status === 'settled',
+  };
+}
+
+async function stageUnpersisted(
+  context: MutationAdapterContext,
+  input: Parameters<SessionHistoryMutationCapability['stageUnpersisted']>[0],
+): ReturnType<SessionHistoryMutationCapability['stageUnpersisted']> {
+  const { ioLane, options } = context;
+  validatePlan(input.generation, input.active, input.snapshots);
+  if (await options.sessions.get(input.target.sessionId)) {
+    throw new Error('Unpersisted history target Session already exists');
+  }
+  // Only archived generations are copied from the source; an empty lineage needs no source.
+  const sourcePaths =
+    input.snapshots.length > 0
+      ? await context.locations.ensure(await requireSession(options, input.source.sessionId))
+      : undefined;
+  const historyRelativeDir =
+    input.target.historyRelativeDir ??
+    utcSessionHistoryRelativeDir(input.target.sessionId, input.target.createdAtMs);
+  const target = {
+    ...input.target,
+    historyRelativeDir,
+    updatedAtMs: input.target.createdAtMs,
+  };
+  const paths = resolveSessionHistoryPaths(options.dataDir, target);
+  await mkdir(dirname(paths.sessionDir), { recursive: true, mode: 0o700 });
+  // Exclusive creation establishes ownership; never overwrite or clean up an existing directory.
+  await mkdir(paths.sessionDir, { mode: 0o700 });
+  let targetRevision: string;
+  try {
+    ensureResolvedSessionHistoryPaths(paths, target);
+    if (sourcePaths) await copySnapshotFiles(sourcePaths, paths, input.snapshots);
+    assertPlannedLineage(input.generation, input.active, input.snapshots);
+    await writeFile(paths.messages, jsonl(input.active), { encoding: 'utf8', mode: 0o600 });
+    await validatePublished(paths, target.sessionId, input.generation, true);
+    targetRevision = canonicalActiveHistoryRevision(input.active);
+  } catch (error) {
+    await cleanup(paths);
+    throw error;
+  }
+  return {
+    historyRelativeDir,
+    targetRevision,
+    rollback: () =>
+      ioLane.run(target.sessionId, async () => {
+        if (await options.sessions.get(target.sessionId)) return;
+        await cleanup(paths);
+      }),
+  };
 }
 
 interface MutationPublicationContext {
@@ -375,26 +569,17 @@ async function resumeStagedRewind(
   const raw = await readOptionalFile(staging.manifest);
   if (raw === undefined) return undefined;
   const manifest = decodeHistoryMutationStagingManifest(raw, input);
+  if (!isTurnRetraction(manifest.operationData))
+    await resumeHistoryRewindOwnership(targetPaths.sessionDir, staging.sessionDir, manifest);
   const active = await context.files.readActiveStrict(staging.messages);
-  const snapshots = await Promise.all(
-    manifest.snapshots.map(
-      async (snapshot): Promise<SessionHistorySnapshot> => ({
-        ...snapshot,
-        records: await context.files.readStrict(join(staging.snapshots, snapshot.fileName)),
-      }),
-    ),
-  );
+  // Receipts from earlier versions also hold snapshot copies; publication verifies the
+  // Session's own snapshot files instead, so the copies are never read.
+  const snapshots = manifest.snapshots;
   validatePlan(manifest.generation, active, snapshots);
   if (canonicalActiveHistoryRevision(active) !== manifest.targetRevision) {
     throw new Error('Staged canonical history target revision changed');
   }
-  const stagedScan = await scan(staging, input.sessionId);
-  if (
-    stagedScan.orphans.length > 0 ||
-    stagedScan.catalog.activeGeneration !== manifest.generation
-  ) {
-    throw new Error('Staged canonical history generation is not reachable');
-  }
+  assertPlannedLineage(manifest.generation, active, snapshots);
   const stageInput: RewindStageInput = {
     kind: 'rewind',
     sessionId: input.sessionId,
@@ -454,6 +639,18 @@ async function resumeTurnRetraction(
   });
 }
 
+async function assertReusedRewindIsCurrent(
+  paths: SessionHistoryPaths,
+  operationId: string,
+): Promise<void> {
+  try {
+    await lstat(historyMutationStagingPaths(paths, operationId).manifest);
+    await assertCurrentHistoryRewind(paths.sessionDir, operationId);
+  } catch (error) {
+    if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+  }
+}
+
 function decodeTurnRetractionReceipt(data: unknown, input: RetractTurnInput): readonly string[] {
   const reason = isRecord(data) ? data.reason : undefined;
   const deletedMessageIds = isRecord(data) ? data.deletedMessageIds : undefined;
@@ -474,6 +671,7 @@ function decodeTurnRetractionReceipt(data: unknown, input: RetractTurnInput): re
 
 async function publishFork(
   context: MutationPublicationContext,
+  sourcePaths: SessionHistoryPaths,
   paths: SessionHistoryPaths,
   input: StageInput,
 ): Promise<void> {
@@ -487,16 +685,7 @@ async function publishFork(
   ) {
     throw new Error('Fork target canonical history already contains a different revision');
   }
-  await mkdir(paths.snapshots, { recursive: true, mode: 0o700 });
-  await Promise.all(
-    input.snapshots.map(async (snapshot) => {
-      const path = join(paths.snapshots, snapshot.fileName);
-      const publication = await context.files.publishSnapshot(path, snapshot.records);
-      if (publication === 'already-exists') {
-        await assertSnapshotRevision(path, snapshot.revision);
-      }
-    }),
-  );
+  await copySnapshotFiles(sourcePaths, paths, input.snapshots);
   if (initializedEmptyTarget && input.active.length > 0) {
     await context.files.replaceActive(paths.messages, input.active);
   } else if (!existing) {
@@ -525,6 +714,8 @@ async function publishRewind(
   input: RewindStageInput,
   publishOptions?: { readonly allowRevisionChange?: true },
 ): Promise<void> {
+  if (!isTurnRetraction(input.operationData))
+    await assertCurrentHistoryRewind(paths.sessionDir, input.operationId);
   const current = await context.files.readActiveStrict(paths.messages);
   const currentRevision = canonicalActiveHistoryRevision(current);
   const nextRevision = canonicalActiveHistoryRevision(input.active);
@@ -535,16 +726,45 @@ async function publishRewind(
   ) {
     throw new Error('Canonical history revision changed before Rewind publication');
   }
-  await Promise.all(
-    input.snapshots.map((snapshot) =>
-      assertSnapshotRevision(join(paths.snapshots, snapshot.fileName), snapshot.revision),
-    ),
-  );
+  await assertStagedRewindReachable(paths, input);
   if (currentRevision !== nextRevision) {
     await context.files.replaceActive(paths.messages, input.active);
   }
   await removeSnapshotsExcept(paths, new Set(input.snapshots.map((snapshot) => snapshot.fileName)));
   await validatePublished(paths, input.sessionId, input.generation, false);
+  await markHistoryMutationPublished(
+    historyMutationStagingPaths(paths, input.operationId).sessionDir,
+    nextRevision,
+  );
+}
+
+/**
+ * Scans the staged active history against the Session's own snapshots before anything is
+ * replaced or removed. The scan streams one record at a time, so the retained lineage never
+ * sits in memory, and it must reach exactly the snapshots the plan keeps.
+ */
+async function assertStagedRewindReachable(
+  paths: SessionHistoryPaths,
+  input: RewindStageInput,
+): Promise<void> {
+  const { catalog } = await scan(
+    { ...paths, messages: historyMutationStagingPaths(paths, input.operationId).messages },
+    input.sessionId,
+  );
+  const reached = catalog.artifacts.filter((artifact) => artifact.kind === 'snapshot');
+  if (
+    catalog.activeGeneration !== input.generation ||
+    reached.length !== input.snapshots.length ||
+    input.snapshots.some(
+      (snapshot) =>
+        !reached.some(
+          (artifact) =>
+            artifact.fileName === snapshot.fileName && artifact.revision === snapshot.revision,
+        ),
+    )
+  ) {
+    throw new Error('Staged canonical history generation is not reachable');
+  }
 }
 
 async function validatePublished(
@@ -592,7 +812,7 @@ function containsMessage(snapshot: SessionHistoryMutationRead, messageId: string
   return (
     snapshot.active.some((envelope) => envelope.message_id === messageId) ||
     snapshot.snapshots.some((entry) =>
-      entry.records.some((envelope) => envelope.message_id === messageId),
+      entry.entries.some((record) => record.messageId === messageId),
     )
   );
 }
@@ -606,7 +826,7 @@ interface ForkStageInput {
   readonly operationId: string;
   readonly generation: number;
   readonly active: readonly CanonicalHistoryEnvelope[];
-  readonly snapshots: readonly SessionHistorySnapshot[];
+  readonly snapshots: readonly SessionHistorySnapshotFile[];
 }
 
 interface RewindStageInput extends Omit<ForkStageInput, 'kind' | 'sourceSessionId'> {
@@ -647,10 +867,11 @@ async function observeForkCommittedBestEffort(
   }
 }
 
+/** Snapshot revisions are verified against the files when they are published or copied. */
 function validatePlan(
   generation: number,
   active: readonly CanonicalHistoryEnvelope[],
-  snapshots: readonly SessionHistorySnapshot[],
+  snapshots: readonly SessionHistorySnapshotFile[],
 ): void {
   if (!Number.isSafeInteger(generation) || generation < 0) {
     throw new Error('Invalid history generation');
@@ -658,40 +879,77 @@ function validatePlan(
   if (new Set(snapshots.map((snapshot) => snapshot.generation)).size !== snapshots.length) {
     throw new Error('Duplicate snapshot generation');
   }
-  snapshots.forEach((snapshot) => {
-    const match = SNAPSHOT_NAME.exec(snapshot.fileName);
-    if (!match || Number(match[1]) !== snapshot.generation) {
-      throw new Error(`Invalid canonical snapshot identity: ${snapshot.fileName}`);
-    }
-    if (canonicalHistoryRevision(snapshot.records) !== snapshot.revision) {
-      throw new Error(`Canonical snapshot revision mismatch: ${snapshot.fileName}`);
-    }
-  });
+  snapshots.forEach(assertSnapshotIdentity);
   void canonicalActiveHistoryRevision(active);
 }
 
-async function writeBundle(
-  paths: SessionHistoryPaths,
-  active: readonly CanonicalHistoryEnvelope[],
-  snapshots: readonly SessionHistorySnapshot[],
-): Promise<void> {
-  await mkdir(paths.snapshots, { recursive: true, mode: 0o700 });
-  await writeFile(paths.messages, jsonl(active), { encoding: 'utf8', mode: 0o600 });
-  await Promise.all(
-    snapshots.map((snapshot) =>
-      writeFile(join(paths.snapshots, snapshot.fileName), jsonl(snapshot.records), {
-        encoding: 'utf8',
-        mode: 0o600,
-      }),
-    ),
-  );
+/** A snapshot's file name must carry its generation before the name is joined to a path. */
+function assertSnapshotIdentity(snapshot: SessionHistorySnapshotFile): void {
+  const match = SNAPSHOT_NAME.exec(snapshot.fileName);
+  if (!match || Number(match[1]) !== snapshot.generation) {
+    throw new Error(`Invalid canonical snapshot identity: ${snapshot.fileName}`);
+  }
 }
 
-async function assertSnapshotRevision(path: string, expectedRevision: string): Promise<void> {
-  const records = await createCanonicalHistoryFileAdapter().readStrict(path);
-  if (canonicalHistoryRevision(records) !== expectedRevision) {
-    throw new Error(`Canonical snapshot revision changed: ${path}`);
+/** Writes the staged active history and reads it back strictly before it becomes a receipt. */
+async function writeStagedActive(
+  files: MutationPublicationContext['files'],
+  path: string,
+  active: readonly CanonicalHistoryEnvelope[],
+): Promise<void> {
+  await writeFile(path, jsonl(active), { encoding: 'utf8', mode: 0o600 });
+  const staged = await files.readActiveStrict(path);
+  if (canonicalActiveHistoryRevision(staged) !== canonicalActiveHistoryRevision(active)) {
+    throw new Error('Staged canonical history does not match its plan');
   }
+}
+
+/**
+ * Copies every planned snapshot into a new Session, byte for byte. A copy keeps its revision, so
+ * the snapshots are independent of each other and need no ordering. Each copy is checked against
+ * its planned revision before it becomes visible, so a wrong plan or a source changed since the
+ * scan fails here, before the active history is written. A source the scan already verified and
+ * that has not changed since is compared byte for byte instead of being hashed again.
+ */
+async function copySnapshotFiles(
+  sourcePaths: SessionHistoryPaths,
+  paths: SessionHistoryPaths,
+  snapshots: readonly SessionHistorySnapshotFile[],
+): Promise<void> {
+  await mkdir(paths.snapshots, { recursive: true, mode: 0o700 });
+  for (const snapshot of snapshots) {
+    await copyCanonicalHistorySnapshotFile(
+      join(sourcePaths.snapshots, snapshot.fileName),
+      join(paths.snapshots, snapshot.fileName),
+      snapshot.revision,
+    );
+  }
+}
+
+async function snapshotReader(
+  context: MutationAdapterContext,
+  sessionId: string,
+): Promise<SessionHistorySnapshotReader> {
+  const session = await requireSession(context.options, sessionId);
+  const paths = await context.locations.ensure(session);
+  const forEach: SessionHistorySnapshotReader['forEach'] = async (snapshot, visit) => {
+    assertSnapshotIdentity(snapshot);
+    await verifyCanonicalHistorySnapshotFile(
+      join(paths.snapshots, snapshot.fileName),
+      snapshot.revision,
+      visit,
+    );
+  };
+  return {
+    forEach,
+    read: async (snapshot) => {
+      const records: CanonicalHistoryEnvelope[] = [];
+      await forEach(snapshot, (record) => {
+        records.push(record);
+      });
+      return records;
+    },
+  };
 }
 
 async function removeSnapshotsExcept(
@@ -729,12 +987,20 @@ async function cleanupOrphansBestEffort(
   );
 }
 
-function scan(paths: SessionHistoryPaths, sessionId: string) {
-  return scanCanonicalHistoryArtifacts({
-    activePath: paths.messages,
-    snapshotsPath: paths.snapshots,
-    sessionId,
-  });
+function scan(
+  paths: SessionHistoryPaths,
+  sessionId: string,
+  options?: { readonly collectEntries?: boolean },
+) {
+  return scanCanonicalHistoryArtifacts(
+    {
+      activePath: paths.messages,
+      snapshotsPath: paths.snapshots,
+      sessionId,
+    },
+    undefined,
+    options,
+  );
 }
 
 async function cleanup(paths: SessionHistoryPaths): Promise<void> {

@@ -17,8 +17,6 @@ import { Type, type Static } from '@sinclair/typebox';
 import { prepareEditArguments } from './edit-prepare-arguments.js';
 import type { ToolDefinition } from './types.js';
 
-// ─── read ───────────────────────────────────────────────────────────────
-
 export const ReadToolDef = {
   name: 'read',
   executionMode: 'parallel',
@@ -45,8 +43,6 @@ export const ReadToolDef = {
 } as const satisfies ToolDefinition;
 export type ReadToolInput = Static<typeof ReadToolDef.schema>;
 
-// ─── write ──────────────────────────────────────────────────────────────
-
 export const WriteToolDef = {
   name: 'write',
   executionMode: 'sequential',
@@ -67,8 +63,6 @@ export const WriteToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type WriteToolInput = Static<typeof WriteToolDef.schema>;
-
-// ─── edit ───────────────────────────────────────────────────────────────
 
 const EditToolSchema = Type.Object({
   path: Type.String({ description: 'Absolute or workspace-relative file path.' }),
@@ -103,8 +97,6 @@ export const EditToolDef = {
 } as const satisfies ToolDefinition;
 export type EditToolInput = Static<typeof EditToolDef.schema>;
 
-// ─── bash ───────────────────────────────────────────────────────────────
-
 export const BashToolDef = {
   name: 'bash',
   executionMode: 'sequential',
@@ -121,8 +113,6 @@ export const BashToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type BashToolInput = Static<typeof BashToolDef.schema>;
-
-// ─── grep ───────────────────────────────────────────────────────────────
 
 export const GrepToolDef = {
   name: 'grep',
@@ -149,8 +139,6 @@ export const GrepToolDef = {
 } as const satisfies ToolDefinition;
 export type GrepToolInput = Static<typeof GrepToolDef.schema>;
 
-// ─── glob ───────────────────────────────────────────────────────────────
-
 export const GlobToolDef = {
   name: 'glob',
   executionMode: 'parallel',
@@ -163,8 +151,6 @@ export const GlobToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type GlobToolInput = Static<typeof GlobToolDef.schema>;
-
-// ─── todowrite ──────────────────────────────────────────────────────────
 
 /**
  * `todowrite`: Session-scoped TODO list tool with the same name and shape as Pi / OpenCode /
@@ -202,8 +188,6 @@ export const TodoWriteToolDef = {
   }),
 } as const satisfies ToolDefinition;
 export type TodoWriteToolInput = Static<typeof TodoWriteToolDef.schema>;
-
-// ─── task ───────────────────────────────────────────────────────────────
 
 /**
  * `task` —— Pi / OpenCode / reference-CLI-compatible sub-agent delegation tool.

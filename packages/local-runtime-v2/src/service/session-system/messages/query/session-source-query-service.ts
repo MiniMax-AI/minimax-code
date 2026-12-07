@@ -74,9 +74,30 @@ export class SessionSourceQueryService {
     if (!(await this.options.sources.hasOccurrence(sessionId, messageId, toolCallId))) {
       return undefined;
     }
-    const message = await this.options.messages.get(sessionId, messageId);
-    const toolCall = message ? findToolCall(message, toolCallId) : undefined;
+    const toolCall = await this.findStoredToolCall(sessionId, messageId, toolCallId);
     return toolCall ? { messageId, toolCall } : undefined;
+  }
+
+  /**
+   * The stored tool call of a canonical message, whether or not it produced a
+   * source record. Serves full-result reads of wire-truncated tool results.
+   */
+  async getToolCall(
+    sessionId: string,
+    messageId: string,
+    toolCallId: string,
+  ): Promise<Readonly<Record<string, unknown>> | undefined> {
+    await this.assertReadable(sessionId);
+    return this.findStoredToolCall(sessionId, messageId, toolCallId);
+  }
+
+  private async findStoredToolCall(
+    sessionId: string,
+    messageId: string,
+    toolCallId: string,
+  ): Promise<Readonly<Record<string, unknown>> | undefined> {
+    const message = await this.options.messages.get(sessionId, messageId);
+    return message ? findToolCall(message, toolCallId) : undefined;
   }
 
   private async assertReadable(sessionId: string): Promise<void> {

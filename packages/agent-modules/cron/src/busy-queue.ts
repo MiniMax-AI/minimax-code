@@ -1,6 +1,5 @@
 import { logger, backgroundCtx } from './host-utils.js';
 
-/** TTL for queued entries — 30 minutes */
 export const TTL_MS = 30 * 60 * 1000;
 
 export type BusyQueueDrainResult = 'sent' | 'expired' | 'removed' | 'replaced' | 'failed';
@@ -118,7 +117,6 @@ export class BusyQueue {
       this.queue.delete(k);
     }
 
-    // Execute surviving entries
     for (const entry of toExecute) {
       try {
         await entry.sendFn();
@@ -137,12 +135,10 @@ export class BusyQueue {
     }
   }
 
-  /** Total entries in the queue */
   size(): number {
     return this.queue.size;
   }
 
-  /** Entries queued for a specific session */
   getQueuedCount(sessionId: string): number {
     let count = 0;
     for (const entry of this.queue.values()) {

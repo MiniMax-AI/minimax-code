@@ -1,5 +1,7 @@
 import type {
   CommittedQueueResult,
+  QueueCommittedFact,
+  QueueEnqueueBatchInput,
   QueueEnqueueInput,
   QueueEnqueueResult,
   QueueExecutionSnapshot,
@@ -19,6 +21,7 @@ import { isFutureQueueExpiry } from './policy.js';
 export interface QueueSessionRecord extends QueueSessionRef {
   readonly runtime: string;
   readonly sessionKind?: string;
+  readonly sessionType?: 'root' | 'branch';
   readonly workspaceDir?: string;
   readonly effectiveModel?: string | null;
   readonly effectiveModelVariant?: string | null;
@@ -35,6 +38,9 @@ export interface QueueServiceOptions {
   readonly resolveModel?: (
     session: QueueSessionRecord,
     model?: QueueModelOverride,
+    input?: QueueEnqueueInput,
+    /** True when a queued item explicitly changes or clears its model. */
+    explicitModelUpdate?: boolean,
   ) => QueueModelOverride | undefined | Promise<QueueModelOverride | undefined>;
   readonly sessions: QueueSessionReader;
   readonly nowMs?: () => number;
@@ -50,13 +56,29 @@ export type QueueServiceFailureReason =
   | 'data-corrupt'
   | 'model-invalid';
 
+export interface QueueServiceModelInvalidDetails {
+  readonly model?: {
+    readonly providerId: string;
+    readonly modelId: string;
+  };
+  readonly modelSource?: 'agent' | 'runtime-default';
+}
+
 export class QueueServiceError extends Error {
+  readonly code: QueueServiceFailureReason;
+  readonly model?: QueueServiceModelInvalidDetails['model'];
+  readonly modelSource?: QueueServiceModelInvalidDetails['modelSource'];
+
   constructor(
     readonly reason: QueueServiceFailureReason,
     message: string,
+    details: QueueServiceModelInvalidDetails = {},
   ) {
     super(message);
     this.name = 'QueueServiceError';
+    this.code = reason;
+    this.model = details.model;
+    this.modelSource = details.modelSource;
   }
 }
 
@@ -107,17 +129,58 @@ export class QueueService {
     this.assertFutureExpiry(input.expiresAt);
     return this.useStore(async () => {
       if (!this.options.resolveModel) return this.options.store.enqueue(input);
-      const existing = input.clientRequestId
-        ? await this.options.store.findByClientRequestId(
-            input.session.sessionId,
-            input.clientRequestId,
-          )
-        : undefined;
-      const model = existing?.value
-        ? existing.value.model
-        : await this.resolveModel(input.session.sessionId, input.model);
-      const result = await this.options.store.enqueue({ ...input, model });
-      return { value: result.value, facts: [...(existing?.facts ?? []), ...result.facts] };
+      const resolved = await this.resolveAdmissionModel(input);
+      const result = await this.options.store.enqueue({ ...input, model: resolved.model });
+      return { value: result.value, facts: [...resolved.facts, ...result.facts] };
+    });
+  }
+
+  /**
+   * The model one admission persists, plus the committed facts its idempotency
+   * lookup produced.
+   *
+   * A replay of an existing `clientRequestId` keeps the model the row already
+   * has; anything else resolves one. Both `enqueue` and `enqueueBatch` share
+   * this so the single and multi-item paths cannot drift on the rule, and the
+   * lookup's facts are returned rather than dropped — they belong to the same
+   * commit the caller reports.
+   */
+  private async resolveAdmissionModel(input: QueueEnqueueInput): Promise<{
+    model: QueueEnqueueInput['model'];
+    facts: readonly QueueCommittedFact[];
+  }> {
+    const existing = input.clientRequestId
+      ? await this.options.store.findByClientRequestId(
+          input.session.sessionId,
+          input.clientRequestId,
+        )
+      : undefined;
+    const model = existing?.value
+      ? existing.value.model
+      : await this.resolveModel(input.session.sessionId, input.model, input);
+    return { model, facts: existing?.facts ?? [] };
+  }
+
+  /**
+   * All-or-nothing multi-item admission. Model resolution runs before the
+   * transaction opens, with the same idempotency rule as a single enqueue (an
+   * existing row keeps its model), so a failed resolution persists nothing.
+   */
+  enqueueBatch(
+    input: QueueEnqueueBatchInput,
+  ): Promise<CommittedQueueResult<readonly QueueEnqueueResult[]>> {
+    for (const one of input.inputs) this.assertFutureExpiry(one.expiresAt);
+    return this.useStore(async () => {
+      if (!this.options.resolveModel) return this.options.store.enqueueBatch(input);
+      const resolved: QueueEnqueueInput[] = [];
+      const lookupFacts: QueueCommittedFact[] = [];
+      for (const one of input.inputs) {
+        const admission = await this.resolveAdmissionModel(one);
+        lookupFacts.push(...admission.facts);
+        resolved.push({ ...one, model: admission.model });
+      }
+      const result = await this.options.store.enqueueBatch({ ...input, inputs: resolved });
+      return { value: result.value, facts: [...lookupFacts, ...result.facts] };
     });
   }
 
@@ -128,7 +191,12 @@ export class QueueService {
     return this.useStore(async () => {
       if (!this.options.resolveModel || input.model === undefined)
         return this.options.store.updateQueued(input);
-      const model = await this.resolveModel(input.sessionId, input.model ?? undefined);
+      const model = await this.resolveModel(
+        input.sessionId,
+        input.model ?? undefined,
+        undefined,
+        true,
+      );
       return this.options.store.updateQueued({ ...input, model: model ?? null });
     });
   }
@@ -180,9 +248,11 @@ export class QueueService {
   private async resolveModel(
     sessionId: string,
     model?: QueueModelOverride,
+    input?: QueueEnqueueInput,
+    explicitModelUpdate?: boolean,
   ): Promise<QueueModelOverride | undefined> {
     const session = await this.requireMutableSession(sessionId);
-    return this.options.resolveModel?.(session, model);
+    return this.options.resolveModel?.(session, model, input, explicitModelUpdate);
   }
 
   private async useStore<T>(

@@ -44,6 +44,14 @@ export interface SkillCatalogWindowPlanInput {
    */
   readonly commit: boolean;
   /**
+   * Read-only builds only: show the catalog the Session's next Turn would get. A
+   * window that Turn would restart (context window or the prompt before the
+   * catalog changed) is rendered from the live Skills instead of repeating the
+   * frozen catalog. The state still never changes. Used by prompt previews; side
+   * calls that share a Turn's prefix keep the frozen catalog.
+   */
+  readonly predictNextTurn?: boolean;
+  /**
    * False: shadow mode. The catalog is a fresh render every Turn and there is no
    * update, but the outcome is still computed against a shadow window.
    */
@@ -97,7 +105,6 @@ export interface SkillCatalogWindowPlan {
   readonly catalog: string;
   /** The `<system-reminder>` skill-availability update to append to the current user message; absent when nothing new is due. */
   readonly notice?: string;
-  /** Render result of `catalog`. */
   readonly render: LocalSkillsCatalogRenderResult;
   readonly outcome: SkillCatalogWindowOutcome;
 }
@@ -140,17 +147,9 @@ export async function planSkillCatalogWindow(
     noteSkillCatalogNoticeInHistory(input.sessionId, input.historyHasNotice);
   const turnChange = { previous: state.turn?.live, live };
   const current = state.window;
-  let reason: RestartReason | undefined;
-  if (!current) reason = startReason(state, input.firstTurn);
-  // The prompt showed fresh renders, not this window's catalog.
-  else if (input.freeze && state.turn?.shadow) reason = 'no-state';
-  // Only the budget the window derives from it shapes the catalog.
-  else if (
-    resolveSkillCatalogBudgetTokens(current.contextWindowTokens) !==
-    resolveSkillCatalogBudgetTokens(input.contextWindowTokens)
-  ) {
-    reason = 'context-window';
-  } else if (current.upstreamFingerprint !== input.upstreamFingerprint) reason = 'upstream-changed';
+  let reason: RestartReason | undefined = current
+    ? restartReason(state, current, input)
+    : startReason(state, input.firstTurn);
   // Turning the freeze off (the rollback switch) shows the live catalog from now
   // on, but the newest update may still say a Skill is unavailable: one all-clear
   // update supersedes it, then shadow Turns send none.
@@ -231,14 +230,20 @@ export async function planSkillCatalogWindow(
   };
 }
 
-/** A read-only build: the frozen catalog (fresh in shadow mode), never an update or a state change. */
+/**
+ * A read-only build: the frozen catalog (fresh in shadow mode), never an update
+ * or a state change. Predicting the next Turn, a window it would restart renders
+ * live like a new window.
+ */
 async function planReadOnly(
   input: SkillCatalogWindowPlanInput,
   live: SkillSnapshot,
 ): Promise<SkillCatalogWindowPlan> {
   const state = peekSkillCatalogSessionState(input.sessionId);
-  if (state?.window) {
-    const current = state.window;
+  const current = state?.window;
+  const restart =
+    current && state && input.predictNextTurn ? restartReason(state, current, input) : undefined;
+  if (current && state && !restart) {
     const render = input.freeze ? current.render : freshRender(input, current);
     const deviation = skillDeviation(current.entries, live, state.addedInWindow);
     return {
@@ -252,13 +257,31 @@ async function planReadOnly(
     catalog: render.catalog,
     render,
     outcome: outcomeOf(
-      'started',
-      startReason(state, input.firstTurn),
+      restart ? 'resynced' : 'started',
+      restart ?? startReason(state, input.firstTurn),
       NO_DEVIATION,
       input,
       undefined,
     ),
   };
+}
+
+/** Why a Turn restarts the window in effect; undefined when it continues it. */
+function restartReason(
+  state: Readonly<SkillCatalogSessionState>,
+  current: FrozenSkillCatalog,
+  input: SkillCatalogWindowPlanInput,
+): RestartReason | undefined {
+  // The prompt showed fresh renders, not this window's catalog.
+  if (input.freeze && state.turn?.shadow) return 'no-state';
+  // Only the budget the window derives from it shapes the catalog.
+  if (
+    resolveSkillCatalogBudgetTokens(current.contextWindowTokens) !==
+    resolveSkillCatalogBudgetTokens(input.contextWindowTokens)
+  ) {
+    return 'context-window';
+  }
+  return current.upstreamFingerprint !== input.upstreamFingerprint ? 'upstream-changed' : undefined;
 }
 
 /** Why a Session without a window in effect starts one. */

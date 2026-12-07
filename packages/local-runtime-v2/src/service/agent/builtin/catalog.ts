@@ -1,7 +1,12 @@
+import { normalizeWindowsShellBase } from '../../agent-shell/index.js';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  parseAgentCoordinationConfig,
+  type AgentCoordinationConfig,
+} from '@mavis/shared/agent-coordination';
 import {
   isAgentBuiltinToolEnabled,
   parseAgentCapabilityConfig,
@@ -20,6 +25,7 @@ import type {
   AgentPromptSnapshot,
   AgentPromptChannel,
   AgentStoreIdentity,
+  AgentSurfaceFlags,
   BuiltinAgentDefinition,
 } from '../contracts.js';
 import {
@@ -27,11 +33,14 @@ import {
   FEATURE_FILES,
   PRIMARY_AGENT_NAME,
   PTC_SECTION_FILE,
+  builtinSurfaceFlagPreset,
   canonicalBuiltinName,
   defaultLocale,
   legacyNamesFor,
   surfacePromptFiles,
   toSurfaceRenderInput,
+  type BuiltinAgentPromptParts,
+  type BuiltinAgentRenderer,
   type BuiltinRenderInput,
   type BuiltinPromptReadScope,
   type BuiltinSurfaceRenderInput,
@@ -43,6 +52,8 @@ import {
   stripFrontmatter,
 } from './prompt-renderer.js';
 import { captureLocalPromptAssets } from './prompt-assets.js';
+import { parseAgentSurfaceSwitches } from '../storage/agent-surface-switches.js';
+import { BUILTIN_AGENT_RENDERERS } from './renderers.js';
 import type { PromptFileReader } from '../../prompt-config/index.js';
 
 export {
@@ -56,6 +67,8 @@ export interface BuiltinCatalogOptions {
   readonly freezeLocalPrompts?: boolean;
   /** Reads a selected Prompt version without exposing remote templates on disk. */
   readonly promptFileReader?: PromptFileReader;
+  /** Built-in Agents that render their own prompt; defaults to the bundled registrations. */
+  readonly renderers?: ReadonlyMap<string, BuiltinAgentRenderer>;
 }
 
 export interface BuiltinRenderOutput {
@@ -92,12 +105,18 @@ export class BuiltinAgentCatalog {
   private readonly assetsDirOverride: string | undefined;
   private readonly promptFileReader: PromptFileReader | undefined;
   private readonly freezeLocalPrompts: boolean;
+  private readonly renderers: ReadonlyMap<string, BuiltinAgentRenderer>;
   private localPromptAssets?: Promise<ReadonlyMap<string, string>>;
+  private cachedAssetsKey?: string;
+  private cachedAssetsDir?: Promise<string>;
+  private cachedRoster?: Promise<string[]>;
+  private readonly cachedDefinitions = new Map<string, Promise<BuiltinAgentDefinition>>();
 
   constructor(options: BuiltinCatalogOptions = {}) {
     this.assetsDirOverride = options.assetsDir?.trim() || undefined;
     this.promptFileReader = options.promptFileReader;
     this.freezeLocalPrompts = options.freezeLocalPrompts === true;
+    this.renderers = options.renderers ?? BUILTIN_AGENT_RENDERERS;
   }
 
   async frozenPromptSource(): Promise<PromptSnapshotSource | undefined> {
@@ -133,13 +152,28 @@ export class BuiltinAgentCatalog {
 
   async readDefinition(name: string): Promise<BuiltinAgentDefinition> {
     const canonical = canonicalBuiltinName(name);
+    this.ensureAssetCacheScope();
+    const existing = this.cachedDefinitions.get(canonical);
+    if (existing) return existing;
+    const pending = this.loadDefinition(canonical, name);
+    this.cachedDefinitions.set(canonical, pending);
+    pending.catch(() => {
+      if (this.cachedDefinitions.get(canonical) === pending) {
+        this.cachedDefinitions.delete(canonical);
+      }
+    });
+    return pending;
+  }
+
+  private async loadDefinition(canonical: string, requestedName: string): Promise<BuiltinAgentDefinition> {
     if (!(await this.readRoster()).includes(canonical)) {
-      throw new Error(`Built-in Agent definition is not in the roster: ${name}`);
+      throw new Error(`Built-in Agent definition is not in the roster: ${requestedName}`);
     }
     const agentDir = join(await this.assetsDir(), canonical);
     const persona = await this.readLocalizedPersona(agentDir, 'en');
     const frontmatter = parseFrontmatter(persona ?? '').frontmatter;
-    const { capabilityOverride, preloadSkills } = await this.readAgentSelectors(agentDir);
+    const { capabilityOverride, coordination, preloadSkills, surfaceFlags } =
+      await this.readAgentConfig(agentDir, canonical);
     const identity: AgentStoreIdentity = {
       ...(typeof frontmatter.display_name === 'string'
         ? { displayName: frontmatter.display_name }
@@ -155,16 +189,22 @@ export class BuiltinAgentCatalog {
       legacyNames: legacyNamesFor(canonical),
       identity,
       ...(capabilityOverride ? { capabilityOverride } : {}),
+      ...(coordination ? { coordination } : {}),
       ...(preloadSkills ? { preloadSkills } : {}),
+      surfaceFlags,
     };
   }
 
-  async render(input: BuiltinRenderInput): Promise<BuiltinRenderOutput> {
+  async render(
+    input: BuiltinRenderInput,
+    agentSystemTemplate?: string,
+  ): Promise<BuiltinRenderOutput> {
     const canonical = canonicalBuiltinName(input.agentName);
     const definition = await this.readDefinition(canonical);
-    const parts = await this.renderAgentParts(canonical, input);
+    const parts = await this.renderAgentParts(canonical, input, agentSystemTemplate);
     const surface =
-      canonical === PRIMARY_AGENT_NAME && usesV2Prompts(input) && input.surface !== 'task-child'
+      this.renderers.get(canonical)?.standalone === true ||
+      (canonical === PRIMARY_AGENT_NAME && usesV2Prompts(input) && input.surface !== 'task-child')
         ? { core: '' }
         : await this.readSurfaceParts(canonical, input);
     const sharedBase = await this.renderSharedBaseParts(input, definition.role, {
@@ -181,10 +221,21 @@ export class BuiltinAgentCatalog {
     };
   }
 
-  private async renderAgentParts(canonical: string, input: BuiltinRenderInput) {
+  private async renderAgentParts(
+    canonical: string,
+    input: BuiltinRenderInput,
+    agentSystemTemplate?: string,
+  ): Promise<BuiltinAgentPromptParts> {
+    const renderer = this.renderers.get(canonical);
+    if (renderer)
+      return renderer.renderParts({ agentDir: join(await this.assetsDir(), canonical), input });
     const [personaTemplate, coreTemplate, featurePrompts] = await Promise.all([
-      this.readPromptAsset(canonical, input, 'persona'),
-      this.readPromptAsset(canonical, input, 'system'),
+      agentSystemTemplate === undefined
+        ? this.readPromptAsset(canonical, input, 'persona')
+        : Promise.resolve(undefined),
+      agentSystemTemplate === undefined
+        ? this.readPromptAsset(canonical, input, 'system')
+        : Promise.resolve(agentSystemTemplate),
       this.renderFeaturePrompts(canonical, input),
     ]);
     const context = this.context(input, featurePrompts);
@@ -192,7 +243,11 @@ export class BuiltinAgentCatalog {
       ? stripFrontmatter(this.renderTemplate(personaTemplate, context, `${canonical}/persona`))
       : undefined;
     const agentPrompt = coreTemplate
-      ? this.renderTemplate(coreTemplate, context, `${canonical}/system`)
+      ? this.renderTemplate(
+          coreTemplate,
+          context,
+          agentSystemTemplate === undefined ? `${canonical}/system` : `${canonical}/agent.md`,
+        )
       : '';
     const promptSnapshot: AgentPromptSnapshot | undefined = usesV2Prompts(input)
       ? {
@@ -241,6 +296,40 @@ export class BuiltinAgentCatalog {
     };
   }
 
+  /**
+   * Reads the bundled seed without rendering it, so a canonical `agent.md`
+   * can keep the mode and capability placeholders needed by later turns.
+   */
+  async readCanonicalTemplate(input: BuiltinRenderInput): Promise<BuiltinCanonicalContent> {
+    const canonical = canonicalBuiltinName(input.agentName);
+    const renderer = this.renderers.get(canonical);
+    if (renderer)
+      return renderer.readCanonicalTemplate({
+        agentDir: join(await this.assetsDir(), canonical),
+        input,
+      });
+    if (canonical === PRIMARY_AGENT_NAME && usesV2Prompts(input)) {
+      const templates = await Promise.all(
+        (['coding', 'work', 'tui'] as const).map(async (mode) => {
+          const path = posix.join('_v2', mode, 'SYSTEM.md.hbs');
+          const template = await this.readPromptAssetFile(v2PromptReadContext(input), path);
+          if (template === undefined)
+            throw new Error(`Mandatory V2 Agent prompt is missing: ${path}.`);
+          return `{{#if mode.${mode}}}\n${template}\n{{/if}}`;
+        }),
+      );
+      return { systemPrompt: templates.join('\n\n') };
+    }
+    const [personaTemplate, systemPrompt] = await Promise.all([
+      this.readPromptAsset(canonical, input, 'persona'),
+      this.readPromptAsset(canonical, input, 'system'),
+    ]);
+    return {
+      ...(personaTemplate === undefined ? {} : { persona: stripFrontmatter(personaTemplate) }),
+      ...(systemPrompt === undefined ? {} : { systemPrompt }),
+    };
+  }
+
   async renderSurfacePrompt(input: BuiltinSurfaceRenderInput): Promise<string> {
     const files = surfacePromptFiles(input.surface);
     const custom = await this.readSurfaceOverride(input.agentConfigDir, files.fallback);
@@ -264,30 +353,33 @@ export class BuiltinAgentCatalog {
     agentRole: string,
     options: { readonly includeAllLayer?: boolean } = {},
   ): Promise<{ readonly core: string }> {
+    // A non-primary built-in's role is its own name, so its renderer is found by role too.
+    if (this.renderers.get(agentRole)?.standalone === true) return { core: '' };
     const root = usesV2Prompts(input) ? '_v2' : '_default';
-    const files = [
-      ...(options.includeAllLayer === false ? [] : ['prompt-base-all']),
-      ...(!usesV2Prompts(input) &&
-      process.platform === 'win32' &&
-      isAgentBuiltinToolEnabled(input.capabilities, 'bash')
-        ? ['prompt-base-windows']
-        : []),
-      ...(agentRole === 'orchestrator' ? [] : ['prompt-base-worker']),
-    ];
+    const files = sharedBaseFiles(input, agentRole, options.includeAllLayer !== false);
     const core: string[] = [];
     for (const file of files) {
       const templates = await this.readLayerTemplates(input, root, `${file}.md.hbs`);
       if (templates.core === undefined)
         throw new Error(`Mandatory local-runtime-v2 base prompt is missing: ${file}.md.hbs.`);
       const parts = this.renderLayerParts(input, `${root}/${file}`, templates);
-      core.push(parts.core);
+      core.push(
+        file === 'prompt-base-windows' ? normalizeWindowsShellBase(parts.core) : parts.core,
+      );
     }
+    core.push(await this.inlineTerminalPrompt(input));
     return {
       core: core
         .map((part) => part.trim())
         .filter(Boolean)
         .join('\n\n'),
     };
+  }
+
+  private async inlineTerminalPrompt(input: BuiltinRenderInput): Promise<string> {
+    if (input.inlineActions !== true || input.surface !== 'interactive') return '';
+    const prompt = await this.readPromptAssetFile(undefined, '_v2/INLINE_TERMINAL.md.hbs');
+    return prompt ? `${prompt}\nLocal host platform: ${process.platform}.` : '';
   }
 
   private renderLayerParts(
@@ -417,33 +509,57 @@ export class BuiltinAgentCatalog {
     );
   }
 
-  private async readRoster(): Promise<string[]> {
-    const raw = await readFile(join(await this.assetsDir(), BUILTIN_ROSTER_FILE), 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) throw new Error('Built-in Agent roster must be an array.');
-    const names = parsed.filter((value): value is string => typeof value === 'string');
-    return names.map((name) => canonicalBuiltinName(name));
+  private readRoster(): Promise<string[]> {
+    this.ensureAssetCacheScope();
+    const pending = (this.cachedRoster ??= (async () => {
+      const raw = await readFile(join(await this.assetsDir(), BUILTIN_ROSTER_FILE), 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) throw new Error('Built-in Agent roster must be an array.');
+      const names = parsed.filter((value): value is string => typeof value === 'string');
+      return names.map((name) => canonicalBuiltinName(name));
+    })());
+    pending.catch(() => {
+      if (this.cachedRoster === pending) this.cachedRoster = undefined;
+    });
+    return pending;
   }
 
-  private async readAgentSelectors(agentDir: string): Promise<{
+  /**
+   * `skills` is the Agent's preload list, as for every Agent: it is not a
+   * Builtin Skill override, so it does not limit Skills and may name any Skill.
+   */
+  private async readAgentConfig(
+    agentDir: string,
+    canonical: string,
+  ): Promise<{
     readonly capabilityOverride?: AgentCapabilityConfig;
+    readonly coordination?: AgentCoordinationConfig;
     readonly preloadSkills?: readonly string[];
+    readonly surfaceFlags: AgentSurfaceFlags;
   }> {
     const raw = await this.readOptionalFile(join(agentDir, 'agent.md'));
-    if (raw === undefined) return {};
-    const path = `${agentDir}/agent.md`;
+    if (raw === undefined) {
+      return { surfaceFlags: resolveBuiltinSurfaceFlags(canonical, {}, `${agentDir}/agent.md`) };
+    }
+    const source = `${agentDir}/agent.md`;
     const frontmatter = parseFrontmatter(raw).frontmatter;
     const capabilityFields = Object.fromEntries(
       ['persona', 'tools', 'builtinTools', 'features']
         .filter((key) => Object.hasOwn(frontmatter, key))
         .map((key) => [key, frontmatter[key]]),
     );
-    const preloadSkills = parseBuiltinPreloadSkills(frontmatter.skills, path);
+    const capabilityOverride =
+      Object.keys(capabilityFields).length > 0
+        ? parseAgentCapabilityConfig(capabilityFields, source)
+        : undefined;
+    const mavis = readMavisExtension(frontmatter, source);
+    const coordination = parseAgentCoordinationConfig(mavis.coordination, source);
+    const preloadSkills = parseBuiltinPreloadSkills(frontmatter.skills, source);
     return {
-      ...(Object.keys(capabilityFields).length > 0
-        ? { capabilityOverride: parseAgentCapabilityConfig(capabilityFields, path) }
-        : {}),
+      ...(capabilityOverride ? { capabilityOverride } : {}),
+      ...(coordination ? { coordination } : {}),
       ...(preloadSkills ? { preloadSkills } : {}),
+      surfaceFlags: resolveBuiltinSurfaceFlags(canonical, mavis, source),
     };
   }
 
@@ -607,28 +723,63 @@ export class BuiltinAgentCatalog {
     }
   }
 
-  private async assetsDir(): Promise<string> {
+  private ensureAssetCacheScope(): string | undefined {
     const configured = process.env.MAVIS_BUILTIN_AGENTS_V2_DIR?.trim() || this.assetsDirOverride;
-    const here = dirname(fileURLToPath(import.meta.url));
-    const candidates = configured
-      ? [configured]
-      : [
-          resolve(here, '../../../../assets/agents'),
-          resolve(here, 'assets/agents'),
-          resolve(process.cwd(), 'packages/local-runtime-v2/assets/agents'),
-          resolve(process.cwd(), 'assets/agents'),
-          resolve(process.cwd(), 'assets/local-runtime-v2/agents'),
-        ];
-    for (const candidate of candidates) {
-      const roster = await this.readOptionalFile(join(candidate, BUILTIN_ROSTER_FILE));
-      if (roster !== undefined) return candidate;
+    const key = configured ?? '';
+    if (this.cachedAssetsKey !== key) {
+      this.cachedAssetsKey = key;
+      this.cachedAssetsDir = undefined;
+      this.cachedRoster = undefined;
+      this.cachedDefinitions.clear();
     }
-    throw new Error('Local Runtime V2 built-in Agent assets are missing.');
+    return configured;
+  }
+
+  private assetsDir(): Promise<string> {
+    const configured = this.ensureAssetCacheScope();
+    const pending = (this.cachedAssetsDir ??= (async () => {
+      const here = dirname(fileURLToPath(import.meta.url));
+      const candidates = configured
+        ? [configured]
+        : [
+            resolve(here, '../../../../assets/agents'),
+            resolve(here, '../assets/agents'),
+            resolve(here, 'assets/agents'),
+            resolve(process.cwd(), 'packages/local-runtime-v2/assets/agents'),
+            resolve(process.cwd(), 'assets/agents'),
+            resolve(process.cwd(), 'assets/local-runtime-v2/agents'),
+          ];
+      for (const candidate of candidates) {
+        const roster = await this.readOptionalFile(join(candidate, BUILTIN_ROSTER_FILE));
+        if (roster !== undefined) return candidate;
+      }
+      throw new Error('Local Runtime V2 built-in Agent assets are missing.');
+    })());
+    pending.catch(() => {
+      if (this.cachedAssetsDir === pending) this.cachedAssetsDir = undefined;
+    });
+    return pending;
   }
 }
 
 function resolvePromptMode(input: BuiltinRenderInput): AgentPromptMode {
   return input.promptMode ?? (input.promptProfile === 'tui' ? 'tui' : input.appMode);
+}
+
+function sharedBaseFiles(
+  input: BuiltinRenderInput,
+  agentRole: string,
+  includeAllLayer: boolean,
+): readonly string[] {
+  return [
+    ...(includeAllLayer ? ['prompt-base-all'] : []),
+    ...(!usesV2Prompts(input) &&
+    process.platform === 'win32' &&
+    isAgentBuiltinToolEnabled(input.capabilities, 'bash')
+      ? ['prompt-base-windows']
+      : []),
+    ...(agentRole === 'orchestrator' ? [] : ['prompt-base-worker']),
+  ];
 }
 
 function usesV2Prompts(input: BuiltinRenderInput): boolean {
@@ -645,6 +796,42 @@ function v2PromptReadContext(input: BuiltinRenderInput): BuiltinPromptReadScope 
 
 function isPromptReadScope(value: BuiltinPromptReadScope | undefined): value is PromptReadScope {
   return Boolean(value && 'source' in value && 'snapshot' in value);
+}
+
+function readMavisExtension(
+  frontmatter: Readonly<Record<string, unknown>>,
+  source: string,
+): Readonly<Record<string, unknown>> {
+  const value = frontmatter['x-mavis'];
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid x-mavis in ${source}: must be a mapping`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * Bundled `x-mavis` switches, falling back to the built-in code preset and then
+ * to the contract default (true). Startup writes the result into the canonical
+ * file; the runtime reads that file, so a user edit still wins until restart.
+ */
+function resolveBuiltinSurfaceFlags(
+  canonical: string,
+  mavis: Readonly<Record<string, unknown>>,
+  source: string,
+): AgentSurfaceFlags {
+  const preset = builtinSurfaceFlagPreset(canonical);
+  // The field list and the optional-boolean rule live in one place; this only
+  // supplies the bundled-source error wording.
+  const declared = parseAgentSurfaceSwitches(
+    mavis,
+    (field) => new Error(`Invalid configuration at ${source}: ${field} must be a boolean`),
+  );
+  return {
+    showInImBinding: declared.showInImBinding ?? preset?.showInImBinding ?? true,
+    showInAgentList: declared.showInAgentList ?? preset?.showInAgentList ?? true,
+    dispatchable: declared.dispatchable ?? preset?.dispatchable ?? true,
+  };
 }
 
 function parseBuiltinPreloadSkills(value: unknown, path: string): readonly string[] | undefined {

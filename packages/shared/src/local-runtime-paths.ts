@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+import { BUNNY_AGENT_NAME } from './agent-avatar.js';
+
 /**
  * Stable V2 durable-storage layout contract.
  *
@@ -44,6 +46,19 @@ export interface V2DirectoryContract {
   migration: string;
   migrationManifests: string;
   migrationBackups: string;
+}
+
+/** Home directory of the built-in Bunny Agent inside a profile data directory. */
+export function resolveBunnyHomeDir(dataDir: DataDirInput): string {
+  return path.join(resolveDataDir(dataDir), BUNNY_AGENT_NAME);
+}
+
+/** Bunny 独立 SQLite 相对 profile data directory 的路径段。 */
+export const BUNNY_DATABASE_RELATIVE_PATH = path.join(BUNNY_AGENT_NAME, 'data', 'bunny.sqlite');
+
+/** Bunny 独立 SQLite：`<dataDir>/bunny/data/bunny.sqlite`，与桌面端大库分开。 */
+export function resolveBunnyDatabasePath(dataDir: DataDirInput): string {
+  return path.join(resolveDataDir(dataDir), BUNNY_DATABASE_RELATIVE_PATH);
 }
 
 export function resolveV2Root(dataDir: DataDirInput): string {

@@ -242,8 +242,6 @@ export class Registry {
     return loaded.enabledGlobal;
   }
 
-  // ─── Owner-scoped ExtensionAPI ─────────────────────────────────────
-
   private createExtensionApi(owner: LoadedExtension): ExtensionAPI {
     return {
       params: this.params,
@@ -320,8 +318,6 @@ export class Registry {
       );
     }
   }
-
-  // ─── Assembly ───────────────────────────────────────────────────────
 
   async assembleModelContext(
     ctx: ModelContextAssemblyCtx,

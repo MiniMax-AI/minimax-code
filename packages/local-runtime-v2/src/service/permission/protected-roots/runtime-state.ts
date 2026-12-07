@@ -14,6 +14,14 @@ const RUNTIME_STATE_DENIAL =
   'point the script at the copy. Do not try another way to change it; if the user needs it ' +
   'changed, ask them to quit MiniMax Code and do it themselves.';
 
+/** What the Agent reads when a write to the prompt override files is denied. */
+const PROMPT_OVERRIDE_DENIAL =
+  'This path holds the prompt overrides MiniMax Code reads before every Turn, including the ' +
+  'development System Prompt override. No Session may write, move or delete it, in any ' +
+  'permission mode, and no rule can allow it. Reading it is fine. If the user wants it changed, ' +
+  'they edit the file themselves outside MiniMax Code; on a development Desktop build, system.md ' +
+  'can also be edited in Developer Tools > System Prompt.';
+
 /** Top-level directories only the runtime writes (lower case), sign-in credentials included. */
 const STATE_DIRECTORIES: ReadonlySet<string> = new Set([
   'v2',
@@ -61,15 +69,22 @@ const STATE_NAMES: readonly string[] = [
  * @internal Exported only for focused tests.
  */
 export const protectsRuntimeState: Protects = (root, target) => {
-  // A drive-letter root is a Windows path wherever it is checked.
+  const segments = segmentsBelow(root, target);
+  return segments !== undefined && protectsStatePath(segments);
+};
+
+/**
+ * The target's path segments below the root, or undefined when it is outside
+ * the root. A drive-letter root is a Windows path wherever it is checked.
+ */
+function segmentsBelow(root: string, target: string): readonly string[] | undefined {
   const paths = /^[A-Za-z]:[\\/]/.test(root) ? path.win32 : path;
   const relative = paths.relative(root, target);
   if (relative === '..' || relative.startsWith(`..${paths.sep}`) || paths.isAbsolute(relative)) {
-    return false;
+    return undefined;
   }
-  const segments = relative.split(/[\\/]+/).filter(Boolean);
-  return protectsStatePath(segments);
-};
+  return relative.split(/[\\/]+/).filter(Boolean);
+}
 
 /** Whether the path below the data directory, as segments, is runtime state. */
 function protectsStatePath(segments: readonly string[]): boolean {
@@ -92,7 +107,10 @@ function protectsStatePath(segments: readonly string[]): boolean {
 /**
  * The running app's own state, for every Session: the data directory and the
  * default ~/.minimax, which another profile's app may hold open. Shell write
- * targets are parsed; code handed to an interpreter is read for names.
+ * targets are parsed; code handed to an interpreter is read for names. The
+ * prompt overrides under `internal/prompts` are protected with their own reason:
+ * the app reads them before every Turn, so an Agent writing them would rewrite
+ * its own next system prompt.
  */
 export function runtimeStateProtectedRoots(
   dataDir: string,
@@ -104,12 +122,36 @@ export function runtimeStateProtectedRoots(
       (directory, index) =>
         directories.findIndex((other) => path.relative(other, directory) === '') === index,
     )
-    .map((directory) => ({
-      directory,
-      protects: protectsRuntimeState,
-      scripts: true,
-      reason: RUNTIME_STATE_DENIAL,
-    }));
+    .flatMap((directory) => [
+      {
+        directory,
+        protects: protectsRuntimeState,
+        scripts: true,
+        reason: RUNTIME_STATE_DENIAL,
+      },
+      {
+        directory,
+        protects: protectsPromptOverrides,
+        scripts: true,
+        reason: PROMPT_OVERRIDE_DENIAL,
+      },
+    ]);
+}
+
+/**
+ * `internal/prompts/` below the data directory: the System Prompt override
+ * and the other prompt override files the runtime reads.
+ * @internal Exported only for focused tests.
+ */
+export const protectsPromptOverrides: Protects = (root, target) => {
+  const [first, second] = segmentsBelow(root, target) ?? [];
+  if (!first || !matchesSegment(first, 'internal')) return false;
+  // `internal` itself holds the prompts directory: moving or deleting it removes them.
+  return second === undefined || matchesSegment(second, 'prompts');
+};
+
+function matchesSegment(segment: string, name: string): boolean {
+  return /[*?[]/.test(segment) ? globPattern(segment).test(name) : segment.toLowerCase() === name;
 }
 
 function globPattern(segment: string): RegExp {

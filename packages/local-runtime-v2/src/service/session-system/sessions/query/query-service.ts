@@ -3,6 +3,7 @@ import type {
   SessionListOptions,
   SessionRecord,
   SessionRepository,
+  SessionSearchMessageMatch,
 } from '../repo/contract.js';
 import { SessionQueryServiceError } from '../errors.js';
 import { projectPrimarySessionAgentName } from '../agent-name.js';
@@ -20,6 +21,9 @@ export interface SessionSearchInput {
   readonly agentName?: string;
   readonly limit?: number;
   readonly cursor?: string;
+  readonly workspaceDirs?: readonly string[];
+  readonly projectKeys?: readonly string[];
+  readonly includeArchived?: boolean;
 }
 
 export interface SessionTreeInput extends SessionListInput {
@@ -37,6 +41,8 @@ export interface SessionRecordPage {
   readonly sessions: readonly SessionRecord[];
   readonly hasMore: boolean;
   readonly nextCursor?: string;
+  readonly messageMatches?: readonly SessionSearchMessageMatch[];
+  readonly projectKeys?: Readonly<Record<string, string>>;
 }
 
 export type SessionFilteredPageInput = Omit<SessionListOptions, 'offset' | 'scanLimit'>;

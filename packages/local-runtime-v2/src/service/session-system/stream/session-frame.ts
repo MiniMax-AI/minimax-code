@@ -19,6 +19,8 @@ export interface SessionMessageActionDelta {
 }
 
 export interface SessionFrame {
+  /** Trusted Session-owned lifecycle fact, independent of the subscriber's active Turn. */
+  readonly sessionEventType?: 'subagent.execution';
   readonly identity: string;
   readonly sessionId: string;
   readonly kind: SessionFrameKind;
@@ -30,6 +32,8 @@ export interface SessionFrame {
 }
 
 export interface SessionFrameInput {
+  /** Only the durable child-execution projector sets this internal routing marker. */
+  readonly sessionEventType?: 'subagent.execution';
   readonly identity: string;
   readonly sessionId: string;
   readonly kind: Exclude<SessionFrameKind, 'durable-message' | 'resync-required'>;

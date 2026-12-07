@@ -1,3 +1,5 @@
+import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
+
 import type { TuiMessage } from '../runtime/stream-events.js';
 import type { TuiTurnResponseUsage, TuiTurnRunUsage } from './turn-run-outcome.js';
 
@@ -19,6 +21,11 @@ export function isTurnCompactionMessage(message: TuiMessage, turnId: string): bo
   );
 }
 
+/**
+ * The usage of one model response. A Turn lifecycle frame (compaction, review activity, a
+ * proactive advisor review) is no model response, in history as on the stream; compaction is
+ * flagged separately by `isTurnCompactionMessage`, and an advisor review reports its own usage.
+ */
 export function responseUsageFromMessage(
   message: TuiMessage,
   turnId: string,
@@ -26,7 +33,7 @@ export function responseUsageFromMessage(
   if (
     message.role !== 'assistant' ||
     (message.turnId !== undefined && message.turnId !== turnId) ||
-    isTurnCompactionMessage(message, turnId)
+    isTurnLifecycleMessageKind(message.kind)
   )
     return undefined;
   const usage = Object.fromEntries(

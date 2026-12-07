@@ -44,7 +44,8 @@ export type DirectSendResult =
   | Exclude<SubmitTurnResult, { readonly accepted: true }>
   | {
       readonly accepted: false;
-      readonly reason: 'active-model-override-unsupported' | 'delivery-closed' | 'queue-paused';
+      readonly reason: 'active-model-override-unsupported' | 'delivery-closed' | 'queue-paused'
+  | 'computer-use-requires-new-turn';
     };
 
 export interface DirectSendDelivery {

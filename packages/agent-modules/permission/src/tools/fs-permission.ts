@@ -29,10 +29,6 @@ import {
   unfoldedAbsolutePath,
 } from './path-identity.js';
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 /**
  * Files that require explicit user approval to modify (§5.2). Names are
  * lowercase and compared case-insensitively.
@@ -115,10 +111,6 @@ const SHELL_EXPANSION_PATTERNS: ReadonlyArray<RegExp> = [
   /\$[A-Za-z_]/, // variable reference $VAR
 ];
 
-// ---------------------------------------------------------------------------
-// Path validation
-// ---------------------------------------------------------------------------
-
 /**
  * Validate a path string for security issues.
  *
@@ -154,7 +146,6 @@ export function validatePath(
     return { valid: false, error: 'Null byte in path is not allowed' };
   }
 
-  // 1. Tilde expansion
   if (normalized.startsWith('~')) {
     if (normalized === '~' || normalized.startsWith('~/')) {
       if (!homeDir) {
@@ -170,7 +161,6 @@ export function validatePath(
     }
   }
 
-  // 2. UNC path blocking
   if (containsVulnerableUncPath(normalized)) {
     return { valid: false, error: 'UNC paths are not allowed' };
   }
@@ -183,7 +173,6 @@ export function validatePath(
     return { valid: false, error: 'UNC paths are not allowed' };
   }
 
-  // 3. Shell expansion syntax blocking
   for (const pattern of SHELL_EXPANSION_PATTERNS) {
     if (pattern.test(normalized)) {
       return { valid: false, error: `Shell expansion syntax is not allowed: ${pattern.source}` };
@@ -265,14 +254,12 @@ export function validateGlobPattern(pattern: string): { valid: boolean; error?: 
     return { valid: false, error: 'Null byte in glob pattern is not allowed' };
   }
 
-  // Block shell expansion in globs
   for (const shellPattern of SHELL_EXPANSION_PATTERNS) {
     if (shellPattern.test(pattern)) {
       return { valid: false, error: `Shell expansion in glob pattern: ${shellPattern.source}` };
     }
   }
 
-  // Block path traversal in globs
   if (containsPathTraversal(pattern)) {
     return { valid: false, error: 'Path traversal in glob pattern' };
   }
@@ -288,20 +275,10 @@ export function validateGlobPattern(pattern: string): { valid: boolean; error?: 
   return { valid: true };
 }
 
-// ---------------------------------------------------------------------------
-// Dangerous path detection
-// ---------------------------------------------------------------------------
-
-/**
- * Check whether a file path refers to a dangerous/protected file.
- */
 export function isDangerousFile(filePath: string): boolean {
   return DANGEROUS_FILES.has(path.basename(filePath).toLowerCase());
 }
 
-/**
- * Check whether a path falls within a dangerous/protected directory.
- */
 export function isInDangerousDirectory(filePath: string): boolean {
   return dangerousDirectoryOf(filePath) !== undefined;
 }
@@ -423,10 +400,6 @@ export function isPublicKeyFile(filePath: string): boolean {
   return segments.includes('.ssh') && /^id_[a-z0-9_-]+\.pub$/i.test(basename);
 }
 
-// ---------------------------------------------------------------------------
-// .env file detection
-// ---------------------------------------------------------------------------
-
 /** `.env.<suffix>` names that hold template values rather than secrets. */
 export const TEMPLATE_SUFFIXES: readonly string[] = ['example', 'sample', 'template'];
 
@@ -453,10 +426,6 @@ export function isEnvFile(filePath: string): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// System sensitive path detection
-// ---------------------------------------------------------------------------
-
 /**
  * Check if a resolved absolute path targets a system-level sensitive location.
  *
@@ -477,11 +446,9 @@ export function isSystemSensitivePath(resolvedPath: string): boolean {
   if (platform !== 'win32') {
     const UNIX_SENSITIVE = ['/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/master.passwd'];
     if (UNIX_SENSITIVE.includes(normalized)) return true;
-    // /etc/sudoers.d/ directory
     if (normalized.startsWith('/etc/sudoers.d/')) return true;
   }
 
-  // Windows sensitive paths
   if (platform === 'win32') {
     // SAM, SECURITY, SYSTEM hives
     if (/windows[\\/]system32[\\/]config[\\/](sam|security|system)/i.test(resolvedPath)) {
@@ -496,10 +463,6 @@ export function isSystemSensitivePath(resolvedPath: string): boolean {
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Dangerous removal detection
-// ---------------------------------------------------------------------------
-
 /**
  * Detect if a path is a dangerous removal target (§5.2).
  *
@@ -513,7 +476,6 @@ export function isDangerousRemovalPath(inputPath: string, homeDir?: string): boo
   const home = homeDir;
   let resolved: string;
 
-  // Handle tilde
   let normalized = inputPath.trim();
   if (normalized === '~' || normalized === '~/') {
     return true;
@@ -529,12 +491,10 @@ export function isDangerousRemovalPath(inputPath: string, homeDir?: string): boo
     return true; // Can't resolve → treat as dangerous
   }
 
-  // Root directory
   if (resolved === '/' || resolved === path.parse(resolved).root) {
     return true;
   }
 
-  // Home directory
   if (home && resolved === path.resolve(home)) {
     return true;
   }
@@ -663,9 +623,6 @@ function insideAnyRootForm(target: string, forms: readonly string[]): boolean {
   );
 }
 
-/**
- * Check if a path is within any of the allowed working paths.
- */
 export function pathInAllowedWorkingPath(
   filePath: string,
   allowedPaths: readonly string[],
@@ -755,10 +712,6 @@ function isWellKnownSystemReadAllowed(resolvedPath: string): boolean {
   }
   return false;
 }
-
-// ---------------------------------------------------------------------------
-// Temp directory detection
-// ---------------------------------------------------------------------------
 
 /**
  * Platform facts the temp-directory check reads. Production uses the host's
@@ -1075,7 +1028,6 @@ export function isInternalWhitelistedPath(filePath: string, context: PathCheckCo
 
   const normalizedDataDir = path.resolve(dataDir);
 
-  // permission.json in data dir
   if (resolved === path.join(normalizedDataDir, 'permission.json')) {
     return true;
   }
@@ -1086,34 +1038,28 @@ export function isInternalWhitelistedPath(filePath: string, context: PathCheckCo
     return true;
   }
 
-  // memory/ directory within data dir
   const memoryDir = path.join(normalizedDataDir, 'memory');
   if (resolved.startsWith(memoryDir + path.sep) || resolved === memoryDir) {
     return true;
   }
 
-  // plans/ directory within data dir
   const plansDir = path.join(normalizedDataDir, 'plans');
   if (resolved.startsWith(plansDir + path.sep) || resolved === plansDir) {
     return true;
   }
 
-  // Agent-specific paths
   if (context.agentName) {
     const agentDir = path.join(normalizedDataDir, 'agents', context.agentName);
     const agentMemory = path.join(agentDir, 'memory');
 
-    // agent memory directory
     if (resolved.startsWith(agentMemory + path.sep) || resolved === agentMemory) {
       return true;
     }
 
-    // agent MEMORY.md
     if (resolved === path.join(agentDir, 'MEMORY.md')) {
       return true;
     }
 
-    // agent permission.json
     if (resolved === path.join(agentDir, 'permission.json')) {
       return true;
     }
@@ -1133,10 +1079,6 @@ function isInternalWhitelistedLocation(filePath: string, context: PathCheckConte
     isInternalWhitelistedPath(filePath, { ...context, dataDir: realDataDir })
   );
 }
-
-// ---------------------------------------------------------------------------
-// Rule matching for file paths
-// ---------------------------------------------------------------------------
 
 /**
  * Match a file path against a rule's ruleContent pattern.
@@ -1162,13 +1104,8 @@ export function matchPathRule(filePath: string, ruleContent: string): boolean {
     return parent === dir;
   }
 
-  // Exact match
   return resolved === path.resolve(ruleContent);
 }
-
-// ---------------------------------------------------------------------------
-// Main permission check
-// ---------------------------------------------------------------------------
 
 export type PathPermissionResult = {
   allowed: boolean;
@@ -1273,7 +1210,6 @@ export function isPathAllowed(
   toolName: string = 'edit',
   action?: PermissionRuleAction,
 ): PathPermissionResult {
-  // Validate the path first
   const validation = validatePath(filePath, context.workingDirectory, context.homeDir);
   if (!validation.valid) {
     logger.warn(

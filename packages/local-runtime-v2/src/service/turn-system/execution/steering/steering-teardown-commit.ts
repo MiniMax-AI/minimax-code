@@ -3,8 +3,10 @@ import type {
   SessionSystemCanonicalHistoryProvider,
 } from '../../../session-system/index.js';
 import { isUserMessageId } from '../../../session-system/index.js';
-import { prepareSteeringTeardownCanonicalInput } from '../../agent-host/assembly/local-turn-input-preparation.js';
-import type { AgentHostSteeringMessage } from '../../agent-host/contracts.js';
+import {
+  prepareSteeringTeardownCanonicalInput,
+  type AgentHostSteeringMessage,
+} from '@mavis/harness';
 
 /**
  * Decision v5 fall-to-session commit: persists admitted-but-unconsumed user
@@ -33,6 +35,25 @@ export interface SteeringTeardownCommitOptions {
   readonly logger?: {
     warn(fields: Record<string, unknown>, message: string): void;
   };
+  /**
+   * Whether the Session's Agent is a trusted built-in coordinator, read the way
+   * the tool authority decides it. A teardown has no Agent config of its own, so
+   * a caller that cannot answer leaves the ordinary reply note in place; a
+   * coordinator would otherwise be told to answer with `session_send`, which
+   * its catalog hides.
+   */
+  readonly receiverIsCoordinator?: (sessionId: string) => boolean | Promise<boolean>;
+  /**
+   * Fires once a message's display row AND canonical history row are both
+   * durable (the point the next model request can read it), never after a
+   * partial commit. Product owners use it to record delivery; a failure is
+   * logged and never undoes the commit.
+   */
+  readonly onMessageDurable?: (input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly message: AgentHostSteeringMessage;
+  }) => void | Promise<void>;
 }
 
 export interface SteeringTeardownCommit {
@@ -62,10 +83,17 @@ export function createSteeringTeardownCommit(
       // duplicate-identity boundary. An unreadable vector degrades to the
       // per-append duplicate tolerance below.
       const identityVector = await readIdentityVector(options, sessionId);
+      const coordinator = await readReceiverIsCoordinator(options, sessionId);
       for (const message of messages) {
         try {
           await options.projectDisplay({ sessionId, turnId, message });
-          await appendCanonicalUserRow(options, { sessionId, turnId, message, identityVector });
+          await appendCanonicalUserRow(options, {
+            sessionId,
+            turnId,
+            message,
+            identityVector,
+            coordinator,
+          });
         } catch (error) {
           options.logger?.warn(
             {
@@ -81,6 +109,7 @@ export function createSteeringTeardownCommit(
           return false;
         }
         reportCommitted(onCommitted, message);
+        await reportDurable(options, { sessionId, turnId, message });
       }
       return true;
     },
@@ -99,6 +128,32 @@ function reportCommitted(
   }
 }
 
+async function reportDurable(
+  options: SteeringTeardownCommitOptions,
+  input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly message: AgentHostSteeringMessage;
+  },
+): Promise<void> {
+  try {
+    await options.onMessageDurable?.(input);
+  } catch (error) {
+    // Both rows are already durable; an owner bookkeeping failure must not
+    // turn a successful commit into a retry that duplicates the message.
+    options.logger?.warn(
+      {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        producerId: input.message.producerId,
+        idempotencyKey: input.message.idempotencyKey,
+        error: `${error}`,
+      },
+      'Steering teardown durable-commit observer failed',
+    );
+  }
+}
+
 async function readIdentityVector(
   options: SteeringTeardownCommitOptions,
   sessionId: string,
@@ -110,6 +165,18 @@ async function readIdentityVector(
   }
 }
 
+/** The coordinator answer for one commit; an unreadable or absent reader reads as ordinary. */
+async function readReceiverIsCoordinator(
+  options: SteeringTeardownCommitOptions,
+  sessionId: string,
+): Promise<boolean> {
+  try {
+    return (await options.receiverIsCoordinator?.(sessionId)) === true;
+  } catch {
+    return false;
+  }
+}
+
 async function appendCanonicalUserRow(
   options: SteeringTeardownCommitOptions,
   input: {
@@ -117,6 +184,7 @@ async function appendCanonicalUserRow(
     readonly turnId: string;
     readonly message: AgentHostSteeringMessage;
     readonly identityVector: readonly string[] | undefined;
+    readonly coordinator: boolean;
   },
 ): Promise<void> {
   const userMessageId = hintedUserMessageId(input.message);
@@ -144,6 +212,7 @@ function teardownAppendChange(
     readonly sessionId: string;
     readonly turnId: string;
     readonly message: AgentHostSteeringMessage;
+    readonly coordinator: boolean;
   },
   userMessageId: string | undefined,
 ): SessionCanonicalHistoryChange {
@@ -154,6 +223,7 @@ function teardownAppendChange(
   const canonical = prepareSteeringTeardownCanonicalInput({
     message: message.message,
     provenance: message.provenance,
+    receiverIsCoordinator: input.coordinator,
   });
   const row = {
     role: 'user' as const,

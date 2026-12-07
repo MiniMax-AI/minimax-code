@@ -1,4 +1,9 @@
-import { bindTool, type ToolImpl, type ToolResult } from '@mavis/agent-core/tools';
+import {
+  bindTool,
+  markToolRejection,
+  type ToolImpl,
+  type ToolResult,
+} from '@mavis/agent-core/tools';
 
 import { LocalTaskAppendToolDef, type LocalTaskAppendToolInput } from './builtin-defs.js';
 import type { LocalRuntimeToolContext, LocalTaskAppendAdapter } from './types.js';
@@ -84,7 +89,7 @@ function toTaskAppendFailure(error: unknown): TaskAppendFailure | undefined {
 
 function failure(taskId: string, error: TaskAppendFailure): ToolResult {
   const text = `<task_append_error task_id="${escapeXmlAttribute(taskId)}" code="${error.code}">${error.message}</task_append_error>`;
-  return {
+  const result: ToolResult = {
     tool_name: LocalTaskAppendToolDef.name,
     text,
     content: [{ type: 'text', text }],
@@ -97,6 +102,9 @@ function failure(taskId: string, error: TaskAppendFailure): ToolResult {
     },
     isError: true,
   };
+  if (error.code === 'SUBAGENT_CONCURRENCY_LIMIT') return markToolRejection(result, 'business');
+  if (error.code === 'INVALID_ARGUMENT') return markToolRejection(result, 'validation');
+  return result;
 }
 
 function escapeXmlAttribute(value: string): string {

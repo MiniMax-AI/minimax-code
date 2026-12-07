@@ -58,6 +58,8 @@ export interface RunTuiCliDependencies {
     version: string,
     lane?: string,
     systemPromptOverrides?: SystemPromptOverrides,
+    ptc?: boolean,
+    profile?: string,
   ) => Promise<void>;
   readonly runLogin?: (
     region?: MavisRegion,
@@ -88,6 +90,7 @@ export interface RunTuiCliDependencies {
   ) => Promise<string>;
   readonly configureNetworkProxy?: typeof configureTuiNetworkProxy;
   readonly allowStartupEnvironmentSelection?: boolean;
+  readonly exposeBunny?: boolean;
   readonly outputDrainTimeoutMs?: number;
 }
 
@@ -115,10 +118,12 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
     await createProgram({
       version: MINIMAX_CODE_VERSION,
       allowStartupEnvironmentSelection: dependencies.allowStartupEnvironmentSelection,
+      exposeBunny: dependencies.exposeBunny ?? dependencies.allowStartupEnvironmentSelection,
       exposeManagedBackendLane: shouldExposeTuiManagedBackendLane(),
       exposeAdvisor: isMcodeInternalFeatureReleased('advisor'),
       launchTui: async ({
         initialPrompt,
+        bunny,
         model,
         advisor,
         sessionId,
@@ -135,6 +140,7 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
         await launchTui({
           version: MINIMAX_CODE_VERSION,
           ...(initialPrompt ? { initialPrompt } : {}),
+          ...(bunny ? { bunny: true } : {}),
           ...(model ? { model } : {}),
           ...(advisor ? { advisor } : {}),
           ...(sessionId ? { sessionId } : {}),
@@ -143,7 +149,7 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
           ...(workspaceDir ? { workspaceDir } : {}),
           ...(tuiMode ? { tuiMode } : {}),
           ...(contextMode ? { contextMode } : {}),
-          ...(ptc ? { ptc: true } : {}),
+          ...(ptc !== undefined ? { ptc } : {}),
           ...(lane ? { lane } : {}),
           ...(systemPromptOverrides ? { systemPromptOverrides } : {}),
           ...(resumeDraftAfterLogin ? { resumeDraftAfterLogin: true } : {}),
@@ -159,11 +165,15 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
         );
         completedCommandExitMode = 'natural';
       },
-      runAcp: async (lane, systemPromptOverrides) => {
+      runAcp: async (lane, systemPromptOverrides, ptc, profile) => {
         const runAcp = dependencies.runAcp ?? defaultRunAcp;
-        await (systemPromptOverrides
-          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
-          : runAcp(MINIMAX_CODE_VERSION, lane));
+        await (profile !== undefined
+          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc, profile)
+          : ptc !== undefined
+            ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc)
+            : systemPromptOverrides
+              ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
+              : runAcp(MINIMAX_CODE_VERSION, lane));
         completedCommandExitMode = 'natural';
       },
       runLogin: async (region, openBrowser, lane) => {
@@ -305,11 +315,17 @@ async function defaultRunAcp(
   version: string,
   lane?: string,
   systemPromptOverrides?: SystemPromptOverrides,
+  ptc?: boolean,
+  profile?: string,
 ): Promise<void> {
   const { runTuiAcpCommand } = await import('./run-acp-command.js');
-  await (systemPromptOverrides
-    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
-    : runTuiAcpCommand(version, {}, lane));
+  await (profile !== undefined
+    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc, profile)
+    : ptc !== undefined
+      ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc)
+      : systemPromptOverrides
+        ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
+        : runTuiAcpCommand(version, {}, lane));
 }
 
 async function defaultRunLogin(

@@ -2,6 +2,7 @@ import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
 import { and, desc, eq } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { messageRows, sessionAssetIndexState } from '../../../../infra/db/schema/messages.js';
 
 export interface ForkAssetProjection {
@@ -67,7 +68,7 @@ export function markAssetIndexCurrent(db: AppDb, sessionId: string, indexedAtMs:
       .get()?.id ?? 0;
   const state = {
     sessionId,
-    indexVersion: 1,
+    indexVersion: SESSION_ASSET_INDEX_VERSION,
     indexedThroughMessageRowId: latestRowId,
     indexedAtMs,
     status: 'ready',
@@ -95,7 +96,7 @@ function rewriteForkDisplayAssetData(
   }
 }
 
-function rewriteForkAssetMarkup(
+export function rewriteForkAssetMarkup(
   content: string,
   replacements: ReadonlyMap<string, string | undefined>,
 ): string {
@@ -139,6 +140,44 @@ function forkAssetKey(asset: {
   return asset.path.trim() || asset.driveNodeId?.trim() || asset.artifactId?.trim() || '';
 }
 
+const ITEM_PATH_OPEN = '<path>';
+const ITEM_PATH_STOP_MARKERS = ['</path>', '</name>', '</type>', '<name>', '<type>', '</item>'];
+
+function rewriteItemTokenPath(token: string, escapedTargetPath: string): string {
+  const lower = token.toLowerCase();
+  const openIndex = lower.indexOf(ITEM_PATH_OPEN);
+  if (openIndex === -1) return token;
+  const valueStart = openIndex + ITEM_PATH_OPEN.length;
+  let stopIndex = -1;
+  for (const marker of ITEM_PATH_STOP_MARKERS) {
+    const index = lower.indexOf(marker, valueStart);
+    if (index !== -1 && (stopIndex === -1 || index < stopIndex)) stopIndex = index;
+  }
+  if (stopIndex === -1) return token;
+  return `${token.slice(0, valueStart)}${escapedTargetPath}${token.slice(stopIndex)}`;
+}
+
+function rewriteYamlPathLine(token: string, targetPath: string): string {
+  const lines = token.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const rawLine = lines[index]!;
+    const hasCr = rawLine.endsWith('\r');
+    const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+    let cursor = 0;
+    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
+    if (line.slice(cursor, cursor + 4).toLowerCase() !== 'path') continue;
+    cursor += 4;
+    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
+    if (line[cursor] !== ':') continue;
+    cursor += 1;
+    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
+    if (cursor >= line.length) continue;
+    lines[index] = `${line.slice(0, cursor)}${targetPath}${hasCr ? '\r' : ''}`;
+    return lines.join('\n');
+  }
+  return token;
+}
+
 function rewriteAssetTokenPath(token: string, sourcePath: string, targetPath: string): string {
   if (sourcePath === targetPath) return token;
   const escaped = escapeAssetMarkupPath(targetPath);
@@ -146,12 +185,9 @@ function rewriteAssetTokenPath(token: string, sourcePath: string, targetPath: st
     return token.replace(/(\bsrc=")[^"]*(")/iu, `$1${escaped}$2`);
   }
   if (/<item>/iu.test(token)) {
-    return token.replace(
-      /(<path>)[\s\S]*?(?=<\/(?:path|name|type)>|<name>|<type>|<\/item>)/iu,
-      `$1${escaped}`,
-    );
+    return rewriteItemTokenPath(token, escaped);
   }
-  return token.replace(/^(\s*path\s*:\s*).+$/imu, `$1${targetPath}`);
+  return rewriteYamlPathLine(token, targetPath);
 }
 
 function escapeAssetMarkupPath(path: string): string {

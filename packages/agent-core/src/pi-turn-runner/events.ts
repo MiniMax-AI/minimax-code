@@ -1,14 +1,24 @@
 import type { Agent, AgentEvent, AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
-import { buildRunningSessionStatusEvent } from '../event-bridge/index.js';
+import {
+  buildRunningSessionStatusEvent,
+  extractAssistantText,
+  extractAssistantThinking,
+} from '../event-bridge/index.js';
 import type { TurnTerminationReason } from '../event-bridge/types.js';
+import {
+  readAbandonedStreamAttempt,
+  settleAbandonedStreamAttempt,
+} from '../protocol/stream-reset.js';
 import type { PiEventWriter, RuntimeEvent } from './types.js';
 import type { turnHistory } from './history.js';
 import type { turnState } from './turn.js';
 import {
   decideContentReview,
   parseContentReviewError,
+  type ContentReviewError,
   type ContentReviewOutcome,
+  type ContentReviewRegeneration,
   type ContentReviewRejection,
 } from './content-review.js';
 import type { PiTurnFailure } from './hooks.js';
@@ -16,7 +26,7 @@ import { isLLMRequestStoppedMessage } from './llm-retry.js';
 import { llmCallPreemptedNotice } from './llm-preemption.js';
 import { immediateSendBatchId } from './outbound-message-normalizer.js';
 import { replaceAssistantText } from './replace-text.js';
-import { failureReason } from './terminal.js';
+import { failureReason, toNonPlatformTurnFailureKind } from './terminal.js';
 
 /** Bounds a turn-failure hook that keeps asking to recover. */
 const MAX_TURN_FAILURE_RECOVERIES = 4;
@@ -196,8 +206,9 @@ export function subscribeEvents(
     if (event.message.stopReason !== 'error') turn.recovery.used = false;
     // A follow-up is sent only once every hook has kept this response: a later
     // retry or failure discards it, and the follow-up would ask about a reply
-    // the model never sees again.
-    let followUpPrompt: string | undefined;
+    // the model never sees again. Every hook that asked for one has already
+    // acted on asking, so all their prompts go out together, in hook order.
+    const followUpPrompts: string[] = [];
     for (const hook of turn.hooks.afterLLM) {
       let decision: Awaited<ReturnType<typeof hook>>;
       try {
@@ -257,7 +268,7 @@ export function subscribeEvents(
         const final =
           event.message.stopReason !== 'error' &&
           !event.message.content.some((block) => block.type === 'toolCall');
-        if (final) followUpPrompt ??= decision.prompt;
+        if (final) followUpPrompts.push(decision.prompt);
         continue;
       }
       if (decision.type === 'recover') {
@@ -294,30 +305,98 @@ export function subscribeEvents(
       return isEmptyAssistantResponse(event.message) ? 'discard' : 'emit';
     }
     if (event.message.stopReason !== 'error') {
-      if (followUpPrompt !== undefined) {
+      if (followUpPrompts.length > 0) {
         agent.followUp({
           role: 'user',
-          content: [{ type: 'text', text: followUpPrompt }],
+          content: followUpPrompts.map((text) => ({ type: 'text' as const, text })),
           timestamp: Date.now(),
         });
       }
       return 'emit';
     }
     const errorMessage = event.message.errorMessage ?? '';
-    const normalized = turn.metrics.getLLMFailureObservation()?.normalized;
+    const observation = turn.metrics.getLLMFailureObservation();
+    const normalized = observation?.normalized;
     const recovered = await recoverTurnFailure(
       event.message,
       { kind: 'provider_error', errorMessage, ...(normalized ? { normalized } : {}) },
-      failureReason(errorMessage, normalized),
+      failureReason(
+        errorMessage,
+        normalized,
+        toNonPlatformTurnFailureKind(observation?.metricKind),
+      ),
       errorMessage,
     );
     return recovered ? 'discard' : 'emit';
   };
 
   /**
-   * 网关 content_error：先于 afterLlmCall hook 处理，不交给 recover。被打回的这条回复一律丢弃
-   * （不发完成事件、不进历史）；action=4 且预算内时登记重发，由 runAgent 从同一份 transcript 重发，
-   * 其他结果记为本轮结果。每次都先通知调用方，带上这条消息的 id 供撤回。
+   * 宿主注入的模型输出审核：依次审非空思考与非空正文，任一段不放行即返回对应的 ContentReviewError。
+   * 审核回调自身抛错按放行处理（fail-open），不阻塞主对话队列。
+   */
+  const reviewAssistantOutput = async (
+    message: AssistantMessage,
+  ): Promise<ContentReviewError | undefined> => {
+    const review = turn.contentReview.options?.reviewResponse;
+    if (!review) return undefined;
+    try {
+      const thinking = extractAssistantThinking(message);
+      if (thinking.trim()) {
+        const rejected = await review({ stage: 'thinking', content: thinking });
+        if (rejected) return rejected;
+      }
+      const text = extractAssistantText(message);
+      if (text.trim()) {
+        return await review({ stage: 'output', content: text });
+      }
+      return undefined;
+    } catch (err) {
+      turn.logger.warn(
+        {
+          session_id: turn.input.sessionId,
+          turn_id: turn.input.turnId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        '[pi-turn-runner] content review callback threw; allowing response',
+      );
+      return undefined;
+    }
+  };
+
+  const notifyContentRejected = async (
+    error: ContentReviewError,
+    rejection: ContentReviewRejection,
+  ): Promise<void> => {
+    turn.logger.info(
+      {
+        session_id: turn.input.sessionId,
+        turn_id: turn.input.turnId,
+        kind: rejection.kind,
+        code: error.code,
+        action: error.action,
+        request_id: error.requestId,
+        regenerations: rejection.regenerations,
+      },
+      '[pi-turn-runner] gateway rejected the model response',
+    );
+    try {
+      await turn.contentReview.options?.onRejected?.(rejection);
+    } catch (err) {
+      turn.logger.error(
+        {
+          session_id: turn.input.sessionId,
+          turn_id: turn.input.turnId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+        '[pi-turn-runner] content review rejection callback threw; continuing',
+      );
+    }
+  };
+
+  /**
+   * 内容审核（网关 content_error 或宿主 reviewResponse）：先于 afterLlmCall hook 处理，不交给 recover。
+   * 被打回的这条回复一律丢弃（不发完成事件、不进历史）；action=4 且预算内时登记重发，由 runAgent 从
+   * 同一份 transcript 重发，其他结果记为本轮结果。每次都先通知调用方，带上这条消息的 id 供撤回。
    */
   const applyContentReview = async (
     event: Extract<AgentEvent, { type: 'message_end' }>,
@@ -325,13 +404,40 @@ export function subscribeEvents(
     const message = event.message;
     if (message.role !== 'assistant') return false;
     const state = turn.contentReview;
-    const error = parseContentReviewError(message);
+    delete state.inFlight;
+    // 断流半截输出已触发终止类打回并中止了后续重试时，不再用空中止帧覆盖已有结论。
+    if (state.outcome !== undefined) return true;
+    await pendingMessageID?.catch(() => undefined);
+    let error = parseContentReviewError(message);
     if (!error) {
-      if (message.stopReason !== 'error' && message.stopReason !== 'aborted') {
-        state.regenerations = 0;
+      error = await reviewAssistantOutput(message);
+      if (!error) {
+        if (message.stopReason !== 'error' && message.stopReason !== 'aborted') {
+          state.regenerations = 0;
+        }
+        return false;
       }
-      return false;
+      // 宿主审核不放行：标记为 error，阻止 agentLoop 执行这条回复携带的 toolCall。
+      message.stopReason = 'error';
+      message.errorMessage = error.message ?? '';
     }
+    const settled = settleContentReviewVerdict(error);
+    if (settled.regeneration) state.pending = settled.regeneration;
+    await notifyContentRejected(error, settled.rejection);
+    return true;
+  };
+
+  /**
+   * 统一计算一次打回结论并推进本轮 `contentReview` 预算与终态；调用方只决定重发参数的去向
+   * （完整回复收尾写 `state.pending`，断流半截续跑写 `state.inFlight`）。
+   */
+  const settleContentReviewVerdict = (
+    error: ContentReviewError,
+  ): {
+    readonly rejection: ContentReviewRejection;
+    readonly regeneration?: ContentReviewRegeneration;
+  } => {
+    const state = turn.contentReview;
     const regenerations = state.regenerations;
     const kind = decideContentReview(error, {
       regenerations,
@@ -350,41 +456,20 @@ export function subscribeEvents(
     };
     if (kind === 'regenerate') {
       state.regenerations = regenerations + 1;
-      state.pending = {
-        attempt: regenerations + 1,
-        ...(error.requestId ? { requestId: error.requestId } : {}),
-        guidePrompt: error.guidePrompt ?? state.options!.defaultGuidePrompt,
-      };
-    } else {
-      state.regenerations = 0;
-      state.outcome = rejection as ContentReviewOutcome;
-      if (error.message !== undefined) state.message = error.message;
-    }
-    turn.logger.info(
-      {
-        session_id: turn.input.sessionId,
-        turn_id: turn.input.turnId,
-        kind,
-        code: error.code,
-        action: error.action,
-        request_id: error.requestId,
-        regenerations,
-      },
-      '[pi-turn-runner] gateway rejected the model response',
-    );
-    try {
-      await state.options?.onRejected?.(rejection);
-    } catch (err) {
-      turn.logger.error(
-        {
-          session_id: turn.input.sessionId,
-          turn_id: turn.input.turnId,
-          error: err instanceof Error ? err.message : String(err),
+      return {
+        rejection,
+        regeneration: {
+          attempt: regenerations + 1,
+          ...(error.requestId ? { requestId: error.requestId } : {}),
+          guidePrompt: error.guidePrompt ?? state.options?.defaultGuidePrompt ?? '',
         },
-        '[pi-turn-runner] content review rejection callback threw; continuing',
-      );
+      };
     }
-    return true;
+    state.regenerations = 0;
+    delete state.inFlight;
+    state.outcome = rejection as ContentReviewOutcome;
+    if (error.message !== undefined) state.message = error.message;
+    return { rejection };
   };
 
   /**
@@ -639,6 +724,56 @@ export function subscribeEvents(
     }
   };
 
+  const allocateAssistantId = async (): Promise<void> => {
+    // The bridge may ask for the assistant message id before it can emit
+    // assistant deltas. Hold later events on the same allocation promise so
+    // deltas never race ahead of their message anchor.
+    const allocPromise = turn.allocator
+      .allocateAssistantMessageId(turn.input.sessionId, turn.input.turnId)
+      .then((id) => {
+        turn.bridge.setActiveAssistantMessageId(id);
+        return id;
+      })
+      .catch((err) => {
+        turn.metrics.recordDegradation('message_identity', 'identity', err);
+        const message = err instanceof Error ? err.message : String(err);
+        turn.logger.error(
+          { session_id: turn.input.sessionId, turn_id: turn.input.turnId, error: message },
+          '[pi-turn-runner] assistant message id allocation failed',
+        );
+        turn.bridge.setActiveAssistantMessageId('');
+        throw err;
+      });
+    pendingMessageID = allocPromise;
+    await allocPromise;
+  };
+
+  /**
+   * 断流续跑（LLM_PARTIAL_STREAM_RESET）即将把半截输出固化为独立消息前，先过宿主输出审核：
+   * 放行则照常固化保留；不放行则不生成半截完成消息、通知调用方按当前消息 id 撤掉已流出的片段，
+   * 若判终止（Block / 耗尽）则记录本轮结果并结束，若判重发（Guide）则重置 bridge 分配新消息 id 供续跑继续。
+   */
+  const withdrawRejectedAbandonedAttempt = async (
+    abandoned: AssistantMessage,
+  ): Promise<boolean> => {
+    const state = turn.contentReview;
+    if (!state.options?.reviewResponse) return false;
+    await pendingMessageID?.catch(() => undefined);
+    const error = await reviewAssistantOutput(abandoned);
+    if (!error) return false;
+    const settled = settleContentReviewVerdict(error);
+    if (!settled.regeneration) {
+      turn.bridge.discardActiveAssistantMessage();
+      await notifyContentRejected(error, settled.rejection);
+      return true;
+    }
+    state.inFlight?.(settled.regeneration);
+    await notifyContentRejected(error, settled.rejection);
+    turn.bridge.resetWithdrawnStreamAttempt();
+    await allocateAssistantId();
+    return true;
+  };
+
   const writeAgentEvent = async (event: AgentEvent, observedAtMs: number): Promise<void> => {
     if (requiresPtcLifecycleDelivery(event, turn) && !turn.bridge.getActiveAssistantMessageId()) {
       throw new Error('PTC lifecycle delivery requires an active assistant message id.');
@@ -662,27 +797,7 @@ export function subscribeEvents(
       turn.assistantMessageIds.set(event.message, endedAssistantId);
     }
     if (out.requestAssistantMessageId) {
-      // The bridge may ask for the assistant message id before it can emit
-      // assistant deltas. Hold later events on the same allocation promise so
-      // deltas never race ahead of their message anchor.
-      const allocPromise = turn.allocator
-        .allocateAssistantMessageId(turn.input.sessionId, turn.input.turnId)
-        .then((id) => {
-          turn.bridge.setActiveAssistantMessageId(id);
-          return id;
-        })
-        .catch((err) => {
-          turn.metrics.recordDegradation('message_identity', 'identity', err);
-          const message = err instanceof Error ? err.message : String(err);
-          turn.logger.error(
-            { session_id: turn.input.sessionId, turn_id: turn.input.turnId, error: message },
-            '[pi-turn-runner] assistant message id allocation failed',
-          );
-          turn.bridge.setActiveAssistantMessageId('');
-          throw err;
-        });
-      pendingMessageID = allocPromise;
-      await allocPromise;
+      await allocateAssistantId();
     } else if (pendingMessageID) {
       await pendingMessageID;
     }
@@ -697,6 +812,16 @@ export function subscribeEvents(
   };
 
   const onAgentEvent = async (event: AgentEvent, observedAtMs: number): Promise<void> => {
+    try {
+      await handleAgentEvent(event, observedAtMs);
+    } finally {
+      if (event.type === 'message_update') {
+        settleAbandonedStreamAttempt(event.assistantMessageEvent);
+      }
+    }
+  };
+
+  const handleAgentEvent = async (event: AgentEvent, observedAtMs: number): Promise<void> => {
     // A yielded run writes nothing more: the resuming run re-emits what it
     // owns. History still flows so the host fence keeps settled tool results.
     if (turn.input.isYieldStopped?.() === true) {
@@ -714,6 +839,13 @@ export function subscribeEvents(
       turn.preemption.deliveredInCall = true;
     }
     try {
+      const abandoned =
+        event.type === 'message_update'
+          ? readAbandonedStreamAttempt(event.assistantMessageEvent)
+          : undefined;
+      if (abandoned && (await withdrawRejectedAbandonedAttempt(abandoned))) {
+        return;
+      }
       if (event.type === 'message_end' && event.message === turn.preemption.discardMessage) {
         discardMessage = true;
         await discardPreemptedResponse(event);

@@ -1,20 +1,23 @@
-import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 
-/** Retry reason for a response cut off by the output limit before any visible reply. */
+/**
+ * Reason of the request that follows a response cut off by the output limit
+ * before any visible reply.
+ */
 export const OUTPUT_LIMIT_RETRY_REASON = 'output_limit_without_reply';
 /**
- * Failure reason once the retries are spent. It reaches product surfaces as the
- * turn failure message, where it is recognized as a stable marker.
+ * Failure reason once the recovery requests are spent. It reaches product
+ * surfaces as the turn failure message, where it is recognized as a stable marker.
  */
 export const OUTPUT_LIMIT_EXHAUSTED_REASON = 'output_limit_exhausted';
 export const DEFAULT_OUTPUT_LIMIT_MAX_RETRIES = 3;
 
 const REASONING_HINT =
   'Your previous response hit the output token limit while you were still reasoning, before it ' +
-  'produced any text or tool call. That reasoning was discarded and is not part of this ' +
-  'conversation, so there is nothing to resume. Continue from the conversation above: reason ' +
-  'much more briefly and produce your answer or next tool call well within the output limit.';
+  'produced any text or tool call. That partial reasoning is kept above. Do not start over or ' +
+  'repeat it: continue from where it stopped, keep the rest of the reasoning brief, and produce ' +
+  'your answer or next tool call well within the output limit. Break the remaining work into ' +
+  'smaller steps.';
 
 const TOOL_CALL_HINT =
   'Your previous response hit the output token limit while it was still writing a tool call, so ' +
@@ -23,16 +26,34 @@ const TOOL_CALL_HINT =
   'output limit. If the tool call itself is large, such as writing a long file, split it into ' +
   'smaller calls.';
 
-const REASONING_PROMPT = wrapSystemReminder(REASONING_HINT);
-const TOOL_CALL_PROMPT = wrapSystemReminder(TOOL_CALL_HINT);
-const RECOVERY_PROMPTS: ReadonlySet<string> = new Set([REASONING_PROMPT, TOOL_CALL_PROMPT]);
+const COMPACTED_HINT =
+  'Your reasoning that was cut off by the output token limit is no longer shown in full: the ' +
+  'earlier conversation, including that reasoning, has been compacted into the summary above. ' +
+  'Continue from the summary without working out the plan again: produce your next tool call ' +
+  'now, keep any further reasoning brief, and split large work into smaller steps.';
+
+/**
+ * Request-only reminder for a continuation whose kept reasoning a compaction
+ * folded into its summary: the continuation hint then points at nothing.
+ */
+export const OUTPUT_LIMIT_COMPACTED_PROMPT = wrapSystemReminder(COMPACTED_HINT);
 
 export type OutputLimitRecoveryDecision =
   /** Not a cut-off response, and no recovery was in progress. */
   | { readonly kind: 'none' }
-  /** A response arrived normally right after `attempts` recovery requests. */
+  /** A response arrived normally after `attempts` recovery requests. */
   | { readonly kind: 'recovered'; readonly attempts: number }
-  /** Drop the response and repeat the request with `prompt` appended. */
+  /** Keep the cut-off reasoning and ask the model to continue from it with `prompt`. */
+  | {
+      readonly kind: 'continue';
+      /** Recovery requests for this step, including this one. */
+      readonly attempts: number;
+      readonly prompt: string;
+    }
+  /**
+   * Drop the response and repeat the request with `prompt` appended: it was cut
+   * inside a tool call, whose arguments are incomplete, or has no reasoning to keep.
+   */
   | {
       readonly kind: 'retry';
       /** Recovery requests for this step, including this one. */
@@ -48,21 +69,20 @@ export type OutputLimitRecoveryDecision =
  * producing any visible text, typically because reasoning used up the whole
  * output budget.
  *
- * Such a response is dropped (its reasoning cannot be resumed and any tool
- * call in it is incomplete) and the request is repeated with a hint asking for
- * briefer reasoning. Retries are counted from the transcript itself: the hints
- * sitting directly before `response`. A step that completes normally, or any
- * other message in between, starts the count again, so no state is kept.
+ * A response cut off while reasoning is kept, and the model is asked to
+ * continue from that reasoning instead of working it out again. A response cut
+ * off inside a tool call is dropped (the call is incomplete) and the request is
+ * repeated with a hint. Both count toward the same limit.
  *
- * @param messages Transcript including `response`. When `response` is missing
- *   from it, counting starts from its end.
+ * The caller counts `attempts`, the recovery requests already made for this
+ * step: a kept response sits between the hints, and a compaction may replace
+ * the transcript, so the transcript alone cannot tell how many were made.
  */
 export function decideOutputLimitRecovery(
   response: AssistantMessage,
-  messages: readonly AgentMessage[],
+  attempts: number,
   maxRetries = DEFAULT_OUTPUT_LIMIT_MAX_RETRIES,
 ): OutputLimitRecoveryDecision {
-  const attempts = countPrecedingRecoveryPrompts(messages, response);
   const hasVisibleText = response.content.some(
     (block) => block.type === 'text' && block.text.trim().length > 0,
   );
@@ -74,40 +94,48 @@ export function decideOutputLimitRecovery(
 
   const truncatedToolCall = response.content.some((block) => block.type === 'toolCall');
   if (attempts >= maxRetries) return { kind: 'exhausted', attempts, truncatedToolCall };
+  const hasReasoning = response.content.some(
+    (block) => block.type === 'thinking' && block.thinking.trim().length > 0,
+  );
+  if (hasReasoning && !truncatedToolCall) {
+    return { kind: 'continue', attempts: attempts + 1, prompt: REASONING_PROMPT };
+  }
   return {
     kind: 'retry',
     attempts: attempts + 1,
     truncatedToolCall,
-    prompt: truncatedToolCall ? TOOL_CALL_PROMPT : REASONING_PROMPT,
+    prompt: truncatedToolCall ? TOOL_CALL_PROMPT : DISCARDED_REASONING_PROMPT,
   };
 }
 
+/** Whether `message` is a response the output limit cut off before any visible text. */
+export function isOutputLimitCutOff(message: unknown): boolean {
+  if (typeof message !== 'object' || message === null) return false;
+  const { role, stopReason, content } = message as {
+    role?: unknown;
+    stopReason?: unknown;
+    content?: unknown;
+  };
+  if (role !== 'assistant' || stopReason !== 'length' || !Array.isArray(content)) return false;
+  return !content.some(
+    (block) =>
+      typeof block === 'object' &&
+      block !== null &&
+      (block as { type?: unknown }).type === 'text' &&
+      typeof (block as { text?: unknown }).text === 'string' &&
+      (block as { text: string }).text.trim().length > 0,
+  );
+}
+
+const DISCARDED_REASONING_HINT =
+  'Your previous response hit the output token limit before it produced any text or tool call, ' +
+  'and nothing of it could be kept. Continue from the conversation above: reason much more ' +
+  'briefly and produce your answer or next tool call well within the output limit.';
+
+const REASONING_PROMPT = wrapSystemReminder(REASONING_HINT);
+const TOOL_CALL_PROMPT = wrapSystemReminder(TOOL_CALL_HINT);
+const DISCARDED_REASONING_PROMPT = wrapSystemReminder(DISCARDED_REASONING_HINT);
+
 function wrapSystemReminder(body: string): string {
   return `<system-reminder>\n${body}\n</system-reminder>`;
-}
-
-function countPrecedingRecoveryPrompts(
-  messages: readonly AgentMessage[],
-  current: AssistantMessage,
-): number {
-  const currentIndex = messages.lastIndexOf(current);
-  let index = (currentIndex >= 0 ? currentIndex : messages.length) - 1;
-  let count = 0;
-  while (index >= 0 && isRecoveryPrompt(messages[index])) {
-    count += 1;
-    index -= 1;
-  }
-  return count;
-}
-
-function isRecoveryPrompt(message: unknown): boolean {
-  if (typeof message !== 'object' || message === null) return false;
-  const { role, content } = message as { role?: unknown; content?: unknown };
-  if (role !== 'user') return false;
-  if (typeof content === 'string') return RECOVERY_PROMPTS.has(content);
-  if (!Array.isArray(content) || content.length !== 1) return false;
-  const block = content[0] as { type?: unknown; text?: unknown } | undefined;
-  return (
-    block?.type === 'text' && typeof block.text === 'string' && RECOVERY_PROMPTS.has(block.text)
-  );
 }

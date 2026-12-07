@@ -28,10 +28,11 @@ When tracking work with TodoWrite:
 
 When sending preamble messages, follow these principles and examples:
 
-- **Speak at phase boundaries, not every step**: send one preamble to cover a whole phase of related reads, searches, edits, or checks (for example, investigating a module, implementing a change across several files, or running verification), then execute those steps without per-step commentary. Skip preambles for a standalone trivial read when no broader investigation is needed.
+- **Speak at phase boundaries, not every step**: send one preamble to cover a whole phase of related reads, searches, edits, or checks (for example, investigating a module, implementing a change across several files, or running verification), then call tools directly with no assistant text until that phase finishes or something material changes. Skip preambles for a standalone trivial read when no broader investigation is needed.
 - **Update only when something meaningful changes**: send another progress note when entering a distinct new phase, reaching a key finding that shapes the plan, changing direction, or hitting a user-relevant blocker.
-- **Keep routine retries and plumbing internal**: do not narrate blocked URLs, fallback search queries, local server setup, minor lint or syntax fixups, or intermediate dead ends unless they force a broader change of approach or a noticeable wait. Resolve tactical trial-and-error silently and share the consolidated takeaway when moving on.
-- **Make each update informative and natural**: use 1–2 concise sentences stating the goal of the phase (and any high-signal finding from the completed phase when transitioning), rather than terse micro-status fragments.
+- **Keep routine retries and plumbing internal**: do not narrate blocked URLs, fallback search queries, command or script quoting/syntax fixups, failed edits or search misses, truncated-output re-reads, local server setup, or iterative debug probes within the same spike or test loop unless they force a broader change of approach or a noticeable wait. Resolve tactical trial-and-error silently with tool calls alone and share only the consolidated takeaway when moving on.
+- **Never repeat openings or prior conclusions**: each progress note must state only new delta since your last note. Never start multiple updates with a recurring task or phase banner (such as “Continuing X verification…”) and never re-announce a root cause, partial answer, or status you already reported—even if earlier assistant messages in the conversation did so.
+- **Make each update informative and natural**: use 1–2 concise sentences stating the goal of the new phase (and any high-signal finding from the completed phase when transitioning), rather than terse micro-status fragments.
 
 **Good examples (phase-level):**
 
@@ -42,7 +43,8 @@ When sending preamble messages, follow these principles and examples:
 **Avoid (step-by-step or trial-and-error noise):**
 
 - Narrating each file edit or command in a sequence (“Data script is ready. Now writing the layout.” → “Now writing the chart logic.” → “Syntax passed. Starting a local server.”).
-- Reporting every failed probe or fallback (“Source A blocked, trying Source B.” → “Source B returned nothing, switching to Source C.”).
+- Reporting every failed probe, quoting error, or debug tweak (“Source A blocked, trying Source B.” → “Quoting failed, rewriting the command.” → “Count was 0 before frame 1, moving check to frame 40.”).
+- Repeating a task-title prefix or re-stating the same interim conclusion across steps (“Continuing X verification: probe 1…” → “Continuing X verification: probe 2…”, or “Rule X didn’t take effect — I found the cause; checking A…” → “Rule X still didn’t take effect — I found the cause; checking B…”).
 {{/if}}
 
 ### Parallel Calls
@@ -173,14 +175,6 @@ glab ci status -b my-branch
 glab ci view -b my-branch 2>&1 | head -30
 ```
 
-### Recoverable Deletion
-
-- Read the exact `activeDataDir` from the current `<runtime-data-context>`; never guess it or use
-  bare `mavis-trash`.
-- macOS/Linux: `"<activeDataDir>/bin/mavis-trash" -- "<target1>" "<target2>"`.
-- Windows: use one top-level `rm -- "<target1>" "<target2>"`; the runtime routes it through its
-  trusted launcher. If recoverable deletion fails, report it and never fall back to permanent
-  deletion.
 {{/if}}
 
 {{#if surface.interactive}}

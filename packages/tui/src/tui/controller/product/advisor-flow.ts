@@ -146,22 +146,39 @@ export class TuiAdvisorFlow {
       );
       return;
     }
-    const action = args.trim().toLocaleLowerCase();
-    if (action && action !== 'on' && action !== 'off') {
-      this.options.append('Usage: /advisor [on | off]', 'warning');
+    const raw = args.trim();
+    const action = raw.toLocaleLowerCase();
+    const isModelSubcommand = action === 'model' || action.startsWith('model ');
+    if (action && action !== 'on' && action !== 'off' && !isModelSubcommand) {
+      this.options.append('Usage: /advisor [model [filter] | on | off]', 'warning');
       return;
     }
     const sessionId = this.options.currentSessionId();
     const generation = this.generation;
-    if (action) {
-      const enabled = action === 'on';
-      if (!(await this.writeSwitch(enabled, sessionId, generation))) return;
+    if (action === 'off') {
+      if (!(await this.writeSwitch(false, sessionId, generation))) return;
       await this.refresh(sessionId);
       if (this.isCurrentSession(sessionId, generation)) {
-        this.options.append(describeSwitchChange(enabled, this.current));
+        this.options.append(describeSwitchChange(false, this.current));
       }
       return;
     }
+    let switchedOn = false;
+    let wasSwitchOff = false;
+    if (action === 'on') {
+      wasSwitchOff = (await runtime.getAdvisorEnabled?.().catch(() => undefined)) === false;
+      if (!(await this.writeSwitch(true, sessionId, generation))) return;
+      await this.refresh(sessionId);
+      if (!this.isCurrentSession(sessionId, generation)) return;
+      if (this.current?.enabled && this.current.providerId && this.current.modelId) {
+        this.options.append(describeSwitchChange(true, this.current));
+        return;
+      }
+      switchedOn = true;
+    }
+    const announceSwitchOn = switchedOn && wasSwitchOff;
+    const filterQuery =
+      !switchedOn && action.startsWith('model ') ? raw.slice('model '.length).trim() : '';
 
     let models: TuiModel[];
     let advisor: TuiAdvisor;
@@ -180,6 +197,7 @@ export class TuiAdvisorFlow {
       switchOn = effective;
     } catch (error) {
       if (this.isCurrentSession(sessionId, generation)) {
+        if (announceSwitchOn) this.options.append(describeSwitchChange(true, this.current));
         this.options.append(
           formatTuiActionFailure(error, {
             summary: "Couldn't load the advisor.",
@@ -214,12 +232,21 @@ export class TuiAdvisorFlow {
             thinking: effort?.trim() ? { effort: effort.trim() } : {},
             ...(contextLimit !== undefined ? { contextLimit } : {}),
           },
-          { sessionId, generation, switchOff: switchOn === false },
+          {
+            sessionId,
+            generation,
+            switchOff: switchOn === false,
+            announceSwitchOn,
+          },
         );
       },
       () => {
+        const active = isCurrentPicker();
         this.options.surface.close(picker);
         if (this.picker === picker) this.picker = undefined;
+        if (announceSwitchOn && active) {
+          this.options.append(describeSwitchChange(true, this.current));
+        }
       },
       {
         title: 'Advisor',
@@ -231,6 +258,9 @@ export class TuiAdvisorFlow {
           onSelect: () => {
             if (!isCurrentPicker()) return;
             this.closePicker();
+            if (announceSwitchOn) {
+              this.options.append('Advisor turned on for all sessions.');
+            }
             void this.write({ enabled: false }, sessionId, generation);
           },
         },
@@ -241,6 +271,8 @@ export class TuiAdvisorFlow {
           ? { unavailableHint: this.options.officialModelLoginHint }
           : {}),
       },
+      undefined,
+      filterQuery,
     );
     this.picker = picker;
     this.options.surface.show(picker);
@@ -253,14 +285,18 @@ export class TuiAdvisorFlow {
       readonly sessionId?: string;
       readonly generation: number;
       readonly switchOff: boolean;
+      readonly announceSwitchOn?: boolean;
     },
   ): Promise<void> {
     const { sessionId, generation } = scope;
     if (scope.switchOff) {
       if (!(await this.writeSwitch(true, sessionId, generation))) return;
-      if (this.isCurrentSession(sessionId, generation)) {
-        this.options.append('Advisor turned on for all sessions.');
-      }
+    }
+    if (
+      (scope.switchOff || scope.announceSwitchOn) &&
+      this.isCurrentSession(sessionId, generation)
+    ) {
+      this.options.append('Advisor turned on for all sessions.');
     }
     await this.write(selection, sessionId, generation);
   }

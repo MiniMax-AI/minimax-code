@@ -45,8 +45,6 @@ import type { PromptReadScope } from './prompt-read.js';
  */
 export type TurnHistoryProjection = readonly PiAgentMessage[];
 
-// ─────────────────────────── Utility types ────────────────────────────
-
 export type MaybePromise<T> = T | Promise<T>;
 
 // ─────────────────────────── Turn assembly ctx ────────────────────────
@@ -187,8 +185,6 @@ export interface ReminderProvider {
   compute(ctx: TurnAssemblyCtx): MaybePromise<Reminder | null | undefined>;
 }
 
-// ─────────────────────────── Hook / event names ───────────────────────
-
 export const HOOK_NAMES = [
   'turn_start',
   'turn_end',
@@ -202,8 +198,6 @@ export const HOOK_NAMES = [
 ] as const;
 
 export type HookName = (typeof HOOK_NAMES)[number];
-
-// ─────────────────────────── Turn / step events ───────────────────────
 
 export interface TurnStartEvent {
   /** Host 判定的普通用户输入；自动续跑、恢复与重试为 false。 */
@@ -234,8 +228,6 @@ export interface TurnEndEvent {
   /** Terminal reason exposed by host; see `TurnResult` in pi-turn-runner. */
   readonly reason?: string;
 }
-
-// ─────────────────────────── Handler shapes ───────────────────────────
 
 export type ExtensionHandler<E, R = void> = (event: E, ctx: TurnAssemblyCtx) => MaybePromise<R>;
 
@@ -297,8 +289,6 @@ export interface HookHandlerMap {
 
 export type HandlerFor<K extends HookName> = HookHandlerMap[K];
 
-// ─────────────────────────── ExtensionAPI ─────────────────────────────
-
 export interface ExtensionAPI {
   /**
    * Per-profile params merged from `ProfileOverlay.param`（文档 §4.4 line 281 / §5 line 749
@@ -340,8 +330,6 @@ export interface ExtensionAPI {
    */
   on<K extends HookName>(event: K, handler: HandlerFor<K>): void;
 }
-
-// ─────────────────────────── Extension shape ──────────────────────────
 
 export interface AgentExtension {
   /** Open string identifier: extension sets are host/plugin-defined, not a closed enum. */
@@ -418,8 +406,6 @@ export interface EnabledScope {
   readonly sessionId?: string;
 }
 
-// ─────────────────────────── Runtime API ──────────────────────────────
-
 export interface AgentRuntime {
   assembleModelContext(
     ctx: ModelContextAssemblyCtx,
@@ -446,8 +432,6 @@ export interface RuntimeOptions {
   readonly overlays?: Readonly<Record<string, ProfileOverlay>>;
   readonly profile?: string;
 }
-
-// ─────────────────────────── Re-exports ───────────────────────────────
 
 export type {
   PiAfterLlmCallHook,

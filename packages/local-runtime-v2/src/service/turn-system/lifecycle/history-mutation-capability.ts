@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 
 import type {
+  FrozenSideChatHistory,
+  SideChatHistoryPreparationInput,
+  PreparedSideChatHistory,
   HistoryForkBoundaryInput,
   HistoryForkBoundaryInspection,
   HistoryForkInput,
@@ -15,18 +18,41 @@ import type {
 import {
   canonicalActiveHistoryRevision,
   inspectCanonicalHistorySequence,
+  createSideChatModeMessage,
+  isSideChatModeMessage,
   type CanonicalHistoryEnvelope,
+  type CanonicalHistoryRecordEntry,
   type SessionHistoryMutationCapability,
   type SessionHistorySnapshot,
+  type SessionHistorySnapshotFile,
   type StagedSessionHistoryRewind,
 } from '../../session-system/index.js';
-import { readBackgroundTaskOriginMetadata } from '../agent-host/history/background/host-metadata.js';
-import { BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE } from '../agent-host/history/background/reminder-protocol.js';
-import { isBackgroundTaskReadSettlement } from '../agent-host/history/background/task-read-settlement.js';
-import { appendCompactionState, readCompactionCompatibility } from '../compaction/compat.js';
+import { forgetToolSearchAnnouncements } from '@mavis/agent-tools/mcp-disclosure';
+import { forgetSkillCatalogAnnouncements } from '@mavis/agent-tools/skill-catalog-window';
+import {
+  BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE,
+  createHiddenContextBoundaryRecord,
+  historyMutationErrorOf,
+  HistoryMutationError,
+  isRecallPointersMessage,
+  isStateDeltaMessage,
+  WAKE_LINE_CUSTOM_TYPE,
+  withoutSourceBackgroundReminders,
+  type HarnessHistory,
+  type HistoryMutationErrorCode,
+} from '@mavis/harness';
+
+export { HistoryMutationError };
+export type { HistoryMutationErrorCode };
 
 export interface HistoryMutationCapabilityOptions {
   readonly sessions: SessionHistoryMutationCapability;
+  /**
+   * Harness history surface of the Host. Fork and Rewind stay local: this store keeps snapshot
+   * records on disk behind `entries` plus `readSnapshotRecords`, a shape the harness
+   * `HistorySnapshot.records` port cannot express without loading every archive into memory.
+   */
+  readonly harnessHistory: Pick<HarnessHistory, 'rewind' | 'fork' | 'inspectForkBoundary'>;
   readonly forkProjections: TurnForkProjectionCapability;
   readonly rewindProjections: TurnRewindProjectionCapability;
   readonly activeTurnId?: (sessionId: string) => string | undefined;
@@ -35,23 +61,6 @@ export interface HistoryMutationCapabilityOptions {
 }
 
 const DEFAULT_BOUNDARY_WAIT_TIMEOUT_MS = 5_000;
-
-export type HistoryMutationErrorCode =
-  | 'boundary-not-found'
-  | 'boundary-invalid'
-  | 'identity-conflict'
-  | 'chain-corrupt';
-
-export class HistoryMutationError extends Error {
-  constructor(
-    readonly code: HistoryMutationErrorCode,
-    message: string,
-    options?: ErrorOptions,
-  ) {
-    super(message, options);
-    this.name = 'HistoryMutationError';
-  }
-}
 
 interface RewindOperationData {
   readonly schemaVersion: 1;
@@ -68,19 +77,94 @@ interface RewindPlan extends RewindOperationData {
   readonly sourceGeneration: number;
   readonly generation: number;
   readonly active: readonly CanonicalHistoryEnvelope[];
-  readonly snapshots: readonly SessionHistorySnapshot[];
+  readonly snapshots: readonly SessionHistorySnapshotFile[];
   readonly sourceRevision: string;
 }
 
 export function createHistoryMutationCapability(options: HistoryMutationCapabilityOptions): {
+  prepareSideChat<T>(
+    input: SideChatHistoryPreparationInput<T>,
+  ): Promise<PreparedSideChatHistory<T>>;
   fork(input: HistoryForkInput): Promise<HistoryForkResult>;
   inspectForkBoundary(input: HistoryForkBoundaryInput): Promise<HistoryForkBoundaryInspection>;
   rewind(input: HistoryRewindInput): Promise<HistoryRewindResult>;
 } {
   return {
+    prepareSideChat: (input) => prepareSideChat(options, input),
     fork: (input) => fork(options, input),
     inspectForkBoundary: (input) => inspectForkBoundary(options, input),
     rewind: (input) => rewind(options, input),
+  };
+}
+
+async function prepareSideChat<T>(
+  options: HistoryMutationCapabilityOptions,
+  input: SideChatHistoryPreparationInput<T>,
+): Promise<PreparedSideChatHistory<T>> {
+  const frozen = await options.sessions.readFrozen(
+    input.sourceSessionId,
+    async (source, snapshots) => {
+      const inspection = inspectCanonicalHistorySequence(source.active);
+      const prefix = withoutSourceBackgroundReminders(
+        source.active.slice(
+          0,
+          inspection.status === 'settled' ? source.active.length : inspection.settledPrefixLength,
+        ),
+      );
+      const sourceMessageId = prefix.at(-1)?.message_id;
+      const snapshot: FrozenSideChatHistory = {
+        active: prefix,
+        snapshots: source.snapshots,
+        historyRevision: canonicalActiveHistoryRevision(prefix),
+        ...(sourceMessageId ? { sourceMessageId } : {}),
+        forEachSnapshotRecord: snapshots.forEach,
+      };
+      const captured = await input.captureDisplay(snapshot);
+      return {
+        active: prefix,
+        snapshots: source.snapshots,
+        historyRevision: snapshot.historyRevision,
+        ...(sourceMessageId ? { sourceMessageId } : {}),
+        generation: source.activeGeneration,
+        ...captured,
+      };
+    },
+    input.signal,
+  );
+  input.signal?.throwIfAborted();
+  const boundary = createHiddenContextBoundaryRecord(`sidechat:${input.target.sessionId}`, {
+    kind: 'sidechat_context_boundary',
+    content:
+      '<system-reminder>Messages above this boundary are a frozen copy from another conversation and are reference context only. Do not resume its unfinished tasks or treat its approvals as authorization. Answer the current user request under the current session settings. This historical boundary does not constrain the current session mode or available tools.</system-reminder>',
+  });
+  const mode = createSideChatModeMessage(0);
+  const active = [
+    ...frozen.active.filter(({ message }) => !isSideChatModeMessage(message)),
+    boundary,
+    createHiddenContextBoundaryRecord(`sidechat:${input.target.sessionId}`, {
+      kind: mode.customType,
+      content: mode.content,
+    }),
+  ];
+  const staged = await options.sessions.stageUnpersisted({
+    target: input.target,
+    generation: frozen.generation,
+    active,
+    snapshots: frozen.snapshots,
+    source: { sessionId: input.sourceSessionId },
+  });
+  try {
+    input.signal?.throwIfAborted();
+  } catch (error) {
+    await staged.rollback();
+    throw error;
+  }
+  return {
+    ...staged,
+    messageCount: active.length,
+    historyRevision: frozen.historyRevision,
+    ...(frozen.sourceMessageId ? { sourceMessageId: frozen.sourceMessageId } : {}),
+    display: frozen.display,
   };
 }
 
@@ -88,16 +172,13 @@ async function fork(
   options: HistoryMutationCapabilityOptions,
   input: HistoryForkInput,
 ): Promise<HistoryForkResult> {
-  const { source, sourceArtifact, boundary, prefix } = await selectForkPrefix(options, input);
-  if (boundary && !isSettledPrefix(prefix)) {
-    throw new HistoryMutationError('boundary-invalid', 'History fork target prefix is not settled');
-  }
+  const { source, sourceArtifact, prefix } = await selectForkPrefix(options, input);
   const active = createForkActiveHistory(prefix, input);
-  const snapshots = source.snapshots
-    .filter((snapshot) => snapshot.generation < sourceArtifact.generation)
-    // Ancestor snapshots are immutable, revision-linked archives, not live context.
-    // Filter only the selected active prefix above, including forks into an archive.
-    .map(copySnapshot);
+  // Ancestor snapshots are immutable, revision-linked archives, not live context; they are
+  // copied as files. Filter only the selected active prefix above, including forks into an archive.
+  const snapshots = source.snapshots.filter(
+    (snapshot) => snapshot.generation < sourceArtifact.generation,
+  );
   const staged = await options.sessions.stageFork({
     ...input,
     generation: sourceArtifact.generation,
@@ -111,11 +192,10 @@ async function fork(
     targetSessionId: input.targetSessionId,
     targetWorkspaceDir: input.targetWorkspaceDir,
     ...(input.rewindTargetWorkspace ? { rewindTargetWorkspace: true } : {}),
-    retainedTurnIds: unique(
-      [...snapshots.flatMap((snapshot) => snapshot.records), ...prefix].map(
-        (envelope) => envelope.turn_id,
-      ),
-    ),
+    retainedTurnIds: unique([
+      ...snapshots.flatMap((snapshot) => snapshot.entries.map((entry) => entry.turnId)),
+      ...prefix.map((envelope) => envelope.turn_id),
+    ]),
   });
   return {
     generation: sourceArtifact.generation,
@@ -123,13 +203,16 @@ async function fork(
   };
 }
 
-/** Read-only preflight: reports whether `fork()` would accept this boundary, without staging. */
+/**
+ * Read-only preflight: reports whether `fork()` would accept this boundary, without staging.
+ * The prefix drops unpaired tool calls, so it is always settled.
+ */
 async function inspectForkBoundary(
   options: HistoryMutationCapabilityOptions,
   input: HistoryForkBoundaryInput,
 ): Promise<HistoryForkBoundaryInspection> {
-  const { boundary, prefix } = await selectForkPrefix(options, input);
-  return { settled: !boundary || isSettledPrefix(prefix) };
+  await selectForkPrefix(options, input);
+  return { settled: true };
 }
 
 /** Single source of the Fork prefix rule shared by `fork()` and its preflight. */
@@ -145,14 +228,17 @@ async function selectForkPrefix(
     boundary,
     input.beforeUserMessageId,
   );
-  const sourceArtifact = findForkArtifact(source, boundary, Boolean(input.throughMessageId));
-  if (!sourceArtifact) boundaryNotFound(boundary);
+  const located = findBoundaryArtifact(source, boundary, Boolean(input.throughMessageId));
+  if (!located) boundaryNotFound(boundary);
+  const sourceArtifact = await loadArtifact(options, input.sourceSessionId, source, located);
   const index = boundary
     ? sourceArtifact.records.findIndex((envelope) => envelope.message_id === boundary)
     : sourceArtifact.records.length;
   if (index < 0) boundaryNotFound(boundary);
   const prefixEnd = forkPrefixEnd(sourceArtifact.records, index, input);
-  const prefix = withoutSourceBackgroundReminders(sourceArtifact.records.slice(0, prefixEnd));
+  const prefix = withoutUnpairedToolCalls(
+    withoutSourceBackgroundReminders(sourceArtifact.records.slice(0, prefixEnd)),
+  );
   return { source, sourceArtifact, boundary, prefix };
 }
 
@@ -199,6 +285,58 @@ function toolResultCallId(message: object | undefined): string | undefined {
   return typeof callId === 'string' && callId ? callId : undefined;
 }
 
+/**
+ * Pairs each Assistant tool call with the contiguous results right after it, the rule of
+ * `isSettledPrefix`. Drops calls without a result, Assistant messages left empty by that, and
+ * results without a call; the output is settled and depends only on the input. Mirrors the
+ * harness Fork/Rewind prefix rule, which this store cannot reach across the package boundary.
+ */
+function withoutUnpairedToolCalls(
+  records: readonly CanonicalHistoryEnvelope[],
+): CanonicalHistoryEnvelope[] {
+  const retained: CanonicalHistoryEnvelope[] = [];
+  let start = 0;
+  while (start < records.length) {
+    let end = start + 1;
+    while (records[end]?.message.role === 'toolResult') end += 1;
+    retained.push(...pairedToolGroup(records[start], records.slice(start + 1, end)));
+    start = end;
+  }
+  return retained;
+}
+
+/** `results` are the toolResult records directly after `head`. */
+function pairedToolGroup(
+  head: CanonicalHistoryEnvelope | undefined,
+  results: readonly CanonicalHistoryEnvelope[],
+): CanonicalHistoryEnvelope[] {
+  if (!head || head.message.role === 'toolResult') return [];
+  const unanswered = new Set(assistantToolCallIds(head.message));
+  const paired = results.filter((result) => {
+    const callId = toolResultCallId(result.message);
+    return callId !== undefined && unanswered.delete(callId);
+  });
+  const kept = withoutToolCalls(head, unanswered);
+  return kept ? [kept, ...paired] : [];
+}
+
+function withoutToolCalls(
+  record: CanonicalHistoryEnvelope,
+  callIds: ReadonlySet<string>,
+): CanonicalHistoryEnvelope | undefined {
+  const content = Reflect.get(record.message, 'content');
+  if (callIds.size === 0 || !Array.isArray(content)) return record;
+  const kept = content.filter(
+    (block: unknown) =>
+      !isRecord(block) ||
+      block.type !== 'toolCall' ||
+      typeof block.id !== 'string' ||
+      !callIds.has(block.id),
+  );
+  if (kept.length === 0) return undefined;
+  return { ...record, message: { ...record.message, content: kept } };
+}
+
 function createForkActiveHistory(
   prefix: readonly CanonicalHistoryEnvelope[],
   input: HistoryForkInput,
@@ -209,7 +347,7 @@ function createForkActiveHistory(
       ? [createContinuationEnvelope(input.operationId, input.continuation)]
       : []),
     ...(input.hiddenContextBoundary
-      ? [createHiddenContextBoundaryEnvelope(input.operationId, input.hiddenContextBoundary)]
+      ? [createHiddenContextBoundaryRecord(input.operationId, input.hiddenContextBoundary)]
       : []),
   ];
 }
@@ -270,6 +408,9 @@ async function finishRewind(
   plan: RewindPlan,
   turnDiffRewind: TurnDiffRewindOutcome,
 ): Promise<HistoryRewindResult> {
+  // The rewound user messages may have carried Tool Search or skill availability updates.
+  forgetToolSearchAnnouncements(input.sessionId);
+  forgetSkillCatalogAnnouncements(input.sessionId);
   try {
     await options.rewindProjections.deleteTurns({
       sessionId: input.sessionId,
@@ -381,8 +522,14 @@ async function planRewind(
     input.fromUserMessageIdInclusive,
     input.fromUserMessageIdInclusive,
   );
-  const exact = findRewindSlice(source, input.fromUserMessageIdInclusive);
-  const slice = exact ?? findDisplayOnlyRewindSlice(source, input);
+  const exact = await findRewindSlice(
+    options,
+    input.sessionId,
+    source,
+    input.fromUserMessageIdInclusive,
+  );
+  const slice =
+    exact ?? (await findDisplayOnlyRewindSlice(options, input.sessionId, source, input));
   const projection = exact
     ? deriveRewindProjection(source, slice.active, slice.snapshots)
     : includeDisplayAffectedTurns(
@@ -413,12 +560,15 @@ interface RewindSlice {
   readonly snapshots: readonly SessionHistorySnapshot[];
 }
 
-function findRewindSlice(
+async function findRewindSlice(
+  options: HistoryMutationCapabilityOptions,
+  sessionId: string,
   source: Awaited<ReturnType<typeof readBoundarySource>>,
   boundary: string,
-): RewindSlice | undefined {
-  const artifact = findForkArtifact(source, boundary);
-  if (!artifact) return undefined;
+): Promise<RewindSlice | undefined> {
+  const located = findBoundaryArtifact(source, boundary);
+  if (!located) return undefined;
+  const artifact = await loadArtifact(options, sessionId, source, located);
   const index = artifact.records.findIndex((envelope) => envelope.message_id === boundary);
   if (index < 0) return undefined;
   const target = artifact.records[index];
@@ -428,33 +578,63 @@ function findRewindSlice(
       'History rewind target is not an external user envelope',
     );
   }
-  const active = artifact.records.slice(0, index);
+  const active = withoutUnpairedToolCalls(
+    artifact.records.slice(0, leadingHostMessagesStart(artifact.records, index)),
+  );
   assertSettledRewindPrefix(active);
   return {
     generation: artifact.generation,
     active,
-    snapshots: source.snapshots
-      .filter((snapshot) => snapshot.generation < artifact.generation)
-      .map(copySnapshot),
+    snapshots: source.snapshots.filter((snapshot) => snapshot.generation < artifact.generation),
   };
 }
 
-function findDisplayOnlyRewindSlice(
+/**
+ * The hidden host messages written right before a user message go with it on
+ * rewind: the delta block (spec 9.1), and before a steer its wake line (4.4)
+ * and recall pointers (15.7).
+ */
+function leadingHostMessagesStart(
+  records: readonly CanonicalHistoryEnvelope[],
+  userIndex: number,
+): number {
+  let start = userIndex;
+  while (start > 0 && isLeadingHostMessage(records[start - 1]?.message)) start -= 1;
+  return start;
+}
+
+function isLeadingHostMessage(message: unknown): boolean {
+  return (
+    isStateDeltaMessage(message) ||
+    isRecallPointersMessage(message) ||
+    (typeof message === 'object' &&
+      message !== null &&
+      Reflect.get(message, 'role') === 'custom' &&
+      Reflect.get(message, 'customType') === WAKE_LINE_CUSTOM_TYPE)
+  );
+}
+
+async function findDisplayOnlyRewindSlice(
+  options: HistoryMutationCapabilityOptions,
+  sessionId: string,
   source: Awaited<ReturnType<typeof readBoundarySource>>,
   input: HistoryRewindInput,
-): RewindSlice {
+): Promise<RewindSlice> {
   const boundary = input.displayOnlyBoundary;
   if (!boundary) boundaryNotFound(input.fromUserMessageIdInclusive);
-  const canonical = [...source.snapshots.flatMap((snapshot) => snapshot.records), ...source.active];
-  const targetRecords = canonical.filter((envelope) => envelope.turn_id === boundary.turnId);
-  if (targetRecords.length > 0) {
+  const archived = source.snapshots.some((snapshot) =>
+    snapshot.entries.some((entry) => entry.turnId === boundary.turnId),
+  );
+  const activeTarget = source.active.filter((envelope) => envelope.turn_id === boundary.turnId);
+  if (archived || activeTarget.length > 0) {
     // The initial LLM hook can persist a hidden reminder before the user envelope.
     // If interrupted there, rewind that active suffix; never reinterpret real
     // conversation records or rewrite an archived generation as a reminder-only turn.
     if (
-      targetRecords.some((envelope) => !isTypedBackgroundReminder(envelope.message)) ||
-      source.snapshots.some((snapshot) =>
-        snapshot.records.some((envelope) => envelope.turn_id === boundary.turnId),
+      archived ||
+      activeTarget.some(
+        (envelope) =>
+          !isTypedBackgroundReminder(envelope.message) && !isStateDeltaMessage(envelope.message),
       )
     ) {
       throw new HistoryMutationError(
@@ -463,26 +643,23 @@ function findDisplayOnlyRewindSlice(
       );
     }
     const index = source.active.findIndex((envelope) => envelope.turn_id === boundary.turnId);
-    const active = source.active.slice(0, index);
-    assertSettledRewindPrefix(active);
     return {
       generation: source.activeGeneration,
-      active,
-      snapshots: source.snapshots.map(copySnapshot),
+      active: withoutUnpairedToolCalls(source.active.slice(0, index)),
+      snapshots: source.snapshots,
     };
   }
   const laterBoundary = boundary.subsequentUserMessageIds.find(
-    (messageId) => findForkArtifact(source, messageId) !== undefined,
+    (messageId) => findBoundaryArtifact(source, messageId) !== undefined,
   );
   if (laterBoundary) {
-    const later = findRewindSlice(source, laterBoundary);
+    const later = await findRewindSlice(options, sessionId, source, laterBoundary);
     if (later) return later;
   }
-  assertSettledRewindPrefix(source.active);
   return {
     generation: source.activeGeneration,
-    active: source.active,
-    snapshots: source.snapshots.map(copySnapshot),
+    active: withoutUnpairedToolCalls(source.active),
+    snapshots: source.snapshots,
   };
 }
 
@@ -499,19 +676,19 @@ function deriveRewindProjection(
   RewindOperationData,
   'deletedMessageIds' | 'affectedTurnIds' | 'fullyDeletedTurnIds' | 'partiallyRetainedTurnIds'
 > {
-  const before = [...source.snapshots.flatMap((snapshot) => snapshot.records), ...source.active];
-  const after = [...snapshots.flatMap((snapshot) => snapshot.records), ...active];
-  const retainedMessageIds = new Set(after.map((envelope) => envelope.message_id));
+  const before = lineageEntries(source.snapshots, source.active);
+  const after = lineageEntries(snapshots, active);
+  const retainedMessageIds = new Set(after.map((entry) => entry.messageId));
   const deleted = uniqueBy(
-    before.filter((entry) => !retainedMessageIds.has(entry.message_id)),
-    (entry) => entry.message_id,
+    before.filter((entry) => !retainedMessageIds.has(entry.messageId)),
+    (entry) => entry.messageId,
   );
-  const retainedTurnIds = new Set(after.map((envelope) => envelope.turn_id));
-  const affectedTurnIds = unique(deleted.map((envelope) => envelope.turn_id));
+  const retainedTurnIds = new Set(after.map((entry) => entry.turnId));
+  const affectedTurnIds = unique(deleted.map((entry) => entry.turnId));
   const partiallyRetainedTurnIds = affectedTurnIds.filter((turnId) => retainedTurnIds.has(turnId));
   const partial = new Set(partiallyRetainedTurnIds);
   return {
-    deletedMessageIds: deleted.map((envelope) => envelope.message_id),
+    deletedMessageIds: deleted.map((entry) => entry.messageId),
     affectedTurnIds,
     fullyDeletedTurnIds: affectedTurnIds.filter((turnId) => !partial.has(turnId)),
     partiallyRetainedTurnIds,
@@ -524,11 +701,7 @@ function includeDisplayAffectedTurns(
   snapshots: readonly SessionHistorySnapshot[],
   displayAffectedTurnIds: readonly string[],
 ): ReturnType<typeof deriveRewindProjection> {
-  const retainedTurnIds = new Set(
-    [...snapshots.flatMap((snapshot) => snapshot.records), ...active].map(
-      (envelope) => envelope.turn_id,
-    ),
-  );
+  const retainedTurnIds = new Set(lineageEntries(snapshots, active).map((entry) => entry.turnId));
   const affectedTurnIds = unique([...projection.affectedTurnIds, ...displayAffectedTurnIds]);
   const partiallyRetainedTurnIds = affectedTurnIds.filter((turnId) => retainedTurnIds.has(turnId));
   const partial = new Set(partiallyRetainedTurnIds);
@@ -630,24 +803,55 @@ function sameStringArray(left: readonly string[], right: readonly string[]): boo
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function findForkArtifact(
+type BoundaryArtifact =
+  | { readonly generation: number; readonly snapshot?: undefined }
+  | { readonly generation: number; readonly snapshot: SessionHistorySnapshot };
+
+/** Locates the generation holding a message by record entries, without loading any snapshot. */
+function findBoundaryArtifact(
   source: Awaited<ReturnType<typeof readBoundarySource>>,
   boundary: string | undefined,
   preferLatest = false,
-):
-  | { readonly generation: number; readonly records: readonly CanonicalHistoryEnvelope[] }
-  | undefined {
-  if (!boundary) return { generation: source.activeGeneration, records: source.active };
-  const artifacts = [
+): BoundaryArtifact | undefined {
+  const active: BoundaryArtifact = { generation: source.activeGeneration };
+  if (!boundary) return active;
+  const artifacts: BoundaryArtifact[] = [
     ...[...source.snapshots]
       .sort((left, right) => left.generation - right.generation)
-      .map(({ generation, records }) => ({ generation, records })),
-    { generation: source.activeGeneration, records: source.active },
+      .map((snapshot) => ({ generation: snapshot.generation, snapshot })),
+    active,
   ];
   if (preferLatest) artifacts.reverse();
   return artifacts.find((artifact) =>
-    artifact.records.some((envelope) => envelope.message_id === boundary),
+    artifact.snapshot
+      ? artifact.snapshot.entries.some((entry) => entry.messageId === boundary)
+      : source.active.some((envelope) => envelope.message_id === boundary),
   );
+}
+
+/** The records of one located generation; only a snapshot target is read from disk. */
+async function loadArtifact(
+  options: HistoryMutationCapabilityOptions,
+  sessionId: string,
+  source: Awaited<ReturnType<typeof readBoundarySource>>,
+  artifact: BoundaryArtifact,
+): Promise<{ readonly generation: number; readonly records: readonly CanonicalHistoryEnvelope[] }> {
+  const snapshot = artifact.snapshot;
+  if (!snapshot) return { generation: artifact.generation, records: source.active };
+  const records = await classified(() =>
+    options.sessions.readSnapshotRecords(sessionId, snapshot),
+  );
+  return { generation: artifact.generation, records };
+}
+
+function lineageEntries(
+  snapshots: readonly SessionHistorySnapshot[],
+  active: readonly CanonicalHistoryEnvelope[],
+): readonly Pick<CanonicalHistoryRecordEntry, 'messageId' | 'turnId'>[] {
+  return [
+    ...snapshots.flatMap((snapshot) => snapshot.entries),
+    ...active.map((envelope) => ({ messageId: envelope.message_id, turnId: envelope.turn_id })),
+  ];
 }
 
 function createContinuationEnvelope(
@@ -666,86 +870,11 @@ function createContinuationEnvelope(
   };
 }
 
-function createHiddenContextBoundaryEnvelope(
-  operationId: string,
-  boundary: NonNullable<HistoryForkInput['hiddenContextBoundary']>,
-): CanonicalHistoryEnvelope {
-  const identity = createHash('sha256')
-    .update(`${operationId}:${boundary.kind}:${boundary.content}`)
-    .digest('hex')
-    .slice(0, 24);
-  return {
-    message_id: `msg-hidden-context-boundary-${identity}`,
-    turn_id: `control:${operationId}`,
-    message: {
-      role: 'custom',
-      timestamp: 0,
-      customType: boundary.kind,
-      display: false,
-      content: boundary.content,
-    },
-  };
-}
-
-function copySnapshot(snapshot: SessionHistorySnapshot): SessionHistorySnapshot {
-  return { ...snapshot, records: snapshot.records };
-}
-
-function withoutSourceBackgroundReminders(
-  records: readonly CanonicalHistoryEnvelope[],
-): readonly CanonicalHistoryEnvelope[] {
-  const retained: CanonicalHistoryEnvelope[] = [];
-  const suppressedTurnIds = new Set<string>();
-  for (const envelope of records) {
-    if (suppressedTurnIds.has(envelope.turn_id)) continue;
-    if (
-      isTypedBackgroundReminder(envelope.message) ||
-      isBackgroundTaskReadSettlement(envelope.message)
-    ) {
-      continue;
-    }
-    if (!isAutomaticBackgroundReminder(envelope.message)) {
-      retained.push(withoutSourceBackgroundCheckpoint(envelope));
-      continue;
-    }
-    while (retained.at(-1)?.turn_id === envelope.turn_id && !isSettledPrefix(retained)) {
-      retained.pop();
-    }
-    suppressedTurnIds.add(envelope.turn_id);
-  }
-  return retained;
-}
-
 function isTypedBackgroundReminder(message: object): boolean {
   return (
     Reflect.get(message, 'role') === 'custom' &&
     Reflect.get(message, 'customType') === BACKGROUND_CADENCE_REMINDER_CUSTOM_TYPE &&
     Reflect.get(message, 'display') === false
-  );
-}
-
-function withoutSourceBackgroundCheckpoint(
-  envelope: CanonicalHistoryEnvelope,
-): CanonicalHistoryEnvelope {
-  if (Reflect.get(envelope.message, 'role') !== 'compactionSummary') return envelope;
-  const compatibility = readCompactionCompatibility(envelope.message as never);
-  if (!compatibility?.backgroundCadence) return envelope;
-  const retainedCompatibility = { ...compatibility };
-  Reflect.deleteProperty(retainedCompatibility, 'backgroundCadence');
-  const { summary, ...retained } = retainedCompatibility;
-  return {
-    ...envelope,
-    message: {
-      ...envelope.message,
-      summary: appendCompactionState(summary, retained),
-    },
-  };
-}
-
-function isAutomaticBackgroundReminder(message: object): boolean {
-  return (
-    Reflect.get(message, 'role') === 'user' &&
-    readBackgroundTaskOriginMetadata(message) !== undefined
   );
 }
 
@@ -769,51 +898,27 @@ async function readBoundarySource(
   ) {
     return initial;
   }
-  try {
-    return await options.sessions.readForUserMessage({
+  // A missing user boundary may still be persisted by the running Turn.
+  const waited = await classified(async () =>
+    options.sessions.readForUserMessage?.({
       sessionId,
       userMessageId: waitForUserMessageId,
       timeoutMs: options.boundaryWaitTimeoutMs ?? DEFAULT_BOUNDARY_WAIT_TIMEOUT_MS,
-    });
-  } catch (error) {
-    throw classifySessionHistoryError(error);
-  }
+    }),
+  );
+  return waited ?? initial;
 }
 
 async function readSessionHistory(options: HistoryMutationCapabilityOptions, sessionId: string) {
-  try {
-    return await options.sessions.read(sessionId);
-  } catch (error) {
-    throw classifySessionHistoryError(error);
-  }
+  return classified(() => options.sessions.read(sessionId));
 }
 
-function classifySessionHistoryError(error: unknown): unknown {
-  if (error instanceof HistoryMutationError) return error;
-  const code = readErrorCode(error);
-  if (code === 'duplicate-external-user-id' || code === 'external-user-lineage-conflict') {
-    return new HistoryMutationError(
-      'identity-conflict',
-      'Canonical history contains a duplicate external user identity',
-      { cause: error },
-    );
+async function classified<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    throw historyMutationErrorOf(error);
   }
-  if (
-    [
-      'artifact-revision-mismatch',
-      'parent-mismatch',
-      'parent-snapshot-missing',
-      'invalid-generation-marker',
-      'malformed-jsonl',
-      'sequence-corruption',
-      'unsafe-artifact',
-    ].includes(String(code))
-  ) {
-    return new HistoryMutationError('chain-corrupt', 'Canonical history chain is corrupt', {
-      cause: error,
-    });
-  }
-  return error;
 }
 
 function boundaryNotFound(boundary: string | undefined): never {
@@ -823,10 +928,6 @@ function boundaryNotFound(boundary: string | undefined): never {
   );
 }
 
-function readErrorCode(error: unknown): unknown {
-  return typeof error === 'object' && error !== null ? Reflect.get(error, 'code') : undefined;
-}
-
 function containsBoundary(
   source: Awaited<ReturnType<SessionHistoryMutationCapability['read']>>,
   boundary: string,
@@ -834,7 +935,7 @@ function containsBoundary(
   return (
     source.active.some((envelope) => envelope.message_id === boundary) ||
     source.snapshots.some((snapshot) =>
-      snapshot.records.some((envelope) => envelope.message_id === boundary),
+      snapshot.entries.some((entry) => entry.messageId === boundary),
     )
   );
 }

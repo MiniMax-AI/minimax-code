@@ -39,6 +39,7 @@ export {
 export { requestMediaExtension, type RequestMediaExtensionOptions } from './request-media.js';
 export {
   runawayGuardExtension,
+  createProductionRunawayGuardToolPolicies,
   runawayGuardShadowExtension,
   replayRunawayGuardTrajectory,
   type RunawayGuardExtensionOptions,
@@ -58,7 +59,10 @@ export {
   type TerminalResponseRecoveryExtensionOptions,
 } from './terminal-response-recovery.js';
 export {
+  createOutputLimitRecovery,
   outputLimitRecoveryExtension,
+  type OutputLimitAfterCompactionHook,
+  type OutputLimitRecovery,
   type OutputLimitRecoveryExtensionOptions,
   type OutputLimitRecoveryObservation,
 } from './output-limit-recovery.js';

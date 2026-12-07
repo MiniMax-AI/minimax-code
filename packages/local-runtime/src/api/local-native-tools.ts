@@ -23,6 +23,7 @@ import {
 import { MatrixWebSearchToolDef } from "@mavis/agent-tools";
 import {
   getConfig,
+  isBunnyVerdictGateEnabledInConfig,
   resolveAgentCapabilities,
   type AgentBuiltinMcpToolId,
   type AgentBuiltinSkillId,
@@ -48,6 +49,7 @@ import { mergeDesktopTurnTools } from "./local-desktop-tool-modes.js";
 import { withLocalMemoryPolicyGuidance } from "./local-memory-policy-guidance.js";
 import { withoutLocalMavisCronGuidance } from "./local-mavis-cron-guidance.js";
 import {
+  filterDisabledBuiltinSkillTools,
   filterLocalBuiltinCapabilityTools,
   isDesktopExtensionSkillSelected,
   normalizedSkillName,
@@ -243,6 +245,11 @@ export function buildLocalNativeRuntimeTools(input: {
       mavisCronAdapter: input.mavisCronAdapter,
       mavisMcpAdapter: input.mavisMcpAdapter,
       mavisSessionAdapter: input.mavisSessionAdapter,
+      bunnyVerdictGate: input.mavisSessionAdapter
+        ? isBunnyVerdictGateEnabledInConfig(
+            (input.configGetter ?? getConfig)() as { bunny?: { verdictGate?: boolean } } | undefined,
+          )
+        : false,
       websiteDeployAdapter: new LocalWebsiteDeployClient({
         ...(input.authContext ? { authContext: input.authContext } : {}),
         ...(input.dataDir ? { dataDir: input.dataDir } : {}),
@@ -255,14 +262,20 @@ export function buildLocalNativeRuntimeTools(input: {
   const modelVisibleNativeTools = input.mavisCronAdapter
     ? nativeTools
     : nativeTools.map(withoutLocalMavisCronGuidance);
-  return filterLocalBuiltinCapabilityTools(
-    modelVisibleNativeTools.map((tool) =>
-      withLocalMemoryPolicyGuidance(tool, {
-        readEnabled: input.memoryReadEnabled !== false,
-        writeEnabled: input.memoryWriteEnabled !== false,
-      }),
+  return filterDisabledBuiltinSkillTools(
+    filterLocalBuiltinCapabilityTools(
+      modelVisibleNativeTools.map((tool) =>
+        withLocalMemoryPolicyGuidance(tool, {
+          readEnabled: input.memoryReadEnabled !== false,
+          writeEnabled: input.memoryWriteEnabled !== false,
+        }),
+      ),
+      capabilities,
     ),
-    capabilities,
+    {
+      disabledBuiltinSkillNames: input.disabledBuiltinSkillNames,
+      coordinator: input.agentName === "bunny",
+    },
   );
 }
 

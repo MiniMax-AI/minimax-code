@@ -41,7 +41,12 @@ import {
 } from '@mavis/shared/llm-error-classifier';
 import { classifyLocalResourceError } from '@mavis/shared/local-resource-errors';
 import type { TurnTerminationReason } from '../event-bridge/types.js';
-import type { RuntimeTool, ToolOperationClassifier } from '../tools/index.js';
+import {
+  readToolRejectionReason,
+  type RuntimeTool,
+  type ToolOperationClassifier,
+  type ToolRejectionReason,
+} from '../tools/index.js';
 import { parseContentReviewError } from './content-review.js';
 import { isLLMCallPreempted } from './llm-preemption.js';
 import { readLLMStreamFailureKind } from './llm-stream-failure.js';
@@ -576,6 +581,10 @@ export class TurnMetricsRecorder {
   >();
   private readonly registeredToolNames = new Set<string>();
   private readonly toolOperationClassifiers = new Map<string, RegisteredToolOperationClassifier>();
+  private beforeHookTrackingEnabled = false;
+  private batchTerminatedByHook = false;
+  private readonly reachedBeforeToolCall = new Set<string>();
+  private readonly rejectedToolCalls = new Map<string, ToolRejectionReason>();
   private finished = false;
   private llmFailure?: LLMFailureObservation;
   private terminalFailure?: TurnFailureProvenance;
@@ -984,29 +993,7 @@ export class TurnMetricsRecorder {
   observeAgent(agent: Agent, runtimeTools?: readonly RuntimeTool[]): void {
     agent.state.tools.forEach((tool) => this.registeredToolNames.add(tool.name));
     for (const tool of runtimeTools ?? []) {
-      swallow(() => {
-        const classifier = tool.def.operationClassifier;
-        if (!classifier || !this.registeredToolNames.has(tool.def.name)) return;
-        const registered = registerToolOperationClassifier(classifier);
-        if (registered.rejectedValueCount > 0) {
-          // Rejected entries silently collapse into the `unknown` bucket at
-          // query time, which looks like a product problem rather than a
-          // vocabulary problem. Name it once at registration instead.
-          this.diagnostics.logger.warn?.(
-            {
-              session_id: this.diagnostics.sessionId,
-              turn_id: this.diagnostics.turnId,
-              tool_name: tool.def.name,
-              accepted_operations: registered.allowedValues.size,
-              rejected_operations: registered.rejectedValueCount,
-              max_operations: MAX_TOOL_OPERATION_VALUES,
-              max_operation_length: MAX_TOOL_OPERATION_VALUE_LENGTH,
-            },
-            'pi_tool_operation_vocabulary_truncated',
-          );
-        }
-        this.toolOperationClassifiers.set(tool.def.name, registered);
-      });
+      this.registerToolClassifier(tool);
     }
     agent.subscribe((event) => {
       swallow(() => this.onAgentEvent(event));
@@ -1078,6 +1065,74 @@ export class TurnMetricsRecorder {
     );
   }
 
+  /** Registers a tool resolved dynamically via `resolveMissingTool` before its batch runs. */
+  registerResolvedTool(tool: RuntimeTool): void {
+    swallow(() => {
+      this.registeredToolNames.add(tool.def.name);
+      if (!this.toolOperationClassifiers.has(tool.def.name)) {
+        this.registerToolClassifier(tool);
+      }
+    });
+  }
+
+  private registerToolClassifier(tool: RuntimeTool): void {
+    swallow(() => {
+      const classifier = tool.def.operationClassifier;
+      if (!classifier || !this.registeredToolNames.has(tool.def.name)) return;
+      const registered = registerToolOperationClassifier(classifier);
+      if (registered.rejectedValueCount > 0) {
+        this.diagnostics.logger.warn?.(
+          {
+            session_id: this.diagnostics.sessionId,
+            turn_id: this.diagnostics.turnId,
+            tool_name: tool.def.name,
+            accepted_operations: registered.allowedValues.size,
+            rejected_operations: registered.rejectedValueCount,
+            max_operations: MAX_TOOL_OPERATION_VALUES,
+            max_operation_length: MAX_TOOL_OPERATION_VALUE_LENGTH,
+          },
+          'pi_tool_operation_vocabulary_truncated',
+        );
+      }
+      this.toolOperationClassifiers.set(tool.def.name, registered);
+    });
+  }
+
+  enableBeforeToolHookTracking(): void {
+    this.beforeHookTrackingEnabled = true;
+  }
+
+  observeToolBatchTerminatedByHook(): void {
+    this.batchTerminatedByHook = true;
+  }
+
+  observeToolReachedBeforeHook(toolCallId: string): void {
+    this.reachedBeforeToolCall.add(toolCallId);
+  }
+
+  markToolCallRejected(toolCallId: string, reason: ToolRejectionReason): void {
+    this.rejectedToolCalls.set(toolCallId, reason);
+  }
+
+  recordRejectedToolCall(reason: ToolRejectionReason): void {
+    swallow(() =>
+      incrementMetric(this.owner.client, 'pi_tool_call_rejected_total', 1, {
+        caller: this.caller,
+        reason,
+        ...this.agentLabels,
+      }),
+    );
+  }
+
+  recordUnregisteredToolCall(): void {
+    swallow(() =>
+      incrementMetric(this.owner.client, 'pi_tool_call_unregistered_total', 1, {
+        caller: this.caller,
+        ...this.agentLabels,
+      }),
+    );
+  }
+
   async settle(): Promise<void> {
     await Promise.all(this.pendingSettlements);
   }
@@ -1092,6 +1147,9 @@ export class TurnMetricsRecorder {
       if (this.finished) return;
       this.finished = true;
       this.toolIOStarted.clear();
+      this.batchTerminatedByHook = false;
+      this.reachedBeforeToolCall.clear();
+      this.rejectedToolCalls.clear();
       const { client } = this.owner;
       const caller = this.caller;
       const labels = this.turnLabels;
@@ -1161,15 +1219,23 @@ export class TurnMetricsRecorder {
         this.loopSteps += 1;
         client.counter('pi_loop_step_total', 1, this.turnLabels);
         this.batchStartedAt = undefined;
+        this.batchTerminatedByHook = false;
         break;
       case 'tool_execution_start': {
         const now = this.owner.nowMs();
-        const toolName = this.metricToolName(event.toolName);
-        this.toolStartedAt.set(event.toolCallId, now);
+        const isRegistered = this.registeredToolNames.has(event.toolName);
+        const toolName = isRegistered ? event.toolName : 'unknown';
         this.batchStartedAt ??= now;
-        // Counters carry agentKind when present; duration/batch histograms keep their legacy keys.
-        client.counter('pi_tool_call_total', 1, { toolName, caller, ...this.agentLabels });
-        const operation = this.metricToolOperation(toolName, event.args);
+        if (isRegistered) {
+          this.toolStartedAt.set(event.toolCallId, now);
+          // Counters carry provider/model/caller (+ optional agentKind) via turnLabels so
+          // tool call rates and PTC capabilities can be sliced per model; duration/batch
+          // histograms keep their legacy keys.
+          client.counter('pi_tool_call_total', 1, { toolName, ...this.turnLabels });
+        } else {
+          this.recordUnregisteredToolCall();
+        }
+        const operation = isRegistered ? this.metricToolOperation(toolName, event.args) : undefined;
         this.toolIOStarted.set(event.toolCallId, {
           toolName,
           ...(operation !== undefined ? { operation } : {}),
@@ -1179,24 +1245,38 @@ export class TurnMetricsRecorder {
       }
       case 'tool_execution_end': {
         const now = this.owner.nowMs();
-        const toolName = this.metricToolName(event.toolName);
+        const isRegistered = this.registeredToolNames.has(event.toolName);
+        const toolName = isRegistered ? event.toolName : 'unknown';
         const startedAt = this.toolStartedAt.get(event.toolCallId);
         this.toolStartedAt.delete(event.toolCallId);
-        if (startedAt !== undefined) {
+        const reachedBefore = this.reachedBeforeToolCall.delete(event.toolCallId);
+        const explicitRejection =
+          this.rejectedToolCalls.get(event.toolCallId) ?? readToolRejectionReason(event.result);
+        this.rejectedToolCalls.delete(event.toolCallId);
+        if (isRegistered && startedAt !== undefined) {
           client.histogram('pi_tool_call_duration_ms', now - startedAt, {
             toolName,
             caller,
           });
         }
-        if (event.isError && this.isYielded()) {
-          this.recordInterruptedToolCall('yield');
-        } else if (event.isError) {
-          client.counter('pi_tool_call_error_total', 1, {
-            toolName,
-            caller,
-            ...this.agentLabels,
-            errorKind: toolErrorKind(event.result),
-          });
+        if (isRegistered) {
+          if (event.isError && this.isYielded()) {
+            this.recordInterruptedToolCall('yield');
+          } else if (event.isError) {
+            const errorKind = toolErrorKind(event.result);
+            const rejectionReason =
+              explicitRejection ??
+              this.inferredPreHookValidationRejection(reachedBefore, errorKind, event.result);
+            if (rejectionReason !== undefined) {
+              this.recordRejectedToolCall(rejectionReason);
+            } else {
+              client.counter('pi_tool_call_error_total', 1, {
+                toolName,
+                ...this.turnLabels,
+                errorKind,
+              });
+            }
+          }
         }
         const toolIO = this.toolIOStarted.get(event.toolCallId);
         this.toolIOStarted.delete(event.toolCallId);
@@ -1226,10 +1306,27 @@ export class TurnMetricsRecorder {
           this.batchStartedAt = undefined;
         }
         this.toolIOStarted.clear();
+        this.batchTerminatedByHook = false;
+        this.reachedBeforeToolCall.clear();
+        this.rejectedToolCalls.clear();
         break;
       default:
         break;
     }
+  }
+
+  private inferredPreHookValidationRejection(
+    reachedBefore: boolean,
+    errorKind: 'abort' | 'timeout' | 'error',
+    result: unknown,
+  ): ToolRejectionReason | undefined {
+    if (!this.beforeHookTrackingEnabled || reachedBefore || errorKind === 'abort') {
+      return undefined;
+    }
+    if (this.batchTerminatedByHook || isHookSkippedToolResult(result)) {
+      return undefined;
+    }
+    return 'validation';
   }
 
   private metricToolName(toolName: string): string {
@@ -1532,11 +1629,21 @@ function registerToolOperationClassifier(
  * errorKind for tool failures. Tool errors at this layer are already
  * collapsed into a text result, so keep the bucket set tiny and bounded.
  */
-function toolErrorKind(result: unknown): 'abort' | 'timeout' | 'error' {
+const HOOK_SKIPPED_TOOL_TEXT = 'Tool execution skipped because the agent was stopped by a hook';
+
+function firstToolResultText(result: unknown): string {
   const content = (result as { content?: Array<{ type?: string; text?: string }> })?.content;
-  const text = Array.isArray(content)
+  return Array.isArray(content)
     ? (content.find((block) => block?.type === 'text')?.text ?? '')
     : '';
+}
+
+function isHookSkippedToolResult(result: unknown): boolean {
+  return firstToolResultText(result) === HOOK_SKIPPED_TOOL_TEXT;
+}
+
+function toolErrorKind(result: unknown): 'abort' | 'timeout' | 'error' {
+  const text = firstToolResultText(result);
   if (/\babort/i.test(text)) return 'abort';
   if (/\btimed?\s*out\b/i.test(text)) return 'timeout';
   return 'error';

@@ -1,7 +1,3 @@
-/**
- * Tool-level permission checkers barrel export.
- */
-
 import type { PermissionEngine } from '../engine.js';
 import { BashToolPermissionChecker } from './bash-checker.js';
 import { FsToolPermissionChecker } from './fs-checker.js';

@@ -133,6 +133,14 @@ const BUILTIN_TOOL_DEFINITIONS: readonly TranscriptToolDefinition[] = [
     failedAction: 'Advisor failed',
   },
   {
+    // A review the runtime ran in proactive mode. A steer or a stop ends it like a failure, with
+    // the reason as its text, as for the advisor tool.
+    names: ['advisor_review'],
+    runningAction: 'Advisor reviewing',
+    completedAction: 'Advisor reviewed',
+    failedAction: 'Advisor review failed',
+  },
+  {
     names: ['mcp'],
     family: 'mcp',
     runningAction: 'Calling',

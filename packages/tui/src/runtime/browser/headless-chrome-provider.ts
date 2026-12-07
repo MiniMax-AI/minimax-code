@@ -111,7 +111,6 @@ interface HeadlessTabSet {
   lastControlledTabId: number | null;
 }
 
-/** A tab a page action runs on. */
 interface TargetTab {
   readonly tabId: number;
   readonly session: BrowserCoreSession;
@@ -750,7 +749,6 @@ export class HeadlessChromeBrowserProvider implements LocalBrowserAdapter {
     return this.dispose();
   }
 
-  /** The session's tabs, created empty. */
   private tabSet(sessionId: string): HeadlessTabSet {
     let set = this.tabSets.get(sessionId);
     if (!set) {

@@ -1,5 +1,5 @@
 /** Durable plugin identity shared by Composer history and Runtime selection. */
-export function buildPluginId(name: string, source: 'official' | 'local'): string {
+export function buildPluginId(name: string, source: 'official' | 'builtin' | 'local'): string {
   return `${name.trim()}@${source}`;
 }
 
@@ -13,7 +13,7 @@ export interface PluginMention {
 export function serializePluginMention(pluginId: string, label: string): string {
   const name = label
     .replace(/^@/u, '')
-    .replace(/[\[\]\r\n\\]/gu, ' ')
+    .replace(/[[\]\r\n\\]/gu, ' ')
     .slice(0, 256);
   return `[@${name}](plugin://${encodeURIComponent(pluginId)})`;
 }

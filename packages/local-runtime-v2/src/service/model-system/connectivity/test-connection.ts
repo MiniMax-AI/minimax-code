@@ -5,10 +5,7 @@
 // their reason after removing configured secrets and common credential shapes.
 
 import type { Model } from '@earendil-works/pi-ai';
-import {
-  type GoogleThinkingConfig,
-  getSimpleGoogleThinkingConfig,
-} from '@earendil-works/pi-ai/google';
+import type { GoogleThinkingConfig } from '@earendil-works/pi-ai/google';
 
 import { logger } from '@mavis/shared/local-runtime-logging';
 
@@ -66,7 +63,8 @@ export class ModelConnectionTester {
   }
 
   private async runTest(target: ModelConnectionTestTarget): Promise<ModelConnectionTestResult> {
-    const { url, init } = buildTestRequest(target);
+    const built = buildTestRequest(target);
+    const { url, init } = 'then' in built ? await built : built;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -204,13 +202,14 @@ function resolveTestOutputLimit(target: ModelConnectionTestTarget): number {
   return configured;
 }
 
-function buildTestRequest(target: ModelConnectionTestTarget): { url: string; init: RequestInit } {
+function buildTestRequest(
+  target: ModelConnectionTestTarget,
+): { url: string; init: RequestInit } | Promise<{ url: string; init: RequestInit }> {
   const url = providerCompletionUrl(target.api, target.baseUrl, target.modelId);
   const headers = buildProviderHeaders(target);
   const maxTokens = resolveTestOutputLimit(target);
   if (target.api === 'google-generative-ai') {
-    const thinkingConfig = geminiProbeThinkingConfig(target);
-    return {
+    return geminiProbeThinkingConfig(target).then((thinkingConfig) => ({
       url,
       init: {
         method: 'POST',
@@ -223,7 +222,7 @@ function buildTestRequest(target: ModelConnectionTestTarget): { url: string; ini
           },
         }),
       },
-    };
+    }));
   }
   const messages = [{ role: 'user', content: 'ping' }];
   const thinking = resolveModelThinkingProtocol(target.api, target.effort, target.modelId);
@@ -283,9 +282,9 @@ function buildTestRequest(target: ModelConnectionTestTarget): { url: string; ini
  * `thinkingConfig` from the resolved model and level. Rebuild the same model
  * fields the resolver produces so the probe sends what a real turn sends.
  */
-function geminiProbeThinkingConfig(
+async function geminiProbeThinkingConfig(
   target: ModelConnectionTestTarget,
-): GoogleThinkingConfig | undefined {
+): Promise<GoogleThinkingConfig | undefined> {
   const thinking = resolveModelThinkingProtocol(target.api, target.effort, target.modelId);
   if (!thinking) return undefined;
   const enabled = thinking.enabled !== false;
@@ -303,6 +302,7 @@ function geminiProbeThinkingConfig(
     maxTokens: resolveTestOutputLimit(target),
   };
   const reasoning = enabled && thinking.piLevel !== 'off' ? thinking.piLevel : undefined;
+  const { getSimpleGoogleThinkingConfig } = await import('@earendil-works/pi-ai/google');
   return getSimpleGoogleThinkingConfig(model, reasoning);
 }
 

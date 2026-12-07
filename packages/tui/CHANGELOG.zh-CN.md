@@ -8,6 +8,29 @@ TUI 正式版中用户能直接感知的重要变化。收录范围以 TUI 用�
 
 仅内部重构、测试调整，或只影响其他产品界面且不改变 TUI 行为的变化不记录。
 
+## 0.8.5 · 2026-12-07
+
+### 新增功能
+
+- 支持 Bunny 协调 Agent：可通过 `MCODE_TUI_DEFAULT_AGENT=bunny`（或在启用快捷入口的发行版中使用 `mcode --bunny`）进入 Bunny 主对话，内置 `/new-bunny` 原地重置上下文、`/space` 工作线切换、`/library` 交付产物浏览与派发任务会话查看。
+- `mcode acp` 新增 `mcode/session/btw`（编辑器侧 `/btw`）旁路问答：基于父会话最新已提交边界在隐藏侧会话中并发回答，主回合运行中也可提问，沿用父会话附件与普通权限策略并自动拒绝 `permission.ask` / `questionnaire.ask` 弹窗；回答不写入主历史，也不阻塞主回合收尾。
+- `mcode acp` 支持 `--profile <name>`（或 `MINIMAX_PROFILE`）选择账号与配置 profile，提供 `contextWindow` 上下文窗口配置项与用量元数据，在 `session/new`、`session/load` 与 `session/resume` 中返回结构化 `models` 模型目录（含 `_meta["minimax-code/model"]` 推理与上下文上限元数据），并新增 `session/set_model` 请求支持（兼容 `provider/model[#variant]`、`MiniMax-M4` 等无歧义裸模型 ID 与历史 `m:...` 格式）。
+- 交互式 TUI 与 `mcode exec` 在所有构建中默认开启程序化工具调用（PTC）、已保存 `run_code` 脚本（`beta.ptcScripts`）与 `store` / `load` 会话存储（`beta.ptcStore`），新增 `--no-ptc` 单进程直调开关、`config.yaml` 独立压缩模型 `compaction.model` / `compaction.modelMode`（默认 `cache_expired`）以及主动顾问模式（`advisor.mode: proactive`）。
+
+### 体验改进
+
+- 优化 `/advisor` 交互（回车直达模型选择器，补全提供 `model`、`on`、`off`）并在 `/settings` 新增 `Advisor` 全局开关（`advisor.enabled`）；主动顾问模式统一两阶段审阅系统提示词前缀以复用缓存。
+- 升级回合执行与上下文压缩的模型请求重试及断流恢复策略（遵循 `Retry-After`、`x-ratelimit-reset-*` / `*-ratelimit-*-reset` 与 `x-should-retry` 响应头，交互式 TUI 在仅思考流中断时自动重置重发），并在历史接近上限切向更大窗口模型时先做一次无状态请求瘦身。
+- `bash` 工具在直接调用与 `run_code`（`tools.bash`）中统一改用毫秒单位 `timeout_ms`（显式后台命令最长支持 24 小时 `86400000`）；套餐无 5 小时额度上限时 `/status` 与 `/usage` 隐藏 5 小时额度行；官方托管渠道下会话标题默认使用云端下发的 Flash 模型。
+
+### 问题修复
+
+- 修复 `/context` 未兼容 Runtime `snake_case` 上下文快照字段的问题，并将 SQLite 写事务升级为 `IMMEDIATE` 以修复 `mcode acp` 并发写入报 `database is locked` 的问题。
+- 修复新版本刚发布后 `@minimax-ai/code-acp` 因本地旧 npm 缓存元数据报 `ETARGET` / `notarget` 的问题，自动清理临时目录并改用 `--prefer-online` 重试一次。
+- 修复 PTC 上下文压缩恢复提示词未以隐藏消息落盘导致前缀分叉的问题，修复 `run_code` 内 `task_output` 空轮询超时（`TASK_POLLING_NO_PROGRESS`）与按任务独立读取游标，禁止已停用 Skills 通过 `tool_search` 解锁工具，并在子代理固定同一 `MiniMax-M4` 模型时继承父会话的 1M 上下文窗口与思考档位。
+- 修复流式断流恢复后正常输出耗时继续计入 300 秒重试窗口、会话缓存断点落在末尾单次请求提醒上、跨模型无签名工具调用后带图消息触发 BYOK Gemini `thought_signature` 报错，以及 `advisor` / `advisor_review` 计入主会话累计 Token 统计的问题。
+- 修复登录中断残留孤儿设备授权租约、系统临时目录不可写导致本地 SQLite 报错（`PRAGMA temp_store = MEMORY`）、`minimax_api` 路由误报模型替换、同名 Agent 迁移覆盖软链接备份，以及 `lib64/node_modules` 全局安装目录下 `mcode update` 定位错误的问题。
+
 ## 0.6.5 · 2026-10-09
 
 ### 问题修复

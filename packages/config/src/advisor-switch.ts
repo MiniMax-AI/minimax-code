@@ -1,9 +1,15 @@
 import { currentBetaResolutionContext, getRuntimePresetKey, resolveBetaFeature } from './config.js';
-import { resolveAdvisorEnabled, type AdvisorSwitchConfigView } from './advisor-config.js';
+import {
+  resolveAdvisorEnabled,
+  resolveAdvisorJoin,
+  type AdvisorRemotePolicy,
+  type AdvisorSwitchConfigView,
+} from './advisor-config.js';
 
-/** A config the advisor switch reads: its catalog, the user's choice and the build's `beta`. */
+/** A config the advisor switch reads: its catalog, the user's choices and the build's `beta`. */
 export type AdvisorSwitchConfig = AdvisorSwitchConfigView & {
   readonly beta?: { readonly advisor?: boolean };
+  readonly advisor?: { readonly mode?: unknown; readonly reviewEverySteps?: unknown };
 };
 
 /**
@@ -27,9 +33,21 @@ export function resolveAdvisorSwitch(config: AdvisorSwitchConfig): boolean {
 }
 
 /**
- * Fills the effective switch into a config snapshot, so the runtime and the config the settings
- * page reads see one value instead of each re-deriving it.
+ * Fills the effective switch, join mode and review interval into a config snapshot, so the
+ * runtime and the config the settings page reads see one value instead of each re-deriving it.
+ * `remote` is the Apollo default for the mode and interval the user never chose; without it they
+ * keep the built-in default. Nothing here is written back to config.yaml.
  */
-export function withEffectiveAdvisor<T extends AdvisorSwitchConfig>(config: T): T {
-  return { ...config, advisor: { ...config.advisor, enabled: resolveAdvisorSwitch(config) } };
+export function withEffectiveAdvisor<T extends AdvisorSwitchConfig>(
+  config: T,
+  remote?: AdvisorRemotePolicy,
+): T {
+  return {
+    ...config,
+    advisor: {
+      ...config.advisor,
+      enabled: resolveAdvisorSwitch(config),
+      ...resolveAdvisorJoin(config.advisor, remote),
+    },
+  };
 }

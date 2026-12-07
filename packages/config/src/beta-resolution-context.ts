@@ -40,7 +40,7 @@ export function productionBetaResolutionContext(): BetaFeatureResolutionContext 
  * The build facts a config's flags resolve with: a public production install under
  * `productionParity`, which Internal and test builds turn on to check an upcoming release, and
  * this process otherwise. Every reader that computes a build default goes through it, so
- * `getConfig()` and the PTC default agree.
+ * `getConfig()`, the PTC default and Bunny agree.
  */
 export function betaResolutionContextFor(config: {
   readonly productionParity?: unknown;

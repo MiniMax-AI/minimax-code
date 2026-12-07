@@ -156,7 +156,19 @@ export interface QueueDispatchClaim {
   readonly provenance: QueueRoutingProvenance;
 }
 
+/**
+ * What Session owners read about Agents that keep their own surface, such as a coordinator whose
+ * main conversation is hidden and whose home directory is private. Absent: every Agent is ordinary.
+ */
+export interface AgentSurfacePolicy {
+  /** The Agent's Root Sessions are created hidden from the session lists. */
+  hidesRootSessions(agentName: string): Promise<boolean>;
+  /** Directories whose work never becomes a user Project; a workspace inside one maps to the default Project. */
+  privateWorkspaceRoots(): Promise<readonly string[]>;
+}
+
 export * from './sessions/repo/contract.js';
+export * from './assignment-tasks/repo/contract.js';
 export * from './sessions/representation/canonical-history-contract.js';
 export * from './usage/repo/contract.js';
 export * from './projects/repo/contract.js';

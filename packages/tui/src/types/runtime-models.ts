@@ -302,7 +302,6 @@ export type TuiMcpAuthTarget =
       pluginSource: string;
     };
 
-/** How one authorization attempt ended. */
 export type TuiMcpAuthAttemptOutcome = 'authorized' | 'failed' | 'cancelled' | 'expired';
 
 export interface TuiMcpAuthStateView {

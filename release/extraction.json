@@ -21,6 +21,7 @@
     "packages/browser-core",
     "packages/code-sdk",
     "packages/config",
+    "packages/harness",
     "packages/local-runtime",
     "packages/local-runtime-v2",
     "packages/mcode-tools-host",

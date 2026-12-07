@@ -8,8 +8,8 @@ import { createSectionFallback } from '../src/config-section-fallback.js';
 // its input must not take the whole config (and therefore the runtime) down:
 // the section falls back to its default and the problem is reported instead.
 const SECTIONS = [
-  'advisor', 'agentRuntime', 'agentStop', 'agents', 'askUser', 'asr', 'beta', 'browser',
-  'cli', 'contentReview', 'contextManagement', 'custom_provider',
+  'advisor', 'agentRuntime', 'agentStop', 'agents', 'askUser', 'asr', 'beta', 'browser', 'bunny',
+  'cli', 'contentReview', 'contextManagement', 'custom_provider', 'dataContribution',
   'defaultLightModel', 'defaultModel', 'defaultModelContextWindow', 'defaultModelThinking',
   'defaultModelVariant', 'devPort', 'diagnostics', 'goal', 'logLevel', 'logRetentionDays',
   'mcpToolSearch', 'memory', 'mergeRequests', 'miniAppSuggestion', 'minimaxModelContextLimits',

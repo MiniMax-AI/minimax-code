@@ -157,7 +157,9 @@ function stepTab(
     tabIdOf(step.tabId) ??
     tabIdOf(op.tabId) ??
     tabIdOf(readRecord(op.target).tabId) ??
-    (name === 'newPage' && result.ok === true ? tabIdOf(readRecord(result.value).tabId) : undefined);
+    (name === 'newPage' && result.ok === true
+      ? tabIdOf(readRecord(result.value).tabId)
+      : undefined);
   return tabId === undefined ? {} : { tabId };
 }
 
@@ -389,9 +391,12 @@ function resultText(
   const lines = reportLines(report, writes, unfinishedWrites);
   // Error tool results stay text-only: providers reject an error result that
   // carries images (see local-browser.ts).
-  if (!report.ok && report.media.length > 0) {
+  const omittedScreenshots = report.ok
+    ? 0
+    : report.media.filter((part) => part.type === 'image').length;
+  if (omittedScreenshots > 0) {
     lines.push(
-      `${report.media.length} screenshot(s) the program took are not attached: a failed program returns text only. Take them again after the program succeeds.`,
+      `${omittedScreenshots} screenshot(s) the program took are not attached: a failed program returns text only. Take them again after the program succeeds.`,
     );
   }
   return lines.join('\n');

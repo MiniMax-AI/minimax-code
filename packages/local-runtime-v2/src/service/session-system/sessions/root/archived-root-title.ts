@@ -3,6 +3,8 @@ const DEFAULT_ROOT_TITLE = 'Main';
 export const ARCHIVE_TITLE_RECENT_MESSAGE_LIMIT = 30;
 export const ARCHIVE_TITLE_PER_MESSAGE_CHAR_CAP = 500;
 export const ARCHIVE_TITLE_MAX_LEN = 12;
+/** Longest word tail kept past the limit; longer runs are cut at the limit instead. */
+const ARCHIVE_TITLE_WORD_OVERFLOW = 12;
 export const ARCHIVE_TITLE_TIMEOUT_MS = 15_000;
 export const ARCHIVE_TITLE_MAX_TOKENS = 1_024;
 
@@ -57,15 +59,47 @@ export function archiveTitleSystemPrompt(locale: string): string {
     : ARCHIVE_TITLE_SYSTEM_PROMPT_EN;
 }
 
+const ARCHIVE_TITLE_OPEN = '<archive-title>';
+const ARCHIVE_TITLE_CLOSE = '</archive-title>';
+const ARCHIVE_TITLE_QUOTES = new Set(['"', "'", '\u201c', '\u201d', '\u2018', '\u2019', '`']);
+
+function extractArchiveTitleContent(raw: string): string | null {
+  const lower = raw.toLowerCase();
+  const start = lower.indexOf(ARCHIVE_TITLE_OPEN);
+  if (start === -1) return null;
+  const bodyStart = start + ARCHIVE_TITLE_OPEN.length;
+  const end = lower.indexOf(ARCHIVE_TITLE_CLOSE, bodyStart);
+  return end === -1 ? null : raw.slice(bodyStart, end);
+}
+
+function trimArchiveTitleQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && ARCHIVE_TITLE_QUOTES.has(value[start]!)) start += 1;
+  while (end > start && ARCHIVE_TITLE_QUOTES.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
+
 export function parseArchiveTitleVerdict(raw: string): string | null {
-  const xmlMatch = raw.match(/<archive-title>([\s\S]*?)<\/archive-title>/iu);
-  if (!xmlMatch) return null;
-  const extracted = (xmlMatch[1] ?? '')
-    .replace(/^["'“”‘’`]+|["'“”‘’`]+$/gu, '')
+  const inner = extractArchiveTitleContent(raw);
+  if (inner === null) return null;
+  const extracted = trimArchiveTitleQuotes(inner)
     .replace(/[\r\n]+/gu, ' ')
     .replace(/\s+/gu, ' ')
     .trim();
-  return extracted ? Array.from(extracted).slice(0, ARCHIVE_TITLE_MAX_LEN).join('') : null;
+  if (!extracted) return null;
+  const characters = Array.from(extracted);
+  if (characters.length <= ARCHIVE_TITLE_MAX_LEN) return extracted;
+  let end = ARCHIVE_TITLE_MAX_LEN;
+  // Extend through an English word instead of cutting it in half, including long first words.
+  while (
+    end < characters.length &&
+    /[\p{Script=Latin}\p{N}_'-]/u.test(characters[end - 1]!) &&
+    /[\p{Script=Latin}\p{N}_'-]/u.test(characters[end]!)
+  )
+    end++;
+  if (end - ARCHIVE_TITLE_MAX_LEN > ARCHIVE_TITLE_WORD_OVERFLOW) end = ARCHIVE_TITLE_MAX_LEN;
+  return characters.slice(0, end).join('').trim();
 }
 
 export function isArchiveTitleFallback(input: {

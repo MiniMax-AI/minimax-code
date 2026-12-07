@@ -280,5 +280,7 @@ export interface PluginHookObserver {
     readonly event: PluginHookEventName;
     readonly outcome: 'success' | 'deny' | 'ask' | 'degraded' | 'timeout' | 'aborted';
     readonly durationMs: number;
+    /** SessionStart only: what started the session (its matcher value, e.g. startup or resume). */
+    readonly source?: string;
   }): void;
 }

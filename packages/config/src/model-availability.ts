@@ -44,6 +44,23 @@ export interface ModelAvailabilityProviderView {
   };
   readonly models?: Readonly<Record<string, { readonly enabled?: unknown }>>;
   readonly model_order?: unknown;
+  readonly defaultFlashModel?: unknown;
+  readonly default_flash_model?: unknown;
+}
+
+/**
+ * Reads the cloud-delivered default Flash model ID from a provider snapshot,
+ * tolerating both canonical `defaultFlashModel` and raw `default_flash_model`.
+ */
+export function readProviderDefaultFlashModel(
+  provider:
+    | Pick<ModelAvailabilityProviderView, 'defaultFlashModel' | 'default_flash_model'>
+    | undefined,
+): string | undefined {
+  const raw = provider?.defaultFlashModel ?? provider?.default_flash_model;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export interface ModelAvailabilityCustomProviderView extends ModelAvailabilityProviderView {

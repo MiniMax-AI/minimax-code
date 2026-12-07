@@ -8,14 +8,16 @@ import {
   type BuiltinRenderInput,
   type BuiltinRenderOutput,
 } from '../../builtin/catalog.js';
-import type {
-  AgentCapabilityCeiling,
-  AgentExecutionProfile,
-  AgentProfileRequest,
-  AgentStoreMeta,
-  AgentStorePort,
-  AgentView,
-  BuiltinAgentDefinition,
+import {
+  DEFAULT_AGENT_SURFACE_FLAGS,
+  type AgentCapabilityCeiling,
+  type AgentExecutionProfile,
+  type AgentProfileRequest,
+  type AgentStoreMeta,
+  type AgentStorePort,
+  type AgentSurfaceFlags,
+  type AgentView,
+  type BuiltinAgentDefinition,
 } from '../../contracts.js';
 
 export interface AgentListCandidate {
@@ -37,6 +39,8 @@ export interface AgentProfileRenderContext {
   readonly surface: NonNullable<AgentProfileRequest['surface']>;
   readonly memoryReadAgentNames: readonly string[];
   readonly canonicalBuiltin: boolean;
+  /** Bundled coordinator capabilities, present only for a trusted built-in owner. */
+  readonly coordination?: BuiltinAgentDefinition['coordination'];
 }
 
 export function toBuiltinRenderInput(
@@ -56,6 +60,10 @@ export function toBuiltinRenderInput(
     capabilities: context.capabilities,
     memoryEnabled: input.memoryEnabled,
     cronEnabled: input.cronEnabled,
+    ...(input.bunnyHelperAgents === true ? { bunnyHelperAgents: true } : {}),
+    ...(input.bunnyMemory === true ? { bunnyMemory: true } : {}),
+    ...(input.bunnyVerdictGate === true ? { bunnyVerdictGate: true } : {}),
+    ...(input.inlineActions === true ? { inlineActions: true } : {}),
     ...(input.dataDirToken === undefined ? {} : { dataDirToken: input.dataDirToken }),
   };
 }
@@ -88,6 +96,7 @@ export function toBuiltinProfile(
     corePrompt: rendered.corePrompt,
     surfacePrompt: rendered.surfacePrompt,
     capabilityCeiling: toCapabilityCeiling(capabilities),
+    ...(context.coordination ? { coordination: context.coordination } : {}),
     provenance: {
       source:
         context.exactOwnerName !== context.canonicalViewName ? 'legacy-read-through' : 'builtin',
@@ -158,6 +167,8 @@ export function toAgentView(input: {
   readonly primary: boolean;
   readonly primaryDisplayName: string | undefined;
   readonly agentConfigDir: string;
+  /** Read from the Agent's current canonical file; defaults keep the wire contract. */
+  readonly surfaceFlags?: AgentSurfaceFlags;
 }): AgentView {
   const {
     meta,
@@ -171,6 +182,7 @@ export function toAgentView(input: {
     primary,
     primaryDisplayName,
     agentConfigDir,
+    surfaceFlags = DEFAULT_AGENT_SURFACE_FLAGS,
   } = input;
   const viewName = builtin ? canonical : exactOwnerName;
   const displayName =
@@ -194,6 +206,8 @@ export function toAgentView(input: {
     displayName,
     createdAtMs: meta.createdAtMs,
     updatedAtMs: meta.updatedAtMs,
+    showInImBinding: surfaceFlags.showInImBinding,
+    showInAgentList: surfaceFlags.showInAgentList,
     ...toAgentViewOptionalFields({
       meta,
       canonical,

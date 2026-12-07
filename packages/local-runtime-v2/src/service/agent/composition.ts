@@ -15,10 +15,10 @@ import {
   importLegacyAgents,
   isLegacyAgentTargetBootstrapEligible,
   type LegacyAgentTimestampRecovery,
-} from './storage/_migration-legacy-agents.js';
+} from './storage/legacy-migration/_migration-legacy-agents.js';
 import { AgentFiles } from './storage/agent-files.js';
 import type { AgentConfigError } from './storage/canonical-agent-config.js';
-import { LegacyAgentBootstrapImportReceipt } from './storage/legacy-agent-bootstrap-receipt.js';
+import { LegacyAgentBootstrapImportReceipt } from './storage/legacy-migration/legacy-agent-bootstrap-receipt.js';
 
 export type { AgentRuntimeOwner } from './initialize.js';
 
@@ -161,7 +161,11 @@ export interface RuntimeAgentCompositionOptions {
   readonly dataDir: string;
   readonly nowMs?: () => number;
   readonly facts: AgentSystemFactCallbacks;
-  /** Cross-process cutover lock shared with the legacy migration. */
+  /**
+   * Runs the cutover under the cross-process lock over the dataDir's Agent
+   * storage. The runtime calls the composition while it holds the startup
+   * migration lock, so its implementation only hands out the storage scope.
+   */
   readonly withAgentStorageLock: <T>(
     operation: (scope: AgentStorageLockScope) => T | PromiseLike<T>,
   ) => Promise<T>;
@@ -558,6 +562,8 @@ function errorMessage(error: unknown): string {
  * edits were replaced by the bundled content. A use-time reseed is the only trace that another
  * process deleted a Builtin file while this runtime was running. A skipped repair
  * records that a file judged corrupted was fixed or deleted before it was archived.
+ * Bunny's use-time repair of its corrupted file logs the same archive, skip and
+ * failure events with `trigger: 'use_time'`; startup events carry no trigger.
  * Fields stay bounded: the archive is named by file name only, and no dataDir path or
  * prompt content reaches runtime logs.
  */
@@ -591,6 +597,7 @@ function reportBuiltinAgentConfigRepair(event: BuiltinAgentConfigRepairEvent): v
         agent_name: event.agentName,
         error_code: event.errorCode,
         archive_file: event.archiveFile,
+        ...(event.trigger ? { trigger: event.trigger } : {}),
       },
       'V2 Builtin Agent config archived before repair',
     );
@@ -603,6 +610,7 @@ function reportBuiltinAgentConfigRepair(event: BuiltinAgentConfigRepairEvent): v
         agent_name: event.agentName,
         error_code: event.errorCode,
         reason: event.reason,
+        ...(event.trigger ? { trigger: event.trigger } : {}),
       },
       'V2 Builtin Agent config repair skipped; the file was fixed or deleted before it ran',
     );
@@ -614,6 +622,7 @@ function reportBuiltinAgentConfigRepair(event: BuiltinAgentConfigRepairEvent): v
       agent_name: event.agentName,
       error_code: event.errorCode,
       stage: event.stage,
+      ...(event.trigger ? { trigger: event.trigger } : {}),
     },
     'V2 Builtin Agent config repair failed',
   );

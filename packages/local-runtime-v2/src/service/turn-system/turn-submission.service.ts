@@ -4,12 +4,12 @@ import { basename } from 'node:path';
 import {
   isInlineDisplayDataUrl,
   sanitizeDisplayAttachment,
+  QueueServiceError,
   type CommittedQueueCapability,
   type QueueChannelContext,
   type QueueEnqueueInput,
   type QueueMessageAttachment,
   type QueueMessageInput,
-  type QueueModelOverride,
   type QueueMessageSource,
 } from '../session-system/index.js';
 import type {
@@ -17,10 +17,14 @@ import type {
   ResumeUserInputSubmission,
   SubmitTurnResult,
   SubmitTurnSubmission,
+  QueueSubmissionRejectionDelivery,
   TurnActivationSubmission,
 } from './contracts.js';
 import type { QueueDispatcher } from './queue.dispatcher.js';
-import { createUserMessageId } from '../session-system/shared/user-message-id.js';
+import { queueModelFromAgentHost } from './agent-host/index.js';
+import { createUserMessageId } from '../session-system/index.js';
+import { resolveGenuineUserQueryText } from './execution/message-query-authorship.js';
+import { sessionClioQueuedQueryId } from '../session-clio/index.js';
 import type { QueuedTurnCompletionRegistry } from './queued-turn-completion.js';
 
 interface TurnSubmissionServiceOptions {
@@ -39,6 +43,30 @@ interface TurnSubmissionServiceOptions {
     readonly sessionId: string;
     readonly error: unknown;
   }) => void;
+  readonly resolveChannelInputModel?: (input: {
+    readonly sessionId: string;
+    readonly input: SubmitTurnSubmission['input'];
+    readonly provenance: SubmitTurnSubmission['provenance'];
+  }) => Promise<SubmitTurnSubmission['input']['model'] | undefined>;
+  readonly queueSubmissionRejections?: QueueSubmissionRejectionDelivery;
+  /**
+   * Durable QA capture for the queued path.
+   *
+   * A queued Query is admitted here, at durable enqueue, not at dispatch: an
+   * item that expires, is cancelled, or dies with a failed batch never
+   * dispatches, and nothing later in the Session would reveal that the user had
+   * asked at all.
+   */
+  readonly sessionClio?: {
+    admitQuery(input: {
+      readonly sessionId: string;
+      readonly queryId: string;
+      readonly genuineUserQueryText: string;
+      readonly originalInstructionText: string;
+      readonly source: string;
+      readonly occurredAtMs: number;
+    }): Promise<void>;
+  };
 }
 
 export interface TurnSubmissionService {
@@ -60,30 +88,33 @@ export function createTurnSubmissionService(
   };
 }
 
-function resumeUserInput(
+async function resumeUserInput(
   options: TurnSubmissionServiceOptions,
   input: ResumeUserInputSubmission,
   makeTurnId: () => string,
 ): Promise<ActivateTurnResult> {
   const requestId = input.resume.requestId.trim();
   if (!requestId || requestId !== input.resume.requestId) {
-    return Promise.resolve({ accepted: false, reason: 'invalid-input' });
+    return { accepted: false, reason: 'invalid-input' };
   }
+  // This is a continuation of an already admitted user-input request. Its
+  // queued/runtime snapshot remains authoritative; do not reread the Agent.
+  const resolved = input;
   const identity = `user-input-resume:${input.resume.kind}:${requestId}`;
   const userMessageId =
     input.userMessageId ??
     createUserMessageId({ sessionId: input.sessionId, messageKey: identity });
   return options.activation.execute({
-    sessionId: input.sessionId,
-    input: input.input,
-    ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
-    provenance: input.provenance,
-    requestedTurnId: input.requestedTurnId ?? makeTurnId(),
+    sessionId: resolved.sessionId,
+    input: resolved.input,
+    ...(resolved.inputSafetyDecision ? { inputSafetyDecision: resolved.inputSafetyDecision } : {}),
+    provenance: resolved.provenance,
+    requestedTurnId: resolved.requestedTurnId ?? makeTurnId(),
     userMessageId,
     clientRequestId: identity,
     admissionPriority: { kind: 'user-input-resume' },
-    resume: input.resume,
-    delivery: { ...input.delivery, messageKey: identity, userMessageId },
+    resume: resolved.resume,
+    delivery: { ...resolved.delivery, messageKey: identity, userMessageId },
   });
 }
 
@@ -92,27 +123,76 @@ async function submitImmediate(
   input: SubmitTurnSubmission,
   makeTurnId: () => string,
 ): Promise<SubmitTurnResult> {
+  await throwPriorSubmissionRejection(options, input);
   const requestedTurnId = input.requestedTurnId ?? makeTurnId();
   const messageKey = input.delivery?.messageKey ?? `turn:${requestedTurnId}`;
   const userMessageId =
     input.userMessageId ?? createUserMessageId({ sessionId: input.sessionId, messageKey });
+  const resolved = await resolveImmediateInput(options, input, userMessageId);
   const result = await options.activation.execute({
-    sessionId: input.sessionId,
-    input: input.input,
-    ...(input.outputContract ? { outputContract: input.outputContract } : {}),
-    ...(input.executionDeadlineAtMs !== undefined
-      ? { executionDeadlineAtMs: input.executionDeadlineAtMs }
+    sessionId: resolved.sessionId,
+    input: resolved.input,
+    ...(resolved.outputContract ? { outputContract: resolved.outputContract } : {}),
+    ...(resolved.executionDeadlineAtMs !== undefined
+      ? { executionDeadlineAtMs: resolved.executionDeadlineAtMs }
       : {}),
-    ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
-    provenance: input.provenance,
+    ...(resolved.inputSafetyDecision ? { inputSafetyDecision: resolved.inputSafetyDecision } : {}),
+    provenance: resolved.provenance,
     requestedTurnId,
     userMessageId,
-    ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-    ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-    ...directSubmissionPriority(input),
-    delivery: { ...input.delivery, userMessageId },
+    ...(resolved.clientRequestId ? { clientRequestId: resolved.clientRequestId } : {}),
+    ...(resolved.clientIntent ? { clientIntent: resolved.clientIntent } : {}),
+    ...directSubmissionPriority(resolved),
+    delivery: { ...resolved.delivery, userMessageId },
   });
   return result.accepted ? { ...result, mode: 'started' } : result;
+}
+
+async function resolveChannelInputModel<
+  T extends Pick<SubmitTurnSubmission, 'sessionId' | 'input' | 'provenance'>,
+>(options: TurnSubmissionServiceOptions, input: T): Promise<T> {
+  const model = await options.resolveChannelInputModel?.({
+    sessionId: input.sessionId,
+    input: input.input,
+    provenance: input.provenance,
+  });
+  return model === undefined ? input : { ...input, input: { ...input.input, model } };
+}
+
+async function resolveImmediateInput(
+  options: TurnSubmissionServiceOptions,
+  input: SubmitTurnSubmission,
+  userMessageId: ReturnType<typeof createUserMessageId>,
+): Promise<SubmitTurnSubmission> {
+  try {
+    return await resolveChannelInputModel(options, input);
+  } catch (error) {
+    await recordModelSubmissionRejection(options, input, userMessageId, error);
+    throw error;
+  }
+}
+
+async function throwPriorSubmissionRejection(
+  options: TurnSubmissionServiceOptions,
+  input: SubmitTurnSubmission,
+): Promise<void> {
+  const priorRejection = await options.queueSubmissionRejections?.find(input);
+  if (priorRejection) throw priorRejection;
+}
+
+async function recordModelSubmissionRejection(
+  options: TurnSubmissionServiceOptions,
+  submission: SubmitTurnSubmission,
+  userMessageId: ReturnType<typeof createUserMessageId>,
+  error: unknown,
+): Promise<void> {
+  if (!(error instanceof QueueServiceError) || error.reason !== 'model-invalid') return;
+  try {
+    await options.queueSubmissionRejections?.record({ submission, userMessageId, error });
+  } catch {
+    // The production delivery reports a display_write_failed diagnostic. The
+    // original model-invalid error remains the inbound adapter's reply fact.
+  }
 }
 
 function directSubmissionPriority(
@@ -131,6 +211,7 @@ async function submitQueued(
 ): Promise<SubmitTurnResult> {
   const source = validQueueSource(input);
   if (!source) return { accepted: false, reason: 'invalid-input' };
+  await throwPriorSubmissionRejection(options, input);
   const requestedTurnId = input.requestedTurnId ?? makeTurnId();
   const activeTurnIdAtAdmission = options.activeTurnId(input.sessionId);
   const messageKey = input.delivery?.messageKey ?? `turn:${requestedTurnId}`;
@@ -145,6 +226,7 @@ async function submitQueued(
     );
   } catch (error) {
     options.completions.discard(requestedTurnId);
+    await recordModelSubmissionRejection(options, input, userMessageId, error);
     throw error;
   }
   if (!committed) {
@@ -158,8 +240,9 @@ async function submitQueued(
     sessionId: input.sessionId,
   });
   options.completions.bind(turnId, committed.item.itemId);
+  await admitQueuedSessionClioQuery(options, input, committed.item);
   await dispatchBestEffort(options, input.sessionId);
-  const ahead = await queuedWorkAhead(options, {
+  const { ahead, dispatched } = await queuedWorkAhead(options, {
     sessionId: input.sessionId,
     itemId: committed.item.itemId,
     turnId,
@@ -175,6 +258,7 @@ async function submitQueued(
       itemId: committed.item.itemId,
       position: committed.position,
       ahead,
+      dispatched,
     },
   };
 }
@@ -216,7 +300,32 @@ async function dispatchBestEffort(
   }
 }
 
-function toQueueInput(
+/**
+ * Records a queued Query at the durable enqueue that admitted it, stamped with
+ * the item's own creation time rather than the later dispatch instant.
+ */
+async function admitQueuedSessionClioQuery(
+  options: TurnSubmissionServiceOptions,
+  input: SubmitTurnSubmission,
+  item: { readonly itemId: string; readonly createdAt: number },
+): Promise<void> {
+  const clio = options.sessionClio;
+  if (!clio) return;
+  await clio.admitQuery({
+    sessionId: input.sessionId,
+    queryId: sessionClioQueuedQueryId(item.itemId),
+    genuineUserQueryText: resolveGenuineUserQueryText({
+      input: input.input,
+      provenance: input.provenance,
+      ...(input.delivery ? { delivery: input.delivery } : {}),
+    }),
+    originalInstructionText: input.input.text,
+    source: input.provenance.source,
+    occurredAtMs: item.createdAt,
+  });
+}
+
+export function toQueueInput(
   input: SubmitTurnSubmission,
   values: {
     readonly requestedTurnId: string;
@@ -243,13 +352,16 @@ function toQueueMessage(input: SubmitTurnSubmission): QueueMessageInput {
   const channelContext = toQueueChannelContext(input);
   return {
     content: input.input.text,
+    ...(input.input.computerUse ? { computerUse: input.input.computerUse } : {}),
     attachments: (input.input.attachments ?? []).flatMap(toQueueAttachment),
+    ...(input.input.computerUse ? { computerUse: { enable: input.input.computerUse.enable } } : {}),
     ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
     ...toQueueDeliveryMetadata(input),
     ...toQueueCanonicalMetadata(input),
     ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
     ...(input.provenance.source === 'code_review' ? { source: 'code_review' } : {}),
     ...(channelContext ? { channelContext } : {}),
+    ...(input.provenance.sourceContext?.remoteControl === true ? { remoteControl: true } : {}),
   };
 }
 
@@ -282,7 +394,7 @@ async function queuedWorkAhead(
     readonly admittedPosition: number;
     readonly activeTurnIdAtAdmission?: string;
   },
-): Promise<number> {
+): Promise<{ readonly ahead: number; readonly dispatched: boolean }> {
   try {
     const [pending, exact] = await Promise.all([
       options.queue.list(input.sessionId),
@@ -290,16 +402,24 @@ async function queuedWorkAhead(
     ]);
     const activeTurnId = options.activeTurnId(input.sessionId);
     const pendingIndex = pending.findIndex((item) => item.itemId === input.itemId);
-    if (pendingIndex >= 0) return pendingIndex + (activeTurnId ? 1 : 0);
-    if (exact?.status === 'claimed') {
-      return activeTurnId && activeTurnId !== input.turnId ? 1 : 0;
+    if (pendingIndex >= 0) {
+      return { ahead: pendingIndex + (activeTurnId ? 1 : 0), dispatched: false };
     }
-    return 0;
+    if (exact?.status === 'claimed') {
+      const otherTurnActive = Boolean(activeTurnId && activeTurnId !== input.turnId);
+      return { ahead: otherTurnActive ? 1 : 0, dispatched: !otherTurnActive };
+    }
+    // A successful dispatch acknowledges (removes) the item, but cancelled and
+    // rejected items disappear too. Only this item's own Turn being the active
+    // one proves it is running.
+    return { ahead: 0, dispatched: activeTurnId === input.turnId };
   } catch {
-    return (
-      Math.max(0, input.admittedPosition - 1) +
-      (input.activeTurnIdAtAdmission && input.activeTurnIdAtAdmission !== input.turnId ? 1 : 0)
-    );
+    return {
+      ahead:
+        Math.max(0, input.admittedPosition - 1) +
+        (input.activeTurnIdAtAdmission && input.activeTurnIdAtAdmission !== input.turnId ? 1 : 0),
+      dispatched: false,
+    };
   }
 }
 
@@ -316,21 +436,8 @@ function toQueueCanonicalMetadata(
 function toQueueModel(
   model: SubmitTurnSubmission['input']['model'],
 ): Pick<QueueEnqueueInput, 'model'> {
-  if (!model) return {};
-  const override: QueueModelOverride = {
-    ...(model.providerId ? { provider_id: model.providerId } : {}),
-    ...(model.modelId ? { model_id: model.modelId } : {}),
-    ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
-    ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
-    ...(model.contextLimit !== undefined ? { context_limit: model.contextLimit } : {}),
-    ...(model.variant !== undefined ? { variant: model.variant } : {}),
-    ...(model.thinking !== undefined
-      ? {
-          thinking: model.thinking.effort != null ? { effort: model.thinking.effort } : {},
-        }
-      : {}),
-  };
-  return { model: override };
+  const override = queueModelFromAgentHost(model);
+  return override ? { model: override } : {};
 }
 
 function toQueueMetadata(
@@ -353,13 +460,15 @@ function toQueueAttachment(
     throw new TypeError('Inline attachment must be registered before Queue admission.');
   }
   const dataUrl = inlineDataUrl ? undefined : candidateDataUrl;
-  if (!hasQueueAttachmentPayload(input, filePath, dataUrl)) return [];
+  const drive = queueDriveAssetFields(input);
+  if (!hasQueueAttachmentPayload(input, filePath, dataUrl) && !drive.driveNodeId) return [];
   const attachment: QueueMessageAttachment = {
     ...queueAttachmentMetadata(input, filePath),
     filePath,
     ...(dataUrl ? { dataUrl } : {}),
     ...(input.assetId ? { assetId: input.assetId } : {}),
     ...(input.error ? { error: input.error } : {}),
+    ...drive,
   };
   return [attachment];
 }
@@ -370,6 +479,26 @@ function hasQueueAttachmentPayload(
   dataUrl: string | undefined,
 ): boolean {
   return Boolean(filePath || dataUrl || input.assetId || input.error);
+}
+
+/**
+ * A Drive asset reference survives Queue admission even without a local source;
+ * only a Drive reference may be queued as a folder.
+ */
+function queueDriveAssetFields(
+  input: NonNullable<SubmitTurnSubmission['input']['attachments']>[number],
+): Pick<QueueMessageAttachment, 'driveNodeId' | 'drivePath' | 'sizeBytes'> & {
+  readonly type?: 'folder';
+} {
+  const driveNodeId = input.driveNodeId?.trim();
+  if (!driveNodeId) return {};
+  const drivePath = input.drivePath?.trim();
+  return {
+    ...(input.type === 'folder' ? { type: 'folder' as const } : {}),
+    driveNodeId,
+    ...(drivePath ? { drivePath } : {}),
+    ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+  };
 }
 
 function queueAttachmentMetadata(
@@ -384,12 +513,19 @@ function queueAttachmentMetadata(
   };
 }
 
-function toQueueChannelContext(input: SubmitTurnSubmission): QueueChannelContext | undefined {
+/**
+ * Queue-level IM origin of an input. Shared with the steering requeue lane so a
+ * requeued IM follow-up carries the same channel context as an IM submit.
+ */
+export function toQueueChannelContext(
+  input: Pick<SubmitTurnSubmission, 'input' | 'provenance'>,
+): QueueChannelContext | undefined {
   const context = provenanceChannelContext(input);
   const fallback = input.input.channelContext;
   const platform = channelField(context, fallback?.platform, 'platform');
   const chatId = channelField(context, fallback?.chatId, 'chatId');
   const senderId = channelField(context, fallback?.senderId, 'senderId');
+  const targetAgentId = channelField(context, fallback?.targetAgentId, 'targetAgentId');
   if (!platform || !chatId || !senderId) return undefined;
   return {
     ...(context ?? {}),
@@ -398,11 +534,12 @@ function toQueueChannelContext(input: SubmitTurnSubmission): QueueChannelContext
     chatId,
     senderId,
     clientName: channelField(context, fallback?.clientName, 'clientName') ?? platform,
+    ...(targetAgentId ? { targetAgentId } : {}),
   };
 }
 
 function provenanceChannelContext(
-  input: SubmitTurnSubmission,
+  input: Pick<SubmitTurnSubmission, 'provenance'>,
 ): Readonly<Record<string, unknown>> | undefined {
   const nested = input.provenance.sourceContext?.channelContext;
   return nested && typeof nested === 'object' && !Array.isArray(nested)
@@ -456,4 +593,5 @@ const QUEUE_SOURCES = new Set<QueueMessageSource>([
   'channel:wechat',
   'channel:feishu',
   'channel:telegram',
+  'miniapp',
 ]);

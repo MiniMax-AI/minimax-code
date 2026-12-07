@@ -62,6 +62,13 @@ regexTarget = "match"
 regexes = ['''^[A-Za-z_$][A-Za-z0-9_$]*\.resolvedProjectKey\|\|[A-Za-z_$][A-Za-z0-9_$]*\.mutationReceipts===void $''']
 
 [[rules.allowlists]]
+description = "Bundled compaction model route nullish guard, no credential value"
+condition = "AND"
+paths = ['''(^|/)dist/chunks/chunk-[A-Z0-9]+\.js$''']
+regexTarget = "match"
+regexes = ['''^[A-Za-z_$][A-Za-z0-9_$]*\.maxOutputTokens,\.\.\.[A-Za-z_$][A-Za-z0-9_$]*\.route\.apiKey===void $''']
+
+[[rules.allowlists]]
 description = "node-forge PKCS12 function alias, no key material"
 condition = "AND"
 paths = ['''(^|/)dist/chunks/chunk-[A-Z0-9]+\.js$''']

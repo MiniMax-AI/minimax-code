@@ -54,7 +54,7 @@ export interface ExecResult {
   readonly usageIncomplete?: boolean;
   /** True when usage.totalTokens includes input, output, cache read and cache write tokens. */
   readonly usageTotalIncludesCacheRead?: boolean;
-  /** Present only when the main model called the advisor in this Run. */
+  /** Present only when the main model called the advisor or the runtime reviewed in this Run. */
   readonly advisor?: ExecAdvisorSummary;
   readonly durationMs: number;
 }

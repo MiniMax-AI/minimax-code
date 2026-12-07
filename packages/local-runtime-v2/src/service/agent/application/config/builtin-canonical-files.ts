@@ -1,10 +1,16 @@
-import { BuiltinAgentCatalog, resolveCanonicalCapabilities } from '../../builtin/catalog.js';
+import {
+  BuiltinAgentCatalog,
+  resolveCanonicalCapabilities,
+  type BuiltinCanonicalContent,
+} from '../../builtin/catalog.js';
 import { LEGACY_PRIMARY_AGENT_NAME } from '../../domain/names.js';
-import type {
-  AgentConfigurationSelection,
-  AgentStorePort,
-  BuiltinAgentDefinition,
-  BuiltinCorruptedConfigRepair,
+import {
+  DEFAULT_AGENT_SURFACE_FLAGS,
+  type AgentConfigurationSelection,
+  type AgentStorePort,
+  type BuiltinAgentDefinition,
+  type BuiltinCorruptedConfigRepair,
+  type BuiltinCorruptedConfigReplacement,
 } from '../../contracts.js';
 import type {
   BuiltinCanonicalAgentConfigForWrite,
@@ -21,9 +27,8 @@ export type BuiltinModelGroup = Pick<
 >;
 
 /**
- * The Model System binds this only after its live catalog is ready. It owns
- * the previous -> explicit bundled -> unset fallback chain and returns one coherent
- * group, so Agent files never keep a model's limits after its model changes.
+ * The Model System binds this after its live catalog is ready and returns one
+ * coherent group for a newly seeded Builtin file.
  */
 export type BuiltinModelGroupResolver = (input: {
   readonly previous?: BuiltinModelGroup;
@@ -48,12 +53,15 @@ export type BuiltinAgentConfigRepairEvent =
       readonly agentName: string;
       readonly errorCode: CorruptedBuiltinConfigCode;
       readonly archiveFile: string;
+      /** Set only by Bunny's use-time repair; startup events carry none. */
+      readonly trigger?: 'use_time';
     }
   | {
       readonly kind: 'repair_failed';
       readonly agentName: string;
       readonly errorCode: string;
       readonly stage: BuiltinAgentConfigRepairStage;
+      readonly trigger?: 'use_time';
     }
   | {
       readonly kind: 'reseeded';
@@ -71,6 +79,7 @@ export type BuiltinAgentConfigRepairEvent =
       readonly agentName: string;
       readonly errorCode: CorruptedBuiltinConfigCode;
       readonly reason: 'now_valid' | 'missing';
+      readonly trigger?: 'use_time';
     }
   | {
       readonly kind: 'reloaded';
@@ -86,6 +95,8 @@ export type BuiltinAgentConfigRepairReporter = (event: BuiltinAgentConfigRepairE
 
 interface BuiltinRepairProgress {
   stage: BuiltinAgentConfigRepairStage;
+  /** Set once the corrupted bytes are archived, even if the rewrite then fails. */
+  archiveFile?: string;
 }
 
 export async function rebuildBuiltinCanonicalFiles(input: {
@@ -187,6 +198,132 @@ export async function reseedMissingBuiltinCanonicalFile(input: {
   });
 }
 
+/** Outcome of a coordinator's use-time repair of its corrupted Builtin source. */
+export type BuiltinUseTimeRepair =
+  | {
+      readonly status: 'repaired';
+      /** File name of the byte-for-byte archive beside `agent.md`. */
+      readonly backupFile: string;
+      readonly errorCode: CorruptedBuiltinConfigCode;
+    }
+  | {
+      readonly status: 'skipped';
+      /** `not_coordinator`: the Builtin has no use-time repair. */
+      readonly reason: 'now_valid' | 'missing' | 'not_coordinator';
+    }
+  | {
+      readonly status: 'failed';
+      readonly stage: BuiltinAgentConfigRepairStage;
+      /** Set when the original bytes were archived before the rewrite failed. */
+      readonly backupFile?: string;
+    };
+
+/**
+ * Use-time counterpart of the startup repair, for Bunny only (Bunny emergency
+ * rebuild spec 8): archives a corrupted source byte-for-byte as startup does
+ * and rewrites it from the bundled template, so the Turn whose preparation
+ * failed on it can prepare again. Unlike startup, the model group the file
+ * still holds survives when its YAML parses (8.2): each of the four values
+ * that passes the full read's check and then the live catalog's check (see
+ * resolvingEachKeptValue). YAML that does not parse gets the group a fresh
+ * seed gets. A source that is valid or missing when inspected or once the
+ * lock is held is `skipped`; a failed step leaves the original in place, as at
+ * startup. A source that cannot be read at all (not a config error) throws.
+ */
+export async function repairCorruptedBuiltinCanonicalFileAtUseTime(input: {
+  readonly repository: AgentStorePort;
+  readonly catalog: BuiltinAgentCatalog;
+  readonly definition: BuiltinAgentDefinition;
+  readonly modelGroupResolver?: BuiltinModelGroupResolver;
+  readonly bundledModelGroup?: BuiltinModelGroup;
+  readonly report?: BuiltinAgentConfigRepairReporter;
+}): Promise<BuiltinUseTimeRepair> {
+  const { definition } = input;
+  const existing = await inspectExistingBuiltinConfig(input.repository, definition.name);
+  if (existing.kind !== 'corrupted') {
+    return { status: 'skipped', reason: existing.kind === 'valid' ? 'now_valid' : 'missing' };
+  }
+  const capabilities = resolveCanonicalCapabilities(undefined, definition.capabilityOverride);
+  const factory = {
+    ...input,
+    ...(input.modelGroupResolver
+      ? { modelGroupResolver: resolvingEachKeptValue(input.modelGroupResolver) }
+      : {}),
+  };
+  const progress: BuiltinRepairProgress = { stage: 'archive' };
+  try {
+    const result = await repairCorruptedBuiltinCanonicalFile(
+      input,
+      {
+        agentName: definition.name,
+        corruption: existing.error,
+        config: async (kept) =>
+          (await buildBuiltinFactoryConfig(factory, definition, capabilities, presentGroup(kept)))
+            .config,
+        trigger: 'use_time',
+      },
+      progress,
+    );
+    if ('skipped' in result) return { status: 'skipped', reason: result.skipped };
+    return { status: 'repaired', backupFile: result.archiveFile, errorCode: existing.error.code };
+  } catch (error) {
+    emitBuiltinAgentConfigRepair(input.report, {
+      kind: 'repair_failed',
+      agentName: definition.name,
+      errorCode: repairFailureCode(error),
+      stage: progress.stage,
+      trigger: 'use_time',
+    });
+    return {
+      status: 'failed',
+      stage: progress.stage,
+      ...(progress.archiveFile ? { backupFile: progress.archiveFile } : {}),
+    };
+  }
+}
+
+function presentGroup(group: BuiltinModelGroup | undefined): BuiltinModelGroup | undefined {
+  return group && Object.keys(group).length > 0 ? group : undefined;
+}
+
+const KEPT_MODEL_VALUES = ['effort', 'contextWindow', 'maxOutputTokens'] as const;
+
+/**
+ * Bunny emergency rebuild spec 8.2 keeps each kept value the live catalog
+ * accepts, while the resolver accepts or rejects a group as a whole. When it
+ * rejects the kept group, the model is checked alone and each other value is
+ * added back while the catalog still accepts the group; a rejected value is
+ * left out, so the model's default applies. Effort and limits were set for
+ * that model: a rejected model takes them with it and the bundled group
+ * applies.
+ */
+function resolvingEachKeptValue(resolver: BuiltinModelGroupResolver): BuiltinModelGroupResolver {
+  return async ({ previous, bundled }) =>
+    (previous?.model ? await acceptedKeptValues(resolver, previous, previous.model) : undefined) ??
+    resolver({ bundled });
+}
+
+async function acceptedKeptValues(
+  resolver: BuiltinModelGroupResolver,
+  previous: BuiltinModelGroup,
+  model: string,
+): Promise<BuiltinModelGroup | undefined> {
+  const whole = await resolver({ previous });
+  if (whole) return whole;
+  let kept: BuiltinModelGroup = { model };
+  let resolved = await resolver({ previous: kept });
+  if (!resolved) return undefined;
+  for (const key of KEPT_MODEL_VALUES) {
+    if (previous[key] === undefined) continue;
+    const candidate = { ...kept, [key]: previous[key] };
+    const next = await resolver({ previous: candidate });
+    if (!next) continue;
+    kept = candidate;
+    resolved = next;
+  }
+  return resolved;
+}
+
 /**
  * The current bundled content of one Builtin file: the raw V2 template plus
  * the resolved model group. A missing file passes no previous group; a reload
@@ -205,9 +342,10 @@ async function buildBuiltinFactoryConfig(
   readonly config: BuiltinCanonicalAgentConfigForWrite;
   readonly modelGroup: BuiltinModelGroup | undefined;
 }> {
-  const content = await input.catalog.readCanonicalContent({
+  const content = await input.catalog.readCanonicalTemplate({
     agentName: definition.name,
     surface: 'interactive',
+    promptProfile: 'desktop',
     appMode: 'coding',
     locale: resolveLocale(),
     promptChannel: 'online',
@@ -285,11 +423,13 @@ async function repairCorruptedBuiltinCanonicalFile(
   repair: {
     readonly agentName: string;
     readonly corruption: AgentConfigError & { readonly code: CorruptedBuiltinConfigCode };
-    readonly config: BuiltinCanonicalAgentConfigForWrite;
+    readonly config: BuiltinCorruptedConfigReplacement;
+    readonly trigger?: 'use_time';
   },
   progress: BuiltinRepairProgress,
-): Promise<void> {
+): Promise<BuiltinCorruptedConfigRepair> {
   const { agentName, corruption, config } = repair;
+  const trigger = repair.trigger ? { trigger: repair.trigger } : {};
   progress.stage = 'archive';
   if (!input.repository.replaceCorruptedBuiltinCanonicalConfig) throw corruption;
   let result: BuiltinCorruptedConfigRepair;
@@ -299,11 +439,13 @@ async function repairCorruptedBuiltinCanonicalFile(
     if (!(error instanceof BuiltinAgentConfigRepairError)) throw error;
     progress.stage = error.stage;
     if (error.archiveFile) {
+      progress.archiveFile = error.archiveFile;
       emitBuiltinAgentConfigRepair(input.report, {
         kind: 'archived',
         agentName,
         errorCode: corruption.code,
         archiveFile: error.archiveFile,
+        ...trigger,
       });
     }
     throw error.failure;
@@ -314,15 +456,18 @@ async function repairCorruptedBuiltinCanonicalFile(
       agentName,
       errorCode: corruption.code,
       reason: result.skipped,
+      ...trigger,
     });
-    return;
+    return result;
   }
   emitBuiltinAgentConfigRepair(input.report, {
     kind: 'archived',
     agentName,
     errorCode: corruption.code,
     archiveFile: result.archiveFile,
+    ...trigger,
   });
+  return result;
 }
 
 /**
@@ -336,9 +481,10 @@ export async function buildBuiltinCanonicalBaseline(input: {
   readonly modelGroup?: BuiltinModelGroup;
 }): Promise<Omit<CanonicalAgentConfig, 'diagnostics'>> {
   const capabilities = resolveCanonicalCapabilities(undefined, input.definition.capabilityOverride);
-  const content = await input.catalog.readCanonicalContent({
+  const content = await input.catalog.readCanonicalTemplate({
     agentName: input.definition.name,
     surface: 'interactive',
+    promptProfile: 'desktop',
     appMode: 'coding',
     locale: resolveLocale(),
     promptChannel: 'online',
@@ -402,38 +548,47 @@ function toBuiltinCanonicalConfig(
   definition: BuiltinAgentDefinition,
   modelGroup: BuiltinModelGroup | undefined,
   capabilities: ReturnType<typeof resolveCanonicalCapabilities>,
-  content: Awaited<ReturnType<BuiltinAgentCatalog['readCanonicalContent']>>,
+  content: BuiltinCanonicalContent,
 ): BuiltinCanonicalAgentConfigForWrite {
   const xMavis = builtinMavisConfig(definition, modelGroup);
   return {
     name: definition.name,
     description: definition.identity.description?.trim() || definition.name,
-    ...(xMavis ? { xMavis } : {}),
+    xMavis,
     ...(modelGroup?.model ? { model: modelGroup.model } : {}),
     ...(modelGroup?.effort ? { effort: modelGroup.effort } : {}),
     ...(capabilities.tools === undefined ? {} : { tools: capabilities.tools }),
     // `builtinTools` are tool IDs, not MCP server names. Absence here inherits
     // the ready server inventory, which is the bundled default.
+    // `skills` is the bundled preload list, never a Skill limit.
     ...(definition.preloadSkills === undefined ? {} : { skills: [...definition.preloadSkills] }),
     features: { ...capabilities.features },
-    systemPrompt: mergeBuiltinAgentSystemPrompt(content.persona, content.systemPrompt),
+    systemPrompt: mergeBuiltinAgentSystemPrompt(content),
   };
 }
 
+/**
+ * The three surface / dispatch switches are always written, so every launch
+ * restores the bundled Builtin preset in the canonical file. The runtime reads
+ * that file (see surface-flags.ts), which is what lets a user edit take effect
+ * without a restart and still be reset by the next startup.
+ */
 function builtinMavisConfig(
   definition: BuiltinAgentDefinition,
   modelGroup: BuiltinModelGroup | undefined,
-): CanonicalAgentMavisConfig | undefined {
+): CanonicalAgentMavisConfig {
   const displayName = definition.identity.displayName?.trim() || undefined;
   const contextWindow = modelGroup?.contextWindow;
   const maxOutputTokens = modelGroup?.maxOutputTokens;
-  if (displayName === undefined && contextWindow === undefined && maxOutputTokens === undefined) {
-    return undefined;
-  }
+  const { showInImBinding, showInAgentList, dispatchable } =
+    definition.surfaceFlags ?? DEFAULT_AGENT_SURFACE_FLAGS;
   return {
     ...(displayName ? { displayName } : {}),
     ...(contextWindow === undefined ? {} : { contextWindow }),
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    showInImBinding,
+    showInAgentList,
+    dispatchable,
   };
 }
 
@@ -471,10 +626,7 @@ function modelGroupFromCanonical(
   return Object.keys(group).length > 0 ? group : undefined;
 }
 
-export function mergeBuiltinAgentSystemPrompt(
-  persona: string | undefined,
-  systemPrompt: string | undefined,
-): string {
-  const parts = [persona?.trim() ?? '', systemPrompt?.trim() ?? ''].filter(Boolean);
+function mergeBuiltinAgentSystemPrompt(content: BuiltinCanonicalContent): string {
+  const parts = [content.persona?.trim() ?? '', content.systemPrompt?.trim() ?? ''].filter(Boolean);
   return parts.join('\n\n');
 }

@@ -17,7 +17,7 @@ export interface ConversationActionProjectionInput {
 
 export interface ConversationActionProjectionServiceOptions {
   readonly sessions: Pick<SessionRepository, 'get'>;
-  readonly messages: Pick<MessageRepository, 'list' | 'listTurn'>;
+  readonly messages: Pick<MessageRepository, 'listFromTurnStart' | 'listTurn'>;
   readonly operations: Pick<SessionOperationIntentRepository, 'blocksSession'>;
   readonly availability?: {
     readPlanState(sessionId: string): Promise<{ readonly active: boolean }>;
@@ -43,13 +43,24 @@ export class ConversationActionProjectionService {
   async project(
     input: ConversationActionProjectionInput,
   ): Promise<readonly DisplayMessageRecord[]> {
-    const page = input.messages.map(withoutActions);
+    const page = input.messages.map(withoutConversationActions);
+    if (page.length === 0) return page;
     const context = await this.projectableSession(input.sessionId, input.mutationActive);
     if (!context) return page;
 
-    const fullHistory = (await this.options.messages.list(input.sessionId)).messages;
+    // A row's actions depend only on the rows after it and, for a user row, on whether an
+    // Assistant row of its own Turn came earlier. The repository reads from the start of the
+    // page's Turns through the newest row, plus the earlier Assistant rows of later Turns, which
+    // projects each page row exactly as the full history does.
+    const messageIdOf = (message: DisplayMessageRecord | undefined) =>
+      typeof message?.msg_id === 'string' ? message.msg_id : undefined;
+    const history = await this.options.messages.listFromTurnStart(
+      input.sessionId,
+      messageIdOf(page[0]),
+      messageIdOf(page.at(-1)),
+    );
     const actionsByMessageId = projectActions(
-      fullHistory,
+      history,
       context.session.status === 'idle',
       context.planActive,
     );
@@ -189,7 +200,10 @@ function canForkFrom(
 function isSpecial(message: DisplayMessageRecord): boolean {
   return (
     (typeof message.kind === 'string' && message.kind.length > 0) ||
-    (typeof message.displayKind === 'string' && message.displayKind.length > 0)
+    (typeof message.displayKind === 'string' && message.displayKind.length > 0) ||
+    // A retried undelivered side message: a display row without a Turn of its
+    // own (its delivery ran under `delivered_as`), so it is no rewind boundary.
+    message.delivered_as !== undefined
   );
 }
 
@@ -238,7 +252,8 @@ function isInvalidForkAssistant(message: DisplayMessageRecord): boolean {
   return message.source === 'optimistic' || message.source === 'error';
 }
 
-function withoutActions(message: DisplayMessageRecord): DisplayMessageRecord {
+/** Actions are projected per read and never persisted; an unprojected read returns none. */
+export function withoutConversationActions(message: DisplayMessageRecord): DisplayMessageRecord {
   const copy = { ...message };
   delete copy.actions;
   return copy;

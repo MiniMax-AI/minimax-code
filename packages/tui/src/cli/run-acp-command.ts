@@ -8,7 +8,7 @@ import { takeAcpAuthApiKeyFromEnvironment } from '../acp/agent.js';
 import { serveTuiAcpStdio } from '../acp/stdio.js';
 import { resolveMcodeAuthEnvironment } from '../auth/environment.js';
 import { writeTuiRegionPreference } from '../auth/region-preference.js';
-import { prepareTuiDataDir } from '../runtime/data-dir.js';
+import { prepareTuiDataDir, resolveActiveTuiProfile } from '../runtime/data-dir.js';
 import { createDeferredTuiRuntime } from '../runtime/deferred.js';
 import type { SystemPromptOverrides } from './system-prompt-options.js';
 import type {
@@ -50,6 +50,8 @@ export async function runTuiAcpCommand(
   dependencies: RunTuiAcpCommandDependencies = {},
   lane?: string,
   systemPromptOverrides?: SystemPromptOverrides,
+  ptc?: boolean,
+  profile?: string,
 ): Promise<void> {
   const processRef = dependencies.processRef ?? process;
   const controller = new AbortController();
@@ -66,12 +68,17 @@ export async function runTuiAcpCommand(
     // Taken before the embedded Runtime exists, which spawns model Bash commands with this process
     // environment: a client may pass the key at every start even when it never calls authenticate.
     const authApiKey = takeAcpAuthApiKeyFromEnvironment();
-    const dataDir = await (dependencies.prepareDataDir ?? prepareTuiDataDir)();
+    const activeProfile = resolveActiveTuiProfile(profile, process.env);
+    const dataDir = await (dependencies.prepareDataDir
+      ? dependencies.prepareDataDir()
+      : prepareTuiDataDir(activeProfile !== undefined ? { profile: activeProfile } : {}));
     const runtimeOptions = {
       dataDir,
       workspaceDir: (dependencies.workspaceDir ?? (() => process.cwd()))(),
       version,
       surface: 'acp' as const,
+      ptcDefaultOn: true,
+      ...(ptc !== undefined ? { ptcLaunchOverride: ptc } : {}),
       // ACP clients choose a mode per process; it must not change Desktop or other
       // Runtimes that share this profile's config.yaml.
       permissionModeScope: 'process' as const,
@@ -175,6 +182,7 @@ export async function runTuiAcpCommand(
         switchRegion,
         rememberRegion,
         ...(authApiKey ? { authApiKey } : {}),
+        ...(activeProfile !== undefined ? { profile: activeProfile } : {}),
       });
     } finally {
       serveSettled = true;

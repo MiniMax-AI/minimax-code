@@ -29,20 +29,7 @@ class DrizzleHistoryPersistenceRepository implements HistoryPersistenceRepositor
     return row ? decode(row) : undefined;
   }
   async upsertCheckpoint(checkpoint: HistoryMigrationCheckpoint) {
-    validate(checkpoint);
-    this.options.db
-      .insert(fileHistoryMigrations)
-      .values(checkpoint)
-      .onConflictDoUpdate({
-        target: fileHistoryMigrations.sessionId,
-        set: {
-          migratedAtMs: checkpoint.migratedAtMs,
-          source: checkpoint.source,
-          messageCount: checkpoint.messageCount,
-          targetRevision: checkpoint.targetRevision,
-        },
-      })
-      .run();
+    writeHistoryCheckpointInTransaction(this.options.db, checkpoint);
   }
   async deleteSessionData(sessionId: string) {
     this.options.db.transaction((db) => {
@@ -109,4 +96,23 @@ function deleteOptional(
   } catch (error) {
     if (!(error instanceof Error) || error.message !== `no such table: ${tableName}`) throw error;
   }
+}
+
+export function writeHistoryCheckpointInTransaction(
+  db: HistoryPersistenceRepositoryOptions['db'],
+  checkpoint: HistoryMigrationCheckpoint,
+): void {
+  validate(checkpoint);
+  db.insert(fileHistoryMigrations)
+    .values(checkpoint)
+    .onConflictDoUpdate({
+      target: fileHistoryMigrations.sessionId,
+      set: {
+        migratedAtMs: checkpoint.migratedAtMs,
+        source: checkpoint.source,
+        messageCount: checkpoint.messageCount,
+        targetRevision: checkpoint.targetRevision,
+      },
+    })
+    .run();
 }

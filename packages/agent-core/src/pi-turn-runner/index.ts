@@ -89,6 +89,7 @@ export {
   type LLMCallUsage,
   type LLMExpectedToolIdentity,
   type LLMReplyGuardPolicy,
+  type LLMConnectivityVerdict,
   type LLMNetworkRecovery,
   type LLMRequestAdmission,
   type LLMRequestLifecycle,
@@ -99,11 +100,12 @@ export {
   type LLMRequestSettledObserver,
   type LLMRetryError,
   type LLMRetryEvent,
+  type LLMRetryExhaustedReason,
   type LLMRetryOptions,
   type LLMRetryPolicy,
   type LLMRetryStatus,
 } from './llm-retry.js';
-export { refusalCooldownMs } from './llm-retry-support.js';
+export { createNetworkWaitWindow, refusalCooldownMs } from './llm-retry-support.js';
 export {
   createLLMCallPreemption,
   LLM_CALL_PREEMPTED_CUSTOM_TYPE,
@@ -161,6 +163,7 @@ export {
 } from './video-sampling-guard.js';
 export type { ProviderVideoProblem } from './video-sampling-guard.js';
 export type { ModelRequestMediaSupport } from './request-media-support.js';
+export { resolveRequestMediaSupport } from './request-media-support.js';
 export { hasThinkingPrefixBinding } from './thinking-prefix-binding.js';
 export type { ModelThinkingPrefixBinding } from './thinking-prefix-binding.js';
 export {

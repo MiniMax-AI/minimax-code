@@ -441,3 +441,9 @@ export {
   type PluginSelector,
 } from './plugin-id.js';
 export { MINIMAX_CODE_USER_AGENT, withMiniMaxCodeUserAgent } from './minimax-code-user-agent.js';
+
+export { createMemoryContextBudget, memoryContextCharsUsed } from './memory-context-budget.js';
+
+export { CHANNEL_STEER_PRODUCER_ID } from './channel-route.js';
+
+export { MEMORY_CONTEXT_CAP_CHARS, MEMORY_TOOL_OUTPUT_MAX_BYTES } from './memory-limits.js';

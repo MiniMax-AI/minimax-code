@@ -27,3 +27,17 @@ export function parseDefaultAgentAvatarMarker(value: string | null | undefined):
 export function isDefaultAgentAvatarMarker(value: string | null | undefined): boolean {
   return parseDefaultAgentAvatarMarker(value) !== undefined;
 }
+
+/** Stable product identity shared by the runtime and its built-in Agent assets. */
+export const BUNNY_AGENT_NAME = 'bunny';
+
+export function isBunnyAgentName(name: string | null | undefined): boolean {
+  return name === BUNNY_AGENT_NAME;
+}
+
+/** Product-owned avatar of the built-in Bunny Agent (rendered by the UI, not a URL). */
+export const BUNNY_AGENT_AVATAR_MARKER = 'mavis-agent-avatar://bunny/v1';
+
+export function isBunnyAgentAvatarMarker(value: string | null | undefined): boolean {
+  return value === BUNNY_AGENT_AVATAR_MARKER;
+}

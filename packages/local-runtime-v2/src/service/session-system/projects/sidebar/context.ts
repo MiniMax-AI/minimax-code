@@ -66,21 +66,35 @@ function queryTime(input: SidebarQuery, hash: string, nowMs: number): number {
   }
   return Number(previous.nowMs);
 }
-export function normalizeSidebarQuery(input: SidebarQuery, nowMs: number, internalRootIds: readonly string[] = [], rootAgentNames?: readonly string[]) {
-  const normalized = { ...normalizeInputs(input), internalRootIds: [...internalRootIds].sort(), ...(rootAgentNames ? { rootAgentNames: [...new Set(rootAgentNames)].sort() } : {}) };
+export function normalizeSidebarQuery(
+  input: SidebarQuery,
+  nowMs: number,
+  {
+    internalRootIds,
+    rootAgentNames,
+    bunnyCreatedIds = [],
+  }: {
+    internalRootIds: readonly string[];
+    rootAgentNames?: readonly string[];
+    bunnyCreatedIds?: readonly string[];
+  },
+) {
+  const normalized = {
+    ...normalizeInputs(input),
+    showBunnyCreatedSessions: input.filter?.showBunnyCreatedSessions === true,
+    internalRootIds: [...internalRootIds].sort(),
+    ...(rootAgentNames ? { rootAgentNames: [...new Set(rootAgentNames)].sort() } : {}),
+  };
   const hash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
   const queryNowMs = queryTime(input, hash, nowMs);
   const context = encodeObject({ v: 1, hash, nowMs: queryNowMs });
-  return { ...normalized, hash, context, nowMs: queryNowMs };
+  return { ...normalized, bunnyCreatedIds, hash, context, nowMs: queryNowMs };
 }
 export type NormalizedSidebarQuery = ReturnType<typeof normalizeSidebarQuery>;
 export function encodeObject(value: object): string {
   return Buffer.from(JSON.stringify(value)).toString('base64url');
 }
-function decodeObject(
-  value: string,
-  key = 'SIDEBAR_INVALID_CURSOR',
-): Record<string, unknown> {
+function decodeObject(value: string, key = 'SIDEBAR_INVALID_CURSOR'): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(value, 'base64url').toString());
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))

@@ -7,8 +7,13 @@ import type {
   FileApiUploadStore,
   FileApiUploadStoreSource,
   MessagesFileApiPatcherLogger,
-} from '../agent-host/assembly/messages-file-api-patcher.js';
+} from '@mavis/harness';
 
+/**
+ * The Files API wiring of a product's model requests: the per-Session upload cache in the runtime
+ * database, plus the product's fetch and logger. The Turn executor and the advisor both use it,
+ * so their requests upload media the same way and share uploads.
+ */
 export function createFileApiRuntime(options: {
   readonly db: AppDb;
   readonly nowMs?: (() => number) | undefined;
@@ -30,6 +35,7 @@ export function createFileApiRuntime(options: {
   };
 }
 
+/** @internal Exported only for focused tests; production wiring uses {@link createFileApiRuntime}. */
 export function createFileApiUploadStoreSource(options: {
   readonly db: AppDb;
   readonly nowMs?: () => number;

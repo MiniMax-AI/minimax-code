@@ -11,6 +11,7 @@ describe('turn message kind', () => {
     'review_failed',
     'review_aborted',
     'review_interrupted',
+    'advisor_review',
   ])('treats %s as runtime lifecycle bookkeeping', (kind) => {
     expect(isTurnLifecycleMessageKind(kind)).toBe(true);
   });

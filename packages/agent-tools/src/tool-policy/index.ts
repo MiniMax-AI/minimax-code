@@ -12,5 +12,5 @@ export {
   withPermissionExecutionPlan,
   withPermissionWriteTarget,
 } from '../desktop/permission-execution.js';
+export { coordinatorToolDefinition } from '../desktop/local-mavis-coordinator.js';
 export { getSuppressedToolNamesForModelCapabilities } from './model-capability-suppression.js';
-

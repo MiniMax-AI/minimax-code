@@ -59,6 +59,7 @@ export {
   type PtcChildExecutionDetails,
   type PtcExecutionDetails,
   type PtcRetainedFact,
+  type PtcTaskOutputReadRecord,
   type PtcToolCallRecord,
   type PtcToolExecutionBatch,
   type PtcToolExecutionError,
@@ -73,7 +74,7 @@ export {
   type PtcWallClockSource,
 } from './ptc.js';
 export { defineRuntimeTool, type RuntimeToolDeclaration } from './define.js';
-export { isToolSteerInterruption } from './steer-interruption.js';
+export { isToolSteerInterruption, steerInterruptibleSignal } from './steer-interruption.js';
 export { bindTool, toRuntimeTool } from './bind.js';
 export { prepareEditArguments, type PreparedEditArguments } from './edit-prepare-arguments.js';
 export {
@@ -91,7 +92,13 @@ export {
   isTurnStoppingToolResultDetails,
   isTurnTerminatingToolResultDetails,
 } from './turn-termination.js';
-export { toolResultIsError } from './result-error.js';
+export {
+  TOOL_REJECTION_REASONS,
+  markToolRejection,
+  readToolRejectionReason,
+  toolResultIsError,
+  type ToolRejectionReason,
+} from './result-error.js';
 export {
   ReadToolDef,
   WriteToolDef,

@@ -21,7 +21,6 @@ export type ChannelPlatform = 'feishu' | 'telegram' | 'wechat';
  */
 export type SessionStrategy = 'root' | 'main' | 'per-sender' | 'per-chat' | 'shared-task' | 'pin';
 
-/** Normalized session strategy after intake (never contains 'main'). */
 export type NormalizedSessionStrategy = Exclude<SessionStrategy, 'main'>;
 
 /**
@@ -36,6 +35,15 @@ export type ChannelRoutingMode = 'project-main' | 'per-sender' | 'per-chat' | 's
 export function normalizeSessionStrategy(strategy: SessionStrategy): NormalizedSessionStrategy {
   return strategy === 'main' ? 'root' : strategy;
 }
+
+/**
+ * Steering producer id for an IM follow-up merged into the running Turn of the
+ * same IM chat (desktop follow-up preference "send now"). Single definition:
+ * the Channel System steers with it and the Turn System lists it as a
+ * teardown-durable machine producer, so a merged follow-up acknowledged to IM
+ * survives Stop / shutdown / lease loss instead of being dropped.
+ */
+export const CHANNEL_STEER_PRODUCER_ID = 'channel-steer' as const;
 
 /** Keep every legacy Root-shaped intent readable while making v2 Rootless. */
 export function channelRoutingModeForStrategy(strategy: SessionStrategy): ChannelRoutingMode {
@@ -63,9 +71,7 @@ export interface ChannelRouteMatch {
 }
 
 export interface ChannelRouteTarget {
-  /** Which agent receives the message. */
   agentId: string;
-  /** How the session is selected/created. */
   sessionStrategy: SessionStrategy;
   /** Template for shared-task title. Supports {chatId}, {senderId}, {platform} placeholders. */
   sessionTitle?: string;
@@ -86,13 +92,9 @@ export interface ChannelRouteTarget {
 export interface ChannelRouteRule {
   /** Unique identifier, kebab-case. */
   id: string;
-  /** Platform this rule applies to. */
   platform: ChannelPlatform;
-  /** Matching criteria for incoming messages. */
   match: ChannelRouteMatch;
-  /** Where to route matched messages. */
   target: ChannelRouteTarget;
-  /** Whether this rule is active. */
   enabled: boolean;
   /** Priority — lower number = higher priority. First match wins. */
   priority: number;
@@ -140,7 +142,6 @@ export interface ChannelMessageContext {
   clientName?: string;
 }
 
-/** Result of route resolution. */
 export interface ResolvedRoute {
   agentId: string;
   sessionId: string;
@@ -148,11 +149,6 @@ export interface ResolvedRoute {
   ruleId: string | null;
 }
 
-// ---------------------------------------------------------------------------
-// Agent-level channel configuration
-// ---------------------------------------------------------------------------
-
-/** Session binding strategy for agent channel config. */
 export interface AgentChannelSessionConfig {
   /** How incoming channel messages are mapped to sessions. */
   strategy: SessionStrategy;
@@ -178,9 +174,7 @@ export interface AgentChannelPlatformConfig {
   botToken?: string;
   /** For group chats: require @bot mention before processing incoming messages. */
   requireMention?: boolean;
-  /** Session binding strategy. */
   session?: AgentChannelSessionConfig;
-  /** Message filter. */
   messageFilter?: AgentChannelMessageFilter;
 }
 
@@ -190,10 +184,6 @@ export interface AgentChannelConfig {
   telegram?: AgentChannelPlatformConfig;
   wechat?: AgentChannelPlatformConfig;
 }
-
-// ---------------------------------------------------------------------------
-// Channel Session Binding (runtime state)
-// ---------------------------------------------------------------------------
 
 /** Runtime binding between a channel conversation and an agent session. */
 export interface ChannelSessionBinding {

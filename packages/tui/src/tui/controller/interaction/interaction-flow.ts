@@ -1,4 +1,4 @@
-import { MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../../../product-context.js';
+import { BUNNY_TUI_AGENT_NAME, MINIMAX_CODE_DEFAULT_AGENT_NAME } from '../../../product-context.js';
 import type {
   TuiInteractionPort,
   TuiPendingPermission,
@@ -608,7 +608,16 @@ export class TuiInteractionFlow {
       event.type === 'permission.ask' || event.type === 'permission.resolved'
         ? this.interactionPresentationSessionId(permissionOwnerSessionId, currentSessionId)
         : undefined;
-    const questionnairePresentationSessionId: string | undefined = undefined;
+    // A dispatched Task's question belongs to its own Session, but the user is sitting in the
+    // coordinator's. Presenting it there is what makes the pending answer actionable without a
+    // Session handover.
+    const questionnairePresentationSessionId =
+      event.type === 'questionnaire.ask' && this.defaultAgentName === BUNNY_TUI_AGENT_NAME
+        ? this.interactionPresentationSessionId(
+            event.request.requester?.sessionId ?? event.sessionId,
+            currentSessionId,
+          )
+        : undefined;
     if (
       event.sessionId !== currentSessionId &&
       !permissionPresentationSessionId &&

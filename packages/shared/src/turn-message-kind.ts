@@ -8,6 +8,10 @@
  *
  * `review_result` is intentionally absent. The review runtime rewrites the
  * model's own final response to that kind, so it remains a model response.
+ *
+ * `advisor_review` is a proactive advisor review the runtime ran between two
+ * steps. Its row carries a display-only `advisor_review` tool call that no
+ * model made.
  */
 export const TURN_LIFECYCLE_MESSAGE_KINDS = [
   'compaction_start',
@@ -17,6 +21,7 @@ export const TURN_LIFECYCLE_MESSAGE_KINDS = [
   'review_failed',
   'review_aborted',
   'review_interrupted',
+  'advisor_review',
 ] as const;
 
 export type TurnLifecycleMessageKind = (typeof TURN_LIFECYCLE_MESSAGE_KINDS)[number];

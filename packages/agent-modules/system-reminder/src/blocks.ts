@@ -19,8 +19,6 @@ import type {
   SkillEntry,
 } from './types.js';
 
-// ─── Peer Formatting ─────────────────────────────────────────────────────────
-
 /** Format peer sessions grouped by agent — used in agent-context and peers_update. */
 export function formatPeersAggregated(peers: PeerInfo[]): string {
   if (peers.length === 0) return '    (none)';
@@ -83,8 +81,6 @@ export function formatPeersAggregated(peers: PeerInfo[]): string {
 
   return lines.join('\n');
 }
-
-// ─── Block Builders ──────────────────────────────────────────────────────────
 
 // Separate the default local assistant name from its internal agent identity.
 function isDefaultLocalAgentDisplayName(env: AgentEnv): boolean {
@@ -794,8 +790,6 @@ export function buildActivePlanReminderBlock(plans: ActivePlanSummary[]): string
   ].join('\n');
 }
 
-// ─── Async Audit ─────────────────────────────────────────────────────────────
-
 export function buildAsyncAuditBlock(): string {
   const followUp =
     `- For external state with no completion signal that needs a future Agent turn, use \`self_reminder\` with \`action=set\`, a positive integer \`delay_seconds\` and \`prompt\` for one check.\n` +
@@ -845,8 +839,6 @@ export function buildBoardNudgeBlock(boardPath: string): string {
   ].join('\n');
 }
 
-// ─── Worktree Reminder ───────────────────────────────────────────────────────
-
 /**
  * Build a <worktree-reminder> block for git workspaces.
  *
@@ -869,8 +861,6 @@ export function buildWorktreeReminderBlock(): string {
     '</worktree-reminder>',
   ].join('\n');
 }
-
-// ─── Secret Env Reminder ────────────────────────────────────────────────────
 
 /**
  * Build a <secret-env> block listing the encrypted secret env var names the

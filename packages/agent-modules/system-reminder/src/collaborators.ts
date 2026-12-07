@@ -39,7 +39,6 @@ export function configureSystemReminderHost(opts: SystemReminderHostUtils): void
   if (opts.nudgeRegistry !== undefined) _defaultNudgeRegistry = opts.nudgeRegistry;
 }
 
-/** Returns the registered default `NudgeRegistry`, or null if none. */
 export function getDefaultNudgeRegistry(): NudgeRegistry | null {
   return _defaultNudgeRegistry;
 }

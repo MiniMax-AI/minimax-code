@@ -26,7 +26,21 @@ export const SAFETY_CHECK_V2_SCENE = {
   HookConfig: 220,
   CodeReviewRules: 221,
   MiniAppRequirements: 222,
+  BunnyItemName: 223,
+  BunnyItemGoal: 224,
   SidebarSectionName: 225,
+  // Taken on chat-server by another feature; listed so the uniqueness check sees it. Codes are
+  // allocated in shared contract and registered on chat-server first, then copied here.
+  AssetShareName: 226,
+  // Text Bunny itself writes into durable state that later model requests replay. One code per
+  // field, whoever writes it: an item's name and goal keep 223/224 above.
+  BunnyLedger: 227,
+  BunnySpaceContext: 228,
+  BunnyTaskDispatch: 229,
+  BunnyTaskSummary: 230,
+  BunnyTaskCancelReason: 231,
+  BunnyTaskReport: 232,
+  BunnyReviewConclusion: 233,
 } as const;
 
 export type SafetyCheckV2Scene = (typeof SAFETY_CHECK_V2_SCENE)[keyof typeof SAFETY_CHECK_V2_SCENE];

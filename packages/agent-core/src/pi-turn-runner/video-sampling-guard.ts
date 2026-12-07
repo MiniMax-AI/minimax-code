@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import type { Api, Message, Model } from '@earendil-works/pi-ai';
-import { ALL_FORMATS, BufferSource, Input } from 'mediabunny';
 
 import {
   listRequestImages,
@@ -284,6 +283,7 @@ export async function readVideoFrameStats(data: string): Promise<VideoStats | nu
 }
 
 async function videoStatsOf(bytes: Buffer): Promise<VideoStats | null> {
+  const { ALL_FORMATS, BufferSource, Input } = await import('mediabunny');
   const input = new Input({
     source: new BufferSource(bytes),
     formats: ALL_FORMATS,

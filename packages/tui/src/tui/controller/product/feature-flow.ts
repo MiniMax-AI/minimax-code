@@ -245,6 +245,10 @@ export class TuiFeatureFlow {
     return model;
   }
 
+  refreshAdvisor(sessionId?: string): Promise<void> {
+    return this.advisorFlow.refresh(sessionId);
+  }
+
   showAdvisorPicker(args: string): Promise<void> {
     return this.advisorFlow.show(args);
   }

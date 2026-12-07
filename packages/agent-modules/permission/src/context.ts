@@ -21,9 +21,6 @@ import type {
   PermissionUpdate,
 } from './types.js';
 
-// ---------------------------------------------------------------------------
-// DeepReadonly utility type
-// ---------------------------------------------------------------------------
 
 /** Recursively marks every property as readonly. */
 
@@ -37,9 +34,6 @@ export type DeepReadonly<T> = T extends (infer U)[]
         ? { readonly [P in keyof T]: DeepReadonly<T[P]> }
         : T;
 
-// ---------------------------------------------------------------------------
-// ToolPermissionContext
-// ---------------------------------------------------------------------------
 
 /**
  * Complete runtime permission context.
@@ -48,7 +42,6 @@ export type DeepReadonly<T> = T extends (infer U)[]
  * immutably whenever the user grants / revokes permissions.
  */
 export interface ToolPermissionContext {
-  /** Current permission mode. */
   readonly mode: PermissionMode;
 
   /** Opt out of permission-layer recoverable deletion; ordinary permission rules still apply. */
@@ -140,10 +133,6 @@ export interface ToolPermissionContextConfig {
   interactiveTools?: Set<string>;
 }
 
-// ---------------------------------------------------------------------------
-// Factory
-// ---------------------------------------------------------------------------
-
 /**
  * Create a new {@link ToolPermissionContext} from a configuration object.
  *
@@ -178,10 +167,6 @@ export function createToolPermissionContext(
   return ctx;
 }
 
-// ---------------------------------------------------------------------------
-// Immutable update
-// ---------------------------------------------------------------------------
-
 /**
  * Apply a {@link PermissionUpdate} to a context, returning a **new** frozen
  * context. The original `ctx` is never mutated.
@@ -206,10 +191,6 @@ export function applyPermissionUpdate(
       return removeRules(ctx, update.source, update.rules, update.behavior);
   }
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 
 function cloneContextWith(
   ctx: ToolPermissionContext,
@@ -238,7 +219,6 @@ function cloneContextWith(
   });
 }
 
-/** Check if two rule values are semantically equal. */
 function ruleValueEquals(a: PermissionRuleValue, b: PermissionRuleValue): boolean {
   if (a.toolName !== b.toolName || (a.ruleContent ?? '') !== (b.ruleContent ?? '')) return false;
   if (!a.matcher || !b.matcher) return a.matcher === b.matcher;
@@ -287,10 +267,8 @@ function replaceRules(
   values: readonly PermissionRuleValue[],
   behavior: PermissionBehavior,
 ): ToolPermissionContext {
-  // Remove existing rules that match the given source + behavior
   const kept = ctx.rules.filter((r) => !(r.source === source && r.ruleBehavior === behavior));
 
-  // Append the new rules
   const newRules = values.map((value) => ({
     source,
     ruleBehavior: behavior,
@@ -323,10 +301,6 @@ function removeRules(
 
   return cloneContextWith(ctx, { rules: remaining });
 }
-
-// ---------------------------------------------------------------------------
-// Query helpers
-// ---------------------------------------------------------------------------
 
 /**
  * Check whether a tool has a whole-tool rule (no ruleContent) for a given behavior.
@@ -362,16 +336,10 @@ export function getContentRulesForTool(
   );
 }
 
-/**
- * Check if the context is in bypass mode.
- */
 export function isBypassMode(ctx: ToolPermissionContext): boolean {
   return ctx.mode === 'bypassPermissions';
 }
 
-/**
- * Check if a tool is registered as requiring user interaction.
- */
 export function isInteractiveTool(ctx: ToolPermissionContext, toolName: string): boolean {
   return ctx.interactiveTools.has(toolName);
 }

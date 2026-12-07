@@ -43,8 +43,6 @@ import {
   type TokenUsage,
 } from '../protocol/agent-message.js';
 
-// ─── Stream event scaffolding ───────────────────────────────────────────
-
 interface StreamEventInput {
   sessionId: string;
   turnId: string;
@@ -53,7 +51,6 @@ interface StreamEventInput {
   respData: RespData;
 }
 
-/** Wrap a `RespData` envelope in a `stream.resp` runtime event. */
 export function buildStreamRespEvent(input: StreamEventInput): StreamRespEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -65,8 +62,6 @@ export function buildStreamRespEvent(input: StreamEventInput): StreamRespEvent {
     payload: { stream_resp: JSON.stringify(input.respData) },
   };
 }
-
-// ─── AgentMessageChunk builders ─────────────────────────────────────────
 
 interface ChunkInput {
   msgId: string;
@@ -140,8 +135,6 @@ function buildCompletedRespData(input: CompletedInput): RespData {
   return { type: RespDataType.AgentMessage, agent_message: msg };
 }
 
-// ─── Tool-call status mapping ───────────────────────────────────────────
-
 /**
  * Map pi tool-execution lifecycle to the legacy `ToolCallStatus`
  * tri-state. `started` → 1, `completed` → 2, `failed` → 3.
@@ -192,8 +185,6 @@ export function toolCallFromRuntime(tc: RuntimeToolCall): ToolCall {
       : {}),
   };
 }
-
-// ─── pi assistantMessageEvent extraction ────────────────────────────────
 
 /**
  * The `assistantMessageEvent` on a pi `message_update` carries a
@@ -323,8 +314,6 @@ export function extractDeltaUpdate(
   return undefined;
 }
 
-// ─── pi AgentMessage extraction ─────────────────────────────────────────
-
 /**
  * Pull the visible text concatenation out of a pi assistant `AgentMessage`.
  * pi stores content as an array of `{ type: 'text' | 'thinking' | 'toolCall' }`
@@ -360,7 +349,6 @@ export function extractAssistantThinking(message: unknown): string {
     .join('');
 }
 
-/** Extract `RuntimeToolCall[]` from a pi assistant message's content blocks. */
 export function extractAssistantToolCalls(message: unknown): RuntimeToolCall[] {
   if (!message || typeof message !== 'object') return [];
   const content = (message as Record<string, unknown>).content;
@@ -386,14 +374,12 @@ export function extractAssistantToolCalls(message: unknown): RuntimeToolCall[] {
   });
 }
 
-/** True when a pi assistant message reports `stopReason === 'error'`. */
 export function isAssistantError(message: unknown): boolean {
   if (!message || typeof message !== 'object') return false;
   const m = message as Record<string, unknown>;
   return m.role === 'assistant' && m.stopReason === 'error';
 }
 
-/** Extract `errorMessage` from a pi assistant message, if any. */
 export function extractAssistantErrorMessage(message: unknown): string | undefined {
   if (!message || typeof message !== 'object') return undefined;
   const errorMessage = (message as Record<string, unknown>).errorMessage;
@@ -480,7 +466,6 @@ interface DeltaChunkInput {
   nowMs: number;
 }
 
-/** Build the `text_delta` chunk frame. */
 export function buildTextDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   return buildStreamRespEvent({
     sessionId: ctx.sessionId,
@@ -497,7 +482,6 @@ export function buildTextDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   });
 }
 
-/** Build the `thinking_delta` chunk frame. */
 export function buildThinkingDeltaChunk(ctx: DeltaChunkInput): StreamRespEvent {
   return buildStreamRespEvent({
     sessionId: ctx.sessionId,
@@ -636,8 +620,6 @@ export async function buildCompletedAssistantMessage(
   });
 }
 
-// ─── Terminal pair builders ─────────────────────────────────────────────
-
 interface TerminalStatusInput {
   sessionId: string;
   turnId: string;
@@ -651,7 +633,6 @@ interface SessionStatusInput {
   eventId: string;
 }
 
-/** Build the initial `session.status running` frame for a turn. */
 export function buildRunningSessionStatusEvent(input: SessionStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -663,7 +644,6 @@ export function buildRunningSessionStatusEvent(input: SessionStatusInput): Sessi
   };
 }
 
-/** Build the terminal `session.status completed` frame. */
 export function buildCompletedTerminalStatusEvent(input: TerminalStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -679,7 +659,6 @@ export function buildCompletedTerminalStatusEvent(input: TerminalStatusInput): S
   };
 }
 
-/** Build the terminal `session.status aborted` frame. */
 export function buildAbortedTerminalStatusEvent(input: TerminalStatusInput): SessionStatusEvent {
   return {
     schema: RUNTIME_EVENT_SCHEMA,
@@ -700,7 +679,6 @@ interface FailedTerminalInput extends TerminalStatusInput {
   error?: RuntimeProtocolError;
 }
 
-/** Build the terminal `session.status failed` frame. */
 export function buildFailedTerminalStatusEvent(input: FailedTerminalInput): SessionStatusEvent {
   const stopReason: RuntimeStopReason = {
     type: RuntimeStopReasonType.ERROR,

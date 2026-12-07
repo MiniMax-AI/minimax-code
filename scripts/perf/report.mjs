@@ -28,7 +28,11 @@ export function validateRequest(body, responses, requestNumber, workspace, promp
   assert.ok(rounds >= 0 && rounds < responses.length - 1, 'Unexpected request');
   assert.ok(Array.isArray(body.messages), 'Request messages missing');
   assert.ok(typeof prompt === 'string' && prompt.length > 0, 'Expected task missing');
-  const conversation = body.messages.filter(m => m.role !== 'system' && m.role !== 'developer');
+  const rawConversation = body.messages.filter(m => m.role !== 'system' && m.role !== 'developer');
+  const hasDeferredCatalog = rawConversation[0]?.role === 'user'
+    && textContent(rawConversation[0].content).trim().startsWith('<system-reminder>\n<deferred-tool-catalog>\n')
+    && textContent(rawConversation[0].content).trim().endsWith('\n</deferred-tool-catalog>\n</system-reminder>');
+  const conversation = hasDeferredCatalog ? rawConversation.slice(1) : rawConversation;
   assert.equal(conversation.length, 1 + rounds * 2, 'Request conversation length changed');
   assert.equal(conversation[0]?.role, 'user', 'Initial user task missing');
   assert.ok(textContent(conversation[0].content).includes(prompt), 'Initial user task changed');

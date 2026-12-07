@@ -29,6 +29,8 @@ import { createTuiInitialAutocomplete } from './controller/run/active-run-flow.j
 import { TuiActivityLine } from './shell/activity-line.js';
 import { TuiChatLayout } from './shell/chat-layout.js';
 import { TuiComposer } from './shell/composer.js';
+import { availableTuiTips } from './shell/tips.js';
+import { resolveTuiProductFeatures } from './product-features.js';
 import { TuiFollowUpPanel } from './shell/follow-up-panel.js';
 import { TuiInlinePanelHost } from './shell/inline-panel.js';
 import { TuiInteractionSurface } from './shell/interaction-surface.js';
@@ -381,6 +383,9 @@ export function createTuiApplicationWidgets(options: {
       imagePreview,
       supportsShiftEnter: () => options.terminal.kittyProtocolActive,
       showTips: options.app.showTips,
+      tips: availableTuiTips({
+        advisor: resolveTuiProductFeatures(options.app.productFeatures).advisor,
+      }),
       keybindings: options.app.keybindings,
     },
   );
@@ -565,6 +570,7 @@ export function createTuiApplicationSessionFeatures(options: {
   readonly onBackgroundTasksChanged: (tasks: readonly TuiBackgroundTask[]) => void;
   /** `[V]` machine status is enabled (`tui.statusLine: [build-mode]`). */
   readonly machineStatus: boolean;
+  readonly bunny: boolean;
   readonly onChanged: () => void;
   readonly hasLiveRun: () => boolean;
 }) {
@@ -600,6 +606,7 @@ export function createTuiApplicationSessionFeatures(options: {
     onAgentTeamChanged: options.onAgentTeamChanged,
     onBackgroundTasksChanged: options.onBackgroundTasksChanged,
     machineStatus: options.machineStatus,
+    bunny: options.bunny,
     onChanged: options.onChanged,
     onError: (error) =>
       options.append(

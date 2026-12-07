@@ -20,6 +20,7 @@ const MANAGED_BACKEND_LANE_PATTERN = /^[A-Za-z0-9._-]+$/u;
 const STARTUP_ENVIRONMENT_OPTION = '--env';
 const ROOT_OPTIONS_WITH_REQUIRED_VALUES = new Set([
   '--lane',
+  '--profile',
   '--resume',
   '--tui-mode',
   '-m',
@@ -36,6 +37,36 @@ const STARTUP_ENVIRONMENT_ALIASES: Readonly<Record<string, TuiBuildEnvironment>>
   staging: 'staging',
   prod: 'prod',
 });
+
+const inheritedParentRuntimeManaged = process.env.__MAVIS_RUNTIME_MANAGED === '1';
+let managedProcessDataDir: string | undefined;
+
+export function isInheritedParentRuntimeManaged(environment: {
+  readonly __MAVIS_RUNTIME_MANAGED?: string;
+}): boolean {
+  if (environment === process.env) return inheritedParentRuntimeManaged;
+  return environment.__MAVIS_RUNTIME_MANAGED === '1';
+}
+
+export function isTuiManagedProcessDataDir(environment: {
+  readonly MINIMAX_DATA_DIR?: string;
+  readonly MAVIS_DATA_DIR?: string;
+}): boolean {
+  if (environment !== process.env || !managedProcessDataDir) return false;
+  const minimax = environment.MINIMAX_DATA_DIR?.trim();
+  const mavis = environment.MAVIS_DATA_DIR?.trim();
+  if (!minimax && !mavis) return false;
+  return (
+    (!minimax || minimax === managedProcessDataDir) && (!mavis || mavis === managedProcessDataDir)
+  );
+}
+
+export function getTuiManagedProcessDataDir(environment: {
+  readonly MINIMAX_DATA_DIR?: string;
+  readonly MAVIS_DATA_DIR?: string;
+}): string | undefined {
+  return isTuiManagedProcessDataDir(environment) ? managedProcessDataDir : undefined;
+}
 
 export interface ConfigureTuiRuntimeEnvironmentOptions extends ResolveMcodeAuthEnvironmentOptions {
   readonly target?: Record<string, string | undefined>;
@@ -68,8 +99,15 @@ export function configureTuiRuntimeEnvironment(
       'cn',
   });
   if (dataDir) {
+    const hadExplicitUserDataDir =
+      target === process.env &&
+      Boolean(target.MINIMAX_DATA_DIR?.trim() || target.MAVIS_DATA_DIR?.trim()) &&
+      !isTuiManagedProcessDataDir(target);
     target.MINIMAX_DATA_DIR = dataDir;
     target.MAVIS_DATA_DIR = dataDir;
+    if (target === process.env && !hadExplicitUserDataDir) {
+      managedProcessDataDir = dataDir;
+    }
   }
   target.MAVIS_REGION = environment.region;
   target.MAVIS_BUILD_ENV = environment.buildEnv;

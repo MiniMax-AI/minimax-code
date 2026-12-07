@@ -17,7 +17,6 @@ import { questionnaireFrameContentWidth, renderQuestionnaireFrame } from './deci
 export interface TuiQuestionnairePickerOptions {
   /** Called immediately after the final answer is recorded. */
   onSubmit?: () => void;
-  /** Optional explicit dismiss action. */
   onDismiss?: () => void;
   /** Force a redraw when a confirmation-only state changes without changing focus. */
   requestRender?: (force?: boolean) => void;

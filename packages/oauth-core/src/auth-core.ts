@@ -192,8 +192,17 @@ export class MCodeOAuthCore {
   private readonly authorizationLeaseMs: number;
   private readonly statePollIntervalMs: number;
   private readonly createLeaseId: () => string;
-  private loginPromise: Promise<LoginResult> | undefined;
-  private loginAbortController: AbortController | undefined;
+  private activeLogin:
+    | {
+        promise: Promise<LoginResult>;
+        controller: AbortController;
+        listeners: Set<(authorization: DeviceAuthorizationPrompt) => void>;
+        latestPrompt?: {
+          prompt: Omit<DeviceAuthorizationPrompt, 'expiresInSec'>;
+          expiresAtMs: number;
+        };
+      }
+    | undefined;
   private initializePromise: Promise<void> | undefined;
   private readonly refreshStore: FileStore;
   private pendingRefresh: { id: string; credential: StoredCredential } | undefined;
@@ -269,28 +278,71 @@ export class MCodeOAuthCore {
   }
 
   login(options: LoginOptions = {}): Promise<LoginResult> {
-    if (!this.loginPromise) {
-      const controller = new AbortController();
-      const promise = this.initialize()
-        .then(() => this.runLogin(options, controller.signal))
-        .finally(() => {
-          if (this.loginPromise !== promise) return;
-          this.loginPromise = undefined;
-          this.loginAbortController = undefined;
-        });
-      this.loginAbortController = controller;
-      this.loginPromise = promise;
+    const existing = this.activeLogin;
+    if (existing && !existing.controller.signal.aborted) {
+      if (options.onDeviceAuthorization) {
+        existing.listeners.add(options.onDeviceAuthorization);
+        if (existing.latestPrompt) {
+          options.onDeviceAuthorization({
+            ...existing.latestPrompt.prompt,
+            expiresInSec: Math.max(
+              1,
+              Math.ceil((existing.latestPrompt.expiresAtMs - this.now()) / 1_000),
+            ),
+          });
+        }
+      }
+      return existing.promise;
     }
-    return this.loginPromise;
+
+    const previous = existing?.promise;
+    const controller = new AbortController();
+    const listeners = new Set<(authorization: DeviceAuthorizationPrompt) => void>();
+    if (options.onDeviceAuthorization) {
+      listeners.add(options.onDeviceAuthorization);
+    }
+    const entry: NonNullable<MCodeOAuthCore['activeLogin']> = {
+      promise: Promise.resolve({ status: 'authenticated', generation: 0 }),
+      controller,
+      listeners,
+    };
+    const promise = (async () => {
+      if (previous) {
+        await previous.catch(() => undefined);
+      }
+      assertLoginNotCancelled(controller.signal);
+      await this.initialize();
+      return await this.runLogin(
+        {
+          onDeviceAuthorization: (prompt) => {
+            const { expiresInSec, ...rest } = prompt;
+            entry.latestPrompt = {
+              prompt: rest,
+              expiresAtMs: this.now() + expiresInSec * 1_000,
+            };
+            for (const listener of entry.listeners) {
+              listener(prompt);
+            }
+          },
+        },
+        controller.signal,
+      );
+    })().finally(() => {
+      if (this.activeLogin === entry) {
+        this.activeLogin = undefined;
+      }
+    });
+    entry.promise = promise;
+    this.activeLogin = entry;
+    return promise;
   }
 
   async cancelLogin(): Promise<void> {
-    const controller = this.loginAbortController;
-    const promise = this.loginPromise;
-    if (!controller || !promise) return;
-    controller.abort();
+    const active = this.activeLogin;
+    if (!active) return;
+    active.controller.abort();
     try {
-      await promise;
+      await active.promise;
     } catch (error) {
       if (!(error instanceof AuthLoginCancelledError)) throw error;
     }
@@ -571,6 +623,28 @@ export class MCodeOAuthCore {
           this.options.namespace.credentialKey,
         );
         if (
+          state?.status === 'authorizing' &&
+          credential &&
+          credential.generation > state.generation
+        ) {
+          try {
+            assertCredentialContract(credential, [...MCODE_OAUTH_SCOPES]);
+            state = authenticatedState(
+              credential,
+              this.options.credentialStore.kind,
+              this.options.namespace,
+            );
+            await this.stateStore.write(state);
+          } catch (error) {
+            if (
+              !(error instanceof AuthScopeUpgradeRequiredError) &&
+              !(error instanceof AuthResourceContractMismatchError)
+            ) {
+              throw error;
+            }
+          }
+        }
+        if (
           state &&
           credential &&
           state.generation === credential.generation &&
@@ -593,11 +667,8 @@ export class MCodeOAuthCore {
             }
           }
         }
-        if (
-          state?.status === 'authorizing' &&
-          state.authorization &&
-          state.authorization.leaseExpiresAtMs > this.now()
-        ) {
+        const now = this.now();
+        if (hasLiveAuthorizationLease(state, now)) {
           return { kind: 'wait' as const, leaseExpiresAtMs: state.authorization.leaseExpiresAtMs };
         }
         const generation = Math.max(state?.generation ?? 0, credential?.generation ?? 0);
@@ -612,7 +683,8 @@ export class MCodeOAuthCore {
           ),
           authorization: {
             leaseId,
-            leaseExpiresAtMs: this.now() + this.authorizationLeaseMs,
+            leaseExpiresAtMs: now + this.authorizationLeaseMs,
+            owner: currentRefreshOwner(),
           },
         });
         await this.clearPendingRefresh();
@@ -718,13 +790,25 @@ export class MCodeOAuthCore {
     signal?: AbortSignal,
   ): Promise<LoginResult | undefined> {
     let progressPublished = false;
-    while (this.now() < leaseExpiresAtMs) {
+    let deadlineMs = leaseExpiresAtMs;
+    while (this.now() < deadlineMs) {
       assertLoginNotCancelled(signal);
       const state = await this.stateStore.read();
+      if (state?.status === 'authenticated') {
+        const credential = await this.options.credentialStore.get(
+          this.options.namespace.credentialKey,
+        );
+        if (credential && credential.generation === state.generation) {
+          assertCredentialContract(credential, [...MCODE_OAUTH_SCOPES]);
+          return { status: 'authenticated', generation: state.generation };
+        }
+      }
+      const now = this.now();
+      if (!hasLiveAuthorizationLease(state, now)) return undefined;
+      deadlineMs = Math.min(deadlineMs, state.authorization.leaseExpiresAtMs);
       if (
         !progressPublished &&
-        state?.status === 'authorizing' &&
-        state.authorization?.userCode &&
+        state.authorization.userCode &&
         state.authorization.verificationUri
       ) {
         onDeviceAuthorization?.({
@@ -735,21 +819,11 @@ export class MCodeOAuthCore {
             : {}),
           expiresInSec: Math.max(
             1,
-            Math.ceil((state.authorization.leaseExpiresAtMs - this.now()) / 1_000),
+            Math.ceil((state.authorization.leaseExpiresAtMs - now) / 1_000),
           ),
         });
         progressPublished = true;
       }
-      if (state?.status === 'authenticated') {
-        const credential = await this.options.credentialStore.get(
-          this.options.namespace.credentialKey,
-        );
-        if (credential && credential.generation === state.generation) {
-          assertCredentialContract(credential, [...MCODE_OAUTH_SCOPES]);
-          return { status: 'authenticated', generation: state.generation };
-        }
-      }
-      if (state?.status !== 'authorizing') return undefined;
       await sleepWithSignal(this.sleep, this.statePollIntervalMs, signal);
     }
     return undefined;
@@ -764,10 +838,12 @@ export class MCodeOAuthCore {
       if (state?.status !== 'authorizing' || state.authorization?.leaseId !== leaseId) {
         throw new AuthRequiredError();
       }
+      const deviceExpiresAtMs = this.now() + authorization.expiresInSec * 1_000;
       await this.stateStore.write({
         ...state,
         authorization: {
           ...state.authorization,
+          leaseExpiresAtMs: Math.min(state.authorization.leaseExpiresAtMs, deviceExpiresAtMs),
           userCode: authorization.userCode,
           verificationUri: authorization.verificationUri,
           ...(authorization.verificationUriComplete
@@ -839,6 +915,39 @@ export class MCodeOAuthCore {
       this.options.namespace.credentialKey,
     );
     if (!observedCredential || observedCredential.generation <= observedState.generation) {
+      if (
+        observedState.status === 'authorizing' &&
+        !hasLiveAuthorizationLease(observedState, this.now())
+      ) {
+        return this.lock.withLock(async () => {
+          const state = await this.stateStore.read();
+          if (!state || state.status !== 'authorizing') return state ?? observedState;
+          const credential = await this.options.credentialStore.get(
+            this.options.namespace.credentialKey,
+          );
+          if (credential && credential.generation > state.generation) {
+            assertCredentialContract(credential, [...MCODE_OAUTH_SCOPES]);
+            const recovered = authenticatedState(
+              credential,
+              this.options.credentialStore.kind,
+              this.options.namespace,
+            );
+            await this.stateStore.write(recovered);
+            return recovered;
+          }
+          if (hasLiveAuthorizationLease(state, this.now())) return state;
+          const anonymous = baseState(
+            {
+              status: 'anonymous',
+              generation: state.generation,
+              storeKind: this.options.credentialStore.kind,
+            },
+            this.options.namespace,
+          );
+          await this.stateStore.write(anonymous);
+          return anonymous;
+        });
+      }
       return observedState;
     }
     assertCredentialContract(observedCredential, [...MCODE_OAUTH_SCOPES]);
@@ -1185,6 +1294,21 @@ export class MCodeOAuthCore {
 
 function assertLoginNotCancelled(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new AuthLoginCancelledError();
+}
+
+function hasLiveAuthorizationLease(
+  state: AuthState | null | undefined,
+  now: number,
+): state is AuthState & {
+  status: 'authorizing';
+  authorization: NonNullable<AuthState['authorization']>;
+} {
+  return (
+    state?.status === 'authorizing' &&
+    state.authorization !== undefined &&
+    state.authorization.leaseExpiresAtMs > now &&
+    isRefreshOwnerAlive(state.authorization.owner)
+  );
 }
 
 function isInvalidRefreshGrant(error: unknown): boolean {

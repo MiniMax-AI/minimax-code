@@ -4,6 +4,7 @@ import {
   planCustomProviderResolution,
   planMinimaxApiResolution,
   readStringRecord,
+  resolveRuntimeModelKey,
 } from './model-resolver-byok.js';
 
 const FALLBACK_CATALOG = {
@@ -52,7 +53,7 @@ describe('MiniMax API BYOK planning', () => {
     });
     expect(fallback).toMatchObject({
       apiKey: 'key',
-      contextWindow: 200_000,
+      contextWindow: 512_000,
       maxTokens: 16_384,
     });
     expect([
@@ -183,7 +184,9 @@ describe('custom BYOK planning', () => {
       }),
     ).toThrow('base_url not configured');
   });
+});
 
+describe('custom BYOK limits and headers', () => {
   it('normalizes API selection, merged string headers, and fallback limits', () => {
     const providerHeaders: Record<string, string> = {
       'X-Shared': 'provider',
@@ -219,7 +222,7 @@ describe('custom BYOK planning', () => {
       api: 'openai-completions',
       apiKey: 'key',
       baseUrl: 'https://custom.example',
-      contextWindow: 200_000,
+      contextWindow: 512_000,
       maxTokens: 16_384,
       configHeaders: {
         'X-Provider': 'yes',
@@ -246,6 +249,61 @@ describe('custom BYOK planning', () => {
       contextWindow: 5,
       maxTokens: 6,
     });
+  });
+
+  it.each([
+    [
+      'api=openai-codex-responses',
+      {
+        api: 'openai-codex-responses',
+        options: { apiKey: 'key', baseURL: 'https://chatgpt.com/backend-api/codex' },
+      },
+    ],
+    [
+      'kind=oauth',
+      {
+        kind: 'oauth',
+        api: 'openai-responses',
+        options: { baseURL: 'https://chatgpt.com/backend-api/codex' },
+      },
+    ],
+    [
+      'options.authMode=oauth',
+      {
+        api: 'openai-responses',
+        options: { authMode: 'oauth' as const, baseURL: 'https://chatgpt.com/backend-api/codex' },
+      },
+    ],
+  ])('falls back to 282k context window for Codex OAuth providers (%s)', (_label, providerSpec) => {
+    const plan = planCustomProviderResolution({
+      provider: 'custom_provider:openai-codex',
+      providerKey: 'openai-codex',
+      modelId: 'gpt-5.4',
+      byok: {
+        custom_provider: {
+          'openai-codex': {
+            ...providerSpec,
+            models: { 'gpt-5.4': {} },
+          },
+        },
+      },
+    });
+    expect(plan).toMatchObject({ contextWindow: 282_000, maxTokens: 16_384 });
+
+    const explicitPlan = planCustomProviderResolution({
+      provider: 'custom_provider:openai-codex',
+      providerKey: 'openai-codex',
+      modelId: 'gpt-5.4',
+      byok: {
+        custom_provider: {
+          'openai-codex': {
+            ...providerSpec,
+            models: { 'gpt-5.4': { limit: { context: 400_000, output: 32_000 } } },
+          },
+        },
+      },
+    });
+    expect(explicitPlan).toMatchObject({ contextWindow: 400_000, maxTokens: 32_000 });
   });
 });
 
@@ -337,6 +395,67 @@ describe('custom BYOK compat overrides', () => {
   it('does not inherit prototype pollution from the config record', () => {
     expect(
       planWithCompat('{"compat":{"__proto__":{"supportsDeveloperRole":false}}}'),
+    ).toBeUndefined();
+  });
+});
+
+describe('the runtime key a configured model key resolves to', () => {
+  const providerTree = { work: { models: { m: {} } } };
+
+  it('translates an OAuth custom provider to the bare key it runs under', () => {
+    expect(
+      resolveRuntimeModelKey({
+        modelKey: 'custom_provider:openai-codex/gpt-5.1',
+        customProviders: {
+          'openai-codex': {
+            kind: 'oauth',
+            options: { authMode: 'oauth', baseURL: 'https://chatgpt.com/backend-api' },
+            models: { 'gpt-5.1': {} },
+          },
+        },
+        providers: undefined,
+      }),
+    ).toBe('openai-codex/gpt-5.1');
+    // `options.authMode` alone selects the same route.
+    expect(
+      resolveRuntimeModelKey({
+        modelKey: 'custom_provider:openai-codex/gpt-5.1',
+        customProviders: { 'openai-codex': { options: { authMode: 'oauth' } } },
+        providers: undefined,
+      }),
+    ).toBe('openai-codex/gpt-5.1');
+  });
+
+  it('leaves every key that already is its runtime key alone', () => {
+    const customProviders = { work: { options: { authMode: 'api-key' as const } } };
+    expect(
+      resolveRuntimeModelKey({
+        modelKey: 'custom_provider:work/m',
+        customProviders,
+        providers: undefined,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveRuntimeModelKey({ modelKey: 'work/m', customProviders, providers: providerTree }),
+    ).toBeUndefined();
+    // A custom provider the configuration no longer has cannot be translated either.
+    expect(
+      resolveRuntimeModelKey({
+        modelKey: 'custom_provider:gone/m',
+        customProviders,
+        providers: undefined,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('refuses when a provider-tree entry shares the name', () => {
+    // Both routes would resolve to `work/m` from different endpoints and credentials.
+    expect(
+      resolveRuntimeModelKey({
+        modelKey: 'custom_provider:work/m',
+        customProviders: { work: { kind: 'oauth' } },
+        providers: providerTree,
+      }),
     ).toBeUndefined();
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createProductionRunawayGuardToolPolicies,
   createRunawayGuard,
   replayRunawayGuardTrajectory,
   type RunawayGuardObservation,
@@ -395,15 +396,16 @@ This reminder applies only to the current Turn. Do not save or generalize it int
 </system-reminder>`);
   });
 
-  it('requires an uninterrupted task id segment', () => {
+  it('tracks alternating active tasks independently without clearing the other task streak', () => {
     const guard = taskOutputGuard();
 
     expect(guard.observe(ctx, taskOutputStep([{ id: 'a-1', taskId: 'task-a' }]), true)).toBeUndefined();
-    expect(guard.observe(ctx, taskOutputStep([{ id: 'a-2', taskId: 'task-a' }]), true)).toBeUndefined();
     expect(guard.observe(ctx, taskOutputStep([{ id: 'b-1', taskId: 'task-b' }]), true)).toBeUndefined();
-    expect(guard.observe(ctx, taskOutputStep([{ id: 'a-3', taskId: 'task-a' }]), true)).toBeUndefined();
-    expect(guard.observe(ctx, taskOutputStep([{ id: 'a-4', taskId: 'task-a' }]), true)).toBeUndefined();
-    expect(guard.observe(ctx, taskOutputStep([{ id: 'a-5', taskId: 'task-a' }]), true)?.observation.signalKind).toBe('polling_repeat');
+    expect(guard.observe(ctx, taskOutputStep([{ id: 'a-2', taskId: 'task-a' }]), true)).toBeUndefined();
+    expect(guard.observe(ctx, taskOutputStep([{ id: 'b-2', taskId: 'task-b' }]), true)).toBeUndefined();
+    expect(
+      guard.observe(ctx, taskOutputStep([{ id: 'a-3', taskId: 'task-a' }]), true)?.observation.signalKind,
+    ).toBe('polling_repeat');
   });
 
   it('keeps a qualified task through a text-only step', () => {
@@ -863,5 +865,204 @@ describe('child calls projected from a parent tool result', () => {
     const replay = replayRunawayGuardTrajectory({ ...ctx, toolPolicies: { run_code: programPolicy }, steps });
     expect(replay.summary.childStepsProjected).toBe(0);
     expect(replay.observations).toEqual([]);
+  });
+});
+
+interface PtcTaskOutputChildSpec {
+  readonly id: string;
+  readonly taskId: string;
+  readonly status?: string;
+  readonly nextOffset?: number;
+  readonly isError?: boolean;
+  readonly errorCode?: string;
+  readonly factIsError?: boolean;
+}
+
+function ptcTaskOutputStep(
+  programId: string,
+  children: readonly PtcTaskOutputChildSpec[],
+  code = `poll-${programId}`,
+): RunawayGuardReplayStep {
+  return {
+    message: {
+      role: 'assistant',
+      content: [{ type: 'toolCall', id: programId, name: 'run_code', arguments: { code } }],
+      api: 'openai-completions',
+      provider: 'test',
+      model: 'test',
+      stopReason: 'toolUse',
+      timestamp: 0,
+      usage: {
+        input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    } as never,
+    toolResults: [{
+      role: 'toolResult',
+      toolCallId: programId,
+      toolName: 'run_code',
+      content: [{ type: 'text', text: '{"polling":true}' }],
+      isError: false,
+      details: {
+        ptc: {
+          version: 1,
+          child_calls: children.map((child) => ({
+            child_tool_call_id: child.id,
+            parent_tool_call_id: programId,
+            tool_name: 'task_output',
+            input: { task_id: child.taskId },
+            status: child.isError ? 'failed' : 'completed',
+            ...(child.isError ? { is_error: true } : {}),
+          })),
+          retained_facts: children.flatMap((child) =>
+            child.isError
+              ? [{
+                  kind: 'child_error' as const,
+                  child_tool_call_id: child.id,
+                  code: child.errorCode ?? 'PTC_TOOL_FAILED',
+                }]
+              : [],
+          ),
+          task_output_reads: children.map((child) => ({
+            child_tool_call_id: child.id,
+            task_id: child.taskId,
+            ...(child.factIsError
+              ? { is_error: true as const }
+              : {
+                  status: child.status ?? 'running',
+                  ...(child.nextOffset === undefined ? { next_offset: 0 } : { next_offset: child.nextOffset }),
+                }),
+          })),
+        },
+      },
+      timestamp: 0,
+    }] as never,
+  };
+}
+
+function productionPtcGuard(onSignal?: (value: RunawayGuardObservation) => void) {
+  return createRunawayGuard({
+    remindAfterOccurrences: 3,
+    toolPolicies: createProductionRunawayGuardToolPolicies(),
+    ...(onSignal ? { onSignal } : {}),
+  });
+}
+
+describe('production PTC run_code task_output polling', () => {
+  it('reminds with polling_repeat across three run_code calls polling the same unchanged active task, even with identical code', () => {
+    const guard = productionPtcGuard();
+    const sameCode = 'return await tools.task_output({ task_id: "bg_1", wait_ms: 30000 });';
+
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('p1', [{ id: 'c1', taskId: 'bg_1', nextOffset: 0 }], sameCode), true),
+    ).toBeUndefined();
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('p2', [{ id: 'c2', taskId: 'bg_1', nextOffset: 0 }], sameCode), true),
+    ).toBeUndefined();
+    const reminder = guard.observe(
+      ctx,
+      ptcTaskOutputStep('p3', [{ id: 'c3', taskId: 'bg_1', nextOffset: 0 }], sameCode),
+      true,
+    );
+
+    expect(reminder?.observation).toMatchObject({ signalKind: 'polling_repeat', occurrences: 3, stepIndex: 3 });
+    expect(reminder?.content).toContain('Three consecutive reads of the same background task have occurred.');
+  });
+
+  it('reminds when a single run_code call reads an unchanged active task three times (including TASK_POLLING_NO_PROGRESS)', () => {
+    const guard = productionPtcGuard();
+    const reminder = guard.observe(
+      ctx,
+      ptcTaskOutputStep('p1', [
+        { id: 'c1', taskId: 'bg_1', status: 'running', nextOffset: 0 },
+        { id: 'c2', taskId: 'bg_1', status: 'running', nextOffset: 0 },
+        {
+          id: 'c3',
+          taskId: 'bg_1',
+          status: 'running',
+          nextOffset: 0,
+          isError: true,
+          errorCode: 'TASK_POLLING_NO_PROGRESS',
+        },
+      ]),
+      true,
+    );
+
+    expect(reminder?.observation).toMatchObject({ signalKind: 'polling_repeat', occurrences: 3, stepIndex: 1 });
+    expect(reminder?.content).toContain('Stop polling and wait for the automatic completion notification.');
+  });
+
+  it('tracks two alternating active background tasks independently across and within run_code calls', () => {
+    const guard = productionPtcGuard();
+
+    expect(
+      guard.observe(
+        ctx,
+        ptcTaskOutputStep('p1', [
+          { id: 'a1', taskId: 'bg_2dc2784d', nextOffset: 0 },
+          { id: 'b1', taskId: 'bg_24db8f03', nextOffset: 0 },
+        ]),
+        true,
+      ),
+    ).toBeUndefined();
+    expect(
+      guard.observe(
+        ctx,
+        ptcTaskOutputStep('p2', [
+          { id: 'a2', taskId: 'bg_2dc2784d', status: 'succeeded', nextOffset: 42 },
+          { id: 'b2', taskId: 'bg_24db8f03', nextOffset: 0 },
+        ]),
+        true,
+      ),
+    ).toBeUndefined();
+    const reminder = guard.observe(
+      ctx,
+      ptcTaskOutputStep('p3', [{ id: 'b3', taskId: 'bg_24db8f03', nextOffset: 0 }]),
+      true,
+    );
+
+    expect(reminder?.observation).toMatchObject({ signalKind: 'polling_repeat', occurrences: 3 });
+  });
+
+  it('does not trigger polling_repeat when next_offset advances across reads, and reminds only after stalling', () => {
+    const guard = productionPtcGuard();
+    const sameCode = 'return await tools.task_output({ task_id: "bg_bash" });';
+
+    for (const [index, nextOffset] of [0, 64, 128, 192, 256].entries()) {
+      expect(
+        guard.observe(
+          ctx,
+          ptcTaskOutputStep(`adv-${index}`, [{ id: `c-${index}`, taskId: 'bg_bash', nextOffset }], sameCode),
+          true,
+        ),
+      ).toBeUndefined();
+    }
+
+    // Output now stalls at 256: three unchanged empty reads trigger the reminder.
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('stall-1', [{ id: 's1', taskId: 'bg_bash', nextOffset: 256 }], sameCode), true),
+    ).toBeUndefined();
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('stall-2', [{ id: 's2', taskId: 'bg_bash', nextOffset: 256 }], sameCode), true),
+    ).toBeUndefined();
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('stall-3', [{ id: 's3', taskId: 'bg_bash', nextOffset: 256 }], sameCode), true)
+        ?.observation.signalKind,
+    ).toBe('polling_repeat');
+  });
+
+  it('resets the task polling streak when a task finishes or returns a real error', () => {
+    const guard = productionPtcGuard();
+
+    expect(guard.observe(ctx, ptcTaskOutputStep('p1', [{ id: 'c1', taskId: 'bg_1', nextOffset: 0 }]), true)).toBeUndefined();
+    expect(guard.observe(ctx, ptcTaskOutputStep('p2', [{ id: 'c2', taskId: 'bg_1', nextOffset: 0 }]), true)).toBeUndefined();
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('p3', [{ id: 'c3', taskId: 'bg_1', status: 'succeeded', nextOffset: 10 }]), true),
+    ).toBeUndefined();
+    expect(guard.observe(ctx, ptcTaskOutputStep('p4', [{ id: 'c4', taskId: 'bg_1', nextOffset: 0 }]), true)).toBeUndefined();
+    expect(guard.observe(ctx, ptcTaskOutputStep('p5', [{ id: 'c5', taskId: 'bg_1', nextOffset: 0 }]), true)).toBeUndefined();
+    expect(
+      guard.observe(ctx, ptcTaskOutputStep('p6', [{ id: 'c6', taskId: 'bg_1', nextOffset: 0 }]), true)?.observation.signalKind,
+    ).toBe('polling_repeat');
   });
 });

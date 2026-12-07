@@ -2,6 +2,15 @@ export interface MigrationEntry {
   readonly version: number;
   readonly name: string;
   readonly up: string | ((database: MigrationDatabase) => void);
+  /**
+   * Opt-in pre-migration whole-database backup. Backups are not a blanket
+   * policy: the author of a risky migration (destructive rewrite, lossy data
+   * transform) sets `backup: true` and `initializeDatabase` creates one
+   * verified campaign backup before running the pending set. When the backup
+   * cannot be produced, the entry is quarantined instead of running bare.
+   * See `.harness/docs/adr/local-runtime-migration-fault-tolerance.md`.
+   */
+  readonly backup?: true;
 }
 
 interface MigrationStatement {
@@ -15,41 +24,39 @@ export interface MigrationDatabase {
 }
 
 /**
- * Runtime migration runner.
+ * 运行时 migration runner。
  *
- * Design choice: No runtime drizzle-kit dependency; migration SQL is handwritten and declared in
- * code. drizzle-kit is used only during development to diff schemas and draft SQL.
+ * 设计选择：不依赖 drizzle-kit 运行时；migration SQL 手写并声明在代码中。
+ * drizzle-kit 仅在 dev 时用于 diff schema → 生成 SQL 草稿。
  *
- * Why not drizzle-kit migrate():
- * 1. It reads the migration directory from fs at runtime, which is unfriendly to Electron asar.
- * 2. We must coexist with v1 data; some migrations backfill data rather than only applying DDL.
- * 3. Keep runtime dependencies minimal: only drizzle-orm + better-sqlite3.
+ * 为什么不用 drizzle-kit migrate()：
+ * 1. drizzle-kit 运行时需要 fs 读取 migration 目录，Electron asar 不友好。
+ * 2. 我们需要与 v1 数据共存，部分 migration 是 data backfill，不是纯 DDL。
+ * 3. 保持最小运行时依赖：只有 drizzle-orm + better-sqlite3。
+ *
+ * @public Strict fail-fast runner. Production startup goes through
+ * runMigrationsWithRecovery; this remains the dist API for the rehearsal
+ * scripts (`scripts/session-storage-real-data-rehearsal.mjs`), the schema
+ * snapshot generator, and focused tests that need exact-throw semantics.
  */
 export function runMigrations(
   rawDb: MigrationDatabase,
   migrations: readonly MigrationEntry[],
+  options: MigrationHistoryOptions = {},
 ): void {
   validateMigrationEntries(migrations);
+  const historyTable = resolveHistoryTable(options);
 
-  // Ensure the meta table exists.
-  rawDb.exec(`
-    CREATE TABLE IF NOT EXISTS local_runtime_v2_schema_migrations (
-      version INTEGER PRIMARY KEY,
-      applied_at_ms INTEGER NOT NULL
-    );
-  `);
+  // 确保 meta 表存在
+  ensureMigrationHistoryTable(rawDb, historyTable);
 
-  const applied = new Set<number>();
-  for (const row of rawDb.prepare('SELECT version FROM local_runtime_v2_schema_migrations').all()) {
-    if (!isVersionRow(row)) throw new Error('Invalid v2 schema migration history row');
-    applied.add(row.version);
-  }
+  const applied = readAppliedVersionSet(rawDb, historyTable);
 
   for (const migration of migrations) {
     if (applied.has(migration.version)) continue;
     rawDb.exec('BEGIN IMMEDIATE');
     try {
-      if (isMigrationApplied(rawDb, migration.version)) {
+      if (isMigrationApplied(rawDb, migration.version, historyTable)) {
         rawDb.exec('COMMIT');
         applied.add(migration.version);
         continue;
@@ -60,9 +67,7 @@ export function runMigrations(
         migration.up(rawDb);
       }
       rawDb
-        .prepare(
-          'INSERT INTO local_runtime_v2_schema_migrations (version, applied_at_ms) VALUES (?, ?)',
-        )
+        .prepare(`INSERT INTO ${historyTable} (version, applied_at_ms) VALUES (?, ?)`)
         .run(migration.version, Date.now());
       rawDb.exec('COMMIT');
       applied.add(migration.version);
@@ -73,10 +78,128 @@ export function runMigrations(
   }
 }
 
-function isMigrationApplied(rawDb: MigrationDatabase, version: number): boolean {
-  const rows = rawDb
-    .prepare('SELECT version FROM local_runtime_v2_schema_migrations WHERE version = ?')
-    .all(version);
+/** 大库沿用的迁移历史表；其他 SQLite（如 Bunny 独立库）用自己的表名。 */
+const DEFAULT_MIGRATION_HISTORY_TABLE = 'local_runtime_v2_schema_migrations';
+
+export interface MigrationHistoryOptions {
+  /** 迁移历史表名，只允许 `[a-z_][a-z0-9_]*`；默认是大库的历史表。 */
+  readonly historyTable?: string;
+}
+
+function resolveHistoryTable(options: MigrationHistoryOptions): string {
+  const table = options.historyTable ?? DEFAULT_MIGRATION_HISTORY_TABLE;
+  if (!/^[a-z_][a-z0-9_]*$/u.test(table)) {
+    throw new Error(`Invalid migration history table name: ${table}`);
+  }
+  return table;
+}
+
+export interface FailedMigration {
+  readonly version: number;
+  readonly name: string;
+  readonly error: unknown;
+}
+
+export interface MigrationRecoveryRunResult {
+  /** Entries that still failed after the same-boot immediate retry. */
+  readonly failures: readonly FailedMigration[];
+}
+
+/**
+ * Safe-mode migration runner: apply each pending entry, retry a failed entry
+ * once within the same boot (the cross-process migration lock is still held,
+ * so nothing wrote to the database between the attempts and a transient
+ * failure gets a second chance), and record a deterministic failure instead
+ * of throwing so the remaining pending entries still run. Entries listed in
+ * `skipVersions` (the persisted quarantine list) are never attempted and are
+ * never written into the version table.
+ * See `.harness/docs/adr/local-runtime-migration-fault-tolerance.md`.
+ */
+export function runMigrationsWithRecovery(
+  rawDb: MigrationDatabase,
+  migrations: readonly MigrationEntry[],
+  options: { readonly skipVersions?: ReadonlySet<number> } & MigrationHistoryOptions = {},
+): MigrationRecoveryRunResult {
+  validateMigrationEntries(migrations);
+  const historyTable = resolveHistoryTable(options);
+  ensureMigrationHistoryTable(rawDb, historyTable);
+  const applied = readAppliedVersionSet(rawDb, historyTable);
+  const failures: FailedMigration[] = [];
+
+  for (const migration of migrations) {
+    if (applied.has(migration.version)) continue;
+    if (options.skipVersions?.has(migration.version)) continue;
+    try {
+      applyMigrationOnce(rawDb, migration, historyTable);
+    } catch {
+      try {
+        applyMigrationOnce(rawDb, migration, historyTable);
+      } catch (retryError) {
+        failures.push({ version: migration.version, name: migration.name, error: retryError });
+        continue;
+      }
+    }
+    applied.add(migration.version);
+  }
+  return { failures };
+}
+
+/** One transactional attempt at a single migration entry. */
+function applyMigrationOnce(
+  rawDb: MigrationDatabase,
+  migration: MigrationEntry,
+  historyTable: string,
+): void {
+  rawDb.exec('BEGIN IMMEDIATE');
+  try {
+    if (isMigrationApplied(rawDb, migration.version, historyTable)) {
+      rawDb.exec('COMMIT');
+      return;
+    }
+    if (typeof migration.up === 'string') {
+      rawDb.exec(migration.up);
+    } else {
+      migration.up(rawDb);
+    }
+    rawDb
+      .prepare(`INSERT INTO ${historyTable} (version, applied_at_ms) VALUES (?, ?)`)
+      .run(migration.version, Date.now());
+    rawDb.exec('COMMIT');
+  } catch (err) {
+    try {
+      rawDb.exec('ROLLBACK');
+    } catch {
+      // Some SQLite errors abort the transaction on their own; a rollback on
+      // an already-closed transaction must not mask the original failure.
+    }
+    throw err;
+  }
+}
+
+function ensureMigrationHistoryTable(rawDb: MigrationDatabase, historyTable: string): void {
+  rawDb.exec(`
+    CREATE TABLE IF NOT EXISTS ${historyTable} (
+      version INTEGER PRIMARY KEY,
+      applied_at_ms INTEGER NOT NULL
+    );
+  `);
+}
+
+function readAppliedVersionSet(rawDb: MigrationDatabase, historyTable: string): Set<number> {
+  const applied = new Set<number>();
+  for (const row of rawDb.prepare(`SELECT version FROM ${historyTable}`).all()) {
+    if (!isVersionRow(row)) throw new Error('Invalid v2 schema migration history row');
+    applied.add(row.version);
+  }
+  return applied;
+}
+
+function isMigrationApplied(
+  rawDb: MigrationDatabase,
+  version: number,
+  historyTable: string,
+): boolean {
+  const rows = rawDb.prepare(`SELECT version FROM ${historyTable} WHERE version = ?`).all(version);
   if (rows.length === 0) return false;
   if (rows.length !== 1 || !isVersionRow(rows[0])) {
     throw new Error('Invalid v2 schema migration history row');

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { readProviderDefaultFlashModel } from '@mavis/config';
 import type { LocalModelConfig, LocalProviderConfig } from '../../infra/config/types.js';
 
 type RefreshReason = 'network' | 'http' | 'invalid' | 'write';
@@ -192,7 +193,20 @@ function parseSnapshot(value: unknown): ValidSnapshot {
   ) {
     delete provider.model_order;
   }
+  applyDefaultFlashModel(provider, config);
   return { version, ttlMs: ttlSeconds * 1_000, provider, diagnostics };
+}
+
+function applyDefaultFlashModel(
+  provider: OfficialModelProviderConfig & Record<string, unknown>,
+  config: Record<string, unknown>,
+): void {
+  const value = readProviderDefaultFlashModel({
+    defaultFlashModel: config.default_flash_model ?? config.defaultFlashModel,
+  });
+  delete provider.default_flash_model;
+  if (value) provider.defaultFlashModel = value;
+  else delete provider.defaultFlashModel;
 }
 
 function validateModelLimits(value: unknown): void {

@@ -9,18 +9,28 @@ import type {
   AssistantMessage,
   AssistantMessageEvent,
   AssistantMessageEventStream,
+  ProviderResponse,
 } from '@earendil-works/pi-ai';
 import {
+  isLLMDeterministicRequestRejection,
+  isLLMDeterministicStreamRefusal,
+  isLLMRecoverableStreamInterruption,
   isLLMTransportRetryReason,
   normalizeLLMError,
   toLLMFailureErrorKind,
   toLLMMetricErrorKind,
   toLLMProtocolClassification,
+  toLLMRetryDecision,
   type LLMMetricErrorKind,
   type NormalizedLLMError,
 } from '@mavis/shared/llm-error-classifier';
 import { isLocalResourceErrorKind } from '@mavis/shared/local-resource-errors';
 import { parseByokErrorAttribution } from '@mavis/shared/byok-error-attribution';
+import {
+  LLM_PARTIAL_STREAM_RESET,
+  readInFlightRequestHeaders,
+  type AbandonedStreamAttempt,
+} from '../protocol/stream-reset.js';
 
 import type {
   CallSettlementContext,
@@ -28,10 +38,12 @@ import type {
   LLMCallOutcome,
   LLMCallSettledEvent,
   LLMCallUsage,
+  LLMConnectivityVerdict,
   LLMExpectedToolIdentity,
   LLMNetworkRecovery,
   LLMRequestSettledEvent,
   LLMRetryError,
+  LLMRetryEvent,
   LLMRetryOptions,
   LLMRetryPolicy,
 } from './llm-retry.js';
@@ -140,7 +152,7 @@ export function classifyCallOutcome(
  * the cause and the verdict only names its symptom, so the verdict goes to
  * `legacyFinal` for hosts without registry metrics.
  */
-export function callSettledEvent(
+function callSettledEvent(
   context: CallSettlementContext,
   thrown: unknown,
   final: AssistantMessage | undefined,
@@ -186,8 +198,10 @@ export function captureProviderError(
   state: { providerError?: unknown },
 ): Parameters<StreamFn>[2] {
   const callerOnProviderError = options?.onProviderError;
+  const inFlightHeaders = readInFlightRequestHeaders(options);
   return {
     ...(options ?? {}),
+    ...(inFlightHeaders ? { headers: { ...(options?.headers ?? {}), ...inFlightHeaders } } : {}),
     onProviderError(error, errorModel) {
       state.providerError = error;
       callerOnProviderError?.(error, errorModel);
@@ -473,13 +487,30 @@ export function isFailureMessage(message: AssistantMessage): boolean {
   return message.stopReason === 'error' || message.stopReason === 'aborted';
 }
 
+/**
+ * Server-directed `Retry-After` / rate-limit reset waits may exceed the 30 s
+ * exponential backoff cap (e.g. a 60 s rolling RPM/TPM bucket), while staying
+ * bounded inside the logical retry window so a pathological header cannot stall
+ * a call for hours.
+ */
+export const MAX_SERVER_RETRY_AFTER_MS = 120_000;
+
+function serverRetryAfterCapMs(policy: LLMRetryPolicy): number {
+  return Math.max(
+    policy.maxDelayMs,
+    Math.min(MAX_SERVER_RETRY_AFTER_MS, Math.floor(policy.maxRetryElapsedMs / 2)),
+  );
+}
+
 export function retryDelayMs(
   retryAfterMs: number | undefined,
   retryAttempt: number,
   policy: LLMRetryPolicy,
   random: () => number,
 ): number {
-  if (retryAfterMs !== undefined) return Math.min(policy.maxDelayMs, Math.max(0, retryAfterMs));
+  if (retryAfterMs !== undefined) {
+    return Math.min(serverRetryAfterCapMs(policy), Math.max(0, Math.ceil(retryAfterMs)));
+  }
   const exponential = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** (retryAttempt - 1));
   return Math.floor(exponential / 2 + (clampRandom(random()) * exponential) / 2);
 }
@@ -488,16 +519,26 @@ function clampRandom(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
 }
 
+function findHeader(
+  headers: Record<string, string> | undefined,
+  target: string,
+): string | undefined {
+  if (!headers) return undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() === target) return value;
+  }
+  return undefined;
+}
+
 export function parseRetryAfterMs(
   headers: Record<string, string> | undefined,
   nowMs: number,
 ): number | undefined {
   if (!headers) return undefined;
-  const entries = Object.entries(headers);
-  const retryAfterMs = entries.find(([name]) => name.toLowerCase() === 'retry-after-ms')?.[1];
+  const retryAfterMs = findHeader(headers, 'retry-after-ms');
   const parsedMillis = retryAfterMs === undefined ? undefined : Number(retryAfterMs);
   if (parsedMillis !== undefined && Number.isFinite(parsedMillis)) return Math.max(0, parsedMillis);
-  const retryAfter = entries.find(([name]) => name.toLowerCase() === 'retry-after')?.[1];
+  const retryAfter = findHeader(headers, 'retry-after');
   if (!retryAfter) return undefined;
   const parsedSeconds = Number(retryAfter);
   if (Number.isFinite(parsedSeconds)) return Math.max(0, parsedSeconds * 1_000);
@@ -505,24 +546,127 @@ export function parseRetryAfterMs(
   return Number.isNaN(parsedDate) ? undefined : Math.max(0, parsedDate - nowMs);
 }
 
+const GO_DURATION_PART_RE = /(\d+(?:\.\d+)?)(ms|h|m|s)/giu;
+const DURATION_UNIT_MS: Readonly<Record<string, number>> = {
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+};
+
+function parseDurationOrResetMs(raw: string | undefined, nowMs: number): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) {
+    if (numeric >= 1_000_000_000_000) return Math.max(0, numeric - nowMs);
+    if (numeric >= 1_000_000_000) return Math.max(0, numeric * 1_000 - nowMs);
+    return Math.max(0, numeric * 1_000);
+  }
+  let totalMs = 0;
+  let matchedChars = 0;
+  for (const match of trimmed.matchAll(GO_DURATION_PART_RE)) {
+    const amount = Number(match[1]);
+    const unit = DURATION_UNIT_MS[(match[2] ?? '').toLowerCase()];
+    if (!Number.isFinite(amount) || unit === undefined) return undefined;
+    totalMs += amount * unit;
+    matchedChars += match[0].length;
+  }
+  if (matchedChars === trimmed.replace(/\s+/gu, '').length && matchedChars > 0) {
+    return Math.max(0, Math.ceil(totalMs));
+  }
+  const parsedDate = Date.parse(trimmed);
+  return Number.isNaN(parsedDate) ? undefined : Math.max(0, parsedDate - nowMs);
+}
+
+const RATE_LIMIT_RESET_HEADER_RE =
+  /^(?:x-ratelimit-reset(?:-(?:requests|tokens))?|[\w-]+-ratelimit-(?:unified|requests|tokens)-reset)$/iu;
+
+function parseRateLimitResetHeadersMs(
+  headers: Record<string, string> | undefined,
+  nowMs: number,
+): number | undefined {
+  if (!headers) return undefined;
+  const resetMsRaw = findHeader(headers, 'x-ratelimit-reset-ms');
+  const resetMs = resetMsRaw === undefined ? undefined : Number(resetMsRaw);
+  if (resetMs !== undefined && Number.isFinite(resetMs)) return Math.max(0, resetMs);
+  for (const [name, value] of Object.entries(headers)) {
+    if (!RATE_LIMIT_RESET_HEADER_RE.test(name)) continue;
+    const parsed = parseDurationOrResetMs(value, nowMs);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+const MESSAGE_RETRY_HINT_MULTI_RE =
+  /\b(?:please\s+)?(?:try\s+again|retry)\s+(?:in|after)\s+(\d+)\s*m(?:in(?:ute)?s?)?\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b/iu;
+const MESSAGE_RETRY_HINT_SINGLE_RE =
+  /\b(?:please\s+)?(?:try\s+again|retry)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec(?:ond)?s?|m|min(?:ute)?s?)\b/iu;
+const GOOGLE_RETRY_DELAY_RE = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/iu;
+
+function unitMultiplierMs(unit: string): number {
+  const lower = unit.toLowerCase();
+  if (lower.startsWith('ms') || lower.startsWith('millisecond')) return 1;
+  if (lower.startsWith('m')) return 60_000;
+  return 1_000;
+}
+
+export function parseMessageRetryHintMs(...sources: readonly unknown[]): number | undefined {
+  for (const source of sources) {
+    const text =
+      source instanceof Error ? source.message : typeof source === 'string' ? source : undefined;
+    if (!text || REFUSAL_COOLDOWN_RE.test(text)) continue;
+    const multi = MESSAGE_RETRY_HINT_MULTI_RE.exec(text);
+    if (multi?.[1] && multi[2]) {
+      return Math.ceil(Number(multi[1]) * 60_000 + Number(multi[2]) * 1_000);
+    }
+    const single = MESSAGE_RETRY_HINT_SINGLE_RE.exec(text);
+    if (single?.[1] && single[2]) {
+      return Math.ceil(Number(single[1]) * unitMultiplierMs(single[2]));
+    }
+    const google = GOOGLE_RETRY_DELAY_RE.exec(text);
+    if (google?.[1]) return Math.ceil(Number(google[1]) * 1_000);
+  }
+  return undefined;
+}
+
+export function parseShouldRetryHeader(
+  responseHeaders: Record<string, string> | undefined,
+  errors: readonly unknown[],
+): boolean | undefined {
+  const candidates = [responseHeaders, ...errors.map(errorHeaders)];
+  for (const headers of candidates) {
+    const raw = findHeader(headers, 'x-should-retry')?.trim().toLowerCase();
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  }
+  return undefined;
+}
+
 /**
- * The wait a failed attempt names: the provider response's `Retry-After`, or,
- * when the response never reached us, the one on the thrown HTTP error.
- *
- * Why the error too: SDKs throw on an error status before the provider can
- * report the response (`onResponse`), so a 429/529 with `Retry-After` only
- * carries the header on the error the provider hands to `onProviderError`.
+ * The wait a failed attempt names: explicit `Retry-After`, body retry hints,
+ * or (on rate-limit responses) the bucket reset header.
  */
 export function failureRetryAfterMs(
   responseHeaders: Record<string, string> | undefined,
   errors: readonly unknown[],
   nowMs: number,
+  options: { readonly rateLimited?: boolean; readonly messages?: readonly unknown[] } = {},
 ): number | undefined {
   const fromResponse = parseRetryAfterMs(responseHeaders, nowMs);
   if (fromResponse !== undefined) return fromResponse;
   for (const error of errors) {
     const fromError = parseRetryAfterMs(errorHeaders(error), nowMs);
     if (fromError !== undefined) return fromError;
+  }
+  const fromHint = parseMessageRetryHintMs(...(options.messages ?? []), ...errors);
+  if (fromHint !== undefined) return fromHint;
+  if (!options.rateLimited) return undefined;
+  const fromReset = parseRateLimitResetHeadersMs(responseHeaders, nowMs);
+  if (fromReset !== undefined) return fromReset;
+  for (const error of errors) {
+    const fromErrorReset = parseRateLimitResetHeadersMs(errorHeaders(error), nowMs);
+    if (fromErrorReset !== undefined) return fromErrorReset;
   }
   return undefined;
 }
@@ -605,18 +749,21 @@ export function createRetryBudget(callerSignal: AbortSignal, deadlineAt: number)
  * decides. A failing probe counts as online, so the charged budget still ends
  * the call.
  */
-export async function isDeviceOffline(
+export async function checkDeviceConnectivity(
   recovery: LLMNetworkRecovery,
   baseUrl: string,
   retryReason: LLMMetricErrorKind,
   signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (!isLLMTransportRetryReason(retryReason)) return false;
-  if (signal?.aborted) return false;
+): Promise<LLMConnectivityVerdict> {
+  if (!isLLMTransportRetryReason(retryReason)) return 'online';
+  if (signal?.aborted) return 'online';
   try {
-    return await recovery.isOffline(baseUrl, signal);
+    if (recovery.classifyConnectivity) {
+      return await recovery.classifyConnectivity(baseUrl, signal);
+    }
+    return (await recovery.isOffline(baseUrl, signal)) ? 'offline' : 'online';
   } catch {
-    return false;
+    return 'online';
   }
 }
 
@@ -763,4 +910,382 @@ export function refusalWaitFields(...sources: readonly unknown[]): { cooldownMs?
   );
   const cooldownMs = refusalCooldownMs(...texts);
   return cooldownMs === undefined ? {} : { cooldownMs };
+}
+
+interface NetworkWaitLimits {
+  readonly maxOfflineWaitMs: number;
+  readonly maxCongestedWaitMs?: number;
+}
+
+export function createNetworkWaitWindow() {
+  let offlineSinceMs: number | undefined;
+  let congestedSinceMs: number | undefined;
+  return {
+    recordAndIsExpired(
+      verdict: 'offline' | 'congested',
+      nowMs: number,
+      limits: NetworkWaitLimits,
+    ): boolean {
+      if (verdict === 'congested') {
+        congestedSinceMs ??= nowMs;
+        const limitMs = limits.maxCongestedWaitMs ?? limits.maxOfflineWaitMs;
+        return nowMs - congestedSinceMs > limitMs;
+      }
+      offlineSinceMs ??= nowMs;
+      congestedSinceMs = undefined;
+      return nowMs - offlineSinceMs > limits.maxOfflineWaitMs;
+    },
+    clearCongested(): void {
+      congestedSinceMs = undefined;
+    },
+    reset(): void {
+      offlineSinceMs = undefined;
+      congestedSinceMs = undefined;
+    },
+  };
+}
+
+export function isByokProvider(provider: string): boolean {
+  return provider === 'minimax_api' || provider.startsWith('custom_provider:');
+}
+
+export async function settleResult(
+  source: AssistantMessageEventStream,
+  settle: (final: AssistantMessage | undefined, error?: unknown) => void,
+): Promise<AssistantMessage> {
+  try {
+    const final = await source.result();
+    settle(final);
+    return final;
+  } catch (error) {
+    settle(undefined, error);
+    throw error;
+  }
+}
+
+export async function observe(promise: Promise<unknown>): Promise<void> {
+  try {
+    await promise;
+  } catch {
+    // The consumer-facing result retains the rejection.
+  }
+}
+
+export function observeCallSettlement(
+  source: AssistantMessageEventStream,
+  context: CallSettlementContext,
+): AssistantMessageEventStream {
+  if (!context.input.onCallSettled) return source;
+  let settled = false;
+  const settle = (final: AssistantMessage | undefined, error?: unknown): void => {
+    if (settled) return;
+    settled = true;
+    notifyCallSettled(context, error, final);
+  };
+  const result = settleResult(source, settle);
+  void observe(result);
+
+  return {
+    [Symbol.asyncIterator]() {
+      let inner: AsyncIterator<AssistantMessageEvent>;
+      try {
+        inner = source[Symbol.asyncIterator]();
+      } catch (error) {
+        settle(undefined, error);
+        throw error;
+      }
+      const iterator: AsyncIterator<AssistantMessageEvent> = {
+        async next(...args) {
+          try {
+            return await inner.next(...args);
+          } catch (error) {
+            settle(undefined, error);
+            throw error;
+          }
+        },
+      };
+      if (inner.return) iterator.return = inner.return.bind(inner);
+      if (inner.throw) iterator.throw = inner.throw.bind(inner);
+      return iterator;
+    },
+    result: () => result,
+  } as unknown as AssistantMessageEventStream;
+}
+
+export function notifyCallSettled(
+  context: CallSettlementContext,
+  thrown?: unknown,
+  final?: AssistantMessage,
+): void {
+  const observer = context.input.onCallSettled;
+  if (!observer || context.state.settled) return;
+  context.state.settled = true;
+  void observeObserver(observer, callSettledEvent(context, thrown, final));
+}
+
+async function observeObserver(
+  observer: NonNullable<LLMRetryOptions['onCallSettled']>,
+  event: LLMCallSettledEvent,
+): Promise<void> {
+  try {
+    await observer(event);
+  } catch {
+    // Final-call observability must never change provider-call behavior.
+  }
+}
+
+export async function notify(
+  observer: LLMRetryOptions['observer'],
+  event: LLMRetryEvent,
+): Promise<void> {
+  try {
+    await observer?.(event);
+  } catch {
+    // Observability must never change provider-call correctness.
+  }
+}
+
+export const EMPTY_REPLY_MESSAGE =
+  'LLM provider returned an empty response: the reply ended without text or a tool call';
+
+export interface AttemptFacts {
+  response?: ProviderResponse;
+  providerError?: unknown;
+}
+
+export type DrainedAttempt =
+  | {
+      kind: 'done';
+      event: AssistantMessageEvent;
+      message: AssistantMessage;
+      spokeVisibleOutput: boolean;
+    }
+  | { kind: 'ended' }
+  | {
+      kind: 'error';
+      event: AssistantMessageEvent;
+      message: AssistantMessage;
+      partial?: AssistantMessage;
+      spokeVisibleOutput: boolean;
+    }
+  | { kind: 'thrown'; error: unknown; partial?: AssistantMessage; spokeVisibleOutput: boolean };
+
+export interface StreamInterruptionVerdict {
+  readonly kind?: 'empty_response' | 'reply_loop';
+  readonly error: LLMRetryError;
+  readonly retryReason: LLMMetricErrorKind;
+  readonly retryAfterMs?: number;
+  readonly partial?: AssistantMessage;
+  readonly interruptedMessage: string;
+  readonly handoverMessage?: AssistantMessage;
+}
+
+export function streamInterruptionFailure(
+  drained: DrainedAttempt,
+  facts: AttemptFacts,
+  nowMs: number,
+  thinkingGuard?: {
+    readonly physical?: AssistantMessage;
+    readonly canRetryEmpty: boolean;
+    readonly canRetryLoop: boolean;
+  },
+): StreamInterruptionVerdict | undefined {
+  if (drained.kind === 'done') {
+    const physical = thinkingGuard?.physical;
+    if (!physical || drained.spokeVisibleOutput || !thinkingGuard.canRetryEmpty) return undefined;
+    if (!isEmptyReply(physical)) return undefined;
+    const normalized = normalizeLLMError({ errorMessage: EMPTY_REPLY_MESSAGE });
+    return {
+      kind: 'empty_response',
+      error: publicRetryError(normalized, 'empty_response'),
+      retryReason: 'empty_response',
+      partial: physical,
+      interruptedMessage: EMPTY_REPLY_MESSAGE,
+      handoverMessage: physical,
+    };
+  }
+  if (drained.kind !== 'error' && drained.kind !== 'thrown') return undefined;
+  if (
+    drained.kind === 'error' &&
+    !drained.spokeVisibleOutput &&
+    thinkingGuard?.canRetryLoop &&
+    readLLMStreamFailureKind({ final: drained.message }) === 'llm_reply_loop'
+  ) {
+    const normalized = normalizeLLMError({ errorMessage: drained.message.errorMessage });
+    return {
+      kind: 'reply_loop',
+      error: publicRetryError(normalized, 'reply_loop'),
+      retryReason: 'reply_loop',
+      partial: drained.partial ?? drained.message,
+      interruptedMessage: drained.message.errorMessage ?? PUBLIC_ERROR_MESSAGES.reply_loop,
+    };
+  }
+  const final = drained.kind === 'error' ? drained.message : undefined;
+  const responseStatus = facts.response?.status;
+  const failureStatus =
+    responseStatus !== undefined && (responseStatus < 200 || responseStatus >= 300)
+      ? responseStatus
+      : undefined;
+  const normalized = normalizeLLMError({
+    ...(drained.kind === 'thrown'
+      ? { raw: drained.error }
+      : facts.providerError !== undefined
+        ? { raw: { message: final?.errorMessage, cause: facts.providerError } }
+        : {}),
+    ...(final?.stopReason ? { finishReason: final.stopReason } : {}),
+    ...(final?.errorMessage ? { errorMessage: final.errorMessage } : {}),
+    ...(failureStatus !== undefined ? { statusCode: failureStatus } : {}),
+    explicitAbort: final?.stopReason === 'aborted',
+  });
+  const classified = toLLMRetryDecision(normalized);
+  const recoverable = drained.spokeVisibleOutput
+    ? isLLMRecoverableStreamInterruption(normalized)
+    : isLLMRecoverableStreamInterruption(normalized) ||
+      (classified.retryable && !isLLMDeterministicStreamRefusal(normalized));
+  if (!recoverable) return undefined;
+  const metricReason = toLLMMetricErrorKind(normalized.facts);
+  const retryReason: LLMMetricErrorKind = classified.retryable ? classified.reason : 'network';
+  const rateLimited = retryReason === 'rate_limited' || retryReason === 'tpm_rate_limited';
+  return {
+    error: publicRetryError(normalized, metricReason),
+    retryReason,
+    retryAfterMs: failureRetryAfterMs(
+      facts.response?.headers,
+      [facts.providerError, drained.kind === 'thrown' ? drained.error : undefined],
+      nowMs,
+      { rateLimited, messages: [final?.errorMessage, normalized.sanitizedMessage] },
+    ),
+    ...(drained.partial ? { partial: drained.partial } : {}),
+    interruptedMessage:
+      drained.kind === 'error'
+        ? (drained.message.errorMessage ?? PUBLIC_ERROR_MESSAGES.network)
+        : asError(drained.error).message,
+  };
+}
+
+export function partialStreamResetEvent(
+  partial: AssistantMessage | undefined,
+  model: Parameters<StreamFn>[0],
+  settle?: () => void,
+): AssistantMessageEvent {
+  const cleared = clearedPartial(partial, model);
+  const event: AssistantMessageEvent = {
+    type: 'text_start',
+    contentIndex: 0,
+    partial: cleared,
+  };
+  Object.defineProperty(event, LLM_PARTIAL_STREAM_RESET, {
+    value: {
+      abandoned: partial ?? cleared,
+      ...(settle ? { settle } : {}),
+    } satisfies AbandonedStreamAttempt,
+    enumerable: true,
+  });
+  return event;
+}
+
+export async function waitResetOrAbort(
+  settled: Promise<void>,
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  if (!signal) {
+    await settled;
+    return;
+  }
+  if (signal.aborted) return;
+  let onAbort!: () => void;
+  const aborted = new Promise<void>((resolve) => {
+    onAbort = resolve;
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([settled, aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+function clearedPartial(
+  partial: AssistantMessage | undefined,
+  model: Parameters<StreamFn>[0],
+): AssistantMessage {
+  if (!partial) {
+    return {
+      role: 'assistant',
+      content: [],
+      api: String(model.api),
+      provider: String(model.provider),
+      model: String(model.id),
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: 'stop',
+      timestamp: 0,
+    } as AssistantMessage;
+  }
+  const cleared = { ...partial, content: [], stopReason: 'stop' as const };
+  delete (cleared as { errorMessage?: string }).errorMessage;
+  return cleared as AssistantMessage;
+}
+
+export function endedAfterReset(
+  partial: AssistantMessage | undefined,
+  model: Parameters<StreamFn>[0],
+  stopReason: 'aborted' | 'error',
+  errorMessage: string,
+): AssistantMessage {
+  return { ...clearedPartial(partial, model), stopReason, errorMessage } as AssistantMessage;
+}
+
+export function decideAttemptRetry(input: {
+  readonly normalized: NormalizedLLMError;
+  readonly contentReviewed: boolean;
+  readonly shouldRetryHeader: boolean | undefined;
+  readonly retryAllErrors: boolean;
+  readonly recoverStreamInterruptions: boolean;
+  readonly vetoDeterministicRejections: boolean;
+  readonly isOverflow: boolean;
+}): { readonly retryable: boolean; readonly reason: LLMMetricErrorKind } {
+  const { normalized } = input;
+  if (input.contentReviewed) {
+    return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+  }
+  const classifiedDecision = toLLMRetryDecision(normalized);
+  const terminalDecision =
+    !classifiedDecision.retryable &&
+    (classifiedDecision.reason === 'abort' ||
+      classifiedDecision.reason === 'auth' ||
+      classifiedDecision.reason === 'usage_limit' ||
+      classifiedDecision.reason === 'credits_exhausted' ||
+      classifiedDecision.reason === 'content_filter');
+  const deterministic =
+    terminalDecision || isLLMDeterministicRequestRejection(normalized) || input.isOverflow;
+  if (input.vetoDeterministicRejections && isLLMDeterministicStreamRefusal(normalized)) {
+    return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+  }
+  if (
+    input.shouldRetryHeader === false &&
+    classifiedDecision.reason !== 'overloaded' &&
+    !isLLMTransportRetryReason(classifiedDecision.reason)
+  ) {
+    return { retryable: false, reason: toLLMMetricErrorKind(normalized.facts) };
+  }
+  if (!deterministic && (input.retryAllErrors || input.shouldRetryHeader === true)) {
+    if (!classifiedDecision.retryable) {
+      return { retryable: true, reason: classifiedDecision.reason };
+    }
+  }
+  if (
+    !classifiedDecision.retryable &&
+    input.recoverStreamInterruptions &&
+    isLLMRecoverableStreamInterruption(normalized)
+  ) {
+    return { retryable: true, reason: 'network' };
+  }
+  return classifiedDecision;
 }

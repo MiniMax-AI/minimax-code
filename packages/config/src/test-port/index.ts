@@ -83,8 +83,6 @@ export const TEST_PORT_ROLE_OFFSET: Readonly<Record<TestPortRole, number>> = {
  */
 export const TEST_PORT_ROLE_FLOOR = 100;
 
-// ─── Public API ───────────────────────────────────────────────────────────
-
 export interface PickTestPortOptions {
   /** Inject port-bind check (used by tests). Defaults to live `net.createServer`. */
   isPortFree?: (port: number) => Promise<boolean>;

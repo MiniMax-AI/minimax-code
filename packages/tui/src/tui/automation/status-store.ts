@@ -15,7 +15,17 @@ const TUI_AGENT_COUNT_MAX = 9_999;
  */
 const DELEGATED_HOLD_MAX_MS = 1_800_000;
 
-/** Optional hold of terminal `done` state while delegated child sessions remain active. */
+/**
+ * Automation drivers treat the terminal `[V]` state as "the work is finished,
+ * collect now" — the deployed Vela poller settles 180s after it appears. A
+ * coordinator Agent (Bunny) ends its own Turn as soon as it has dispatched its
+ * Tasks, so publishing `done` there throws away everything the dispatched
+ * Sessions are still doing. Holding `run` until they settle is what makes the
+ * machine contract describe the work rather than the root Turn.
+ *
+ * Only a coordinator default Agent (Bunny) opts in, so every other Agent keeps the
+ * published contract. `MCODE_TUI_STATUS_DELEGATED_HOLD=0` or `=1` overrides it.
+ */
 function delegatedHoldEnabled(configured: boolean): boolean {
   const raw = process.env.MCODE_TUI_STATUS_DELEGATED_HOLD;
   if (raw === '0') return false;
@@ -32,7 +42,7 @@ function delegatedHoldMaxMs(): number {
 export interface TuiAutomationStatusStoreOptions {
   readonly now?: () => number;
   readonly log?: (message: string) => void;
-  /** Hold terminal states while delegated child sessions remain active. */
+  /** Hold terminal states for delegated work; only Bunny as the default Agent enables it. */
   readonly delegatedHold?: boolean;
 }
 

@@ -199,10 +199,6 @@ function matchWriteAllowRulePath(
 // Back-compat alias for the IO-redirect classifier callers in this file.
 const isSafeRedirectTarget = isWriteAuthorizedTarget;
 
-// ---------------------------------------------------------------------------
-// IO-redirect gate
-// ---------------------------------------------------------------------------
-
 /**
  * Detect any `>` / `>>` / `<` / `&>` IO redirect and return true if the
  * destination lives OUTSIDE the write-authorized set. Output redirects

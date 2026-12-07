@@ -16,6 +16,7 @@ import {
 
 // Keep the existing adapter API stable for hosts and offline Bench consumers.
 export {
+  createProductionRunawayGuardToolPolicies,
   replayRunawayGuardTrajectory,
   type RunawayGuardSignalKind,
   type RunawayGuardToolPolicyKind,

@@ -275,6 +275,33 @@ describe('resolveEffectivePtc', () => {
     expect(resolved.source).toBe('build');
     expect(resolved.mode).toBe(resolveEffectivePtc({ beta: {} }).mode);
   });
+
+  describe('with a surface default on a public production build', () => {
+    // `productionParity` resolves the build default as the public production build does: off.
+    it('turns an unset switch on and still reports it as the build default', () => {
+      expect(resolveEffectivePtc({ productionParity: true, beta: { ptc: false } })).toEqual({
+        mode: 'native',
+        source: 'build',
+      });
+      expect(
+        resolveEffectivePtc({ productionParity: true, ptcSurfaceDefault: true, beta: { ptc: true } }),
+      ).toEqual({ mode: 'ptc', source: 'build' });
+    });
+
+    it.each([
+      [false, { mode: 'native', source: 'user' }],
+      [true, { mode: 'ptc', source: 'user' }],
+    ] as const)('keeps the value config.yaml holds: %j', (saved, expected) => {
+      expect(
+        resolveEffectivePtc({
+          productionParity: true,
+          ptcSurfaceDefault: true,
+          explicitPtc: saved,
+          beta: { ptc: saved },
+        }),
+      ).toEqual(expected);
+    });
+  });
 });
 
 describe('Config.explicitPtc', () => {

@@ -1,11 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import type {
-  AgentCompactionInput,
-  AgentHostExecutionRequest,
-  AgentHostUserInput,
-  CompactionOutcome,
-} from '../agent-host/contracts.js';
+import { describeEvalTurnAbort, type CompactionOutcome } from '@mavis/harness';
 import { normalizeAbortSource } from '@mavis/agent-core/pi-turn-runner';
 import type {
   AbortTurnInput,
@@ -16,10 +11,12 @@ import type {
   UserStopCascadePort,
   UserStopCascadeRun,
   ActivateTurnResult,
+  ActiveTurnProvenance,
   DirectTurnSubmission,
-  QueueTurnSubmission,
   RequestCompactionResult,
   TurnSubmissionPreparation,
+  TurnPreparationProjection,
+  TurnFailureProjection,
   TurnSubmissionPreparationResult,
 } from '../contracts.js';
 import type {
@@ -31,14 +28,25 @@ import type {
   TurnSessionCapabilities,
 } from './contracts.js';
 import type { SessionOperationGate } from '../lifecycle/session-operation-gate.js';
-import type { AdmitTurnInput, AdmitTurnResult, TurnRepository } from '../persistence/contracts.js';
-import { digestTurnInput } from './turn-input-identity.js';
-import { isUserAuthoredSource } from './message-query-authorship.js';
+import type { AdmitTurnResult, TurnRepository } from '../persistence/contracts.js';
+import {
+  admissionInput,
+  compactionAdmission,
+  compactionInput,
+  digestTurnInput,
+  hostRequest,
+  isQueueSubmission,
+  submissionProvenance,
+} from './turn-input-identity.js';
+import type { ContextResetPolicy } from './context-reset/admission.js';
+import { contextResetRoute } from './context-reset/requests.js';
 
 export interface TurnExecutionServiceOptions {
   readonly repository: TurnRepository;
   readonly controller: TurnController;
   readonly coordinator: ExecutionCoordinator;
+  readonly preparation: TurnPreparationProjection;
+  readonly failures: TurnFailureProjection;
   readonly operations: Pick<SessionOperationGate, 'tryRun' | 'tryAcquireExclusive'>;
   readonly onInterruptSendReleased?: (sessionId: string) => Promise<void>;
   readonly sessions: Pick<TurnSessionCapabilities, 'has'>;
@@ -56,6 +64,8 @@ export interface TurnExecutionServiceOptions {
    * embeddings and tests stay silent; only the user-stop skip path uses it.
    */
   readonly logger?: Pick<NonNullable<InitializeTurnSystemOptions['logger']>, 'info'>;
+  /** Sessions the context reset reason resets (context reset spec 1.1); absent: it compacts. */
+  readonly contextReset?: ContextResetPolicy;
 }
 
 /** Durable admission, in-process ownership, and AgentHost execution only. */
@@ -66,33 +76,56 @@ export function createTurnExecutionService(
   const makeTurnId = options.makeTurnId ?? (() => `turn_${randomUUID()}`);
   const pending = new PendingSubmissions();
   const context = { options, nowMs, makeTurnId, pending };
+  const resetContext = contextResetRoute(options, nowMs, makeTurnId);
 
   return {
     submit: async (input) => {
-      // FIFO queue delivery keeps its original semantics. Explicit sends (including
-      // activation of a legacy send-now claim) replace the active Turn instead.
-      if (input.clientIntent === 'cloud-handoff' && !isQueueSubmission(input)) {
-        return submitInterruptingHandoff(context, input);
+      const admission = options.controller.tryEnterAdmission();
+      if (!admission) return runtimeDrainingRejection();
+      try {
+        if (input.clientIntent === 'cloud-handoff' && !isQueueSubmission(input)) {
+          return await submitInterruptingHandoff(context, input);
+        }
+        const result = await options.operations.tryRun(input.sessionId, () =>
+          submitTurn(context, input),
+        );
+        return result.entered ? result.value : { accepted: false, reason: 'session-deleting' };
+      } finally {
+        admission.release();
       }
-      const result = await options.operations.tryRun(input.sessionId, () =>
-        submitTurn(context, input),
-      );
-      return result.entered ? result.value : { accepted: false, reason: 'session-deleting' };
     },
-    submitTrusted: (input) =>
-      submitTurn(context, input, { bypassPriorityFence: true, bypassSessionMutation: true }),
+    submitTrusted: async (input) => {
+      const admission = options.controller.tryEnterAdmission();
+      if (!admission) return runtimeDrainingRejection();
+      try {
+        return await submitTurn(context, input, {
+          bypassPriorityFence: true,
+          bypassSessionMutation: true,
+        });
+      } finally {
+        admission.release();
+      }
+    },
     requestCompaction: async (input) => {
-      const result = await options.operations.tryRun(input.sessionId, () =>
-        beginCompaction(options, input, nowMs, makeTurnId),
-      );
-      if (!result.entered) return { accepted: false, reason: 'session-deleting' };
-      const handoff = result.value;
-      if (!handoff.accepted) return handoff;
-      return {
-        accepted: true,
-        turnId: handoff.turnId,
-        outcome: await handoff.run(),
-      };
+      const reset = await resetContext?.(input);
+      if (reset) return reset;
+      const admission = options.controller.tryEnterAdmission();
+      if (!admission) return runtimeDrainingRejection();
+      try {
+        const result = await options.operations.tryRun(input.sessionId, () =>
+          beginCompaction(options, input, nowMs, makeTurnId),
+        );
+        if (!result.entered) return { accepted: false, reason: 'session-deleting' };
+        const handoff = result.value;
+        if (!handoff.accepted) return handoff;
+        return {
+          accepted: true,
+          turnId: handoff.turnId,
+          outcome: await handoff.run(),
+        };
+      } finally {
+        admission.release();
+      }
     },
     steerActiveTurn: async (input) => {
       const result = await options.operations.tryRun(input.sessionId, () =>
@@ -163,6 +196,14 @@ export function createTurnExecutionService(
       return result;
     },
     activeTurnId: (sessionId) => options.controller.activeTurnId(sessionId),
+  };
+}
+
+function runtimeDrainingRejection() {
+  return {
+    accepted: false as const,
+    reason: 'policy:runtime:draining' as const,
+    queueDisposition: 'defer' as const,
   };
 }
 
@@ -332,7 +373,13 @@ interface PendingSubmission {
   readonly sessionId: string;
   readonly turnId: string;
   stopped: boolean;
+  /**
+   * The reason and initiator of the first stop, kept so a submission rolled back before
+   * registration still records who stopped it (a user stop becomes the Session's stop source).
+   */
+  stop?: { readonly reason: unknown; readonly initiator?: string };
   onStop?: () => void;
+  cleanupSignal?: () => void;
 }
 
 /**
@@ -346,13 +393,28 @@ interface PendingSubmission {
 class PendingSubmissions {
   private readonly submissions = new Set<PendingSubmission>();
 
-  enroll(sessionId: string, turnId: string): PendingSubmission {
-    const submission: PendingSubmission = { sessionId, turnId, stopped: false };
+  enroll(sessionId: string, turnId: string, signal?: AbortSignal): PendingSubmission {
+    const submission: PendingSubmission = {
+      sessionId,
+      turnId,
+      stopped: signal?.aborted === true,
+      ...(signal?.aborted ? { stop: signalStop(signal) } : {}),
+    };
+    if (signal && !signal.aborted) {
+      const onAbort = () => {
+        submission.stop ??= signalStop(signal);
+        submission.stopped = true;
+        submission.onStop?.();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      submission.cleanupSignal = () => signal.removeEventListener('abort', onAbort);
+    }
     this.submissions.add(submission);
     return submission;
   }
 
   release(submission: PendingSubmission): void {
+    submission.cleanupSignal?.();
     this.submissions.delete(submission);
   }
 
@@ -361,11 +423,20 @@ class PendingSubmissions {
     for (const submission of this.submissions) {
       if (submission.sessionId !== input.sessionId) continue;
       if (!input.turnId || input.turnId === submission.turnId) {
+        submission.stop ??= {
+          reason: input.reason,
+          ...(input.initiator ? { initiator: input.initiator } : {}),
+        };
         submission.stopped = true;
         submission.onStop?.();
       }
     }
   }
+}
+
+function signalStop(signal: AbortSignal): NonNullable<PendingSubmission['stop']> {
+  const { abortInitiator } = describeEvalTurnAbort({ signal });
+  return { reason: signal.reason, ...(abortInitiator ? { initiator: abortInitiator } : {}) };
 }
 
 class StoppedBeforeRegistrationError extends DOMException {
@@ -516,11 +587,19 @@ async function submitTurn(
 ): Promise<ActivateTurnResult> {
   const { options } = context;
   const turnId = input.requestedTurnId ?? context.makeTurnId();
-  const submission = pendingSubmission ?? context.pending.enroll(input.sessionId, turnId);
+  const submission =
+    pendingSubmission ??
+    context.pending.enroll(
+      input.sessionId,
+      turnId,
+      !isQueueSubmission(input) ? input.signal : undefined,
+    );
   try {
+    if (submission.stopped) return STOPPED_BEFORE_ADMISSION;
     // Enroll before the first asynchronous check so an early stop is not lost.
     const unavailable = await sessionUnavailable(options, input.sessionId);
     if (unavailable) return unavailable;
+    if (submission.stopped) return STOPPED_BEFORE_ADMISSION;
 
     const admission = await admitTurnWithSubmissionPreparation({
       options,
@@ -596,6 +675,13 @@ async function admitTurnWithSubmissionPreparation(request: {
     return { status: 'settled', result: rejection(admitted) };
   }
   try {
+    await options.preparation.projectStarted({
+      sessionId: input.sessionId,
+      turnId,
+      turnSequence: admitted.acceptedSequence,
+      eventId: `${turnId}:pre-host-started`,
+      provenance: { source: submissionProvenance(input).source },
+    });
     await preparation?.commit();
   } catch (error) {
     let failure = error;
@@ -673,6 +759,7 @@ async function failAcceptedBeforeRegistration(
       ...(failure.admitted.foreground ? { foreground: true as const } : {}),
     },
     error: failure.error,
+    provenance: { source: submissionProvenance(failure.input).source },
   });
   return {
     accepted: true,
@@ -690,19 +777,57 @@ interface AcceptedTurnSubmission {
   readonly submission: PendingSubmission;
 }
 
+interface PreHostOutcome {
+  readonly error: unknown;
+  readonly status?: 'aborted';
+  readonly abortInitiator?: string;
+}
+
+/** How a submission rolled back before registration ends: failed, or aborted and by whom. */
+function preHostOutcome(submission: PendingSubmission, failure: unknown): PreHostOutcome {
+  // A pre-delivery hook throws AbortError to withdraw a delivery that a user stop
+  // caught in flight. That is cancellation, not a failed Turn: project it as
+  // aborted just like a stop before registration, never as a Session error.
+  if (!isAbortError(failure)) return { error: failure };
+  // A stop that reached the submission projects with its own reason and initiator, as a
+  // stop before AgentHost does, so a user stop is recorded as the user's.
+  const stop = submission.stopped ? submission.stop : undefined;
+  if (!stop) return { error: failure, status: 'aborted' };
+  return {
+    error: stop.reason,
+    status: 'aborted',
+    ...(stop.initiator ? { abortInitiator: stop.initiator } : {}),
+  };
+}
+
+/** The provenance fields the active-Turn entry keeps, narrowed to what readers need. */
+function activeProvenance(input: TurnExecutionSubmission): ActiveTurnProvenance {
+  const provenance = submissionProvenance(input);
+  return {
+    source: provenance.source,
+    ...(provenance.routingFingerprint ? { routingFingerprint: provenance.routingFingerprint } : {}),
+    ...(provenance.sourceContext ? { sourceContext: provenance.sourceContext } : {}),
+  };
+}
+
 async function rollbackAcceptedSubmission(
   options: TurnExecutionServiceOptions,
   accepted: AcceptedTurnSubmission,
   error: unknown,
 ): Promise<ActivateTurnResult> {
-  const { input, turnId, admitted, preparation } = accepted;
+  const { input, turnId, admitted, preparation, submission } = accepted;
   const failure = await compensateStartedPreparation(preparation, error);
-  // A pre-delivery hook throws AbortError to withdraw a delivery that a user stop
-  // caught in flight. That is cancellation, not a failed Turn: project it as
-  // aborted just like a stop before registration, never as a Session error.
-  const status = isAbortError(failure) ? 'aborted' : undefined;
+  const outcome = preHostOutcome(submission, failure);
   let revoked = false;
   try {
+    await options.failures.project({
+      sessionId: input.sessionId,
+      turnId,
+      turnSequence: admitted.acceptedSequence,
+      eventId: `${turnId}:pre-host-${outcome.status ?? 'failed'}`,
+      ...outcome,
+      provenance: { source: submissionProvenance(input).source },
+    });
     revoked = await options.repository.revokeAdmission({
       sessionId: input.sessionId,
       turnId,
@@ -712,7 +837,7 @@ async function rollbackAcceptedSubmission(
         : {}),
     });
   } catch {
-    // A failed revoke leaves the durable receipt in place so a replay cannot
+    // A failed projection or revoke leaves the durable receipt in place so a replay cannot
     // turn an uncertain admission into a duplicate delivery.
   }
   if (revoked) {
@@ -756,10 +881,18 @@ async function startAcceptedTurn(
   }
   let turn: AcceptedAgentTurn;
   try {
-    turn = options.controller.register(admission);
+    // The provenance rides on the registration, not on `admission`: a failure path
+    // projects `admission` on its own and must not see this. A continuation Turn has
+    // no durable user row, so this in-process copy is the only readable record of the
+    // `continuedFromTurnId` it resumed.
+    turn = options.controller.register({ ...admission, provenance: activeProvenance(input) });
   } catch (error) {
     const failure = await compensateStartedPreparation(preparation, error);
-    const failed = await options.coordinator.failAdmission({ admission, error: failure });
+    const failed = await options.coordinator.failAdmission({
+      admission,
+      error: failure,
+      provenance: { source: submissionProvenance(input).source },
+    });
     return {
       accepted: true,
       turnId,
@@ -771,6 +904,9 @@ async function startAcceptedTurn(
     const started = await options.coordinator.startTurn({
       turn,
       request: hostRequest(input),
+      ...(preparation?.beforeHost
+        ? { beforeHost: preparation.beforeHost, compensate: preparation.compensate }
+        : {}),
       ...(input.executionStart ? { executionStart: input.executionStart } : {}),
     });
     return {
@@ -781,7 +917,11 @@ async function startAcceptedTurn(
     };
   } catch (error) {
     const failure = await compensateStartedPreparation(preparation, error);
-    const failed = await options.coordinator.failTurn({ turn, error: failure });
+    const failed = await options.coordinator.failTurn({
+      turn,
+      error: failure,
+      provenance: { source: submissionProvenance(input).source },
+    });
     return {
       accepted: true,
       turnId,
@@ -893,244 +1033,9 @@ async function sessionUnavailable(
   return undefined;
 }
 
-function admissionInput(
-  input: TurnExecutionSubmission,
-  values: {
-    readonly turnId: string;
-    readonly candidateCreatedAtMs: number;
-    readonly bypassPriorityFence?: boolean;
-    readonly bypassSessionMutation?: boolean;
-  },
-): AdmitTurnInput {
-  const base = admissionBase(input, values);
-  if (isQueueSubmission(input)) {
-    return {
-      ...base,
-      priority: queueAdmissionPriority(input, values.candidateCreatedAtMs),
-      queueIngress: input.ingress,
-      ...(input.ingress.clientRequestId ? { clientRequestId: input.ingress.clientRequestId } : {}),
-    };
-  }
-  return {
-    ...base,
-    priority: directAdmissionPriority(input, values.candidateCreatedAtMs),
-    ...(input.resume ? { userInputResume: input.resume } : {}),
-    ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-    ...(input.clientRequestId && input.receiptAliases?.length
-      ? { receiptAliases: input.receiptAliases }
-      : {}),
-  };
-}
-
-function admissionBase(
-  input: TurnExecutionSubmission,
-  values: {
-    readonly turnId: string;
-    readonly candidateCreatedAtMs: number;
-    readonly bypassPriorityFence?: boolean;
-    readonly bypassSessionMutation?: boolean;
-  },
-) {
-  const foreground = isForegroundTurn(input);
-  return {
-    sessionId: input.sessionId,
-    turnId: values.turnId,
-    busyReason: 'turn' as const,
-    inputDigest: digestTurnInput(input.input, input.clientIntent),
-    inputMetadata: metadata(input.input),
-    candidateCreatedAtMs: values.candidateCreatedAtMs,
-    ...genuineUserAdmission(input),
-    ...(foreground ? { foreground: true as const } : {}),
-    ...(consumesQueuePause(input, foreground) ? { consumeQueuePause: true as const } : {}),
-    ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-    ...(values.bypassPriorityFence ? { bypassPriorityFence: true as const } : {}),
-    ...(values.bypassSessionMutation ? { bypassSessionMutation: true as const } : {}),
-  };
-}
-
-function queueAdmissionPriority(
-  input: QueueTurnSubmission,
-  candidateCreatedAtMs: number,
-): AdmitTurnInput['priority'] {
-  if (input.queueSelection === 'exact') {
-    return { kind: 'selected-queue-item', queueClaimId: input.ingress.claimId };
-  }
-  // An exact claim already bypasses queue order, so the yield only has to reach
-  // the two fenced selections.
-  const yielded =
-    input.yieldedQueueItemIds && input.yieldedQueueItemIds.length > 0
-      ? { yieldedQueueItemIds: input.yieldedQueueItemIds }
-      : {};
-  if (input.queueSelection === 'continued-fifo') {
-    return { kind: 'continued-queue-head', queueClaimId: input.ingress.claimId, ...yielded };
-  }
-  return { kind: 'fifo', candidateCreatedAtMs, queueClaimId: input.ingress.claimId, ...yielded };
-}
-
-function directAdmissionPriority(
-  input: DirectTurnSubmission,
-  candidateCreatedAtMs: number,
-): AdmitTurnInput['priority'] {
-  if (input.admissionPriority) return input.admissionPriority;
-  if (isPausedQueueSend(input.clientIntent)) return { kind: 'paused-queue-send' };
-  return { kind: 'fifo', candidateCreatedAtMs };
-}
-
-function consumesQueuePause(input: TurnExecutionSubmission, foreground: boolean): boolean {
-  if (isQueueSubmission(input)) return input.queueSelection === 'continued-fifo';
-  return (
-    foreground &&
-    input.clientIntent !== 'retry-continuation' &&
-    input.clientIntent !== 'cloud-handoff'
-  );
-}
-
-function isForegroundTurn(input: TurnExecutionSubmission): boolean {
-  if (!isQueueSubmission(input)) {
-    if (input.executionMode === 'continuation') return true;
-    if (input.resume) return false;
-    if (isPausedQueueSend(input.clientIntent)) return true;
-  }
-  const source = submissionProvenance(input).source;
-  return source === 'conversation-mutation' || isUserAuthoredSource(source);
-}
-
-function isPausedQueueSend(clientIntent: string | undefined): boolean {
-  return clientIntent === 'paused-queue-keep' || clientIntent === 'paused-queue-clear';
-}
-
-function genuineUserAdmission(
-  input: TurnExecutionSubmission,
-): Pick<AdmitTurnInput, 'genuineUserMessage'> {
-  return isGenuineUserMessage(input) ? { genuineUserMessage: true } : {};
-}
-
-function isGenuineUserMessage(input: TurnExecutionSubmission): boolean {
-  if (input.genuineUserQueryText.length > 0) return true;
-  if (!input.input.attachments?.length) return false;
-  const source = isQueueSubmission(input)
-    ? input.ingress.provenance.source
-    : input.provenance.source;
-  return isUserAuthoredSource(source);
-}
-
-function compactionAdmission(
-  input: Parameters<TurnExecutionService['requestCompaction']>[0],
-  turnId: string,
-  candidateCreatedAtMs: number,
-): AdmitTurnInput {
-  return {
-    sessionId: input.sessionId,
-    turnId,
-    busyReason: 'compaction',
-    inputDigest: digestTurnInput({
-      text: input.reason ?? '',
-      origin: input.customInstructions ?? '',
-    }),
-    inputMetadata: { attachmentCount: 0, hasContent: Boolean(input.reason) },
-    candidateCreatedAtMs,
-    priority: { kind: 'fifo', candidateCreatedAtMs },
-  };
-}
-
-function compactionInput(
-  lease: AgentCompactionInput['lease'],
-  input: Parameters<TurnExecutionService['requestCompaction']>[0],
-): AgentCompactionInput {
-  return {
-    lease,
-    ...(input.reason ? { reason: input.reason } : {}),
-    ...(input.customInstructions ? { customInstructions: input.customInstructions } : {}),
-  };
-}
-
-function hostRequest(input: TurnExecutionSubmission): AgentHostExecutionRequest {
-  const common = commonHostRequest(input);
-  if (isQueueSubmission(input)) {
-    const userMessageId = queueUserMessageId(input);
-    return {
-      ...common,
-      provenance: input.ingress.provenance,
-      queueItemIds: [input.ingress.itemId],
-      ...(input.ingress.clientRequestId ? { clientRequestId: input.ingress.clientRequestId } : {}),
-      ...(userMessageId ? { userMessageId } : {}),
-    };
-  }
-  return {
-    ...common,
-    provenance: input.provenance,
-    ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
-    ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
-    ...(input.executionMode ? { executionMode: input.executionMode } : {}),
-  };
-}
-
-function commonHostRequest(input: TurnExecutionSubmission) {
-  return {
-    input: input.input,
-    ...(!isQueueSubmission(input) && input.outputContract
-      ? { outputContract: input.outputContract }
-      : {}),
-    ...(!isQueueSubmission(input) && input.executionDeadlineAtMs !== undefined
-      ? { executionDeadlineAtMs: input.executionDeadlineAtMs }
-      : {}),
-    ...(input.immediateSendBatch
-      ? {
-          immediateSendBatch: {
-            id: input.immediateSendBatch.id,
-            members: input.immediateSendBatch.members.map((member) => ({
-              input: {
-                text: member.message.content,
-                attachments: member.message.attachments,
-                ...(member.message.quotedMessage
-                  ? { quotedMessage: member.message.quotedMessage }
-                  : {}),
-              },
-              genuineUserQueryText: member.message.displayContent ?? member.message.content,
-              userMessageId: member.userMessageId,
-              messageKey: member.messageKey,
-              createdAt: member.createdAt,
-              provenance: member.provenance,
-            })),
-          },
-        }
-      : {}),
-    genuineUserQueryText: input.genuineUserQueryText,
-    ...(input.inputSafetyDecision ? { inputSafetyDecision: input.inputSafetyDecision } : {}),
-    ...(input.requiresInputReview ? { requiresInputReview: true as const } : {}),
-    ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
-  };
-}
-
-function queueUserMessageId(input: QueueTurnSubmission) {
-  if (
-    input.userMessageId &&
-    input.ingress.userMessageId &&
-    input.userMessageId !== input.ingress.userMessageId
-  ) {
-    throw new Error('Queue user message identity changed before AgentHost execution');
-  }
-  return input.userMessageId ?? input.ingress.userMessageId;
-}
-
-function isQueueSubmission(input: TurnExecutionSubmission): input is QueueTurnSubmission {
-  return 'ingress' in input;
-}
-
-function submissionProvenance(input: TurnExecutionSubmission) {
-  return isQueueSubmission(input) ? input.ingress.provenance : input.provenance;
-}
-
 function rejection(input: Exclude<AdmitTurnResult, { readonly status: 'accepted' }>) {
   if (input.status === 'duplicate') {
     return { accepted: false as const, reason: 'duplicate' as const, turnId: input.turnId };
   }
   return { accepted: false as const, reason: input.reason };
-}
-
-function metadata(input: AgentHostUserInput) {
-  return {
-    attachmentCount: input.attachments?.length ?? 0,
-    hasContent: input.text.length > 0,
-  };
 }

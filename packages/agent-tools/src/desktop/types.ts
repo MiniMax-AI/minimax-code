@@ -8,12 +8,15 @@ import type {
   TaskQuery,
 } from '@mavis/background-task';
 import type { IAgentConfig } from '@mavis/protocol';
+import type { AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
+import type { GlobalUiRequestTarget } from '@mavis/shared/global-events';
 import type { BashOperations } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from '@sinclair/typebox';
 
 import type { AskUserAdapter } from '../ask-user/types.js';
 import type { LocalPermissionExecutionPlan } from './permission-execution.js';
 import type { SavedPtcScript } from './saved-ptc-scripts.js';
+import type { SessionMessagesView } from './local-mavis-session-messages.js';
 
 import type {
   LocalBashToolInput,
@@ -66,7 +69,7 @@ export interface LocalPluginAgentRoster {
 
 /**
  * A Computer Use grant for one task, built by the assignment tools from the Turn's trusted
- * `computerUseGrantSource`. The runtime verifies it again (an IM sender must be the Bot's verified
+ * `computerUseGrant`. The runtime verifies it again (an IM sender must be the Bot's verified
  * creator), then saves a Computer Use selection for that task Session only, so its Turns get the
  * computer_* tools.
  */
@@ -102,7 +105,7 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
    * Absent for every ordinary or untrusted Agent; tools read coordinator
    * behavior from here, never from `agentName`.
    */
-
+  readonly coordination?: AgentCoordinationConfig;
   /** Turn-scoped writer supplied by hosted runtimes after tool catalog assembly. */
   readonly eventWriter?: PiEventWriter;
   /**
@@ -125,20 +128,19 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
    */
   readonly askUserMiniAppSession?: boolean;
   /**
-   * Frozen at Turn assembly by the trusted preflight (harness `computer-use-grant-policy.ts`):
-   * the grant path this Turn's own user message opens. `desktop`: typed in an MCode client with
-   * an explicit @Computer Use selection. `channel`: an IM direct message saying `@computer-use`;
-   * the runtime still verifies its sender as the Bot's creator from `channelContext`. Absent for
-   * Cron, task reports, background deliveries and every other producer.
+   * Shared revocable Computer Use grant state for this Turn, initialized by trusted preflight and
+   * updated in place on steering (`computer-use-grant-policy.ts`) so shallow context copies across
+   * executor and runner layers observe revocations immediately.
+   * - `source`: `desktop` for a direct local MCode client message while Computer Use is enabled,
+   *   `channel` for an IM direct message saying `@computer-use` (sender verified by the runtime);
+   *   absent for Remote Control, Cron, task reports, background deliveries and other producers.
+   * - `route`: set for a trusted coordinator so refusals name only the authorization way valid for
+   *   where this Turn came from.
    */
-  readonly computerUseGrantSource?: 'desktop' | 'channel';
-  /**
-   * Frozen at Turn assembly for a trusted coordinator only (harness `computerUseGrantRoute`):
-   * where this Turn's user could grant Computer Use under the grant policy. `channel_unsupported`
-   * is an IM chat the policy leaves out; `remote_control` has no Plugin menu. Both can grant
-   * only from the MCode desktop app. Absent on older hosts.
-   */
-  readonly computerUseGrantRoute?: 'desktop' | 'channel' | 'channel_unsupported' | 'remote_control';
+  readonly computerUseGrant?: {
+    readonly source?: 'desktop' | 'channel';
+    readonly route?: 'desktop' | 'channel' | 'channel_unsupported' | 'remote_control';
+  };
   readonly channelContext?: {
     readonly platform: string;
     readonly chatType: string;
@@ -146,6 +148,19 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
     readonly senderId: string;
     readonly clientName: string;
     /** Thread/topic the inbound message lived in; IM permission cards render there. */
+    readonly threadId?: string;
+  };
+  /**
+   * Frozen at Turn assembly (harness): the IM chat a task report or verdict Turn answers in,
+   * from its trusted origin. Such a Turn did not arrive through IM, so it has no
+   * `channelContext`; only a task it creates reads this, to answer the same chat.
+   */
+  readonly reportReplyChannel?: {
+    readonly platform: string;
+    readonly chatType?: string;
+    readonly chatId: string;
+    readonly senderId: string;
+    readonly clientName?: string;
     readonly threadId?: string;
   };
   /**
@@ -332,6 +347,7 @@ export type LocalBrowserToolAction =
   | 'navigate'
   | 'open_tab'
   | 'list_tabs'
+  | 'history'
   | 'select_tab'
   | 'close_tab'
   | 'mark_tab'
@@ -483,7 +499,7 @@ export interface LocalBashBackgroundStartResult {
 export type LocalBashManagedForegroundResult =
   | {
       status: 'completed';
-      taskId: string;
+      taskId?: string;
       text: string;
       details?: Record<string, unknown>;
       isError?: boolean;
@@ -1083,6 +1099,7 @@ export interface LocalSidebarToolsAdapter {
 }
 
 /** One UI-channel request: which conversation asked, plus the closed target. */
+export type LocalUiRequestInput = { readonly sessionId: string } & GlobalUiRequestTarget;
 
 /**
  * What the desktop UI answered; a failure keeps the code the UI reported as
@@ -1102,6 +1119,9 @@ export type LocalUiRequestResult =
  * renderer or the Electron main process; the Runtime raises a request, the UI
  * performs it and replies. Absent on hosts without a desktop window.
  */
+export interface LocalUiRequestAdapter {
+  request(input: LocalUiRequestInput, signal?: AbortSignal): Promise<LocalUiRequestResult>;
+}
 
 /** Whether a chat can be forked, and from which assistant reply. */
 export type LocalSessionForkOptions = {
@@ -1562,9 +1582,23 @@ export type LocalMavisSessionLocation =
   | { mode: 'existing-worktree'; worktreeDir: string };
 
 export interface LocalMavisSessionAdapter {
-  deleteSession(input: { sessionId: string }, signal?: AbortSignal): Promise<{ success: boolean }>;
-
-  /** The space's context.md: `<goal>` mirrors the space goal, `<summary>` is coordinator. */
+  deleteSession?(input: { sessionId: string }, signal?: AbortSignal): Promise<{ success: boolean }>;
+  createWorkline?(req: {
+    callerSessionId: string;
+    name: string;
+    goal?: string;
+    projects?: string[];
+  }): Promise<unknown>;
+  updateWorkline?(req: {
+    callerSessionId: string;
+    workline_id: string;
+    name?: string;
+    goal?: string;
+    projects?: string[];
+  }): Promise<unknown>;
+  listWorklines?(req: { callerSessionId: string }): Promise<unknown>;
+  getWorkline?(req: { callerSessionId: string; spaceId: string }): Promise<unknown>;
+  /** The space's context.md: `<goal>` mirrors the space goal, `<summary>` is Bunny's. */
   readSpaceContext?(req: { callerSessionId: string; spaceId: string }): Promise<unknown>;
   /**
    * Rewrites the whole `<summary>`, or only the named sections of it; a stale
@@ -1576,6 +1610,8 @@ export interface LocalMavisSessionAdapter {
     summary?: string;
     sections?: readonly { heading: string; content: string }[];
     revision: string;
+    /** The tool call's signal: a Turn stopped while the write is under review writes nothing. */
+    signal?: AbortSignal;
   }): Promise<unknown>;
   /** The saved task model and the models the settings offer. */
   listTaskModels?(req: { callerSessionId: string }): Promise<unknown>;
@@ -1588,6 +1624,11 @@ export interface LocalMavisSessionAdapter {
       summary: string;
       /** The user asked for this task's stopped review to be re-checked and concluded. */
       userAskedRecheck?: boolean;
+      /**
+       * The task's deliverables Bunny names, in order: paths or http(s) links. Absent leaves the
+       * task's own role declarations to decide; an empty list says it has none.
+       */
+      deliverables?: readonly string[];
     }[];
   }): Promise<{
     items: {
@@ -1607,7 +1648,7 @@ export interface LocalMavisSessionAdapter {
     sessionId: string;
     reason?: string;
   }): Promise<unknown>;
-  /** Stops the running round of one of coordinator tasks; the task stays open. */
+  /** Stops the running round of one of Bunny's tasks; the task stays open. */
   stopAssignment?(req: { callerSessionId: string; sessionId: string }): Promise<unknown>;
   resolveAssignmentProject?(
     callerSessionId: string,
@@ -1637,7 +1678,7 @@ export interface LocalMavisSessionAdapter {
       agent?: string;
       reportBack?: boolean;
       requestId?: string;
-      /** One of coordinator open tasks this one takes over; it is stopped and closed first. */
+      /** One of Bunny's open tasks this one takes over; it is stopped and closed first. */
       takesOver?: string;
       /**
        * What this task was asked to check. The runtime reads that task's recorded goal,
@@ -1662,6 +1703,7 @@ export interface LocalMavisSessionAdapter {
     projectName: string;
     agentName: string;
     status: 'accepted';
+    worklineId?: string;
     queued?: boolean;
     reused: boolean;
     reportBack: boolean;
@@ -1724,7 +1766,7 @@ export interface LocalMavisSessionAdapter {
    * Stops the target Session's current Turn and keeps the Session. Queued
    * messages still run afterwards; background work and the Goal are untouched.
    */
-  interruptSession?(
+  interruptSession(
     req: { callerSessionId: string; sessionId: string; turnId?: string },
     signal?: AbortSignal,
   ): Promise<{ outcome: 'aborted' | 'not_running'; turnId?: string }>;
@@ -1748,7 +1790,7 @@ export interface LocalMavisSessionAdapter {
    * Creates a parallel visible Session and delivers its first message. The
    * caller identity comes from the runtime context, never from the model.
    */
-  createSession?(
+  createSession(
     req: {
       callerSessionId: string;
       callerTurnId?: string;
@@ -1778,6 +1820,14 @@ export interface LocalMavisSessionAdapter {
       before?: string;
       source?: LocalMavisSessionSource;
       deviceId?: string;
+      /**
+       * What the page will be projected to before it is returned. Informational: the page is
+       * still returned unprojected, so an adapter that screens it can look at only what the
+       * reader will see.
+       */
+      view?: SessionMessagesView;
+      /** The Session reading, when the read comes from one; an adapter may screen by reader. */
+      callerSessionId?: string;
     },
     signal?: AbortSignal,
   ): Promise<{

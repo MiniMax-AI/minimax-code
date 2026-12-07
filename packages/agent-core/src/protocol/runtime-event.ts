@@ -108,7 +108,8 @@ export type RuntimeMessageKind =
   | 'review_result'
   | 'review_failed'
   | 'review_aborted'
-  | 'review_interrupted';
+  | 'review_interrupted'
+  | 'advisor_review';
 export type RuntimeSessionStatus = 'running' | 'waiting_action' | 'idle' | 'failed' | 'aborted';
 export type RuntimeTerminalStatus = 'completed' | 'failed' | 'aborted';
 /**

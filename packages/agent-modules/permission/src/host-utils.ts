@@ -299,7 +299,6 @@ export interface PermissionHostUtils {
   managedAuthTokenGetter?: ManagedAuthTokenGetter;
   /** Optional prompt resolver for classifier prompts and operator overrides. */
   promptProvider?: PermissionPromptProvider;
-  /** OPTIONAL: host logger for permission internals. */
   logger?: Logger;
   /** OPTIONAL: host metrics reporter for permission internals. */
   metricsReporter?: MetricsReporter;
@@ -307,7 +306,6 @@ export interface PermissionHostUtils {
   backgroundCtx?: () => RequestContext;
   /** OPTIONAL: host-compatible AppError implementation. */
   appError?: AppErrorConstructor;
-  /** OPTIONAL: host datetime helpers. */
   datetimeHelpers?: Partial<PermissionDatetimeHelpers>;
 }
 
@@ -327,7 +325,6 @@ export function configurePermissionHost(opts: PermissionHostUtils): void {
   if (opts.datetimeHelpers) _datetimeHelpers = { ..._datetimeHelpers, ...opts.datetimeHelpers };
 }
 
-/** Reset permission host registry to fallbacks. Intended for tests. */
 export function resetPermissionHostForTesting(): void {
   _runtimeConfigProvider = fallbackRuntimeConfigProvider;
   _managedAuthTokenGetter = () => undefined;

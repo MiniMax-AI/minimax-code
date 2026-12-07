@@ -112,6 +112,8 @@ export interface TuiSession {
   sessionKind?: string;
   visibility?: 'visible' | 'hidden';
   purpose?: string;
+  dispatchedAssignerSessionId?: string;
+  assignmentCompletionState?: 'completed' | 'failed' | 'stopped';
   archived?: boolean;
   workspaceDir?: string;
   createdAt?: number | string;
@@ -135,6 +137,7 @@ export interface TuiSessionModelSelection {
   providerId?: string;
   modelId?: string;
   variant?: string;
+  contextLimit?: number;
   thinking?: TuiModelThinkingSelection;
 }
 
@@ -730,6 +733,20 @@ export interface TuiDelegationPort {
   ): Promise<TuiDelegationStopReceipt>;
 }
 
+export interface TuiDispatchedTaskSession {
+  readonly session: TuiSession;
+  readonly assignerSessionId: string;
+}
+
+export interface TuiDispatchedTaskQuery {
+  readonly assignerSessionIds: readonly string[];
+  readonly limit?: number;
+}
+
+export interface TuiDispatchedTaskCapability {
+  listDispatchedTaskSessions(query: TuiDispatchedTaskQuery): Promise<readonly TuiDispatchedTaskSession[]>;
+}
+
 export interface TuiSessionActivityPort {
   /** Whether the session tree can still advance without user input (evaluation contract). */
   getSessionActivity(rootSessionId: string): Promise<GetSessionActivityResp>;
@@ -836,7 +853,72 @@ export type TuiRuntime = TuiSessionPort &
   McodePluginRuntimeAccess &
   Partial<TuiSessionForkPort> &
   Partial<TuiWorkspaceFilePort> &
-  Partial<TuiPluginHookSessionPort>;
+  Partial<TuiPluginHookSessionPort> &
+  Partial<TuiBunnyPort> &
+  Partial<TuiDispatchedTaskCapability>;
+
+export type TuiBunnyAssignmentState =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'stopped'
+  | 'waiting_approval'
+  | 'waiting_answer'
+  | 'review_failed';
+
+export interface TuiBunnySpace {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface TuiBunnyAssignment {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly state: TuiBunnyAssignmentState;
+  readonly spaceId?: string;
+}
+
+export interface TuiBunnyViewState {
+  readonly panelOpen: boolean;
+  readonly spaceId?: string;
+}
+
+export interface TuiBunnyArtifact {
+  readonly id: string;
+  readonly name: string;
+  readonly path: string;
+  readonly category: string;
+  readonly sessionId: string;
+  readonly sessionTitle: string;
+  readonly workspaceDir: string;
+  readonly deliveredAtMs: number;
+  readonly spaceId?: string;
+}
+
+export interface TuiBunnyArtifactQuery {
+  readonly limit?: number;
+  readonly cursor?: string;
+  readonly spaceId?: string;
+  readonly sessionId?: string;
+}
+
+export interface TuiBunnyArtifactPage {
+  readonly artifacts: readonly TuiBunnyArtifact[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly indexing: boolean;
+  readonly indexErrorCount: number;
+  readonly spaces: readonly { readonly id: string; readonly name: string; readonly count: number }[];
+}
+
+export interface TuiBunnyPort {
+  getBunnyViewState(): Promise<TuiBunnyViewState | undefined>;
+  reportBunnyViewState(input: TuiBunnyViewState): Promise<void>;
+  listBunnySpaces(): Promise<readonly TuiBunnySpace[]>;
+  listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]>;
+  listBunnyArtifacts(query?: TuiBunnyArtifactQuery): Promise<TuiBunnyArtifactPage>;
+}
 
 export type TuiPermissionDecision = 'allowOnce' | 'allowAlways' | 'deny';
 export interface TuiModelThinkingSelection {

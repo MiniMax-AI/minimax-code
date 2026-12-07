@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { Command, InvalidArgumentError } from 'commander';
+import { Command, InvalidArgumentError, type Option } from 'commander';
 import type { MavisRegion } from '@mavis/config';
 import { parsePluginSelector } from '@mavis/shared';
 import { TuiContributionRegistry } from '../contributions/index.js';
@@ -8,6 +8,11 @@ import {
   applyExecCliContract,
   applyExecReviewCliContract,
   applyInteractiveCliContract,
+  applyProfileCliOption,
+  applyPtcCliOptions,
+  inheritProfileOption,
+  inheritPtcOption,
+  rejectUnsupportedProfileOption,
   resolveInteractiveLaunchRequest,
   type RawTuiInteractiveOptions,
   type TuiInteractiveLaunchRequest,
@@ -21,6 +26,7 @@ import {
 } from '../provider/contract.js';
 import type { McodePluginCliRequest, McodePluginMarketplace } from '../plugin/contract.js';
 import { resolveTuiManagedBackendLane } from './environment.js';
+import { setSelectedTuiCliProfile } from '../runtime/data-dir.js';
 import {
   applySystemPromptCliOptions,
   inheritSystemPromptOptions,
@@ -49,7 +55,12 @@ export interface CreateTuiProgramOptions {
     commandOptions: RawTuiExecOptions,
     lane?: string,
   ) => Promise<void>;
-  runAcp?: (lane?: string, systemPromptOverrides?: SystemPromptOverrides) => Promise<void>;
+  runAcp?: (
+    lane?: string,
+    systemPromptOverrides?: SystemPromptOverrides,
+    ptc?: boolean,
+    profile?: string,
+  ) => Promise<void>;
   runLogin: (region?: MavisRegion, openBrowser?: boolean, lane?: string) => Promise<void>;
   runLogout: (region?: MavisRegion) => Promise<void>;
   runUpdate: () => Promise<void>;
@@ -60,6 +71,7 @@ export interface CreateTuiProgramOptions {
   exposeManagedBackendLane?: boolean;
   /** False in a package without the advisor (`beta.advisor`): `--advisor` is not registered. */
   exposeAdvisor?: boolean;
+  exposeBunny?: boolean;
   resolveLane?: typeof resolveTuiManagedBackendLane;
   allowStartupEnvironmentSelection?: boolean;
   commandContributions?: readonly TuiCliCommandContribution[];
@@ -67,6 +79,7 @@ export interface CreateTuiProgramOptions {
 
 export function createTuiProgram(options: CreateTuiProgramOptions): Command {
   let activeLane: string | undefined;
+  let activeProfile: string | undefined;
   const withLane = <T extends object>(request: T): T & { lane?: string } => ({
     ...request,
     ...(activeLane ? { lane: activeLane } : {}),
@@ -93,21 +106,33 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       allowStartupEnvironmentSelection: options.allowStartupEnvironmentSelection,
       exposeManagedBackendLane: options.exposeManagedBackendLane,
       exposeAdvisor: options.exposeAdvisor,
+      exposeBunny: options.exposeBunny,
     },
   ).action((prompt: string | undefined, commandOptions: RawTuiInteractiveOptions) =>
     options.launchTui(withLane(resolveInteractiveLaunchRequest(prompt, commandOptions))),
   );
 
   program.hook('preAction', (_program, actionCommand) => {
+    if (actionCommand !== program && program.opts<RawTuiInteractiveOptions>().bunny) {
+      throw new Error('--bunny is only supported by the interactive TUI, not subcommands.');
+    }
     rejectUnsupportedSystemPromptOptions(actionCommand);
+    rejectUnsupportedProfileOption(actionCommand);
+    activeProfile = inheritProfileOption(actionCommand);
+    setSelectedTuiCliProfile(activeProfile);
     activeLane = (options.resolveLane ?? resolveTuiManagedBackendLane)(
       program.opts<{ lane?: string }>().lane,
     );
   });
+  program.hook('postAction', () => {
+    setSelectedTuiCliProfile(undefined);
+  });
 
-  program
-    .command('init')
-    .description('Analyze the codebase and generate AGENTS.md with the Runtime init Skill')
+  applyProfileCliOption(
+    program
+      .command('init')
+      .description('Analyze the codebase and generate AGENTS.md with the Runtime init Skill'),
+  )
     .argument('[directory]', 'project directory', '.')
     // Session Project resolution only accepts absolute workspace paths, so the
     // default '.' and any relative directory must be resolved at the CLI boundary.
@@ -137,24 +162,35 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       : options.runExec(undefined, reviewOptions);
   });
 
-  const acp = applySystemPromptCliOptions(
-    program
-      .command('acp')
-      .description('Run MiniMax Code as an Agent Client Protocol server over stdio'),
+  const acp = applyProfileCliOption(
+    applyPtcCliOptions(
+      applySystemPromptCliOptions(
+        program
+          .command('acp')
+          .description('Run MiniMax Code as an Agent Client Protocol server over stdio'),
+      ),
+    ),
   )
     .allowExcessArguments(false)
-    .action((commandOptions: RawSystemPromptOptions, command: Command) => {
-      const runAcp = requireAcpRunner(options);
-      const systemPromptOverrides = resolveSystemPromptOverrides(
-        inheritSystemPromptOptions(command, commandOptions),
-      );
-      if (systemPromptOverrides) return runAcp(activeLane, systemPromptOverrides);
-      return activeLane ? runAcp(activeLane) : runAcp();
-    });
+    .action(
+      (commandOptions: RawSystemPromptOptions & { readonly ptc?: boolean }, command: Command) => {
+        const runAcp = requireAcpRunner(options);
+        const systemPromptOverrides = resolveSystemPromptOverrides(
+          inheritSystemPromptOptions(command, commandOptions),
+        );
+        const ptc = inheritPtcOption(command, commandOptions);
+        if (activeProfile !== undefined) {
+          return runAcp(activeLane, systemPromptOverrides, ptc, activeProfile);
+        }
+        if (ptc !== undefined) return runAcp(activeLane, systemPromptOverrides, ptc);
+        if (systemPromptOverrides) return runAcp(activeLane, systemPromptOverrides);
+        return activeLane ? runAcp(activeLane) : runAcp();
+      },
+    );
 
-  acp
-    .command('login')
-    .description('Sign in to use MiniMax Code Agent features')
+  applyProfileCliOption(
+    acp.command('login').description('Sign in to use MiniMax Code Agent features'),
+  )
     .option('--region <region>', 'account region: cn or global', parseLoginRegion)
     .option('--no-browser', 'print the authorization URL without opening a browser')
     .allowExcessArguments(false)
@@ -164,9 +200,9 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
         : options.runLogin(commandOptions.region, commandOptions.browser !== false),
     );
 
-  program
-    .command('login')
-    .description('Sign in to use MiniMax Code Agent features')
+  applyProfileCliOption(
+    program.command('login').description('Sign in to use MiniMax Code Agent features'),
+  )
     .option('--region <region>', 'account region: cn or global', parseLoginRegion)
     .option('--no-browser', 'print the authorization URL without opening a browser')
     .allowExcessArguments(false)
@@ -176,9 +212,9 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
         : options.runLogin(commandOptions.region, commandOptions.browser !== false),
     );
 
-  program
-    .command('logout')
-    .description('Sign out of the MiniMax account used by this CLI')
+  applyProfileCliOption(
+    program.command('logout').description('Sign out of the MiniMax account used by this CLI'),
+  )
     .option('--region <region>', 'account region: cn or global', parseLoginRegion)
     .allowExcessArguments(false)
     .action((commandOptions: { region?: MavisRegion }) => options.runLogout(commandOptions.region));
@@ -428,6 +464,11 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       runMcp({ action: 'logout', ...mcpTarget(name, commandOptions) }),
     );
 
+  for (const groupName of ['provider', 'plugin', 'mcp'] as const) {
+    const group = program.commands.find((candidate) => candidate.name() === groupName);
+    if (group) applyProfileToCommandTree(group);
+  }
+
   const contributionRegistry = new TuiContributionRegistry<TuiCliCommandContribution>();
   contributionRegistry.registerAll(options.commandContributions ?? []);
   for (const contribution of contributionRegistry.freeze()) {
@@ -440,6 +481,15 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
   return program;
 }
 
+function applyProfileToCommandTree(command: Command): void {
+  if (!command.options.some((option) => option.attributeName() === 'profile')) {
+    applyProfileCliOption(command);
+  }
+  for (const child of command.commands) {
+    applyProfileToCommandTree(child);
+  }
+}
+
 function resolveExecReviewOptions(exec: Command, review: Command): RawTuiExecOptions {
   const options: RawTuiExecOptions = { ...review.opts<RawTuiExecOptions>(), review: true };
   const supportedOptions = new Set(review.options.map((option) => option.attributeName()));
@@ -447,9 +497,10 @@ function resolveExecReviewOptions(exec: Command, review: Command): RawTuiExecOpt
     const name = option.attributeName();
     if (exec.getOptionValueSource(name) !== 'cli') continue;
     if (!supportedOptions.has(name)) {
-      review.error(`error: option '${option.long}' is not supported by 'exec review'`, {
-        code: 'commander.unknownOption',
-      });
+      review.error(
+        `error: option '${passedFlag(exec, option)}' is not supported by 'exec review'`,
+        { code: 'commander.unknownOption' },
+      );
     }
     // Prompt flags are resolved per slot by inheritSystemPromptOptions.
     if (SYSTEM_PROMPT_OPTION_NAMES.has(name)) continue;
@@ -561,4 +612,14 @@ function parsePositiveSafeInteger(value: string): number {
     throw new InvalidArgumentError('expected a positive safe integer');
   }
   return number;
+}
+
+function passedFlag(command: Command, option: Option): string | undefined {
+  const value = command.getOptionValue(option.attributeName());
+  const passed = command.options.find(
+    (candidate) =>
+      candidate.attributeName() === option.attributeName() &&
+      candidate.negate === (value === false),
+  );
+  return (passed ?? option).long;
 }

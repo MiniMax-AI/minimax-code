@@ -11,17 +11,18 @@ import {
   renderBuiltinTemplate,
 } from '../builtin/prompt-renderer.js';
 import type {
+  AgentPrimaryProfileOverlayFact,
   AgentPromptMaterializationAction,
   AgentStoreMeta,
   AgentStorePort,
+  BuiltinAgentDefinition,
 } from '../contracts.js';
-
-/**
- * Historic built-in Agents that become ordinary manual Agents on upgrade. They
- * are matched by exact stable name only; a same-named manual or unknown row is
- * left untouched.
- */
-const DETACHABLE_LEGACY_BUILTIN_NAMES = ['general', 'coder'] as const;
+import { DETACHABLE_LEGACY_BUILTIN_NAMES, LEGACY_PRIMARY_AGENT_NAME } from '../domain/names.js';
+import {
+  assertTrustedPrimaryFamily,
+  planLegacyProfileOverlay,
+  toPrimaryFamilyMembers,
+} from '../domain/primary-identity.js';
 
 /** Frozen, roster-excluded asset root. See assets/agents/_migration/README.md. */
 const MIGRATION_ASSET_DIR = '_migration';
@@ -89,6 +90,16 @@ export interface LegacyIdentityDetachInput {
   readonly report?: (event: LegacyIdentityDetachEvent) => void;
 }
 
+/** Startup-only convergence of legacy `main` profile fields onto the canonical primary. */
+export interface LegacyPrimaryProfileConvergenceInput {
+  readonly repository: AgentStorePort;
+  readonly definitions: readonly BuiltinAgentDefinition[];
+  readonly primaryAgentName: string;
+  readonly primaryDisplayName: string | undefined;
+  readonly nowMs: number;
+  readonly report?: (fact: AgentPrimaryProfileOverlayFact) => void;
+}
+
 /**
  * Detaches the historic General/Coder built-in identities in place.
  *
@@ -125,6 +136,67 @@ export async function detachLegacyBuiltinIdentities(
     }
     await detachOne(input, agentName);
   }
+}
+
+/**
+ * Single idempotent overlay pass after the canonical seed and before the
+ * primary Agent becomes an execution owner. Prompt body and ownership remain
+ * outside this legacy profile migration.
+ */
+export async function convergeLegacyPrimaryProfile(
+  input: LegacyPrimaryProfileConvergenceInput,
+): Promise<void> {
+  const displayNameLocked = input.primaryDisplayName !== undefined;
+  if (input.primaryAgentName === LEGACY_PRIMARY_AGENT_NAME) {
+    reportPrimaryProfileOverlay(input, 'skipped_no_canonical_primary', [], displayNameLocked);
+    return;
+  }
+  const members = toPrimaryFamilyMembers(
+    await input.repository.list(),
+    input.primaryAgentName,
+    (meta) => isTrustedBuiltinCreationSource(meta.creationSource),
+  );
+  assertTrustedPrimaryFamily(members);
+  const present = new Set(members.map((member) => member.name));
+  if (!present.has(input.primaryAgentName) || !present.has(LEGACY_PRIMARY_AGENT_NAME)) {
+    reportPrimaryProfileOverlay(input, 'skipped_family_incomplete', [], displayNameLocked);
+    return;
+  }
+  const [canonicalIdentity, canonicalConfig, legacyIdentity, legacyConfig] = await Promise.all([
+    input.repository.getIdentity(input.primaryAgentName),
+    input.repository.getConfig(input.primaryAgentName),
+    input.repository.getIdentity(LEGACY_PRIMARY_AGENT_NAME),
+    input.repository.getConfig(LEGACY_PRIMARY_AGENT_NAME),
+  ]);
+  const plan = planLegacyProfileOverlay({
+    canonicalIdentity,
+    canonicalConfig,
+    legacyIdentity,
+    legacyConfig,
+    seedIdentity:
+      input.definitions.find((definition) => definition.name === input.primaryAgentName)
+        ?.identity ?? {},
+    primaryDisplayNameLocked: displayNameLocked,
+  });
+  if (!plan) {
+    reportPrimaryProfileOverlay(input, 'no_op', [], displayNameLocked);
+    return;
+  }
+  await input.repository.updateAssets({
+    name: input.primaryAgentName,
+    ...plan,
+    updatedAtMs: input.nowMs,
+  });
+  reportPrimaryProfileOverlay(input, 'applied', Object.keys(plan), displayNameLocked);
+}
+
+function reportPrimaryProfileOverlay(
+  input: LegacyPrimaryProfileConvergenceInput,
+  outcome: AgentPrimaryProfileOverlayFact['outcome'],
+  adoptedFields: readonly string[],
+  displayNameLocked: boolean,
+): void {
+  input.report?.({ outcome, adoptedFields, displayNameLocked });
 }
 
 async function detachOne(input: LegacyIdentityDetachInput, agentName: string): Promise<void> {

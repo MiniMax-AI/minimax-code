@@ -3,6 +3,7 @@ import * as acp from '@agentclientprotocol/sdk';
 import { TUI_COMMAND_DESCRIPTORS } from '../application/command-descriptors.js';
 import { sanitizeTerminalText } from '../tui/rendering/terminal-text.js';
 import type { TuiModel, TuiSkillList } from '../runtime/port.js';
+import { modelSupportsVariant, normalizeAcpVariantToken } from './model-selection.js';
 import type { TuiAcpRuntime } from './runtime.js';
 
 export const TUI_ACP_AVAILABLE_COMMANDS = [
@@ -39,6 +40,10 @@ export const TUI_ACP_AVAILABLE_COMMANDS = [
   {
     ...TUI_COMMAND_DESCRIPTORS.compact,
     input: { hint: '[instructions]' },
+  },
+  {
+    ...TUI_COMMAND_DESCRIPTORS.btw,
+    input: { hint: '<question>' },
   },
 ] satisfies readonly acp.AvailableCommand[];
 
@@ -94,6 +99,7 @@ export async function executeTuiAcpCommand(options: {
   readonly agentName?: string;
   readonly workspaceDir?: string;
   readonly prompt: readonly acp.ContentBlock[];
+  readonly askSideQuestion?: (question: string) => Promise<string>;
 }): Promise<TuiAcpCommandResult> {
   const command = parseCommand(options.prompt);
   if (!command) return { handled: false };
@@ -182,6 +188,16 @@ export async function executeTuiAcpCommand(options: {
       undefined,
       result.error ?? result.code ?? 'Runtime rejected the compaction request.',
     );
+  }
+  if (command.name === 'btw') {
+    if (!command.input) {
+      throw acp.RequestError.invalidParams(
+        undefined,
+        'Use `/btw <question>` to ask a side question.',
+      );
+    }
+    if (!options.askSideQuestion) return { handled: false };
+    return { handled: true, output: await options.askSideQuestion(command.input) };
   }
   if (command.name !== 'model') return { handled: false };
 
@@ -395,7 +411,12 @@ function resolveModelSelection(
   if (!model) {
     throw acp.RequestError.invalidParams(undefined, `Unknown model ${providerId}/${modelId}.`);
   }
-  if (variant && model.supportedVariants && !model.supportedVariants.includes(variant)) {
+  const normalizedVariant = normalizeAcpVariantToken(variant);
+  if (
+    variant !== undefined &&
+    (model.supportedVariants !== undefined || model.thinkingConfig !== undefined) &&
+    !modelSupportsVariant(model, normalizedVariant)
+  ) {
     throw acp.RequestError.invalidParams(
       undefined,
       `Unknown variant ${variant} for ${providerId}/${modelId}.`,
@@ -404,12 +425,16 @@ function resolveModelSelection(
   return {
     providerId,
     modelId,
-    ...(variant ? { variant } : {}),
+    ...(normalizedVariant !== undefined ? { variant: normalizedVariant } : {}),
   };
 }
 
 function formatModelSelection(
   selection: Pick<TuiModel, 'providerId' | 'modelId' | 'variant'>,
 ): string {
-  return `${selection.providerId}/${selection.modelId}${selection.variant ? `#${selection.variant}` : ''}`;
+  const suffix =
+    selection.variant === undefined
+      ? ''
+      : `#${selection.variant === '' ? 'none-thinking' : selection.variant}`;
+  return `${selection.providerId}/${selection.modelId}${suffix}`;
 }

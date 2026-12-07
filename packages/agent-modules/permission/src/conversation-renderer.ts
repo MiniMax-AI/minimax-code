@@ -27,17 +27,9 @@
 
 import type { AgentMessageProtocol } from '@mavis/agent-core/protocol/agent-message';
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
 const TRUNCATE_LIMIT = 200;
 const USER_MSG_LIMIT = 500;
 const USER_MSG_HALF = 250;
-
-// ---------------------------------------------------------------------------
-// Input
-// ---------------------------------------------------------------------------
 
 export interface RenderConversationContextInput {
   /**
@@ -59,10 +51,6 @@ export interface RenderConversationContextInput {
    */
   recentMessages?: ReadonlyArray<AgentMessageProtocol>;
 }
-
-// ---------------------------------------------------------------------------
-// Public
-// ---------------------------------------------------------------------------
 
 /**
  * Render the conversation-context text block.

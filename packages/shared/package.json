@@ -273,6 +273,79 @@
     "./nested-runtime-guard": {
       "types": "./src/nested-runtime-guard.ts",
       "import": "./dist/nested-runtime-guard.js"
+    },
+    "./bunny-links": {
+      "types": "./src/bunny-links.ts",
+      "import": "./dist/bunny-links.js"
+    },
+    "./bunny-task-report": {
+      "types": "./src/bunny-task-report.ts",
+      "import": "./dist/bunny-task-report.js"
+    },
+    "./bunny-assignment-purpose": {
+      "types": "./src/bunny-assignment-purpose.ts",
+      "import": "./dist/bunny-assignment-purpose.js"
+    },
+    "./agent-coordination": {
+      "types": "./src/agent-coordination.ts",
+      "import": "./dist/agent-coordination.js"
+    },
+    "./plugin-id": {
+      "types": "./src/plugin-id.ts",
+      "import": "./dist/plugin-id.js",
+      "default": "./dist/plugin-id.js"
+    },
+    "./local-runtime-safety": {
+      "types": "./src/local-runtime-safety.ts",
+      "import": "./dist/local-runtime-safety.js"
+    },
+    "./subagent-model-rules": {
+      "types": "./src/subagent-model-rules.ts",
+      "import": "./dist/subagent-model-rules.js"
+    },
+    "./pptx-rendering": {
+      "types": "./src/pptx-rendering.ts",
+      "import": "./dist/pptx-rendering.js"
+    },
+    "./project-icon": {
+      "types": "./src/project-icon.ts",
+      "import": "./dist/project-icon.js"
+    },
+    "./segment-context-budget": {
+      "types": "./src/segment-context-budget.ts",
+      "import": "./dist/segment-context-budget.js"
+    },
+    "./memory-context-budget": {
+      "types": "./src/memory-context-budget.ts",
+      "import": "./dist/memory-context-budget.js"
+    },
+    "./mcode-context-mode": {
+      "types": "./src/mcode-context-mode.ts",
+      "import": "./dist/mcode-context-mode.js"
+    },
+    "./drive-assets": {
+      "types": "./src/drive-assets.ts",
+      "import": "./dist/drive-assets.js"
+    },
+    "./local-user-input": {
+      "types": "./src/local-user-input.ts",
+      "import": "./dist/local-user-input.js"
+    },
+    "./logging/provider-error-summary": {
+      "types": "./src/logging/provider-error-summary.ts",
+      "import": "./dist/logging/provider-error-summary.js"
+    },
+    "./memory-version": {
+      "types": "./src/memory-version.ts",
+      "import": "./dist/memory-version.js"
+    },
+    "./project-bound-miniapp": {
+      "types": "./src/project-bound-miniapp.ts",
+      "import": "./dist/project-bound-miniapp.js"
+    },
+    "./goal-verifier-purpose": {
+      "types": "./src/goal-verifier-purpose.ts",
+      "import": "./dist/goal-verifier-purpose.js"
     }
   },
   "types": "./src/index.ts",

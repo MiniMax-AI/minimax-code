@@ -85,10 +85,6 @@ export function defaultPalette(appearance: TuiResolvedAppearance) {
   return appearance === 'light' ? MINIMAX_CODE_LIGHT_THEME : MINIMAX_CODE_DARK_THEME;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in named themes
-// ---------------------------------------------------------------------------
-
 /**
  * Midnight keeps the MCode blue but deepens the background toward a blue-black
  * and lifts foreground contrast, which suits high-DPI and OLED terminals.

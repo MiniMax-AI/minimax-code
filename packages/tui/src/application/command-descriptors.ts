@@ -48,6 +48,10 @@ export const TUI_COMMAND_DESCRIPTORS = {
     name: 'compact',
     description: 'Shorten the active conversation',
   },
+  btw: {
+    name: 'btw',
+    description: 'Ask a side question without adding to the conversation',
+  },
   export: {
     name: 'export',
     description: 'Export the current Session as Markdown',

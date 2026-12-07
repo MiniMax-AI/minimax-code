@@ -19,6 +19,10 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { McpAuthRequiredListener, McpRequestAuthorizer } from '../auth.js';
 import type { HttpTransportConfig, SseTransportConfig } from '../types.js';
 import { createAuthorizedFetch } from './authorized-fetch.js';
+import {
+  createStandaloneSseLimitedFetch,
+  type StandaloneSseOriginLimiter,
+} from './standalone-sse-limiter.js';
 
 export interface McpHttpTransportOptions {
   headers?: Record<string, string>;
@@ -26,6 +30,8 @@ export interface McpHttpTransportOptions {
   authorizer?: McpRequestAuthorizer;
   /** Raised once the connection can no longer authorize; the pool closes the connection. */
   onAuthRequired?: McpAuthRequiredListener;
+  /** Streamable HTTP only; bounds concurrent idle standalone GET SSE streams per origin. */
+  standaloneSseLimiter?: StandaloneSseOriginLimiter;
 }
 
 export function createHttpTransport(
@@ -34,12 +40,17 @@ export function createHttpTransport(
 ): Transport {
   const url = parseTransportUrl(config.url);
   const headers = mergeHeaders(config.headers, options?.headers);
+  // Legacy SSE requires its GET stream for endpoint discovery and JSON-RPC responses; never cap it.
+  const effectiveFetch =
+    config.type === 'http' && options?.standaloneSseLimiter
+      ? createStandaloneSseLimitedFetch(options.fetchImpl ?? fetch, options.standaloneSseLimiter)
+      : options?.fetchImpl;
   const useAuthorizedFetch = options?.authorizer !== undefined || config.protectHeadersOnRedirect;
   const transportOptions = useAuthorizedFetch
     ? {
         fetch: createAuthorizedFetch({
           serverUrl: url,
-          fetchImpl: options?.fetchImpl ?? fetch,
+          fetchImpl: effectiveFetch ?? fetch,
           ...(headers ? { originHeaders: headers } : {}),
           ...(options?.authorizer ? { authorizer: options.authorizer } : {}),
           ...(options?.onAuthRequired ? { onAuthRequired: options.onAuthRequired } : {}),
@@ -47,7 +58,7 @@ export function createHttpTransport(
       }
     : {
         ...(headers ? { requestInit: { headers } } : {}),
-        ...(options?.fetchImpl ? { fetch: options.fetchImpl } : {}),
+        ...(effectiveFetch ? { fetch: effectiveFetch } : {}),
       };
   if (config.type === 'sse') {
     return new SSEClientTransport(url, transportOptions);

@@ -27,10 +27,15 @@ export interface BrowserScreenshotPreprocessor extends LocalBrowserScreenshotPre
 }
 
 /**
- * Explicit screenshots keep the captured image: the host encodes every tool
- * result image to `requestMedia.image` once, adding the only size note.
- * Post-action screenshots are encoded here to the stricter of that config and
- * `POST_ACTION_SCREENSHOT_CEILING`, which the host encoder then leaves as is.
+ * Browser actions take CSS coordinates, while HiDPI captures (`cssWidth` /
+ * `cssHeight` smaller than the captured bitmap) arrive in device pixels.
+ *
+ * Both explicit and post-action screenshots encode the model-visible image to
+ * CSS logical dimensions (bounded by `requestMedia.image`, and by
+ * `POST_ACTION_SCREENSHOT_CEILING` for post-action visuals) before the tool
+ * result text is serialized, so `width`/`height` always match the attached
+ * image and 1x CSS captures need no coordinate multiplier. Explicit screenshots
+ * still register the full-resolution captured asset for `userDelivery`.
  */
 export function createBrowserScreenshotPreprocessor(options: {
   readonly getImageEncoding: () => BrowserScreenshotImageEncoding;
@@ -48,10 +53,8 @@ export function createBrowserScreenshotPreprocessor(options: {
     if (!screenshot) return result;
 
     if (preprocessOptions?.purpose === 'post-action') {
-      const prepared = await prepareScreenshot(
-        screenshot,
-        postActionEncoding(options.getImageEncoding()),
-      );
+      const budget = postActionEncoding(options.getImageEncoding());
+      const prepared = await prepareScreenshot(screenshot, budget, { includeVisualBudget: true });
       throwIfAborted(signal);
       // Script captures are deliberate observations, including unchanged frames.
       if (preprocessOptions.action === 'run_script') return prepared.result;
@@ -61,7 +64,7 @@ export function createBrowserScreenshotPreprocessor(options: {
         lastPostActionFingerprintBySession,
       );
     }
-    const prepared = await prepareScreenshot(screenshot);
+    const prepared = await prepareScreenshot(screenshot, options.getImageEncoding());
     throwIfAborted(signal);
     return registerExplicitScreenshot(prepared, ctx, options.registerGeneratedAsset, signal);
   };
@@ -71,9 +74,18 @@ export function createBrowserScreenshotPreprocessor(options: {
   });
 }
 
+interface ImageDimensions {
+  readonly width: number;
+  readonly height: number;
+}
+
 interface PreparedScreenshot {
   readonly bytes: Buffer;
   readonly mimeType: string;
+  readonly assetBytes: Buffer;
+  readonly assetMimeType: string;
+  readonly assetSize: ImageDimensions | undefined;
+  readonly modelSize: ImageDimensions | undefined;
   readonly result: Readonly<Record<string, unknown>>;
 }
 
@@ -96,9 +108,58 @@ function postActionEncoding(
   };
 }
 
+function readCssDimensions(screenshot: Record<string, unknown>): ImageDimensions | undefined {
+  const width = screenshot.cssWidth;
+  const height = screenshot.cssHeight;
+  if (
+    typeof width === 'number' &&
+    Number.isFinite(width) &&
+    width > 0 &&
+    typeof height === 'number' &&
+    Number.isFinite(height) &&
+    height > 0
+  ) {
+    return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) };
+  }
+  return undefined;
+}
+
+function formatCssDimensionNote(
+  cssSize: ImageDimensions | undefined,
+  displayedSize: ImageDimensions | undefined,
+): string | undefined {
+  if (!cssSize || !displayedSize) return undefined;
+  if (displayedSize.width >= cssSize.width && displayedSize.height >= cssSize.height) {
+    return undefined;
+  }
+  const scale = cssSize.width / displayedSize.width;
+  return `[Image: original ${cssSize.width}x${cssSize.height}, displayed at ${displayedSize.width}x${displayedSize.height}. Multiply coordinates by ${scale.toFixed(2)} to map to original image.]`;
+}
+
+function clampEncodingToCss(
+  encoding: BrowserScreenshotImageEncoding,
+  cssSize: ImageDimensions | undefined,
+): BrowserScreenshotImageEncoding {
+  if (!cssSize) return encoding;
+  return {
+    maxWidth: Math.min(encoding.maxWidth, cssSize.width),
+    maxHeight: Math.min(encoding.maxHeight, cssSize.height),
+    maxBase64Bytes: encoding.maxBase64Bytes,
+  };
+}
+
+function sanitizeScreenshotFields(screenshot: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...screenshot };
+  delete rest.cssWidth;
+  delete rest.cssHeight;
+  delete rest.dimensionNote;
+  return rest;
+}
+
 async function prepareScreenshot(
   screenshot: Record<string, unknown> & { readonly data?: unknown },
-  encoding?: BrowserScreenshotImageEncoding,
+  encoding: BrowserScreenshotImageEncoding,
+  options?: { readonly includeVisualBudget?: boolean },
 ): Promise<PreparedScreenshot> {
   const captured = Buffer.from(screenshot.data as string, 'base64');
   const capturedMime = screenshotMimeType(captured);
@@ -107,24 +168,34 @@ async function prepareScreenshot(
       'BROWSER_SCREENSHOT_PREPROCESS_FAILED: Browser screenshot is not a PNG, JPEG, or WebP image',
     );
   }
-  const result = encoding
-    ? await encodeRequestImageDetails(captured, capturedMime, encoding)
-    : undefined;
-  const encoded = usableEncoding(result);
+  const capturedSize = parseImageDimensionsFromBytes(captured);
+  const cssSize = readCssDimensions(screenshot) ?? capturedSize;
+  const targetEncoding = clampEncodingToCss(encoding, cssSize);
+  const encoded = usableEncoding(
+    await encodeRequestImageDetails(captured, capturedMime, targetEncoding),
+  );
   const bytes = encoded ? Buffer.from(encoded.image.data, 'base64') : captured;
   const mimeType = encoded?.image.mimeType ?? capturedMime;
-  const size = encoded ?? parseImageDimensionsFromBytes(captured);
+  const size = encoded ? { width: encoded.width, height: encoded.height } : capturedSize;
+  // Only emit a coordinate note when the model-bound image was shrunk below CSS
+  // coordinates (e.g. a tall fullPage capture); a HiDPI capture scaled down to
+  // 1x CSS pixels is already 1:1 with Browser click/clip coordinates.
+  const dimensionNote = encoded ? formatCssDimensionNote(cssSize, size) : undefined;
   return {
     bytes,
     mimeType,
+    assetBytes: captured,
+    assetMimeType: capturedMime,
+    assetSize: capturedSize,
+    modelSize: size,
     result: {
-      ...screenshot,
+      ...sanitizeScreenshotFields(screenshot),
       format: mimeType.slice('image/'.length),
       ...(size ? { width: size.width, height: size.height } : {}),
       bytes: bytes.byteLength,
       data: bytes.toString('base64'),
-      ...(encoded?.dimensionNote ? { dimensionNote: encoded.dimensionNote } : {}),
-      ...(encoding ? { visualBudget: encoding } : {}),
+      ...(dimensionNote ? { dimensionNote } : {}),
+      ...(options?.includeVisualBudget ? { visualBudget: encoding } : {}),
     },
   };
 }
@@ -172,16 +243,26 @@ async function registerExplicitScreenshot(
 ): Promise<Readonly<Record<string, unknown>>> {
   try {
     const asset = await registerGeneratedAsset({
-      fileName: `browser-screenshot.${screenshotExtension(prepared.mimeType)}`,
-      mimeType: prepared.mimeType,
+      fileName: `browser-screenshot.${screenshotExtension(prepared.assetMimeType)}`,
+      mimeType: prepared.assetMimeType,
       kind: 'image',
       sourceKind: 'generated',
-      dataUrl: `data:${prepared.mimeType};base64,${prepared.bytes.toString('base64')}`,
+      dataUrl: `data:${prepared.assetMimeType};base64,${prepared.assetBytes.toString('base64')}`,
       sessionId: ctx.sessionId,
       turnId: ctx.turnId,
       generatedBy: 'browser_screenshot',
     });
     throwIfAborted(signal);
+    const hiDpiAssetDimensions =
+      prepared.assetSize &&
+      prepared.modelSize &&
+      (prepared.assetSize.width !== prepared.modelSize.width ||
+        prepared.assetSize.height !== prepared.modelSize.height)
+        ? {
+            fileWidth: prepared.assetSize.width,
+            fileHeight: prepared.assetSize.height,
+          }
+        : {};
     return {
       ...prepared.result,
       userDelivery: {
@@ -192,6 +273,7 @@ async function registerExplicitScreenshot(
         fileName: asset.fileName,
         mimeType: asset.mimeType,
         bytes: asset.bytes,
+        ...hiDpiAssetDimensions,
         mediaMarkup: `<media src="${escapeMediaAttribute(asset.absolutePath)}" caption="Browser screenshot" />`,
       },
     };

@@ -117,28 +117,29 @@ For example, "summarize this `feishu.cn/docx/...`" uses the Lark document skill 
 Browser context, or earlier Browser use is not by itself Browser intent: a later data-only request,
 such as summarizing another Feishu document link, still goes to its dedicated skill.
 
-## The User's Own Chrome
+## The User's Own Chrome Or Edge
 
-The user's own signed-in Google Chrome is a different surface from this Browser, provided by the
-official `mcode-browser` plugin (Chrome Browser Extension). Choose between them as follows:
+The user's own signed-in Google Chrome or Microsoft Edge is a different surface from this Browser,
+provided by the official `mcode-browser` plugin (Browser Extension / 浏览器扩展). Choose between them
+as follows:
 
-- Use Chrome when the user asks for their own Chrome, "my Chrome", the Chrome extension, or
-  `mcode-browser`.
-- Prefer Chrome when the task needs a sign-in the user has in Chrome, or this Browser stops at a
-  sign-in page and the user says the account is already signed in in Chrome.
+- Use the user's browser when the user asks for their own Chrome or Edge ("my Chrome", "my Edge",
+  the browser extension, or `mcode-browser`).
+- Prefer the user's browser when the task needs a sign-in the user has in Chrome or Edge, or this
+  Browser stops at a sign-in page and the user says the account is already signed in there.
 - Use this Browser for local pages (`file://`, `localhost`, `127.0.0.1` and other loopback
   addresses) and for checking pages you generated, even when the `mcode-browser` plugin is listed,
-  unless the user asks for Chrome. Chrome does not let the extension open `file://` pages, and the
-  check would open in the user's own Chrome.
+  unless the user asks for Chrome or Edge. Browsers do not let the extension open `file://` pages,
+  and the check would open in the user's own window.
 - For other public web tasks either surface works; when the `mcode-browser` plugin is listed you
   may use it. Keep an explicit request for this in-app Browser here.
 
-To use Chrome, load the `mcode-browser` plugin's skill when it is listed and continue with its
-tools. When the plugin is not installed and Chrome is required or preferred, follow the plugin
-discovery rules (`search_plugins` for `mcode-browser`, then `request_plugin`) and do not repeat
-a declined card; meanwhile the user can still sign in here. For other web tasks, finish the work
-in this Browser first; you may then offer the plugin once per conversation the same way, noting
-that it lets the agent work with the user's Chrome sign-ins.
+To use Chrome or Edge, load the `mcode-browser` plugin's skill when it is listed and continue with
+its tools. When the plugin is not installed and Chrome or Edge is required or preferred, follow the
+plugin discovery rules (`search_plugins` for `mcode-browser`, then `request_plugin`) and do not
+repeat a declined card; meanwhile the user can still sign in here. For other web tasks, finish the
+work in this Browser first; you may then offer the plugin once per conversation the same way,
+noting that it lets the agent work with the user's Chrome or Edge sign-ins.
 
 ## Browser Identity
 

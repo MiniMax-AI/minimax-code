@@ -12,7 +12,11 @@ import type { AssistantMessage, ToolResultMessage, UserMessage } from '@earendil
 import type { TurnTerminationReason } from '../event-bridge/types.js';
 import { projectAgentMessagesForModel } from './outbound-message-normalizer.js';
 import { resolveMaxImagesPerRequest } from './request-image-limit.js';
-import { failureReason } from './terminal.js';
+import {
+  contentReviewFailureReason,
+  failureReason,
+  toNonPlatformTurnFailureKind,
+} from './terminal.js';
 import { stripVideoAudioForModel } from './video-audio-strip.js';
 import {
   omitUnsampleableVideosForModel,
@@ -211,8 +215,13 @@ function resolveMissingTool(turn: turnState, toolCall: AgentToolCall): AgentTool
     arguments: toolCall.arguments,
   });
   if (runtimeTool?.def.name !== toolCall.name) return undefined;
-  return newRuntimeTool(runtimeTool, turn.input.toolConfig.context, () =>
-    turn.bridge.getActiveAssistantMessageId(),
+  turn.metrics?.registerResolvedTool(runtimeTool);
+  return newRuntimeTool(
+    runtimeTool,
+    turn.input.toolConfig.context,
+    () => turn.bridge.getActiveAssistantMessageId(),
+    undefined,
+    (toolCallId, reason) => turn.metrics?.markToolCallRejected(toolCallId, reason),
   );
 }
 
@@ -268,15 +277,17 @@ export async function runAgent(
     }
     if (turn.contentReview.outcome) {
       // 不走 LLM 错误分类：分类结果的 message 可能取自原始错误，只用网关给的中性文案结束。
-      return { kind: 'failed', message: turn.contentReview.message ?? '' };
+      return contentReviewFailureReason(turn.contentReview.message ?? '');
     }
     // A turn-failure hook restored the failure its recovery replaced: the
     // Turn reports that one, not the host error of the repeated call.
     if (turn.recovery.restoredFailure) return turn.recovery.restoredFailure.termination;
     if (agent.state.errorMessage && !turn.requestStoppedBeforeSend) {
+      const observation = turn.metrics.getLLMFailureObservation();
       return failureReason(
         agent.state.errorMessage,
-        turn.metrics.getLLMFailureObservation()?.normalized,
+        observation?.normalized,
+        toNonPlatformTurnFailureKind(observation?.metricKind),
       );
     }
     return undefined;

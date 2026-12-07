@@ -1,7 +1,11 @@
-import { and, asc, desc, eq, gt, gte, inArray, lt, lte, placeholder, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, lt, lte, or, placeholder, sql } from 'drizzle-orm';
 
+import { MsgType } from '@mavis/agent-core/protocol/agent-message';
 import type { AppDb } from '../../../../infra/db/client.js';
-import { runWithWriteLock } from '../../../../infra/db/write-transaction.js';
+import {
+  runWithWriteLock,
+  WriteLockWaitAbortedError,
+} from '../../../../infra/db/write-transaction.js';
 import {
   legacyMessages,
   messageRowMigrations,
@@ -9,15 +13,19 @@ import {
   sessionAssetIndexState,
   sessionAssets,
 } from '../../../../infra/db/schema/messages.js';
+import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
 import { replaceMessageAssets } from '../asset-index.js';
 import { decodeDisplayMessage, decodeMessageSource, normalizeDisplayMessage } from './codec.js';
+import { readFromTurnStart } from './turn-start.js';
 import type {
+  LatestUserSourceFilter,
   ListMessagesOptions,
   ListMessagesResult,
   MessageRepository,
   MessageRepositoryOptions,
   MessageReplayResult,
   MessageReplaceInput,
+  MessageRowStats,
   MessageReplaceStreamInput,
   MessageRewindInput,
   MessageRewindInclusiveInput,
@@ -26,15 +34,46 @@ import type {
   MessageWriteOptions,
   DisplayMessageRecord,
   NormalizedDisplayMessage,
+  QueueSubmissionRejectionCommitInput,
+  QueueSubmissionRejectionCommitResult,
+  UndeliveredMessageCommitInput,
+  UndeliveredMessageCommitResult,
+  UndeliveredMessageUpdate,
+  UndeliveredMessageUpdateResult,
   UserMessageCommitInput,
   UserMessageCommitResult,
 } from './contract.js';
-import { UserMessageCommitAdmissionError, UserMessageCommitConflictError } from './contract.js';
+import {
+  MessageDataCorruptionError,
+  MessageWriteWaitAbortedError,
+  UNDELIVERED_USER_MESSAGE_KIND,
+  UserMessageCommitAdmissionError,
+  UserMessageCommitConflictError,
+} from './contract.js';
 import { ensureMessageRowsReadyInTransaction } from './readiness.js';
 import { syncMessageSourceProjection } from './source-projection.js';
+import { MessageWriteObservers } from './write-observers.js';
+
+const INPUT_REJECTED_DISPLAY_KIND = 'input_rejected';
 
 export function createMessageRepository(options: MessageRepositoryOptions): MessageRepository {
   return new DrizzleMessageRepository(options);
+}
+
+/**
+ * Size of the rows this read returned, taken from the stored JSON the query
+ * already materialized. Opening a long conversation is dominated by how many
+ * bytes come back, so the history read logs these three numbers.
+ */
+function rowStats(rows: readonly { readonly dataJson: string }[]): MessageRowStats {
+  let bytes = 0;
+  let maxBytes = 0;
+  for (const row of rows) {
+    const size = Buffer.byteLength(row.dataJson, 'utf8');
+    bytes += size;
+    if (size > maxBytes) maxBytes = size;
+  }
+  return { rows: rows.length, bytes, maxBytes };
 }
 
 function prepareMessageRead(db: AppDb) {
@@ -69,8 +108,14 @@ const turnReads = new WeakMap<AppDb, ReturnType<typeof prepareTurnRead>>();
 
 class DrizzleMessageRepository implements MessageRepository {
   private readonly nowMs: () => number;
+  private readonly writes: MessageWriteObservers;
   constructor(private readonly options: MessageRepositoryOptions) {
     this.nowMs = options.nowMs ?? Date.now;
+    this.writes = options.writeObservers ?? new MessageWriteObservers();
+  }
+
+  watchWrites(sessionId: string, listener: (messageId?: string) => void): () => void {
+    return this.writes.watch(sessionId, listener);
   }
 
   async get(sessionId: string, msgId: string): Promise<DisplayMessageRecord | undefined> {
@@ -88,16 +133,13 @@ class DrizzleMessageRepository implements MessageRepository {
   async list(sessionId: string, options: ListMessagesOptions = {}): Promise<ListMessagesResult> {
     this.ensureReady(sessionId);
     const anchorId = options.before ? this.messageRowId(sessionId, options.before) : undefined;
+    if (missingQueryAnchor(options, anchorId)) return { messages: [], hasMore: false };
+    const afterId = this.visibleBoundaryId(sessionId, options.afterMessageId);
     const limit = normalizeLimit(options.limit, 0);
     const query = this.options.db
       .select()
       .from(messageRows)
-      .where(
-        and(
-          eq(messageRows.sessionId, sessionId),
-          anchorId === undefined ? undefined : lt(messageRows.id, anchorId),
-        ),
-      )
+      .where(messageListFilter(sessionId, options, anchorId, afterId))
       .orderBy(desc(messageRows.id));
     const rows = limit > 0 ? query.limit(limit + 1).all() : query.all();
     const hasMore = limit > 0 && rows.length > limit;
@@ -106,13 +148,19 @@ class DrizzleMessageRepository implements MessageRepository {
       messages: selected.map(decodeDisplayMessage),
       hasMore,
       ...(hasMore && selected[0] ? { nextCursor: selected[0].messageId } : {}),
+      rowStats: rowStats(selected),
     };
   }
 
-  async listAfter(sessionId: string, afterMsgId?: string): Promise<MessageReplayResult> {
+  async listAfter(
+    sessionId: string,
+    afterMsgId?: string,
+    visibleAfterMessageId?: string,
+  ): Promise<MessageReplayResult> {
     this.ensureReady(sessionId);
     const anchorId = afterMsgId ? this.messageRowId(sessionId, afterMsgId) : undefined;
     if (afterMsgId && anchorId === undefined) return { status: 'missing-anchor', messages: [] };
+    const visibleAfterId = this.visibleBoundaryId(sessionId, visibleAfterMessageId);
     const rows = this.options.db
       .select()
       .from(messageRows)
@@ -120,6 +168,7 @@ class DrizzleMessageRepository implements MessageRepository {
         and(
           eq(messageRows.sessionId, sessionId),
           anchorId === undefined ? undefined : gt(messageRows.id, anchorId),
+          visibleAfterId === undefined ? undefined : gt(messageRows.id, visibleAfterId),
         ),
       )
       .orderBy(asc(messageRows.id))
@@ -136,6 +185,22 @@ class DrizzleMessageRepository implements MessageRepository {
       turnReads.set(db, query);
     }
     return query.all({ sessionId, turnId }).map(decodeDisplayMessage);
+  }
+
+  async listFromTurnStart(
+    sessionId: string,
+    fromMessageId?: string,
+    throughMessageId?: string,
+  ): Promise<DisplayMessageRecord[]> {
+    this.ensureReady(sessionId);
+    const rowId = (messageId?: string) =>
+      messageId ? this.messageRowId(sessionId, messageId) : undefined;
+    return readFromTurnStart(
+      this.options.db,
+      sessionId,
+      rowId(fromMessageId),
+      rowId(throughMessageId),
+    );
   }
 
   async listRecent(
@@ -227,7 +292,13 @@ class DrizzleMessageRepository implements MessageRepository {
           tx
             .select({ count: sql<number>`count(*)` })
             .from(messageRows)
-            .where(and(eq(messageRows.sessionId, input.sessionId), eq(messageRows.role, 'user')))
+            .where(
+              and(
+                eq(messageRows.sessionId, input.sessionId),
+                eq(messageRows.role, 'user'),
+                sql`coalesce(json_extract(${messageRows.dataJson}, '$.kind'), '') NOT IN (${INPUT_REJECTED_DISPLAY_KIND}, ${UNDELIVERED_USER_MESSAGE_KIND})`,
+              ),
+            )
             .get()?.count ?? 0;
         return {
           created: true,
@@ -237,6 +308,155 @@ class DrizzleMessageRepository implements MessageRepository {
       },
       { behavior: 'immediate' },
     );
+  }
+
+  async commitQueueSubmissionRejection(
+    input: QueueSubmissionRejectionCommitInput,
+  ): Promise<QueueSubmissionRejectionCommitResult> {
+    const entries = [input.user, input.error].map((entry, index) => ({
+      message: normalizeDisplayMessage(entry.message, {
+        ...(entry.source === undefined ? {} : { source: entry.source }),
+        ...(entry.sourceContext === undefined ? {} : { sourceContext: entry.sourceContext }),
+        generatedIdDiscriminator: `queue-rejection:${index}`,
+        nowMs: this.nowMs,
+      }),
+      replaceProvenance: hasMessageProvenance(entry),
+    }));
+    return this.options.db.transaction(
+      (tx) => {
+        const rejection = this.options.userMessageAdmission?.rejectionInTransaction(tx, {
+          sessionId: input.sessionId,
+        });
+        if (rejection) throw new UserMessageCommitAdmissionError(input.sessionId, rejection);
+        this.ensureReadyInTransaction(tx, input.sessionId);
+        let created = false;
+        const messages = entries.map(({ message, replaceProvenance }) => {
+          let row = tx
+            .select()
+            .from(messageRows)
+            .where(
+              and(
+                eq(messageRows.sessionId, input.sessionId),
+                eq(messageRows.messageId, message.msgId),
+              ),
+            )
+            .get();
+          if (!row) {
+            this.write(tx, input.sessionId, message, replaceProvenance);
+            row = tx
+              .select()
+              .from(messageRows)
+              .where(
+                and(
+                  eq(messageRows.sessionId, input.sessionId),
+                  eq(messageRows.messageId, message.msgId),
+                ),
+              )
+              .get();
+            if (!row) throw new Error('Rejected input Message insert did not produce a row');
+            created = true;
+          }
+          return decodeDisplayMessage(row);
+        });
+        return { created, messages };
+      },
+      { behavior: 'immediate' },
+    );
+  }
+
+  async commitUndeliveredMessage(
+    input: UndeliveredMessageCommitInput,
+  ): Promise<UndeliveredMessageCommitResult> {
+    if (input.message.kind !== UNDELIVERED_USER_MESSAGE_KIND || input.message.role !== 'user') {
+      throw new TypeError('Undelivered message commit requires an undelivered user row');
+    }
+    const normalized = normalizeDisplayMessage(input.message, {
+      ...(input.source === undefined ? {} : { source: input.source }),
+      ...(input.sourceContext === undefined ? {} : { sourceContext: input.sourceContext }),
+      generatedIdDiscriminator: 'undelivered',
+      nowMs: this.nowMs,
+    });
+    if (normalized.turnId) throw new TypeError('Undelivered message rows carry no Turn id');
+    return this.options.db.transaction(
+      (tx) => {
+        const rejection = this.options.userMessageAdmission?.rejectionInTransaction(tx, {
+          sessionId: input.sessionId,
+        });
+        if (rejection) throw new UserMessageCommitAdmissionError(input.sessionId, rejection);
+        this.ensureReadyInTransaction(tx, input.sessionId);
+        const existing = this.readRow(tx, input.sessionId, normalized.msgId);
+        if (existing) return { created: false, message: decodeDisplayMessage(existing) };
+        this.write(tx, input.sessionId, normalized, hasMessageProvenance(input));
+        const inserted = this.readRow(tx, input.sessionId, normalized.msgId);
+        if (!inserted) throw new Error('Undelivered message insert did not produce a row');
+        return { created: true, message: decodeDisplayMessage(inserted) };
+      },
+      { behavior: 'immediate' },
+    );
+  }
+
+  async listUndeliveredMessages(sessionId: string): Promise<readonly DisplayMessageRecord[]> {
+    this.ensureReady(sessionId);
+    return this.options.db
+      .select()
+      .from(messageRows)
+      .where(
+        and(
+          eq(messageRows.sessionId, sessionId),
+          eq(messageRows.role, 'user'),
+          sql`json_extract(${messageRows.dataJson}, '$.kind') = ${UNDELIVERED_USER_MESSAGE_KIND}`,
+        ),
+      )
+      .orderBy(asc(messageRows.id))
+      .all()
+      .map(decodeDisplayMessage);
+  }
+
+  async updateUndeliveredMessage(
+    sessionId: string,
+    messageId: string,
+    decide: (current: DisplayMessageRecord) => UndeliveredMessageUpdate,
+  ): Promise<UndeliveredMessageUpdateResult> {
+    return this.mutationTransaction(sessionId, (tx) => {
+      const row = this.readRow(tx, sessionId, messageId);
+      if (!row) return { status: 'missing' };
+      const current = decodeDisplayMessage(row);
+      if (current.kind !== UNDELIVERED_USER_MESSAGE_KIND || current.role !== 'user') {
+        return { status: 'not-undelivered', message: current };
+      }
+      const update = decide(current);
+      if (update.kind === 'keep') return { status: 'kept', message: current };
+      if (update.kind === 'delete') {
+        tx.delete(messageRows)
+          .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, messageId)))
+          .run();
+        tx.delete(sessionAssets)
+          .where(
+            and(eq(sessionAssets.sessionId, sessionId), eq(sessionAssets.messageId, messageId)),
+          )
+          .run();
+        this.writes.deleted(tx, { sessionId, messageIds: [messageId] });
+        return { status: 'deleted' };
+      }
+      // Same row, same position: only its display data changes. Provenance stays.
+      const normalized = normalizeDisplayMessage(
+        { ...update.message, msg_id: messageId, timestamp: current.timestamp },
+        { generatedIdDiscriminator: 'undelivered', nowMs: this.nowMs },
+      );
+      if (normalized.turnId) throw new TypeError('Undelivered message rows carry no Turn id');
+      this.write(tx, sessionId, normalized, false);
+      const updated = this.readRow(tx, sessionId, messageId);
+      if (!updated) throw new Error('Undelivered message update lost its row');
+      return { status: 'replaced', message: decodeDisplayMessage(updated) };
+    });
+  }
+
+  private readRow(db: AppDb, sessionId: string, messageId: string) {
+    return db
+      .select()
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, messageId)))
+      .get();
   }
 
   async upsert(
@@ -252,6 +472,24 @@ class DrizzleMessageRepository implements MessageRepository {
     inputs: readonly MessageUpsertInput[],
     options?: MessageWriteOptions,
   ): Promise<readonly NormalizedDisplayMessage[]> {
+    try {
+      return await runWithWriteLock(
+        this.options.db,
+        (db) => this.upsertManyInTransaction(db, inputs),
+        options,
+      );
+    } catch (error) {
+      if (error instanceof WriteLockWaitAbortedError) {
+        throw new MessageWriteWaitAbortedError(error.signal);
+      }
+      throw error;
+    }
+  }
+
+  upsertManyInTransaction(
+    db: AppDb,
+    inputs: readonly MessageUpsertInput[],
+  ): readonly NormalizedDisplayMessage[] {
     const sessionId = inputs[0]?.sessionId;
     if (!sessionId) return [];
     if (inputs.some((input) => input.sessionId !== sessionId)) {
@@ -267,15 +505,9 @@ class DrizzleMessageRepository implements MessageRepository {
       }),
       replaceProvenance: hasMessageProvenance(input),
     }));
-    await runWithWriteLock(
-      this.options.db,
-      (tx) => {
-        this.ensureReadyInTransaction(tx, sessionId);
-        normalized.forEach(({ message, replaceProvenance }) =>
-          this.write(tx, sessionId, message, replaceProvenance),
-        );
-      },
-      options,
+    this.ensureReadyInTransaction(db, sessionId);
+    normalized.forEach(({ message, replaceProvenance }) =>
+      this.write(db, sessionId, message, replaceProvenance),
     );
     return normalized.map(({ message }) => message);
   }
@@ -363,6 +595,7 @@ class DrizzleMessageRepository implements MessageRepository {
             ),
           )
           .run();
+        this.writes.deleted(tx, { sessionId: input.sessionId, messageIds: deletedMessageIds });
         this.markSessionAssetIndexCurrent(tx, input.sessionId);
         return { deletedMessageIds };
       },
@@ -397,6 +630,7 @@ class DrizzleMessageRepository implements MessageRepository {
           ),
         )
         .run();
+      this.writes.deleted(tx, { sessionId: input.sessionId, messageIds: [...ids] });
     });
   }
 
@@ -416,6 +650,55 @@ class DrizzleMessageRepository implements MessageRepository {
       .limit(1)
       .get();
     return row ? decodeMessageSource(row) : undefined;
+  }
+
+  async resolveLatestUserSource(sessionId: string, filter: LatestUserSourceFilter) {
+    this.ensureReady(sessionId);
+    const matches = [
+      ...(filter.sources.length > 0 ? [inArray(messageRows.source, [...filter.sources])] : []),
+      ...(filter.sourcePrefixes ?? []).map(
+        (prefix) => sql`substr(${messageRows.source}, 1, ${prefix.length}) = ${prefix}`,
+      ),
+    ];
+    if (matches.length === 0) return undefined;
+    const row = this.options.db
+      .select()
+      .from(messageRows)
+      .where(
+        and(
+          eq(messageRows.sessionId, sessionId),
+          eq(messageRows.role, 'user'),
+          sql`coalesce(json_extract(${messageRows.dataJson}, '$.kind'), '') NOT IN (${INPUT_REJECTED_DISPLAY_KIND}, ${UNDELIVERED_USER_MESSAGE_KIND})`,
+          or(...matches),
+        ),
+      )
+      .orderBy(desc(messageRows.id))
+      .limit(1)
+      .get();
+    return row ? decodeMessageSource(row) : undefined;
+  }
+
+  async findFirstUserMessage(
+    sessionId: string,
+    options: { readonly afterMessageId?: string } = {},
+  ): Promise<DisplayMessageRecord | undefined> {
+    this.ensureReady(sessionId);
+    const afterId = this.visibleBoundaryId(sessionId, options.afterMessageId);
+    const row = this.options.db
+      .select()
+      .from(messageRows)
+      .where(
+        and(
+          eq(messageRows.sessionId, sessionId),
+          eq(messageRows.role, 'user'),
+          sql`coalesce(json_extract(${messageRows.dataJson}, '$.kind'), '') NOT IN (${INPUT_REJECTED_DISPLAY_KIND}, ${UNDELIVERED_USER_MESSAGE_KIND})`,
+          afterId === undefined ? undefined : gt(messageRows.id, afterId),
+        ),
+      )
+      .orderBy(asc(messageRows.id))
+      .limit(1)
+      .get();
+    return row ? decodeDisplayMessage(row) : undefined;
   }
 
   async latestDisplayRowId(sessionId: string): Promise<number> {
@@ -514,8 +797,7 @@ class DrizzleMessageRepository implements MessageRepository {
     targetSessionId: string;
     sourceSessionId: string;
   }): Promise<void> {
-    this.options.db.transaction((tx) => {
-      this.ensureReadyInTransaction(tx, input.targetSessionId);
+    this.mutationTransaction(input.targetSessionId, (tx) => {
       this.appendForkOriginInTransaction(tx, input);
     });
   }
@@ -544,27 +826,31 @@ class DrizzleMessageRepository implements MessageRepository {
   }
 
   async deleteSessionData(sessionId: string): Promise<void> {
-    this.options.db.transaction((tx) => {
-      tx.delete(sessionAssets).where(eq(sessionAssets.sessionId, sessionId)).run();
-      tx.delete(sessionAssetIndexState)
-        .where(eq(sessionAssetIndexState.sessionId, sessionId))
-        .run();
-      tx.delete(messageRows).where(eq(messageRows.sessionId, sessionId)).run();
-      tx.delete(messageRowMigrations).where(eq(messageRowMigrations.sessionId, sessionId)).run();
-      const legacy = tx
-        .select({ piHistoryJson: legacyMessages.piHistoryJson })
-        .from(legacyMessages)
-        .where(eq(legacyMessages.sessionId, sessionId))
-        .get();
-      if (legacy?.piHistoryJson === '[]') {
-        tx.delete(legacyMessages).where(eq(legacyMessages.sessionId, sessionId)).run();
-      } else if (legacy) {
-        tx.update(legacyMessages)
-          .set({ displayMessagesJson: '[]' })
-          .where(eq(legacyMessages.sessionId, sessionId))
+    this.options.db.transaction(
+      (tx) => {
+        tx.delete(sessionAssets).where(eq(sessionAssets.sessionId, sessionId)).run();
+        tx.delete(sessionAssetIndexState)
+          .where(eq(sessionAssetIndexState.sessionId, sessionId))
           .run();
-      }
-    });
+        tx.delete(messageRows).where(eq(messageRows.sessionId, sessionId)).run();
+        tx.delete(messageRowMigrations).where(eq(messageRowMigrations.sessionId, sessionId)).run();
+        this.writes.deleted(tx, { sessionId, sessionDataDeleted: true });
+        const legacy = tx
+          .select({ piHistoryJson: legacyMessages.piHistoryJson })
+          .from(legacyMessages)
+          .where(eq(legacyMessages.sessionId, sessionId))
+          .get();
+        if (legacy?.piHistoryJson === '[]') {
+          tx.delete(legacyMessages).where(eq(legacyMessages.sessionId, sessionId)).run();
+        } else if (legacy) {
+          tx.update(legacyMessages)
+            .set({ displayMessagesJson: '[]' })
+            .where(eq(legacyMessages.sessionId, sessionId))
+            .run();
+        }
+      },
+      { behavior: 'immediate' },
+    );
   }
 
   private ensureReady(sessionId: string): void {
@@ -641,6 +927,7 @@ class DrizzleMessageRepository implements MessageRepository {
       syncMessageSourceProjection(db, sessionId, message, this.nowMs());
     }
     replaceMessageAssets(db, sessionId, message, this.nowMs());
+    this.writes.written(db, sessionId, message.msgId);
   }
   private normalizeReplacementBatch(
     messages: readonly DisplayMessageRecord[],
@@ -665,6 +952,7 @@ class DrizzleMessageRepository implements MessageRepository {
         tx.delete(sessionAssetIndexState)
           .where(eq(sessionAssetIndexState.sessionId, sessionId))
           .run();
+        this.writes.deleted(tx, { sessionId });
       }
       messages.forEach((message) => this.write(tx, sessionId, message));
       this.markSessionAssetIndexCurrent(tx, sessionId);
@@ -681,7 +969,7 @@ class DrizzleMessageRepository implements MessageRepository {
         .get()?.id ?? 0;
     const state = {
       sessionId,
-      indexVersion: 1,
+      indexVersion: SESSION_ASSET_INDEX_VERSION,
       indexedThroughMessageRowId: latestRowId,
       indexedAtMs: this.nowMs(),
       status: 'ready',
@@ -692,6 +980,13 @@ class DrizzleMessageRepository implements MessageRepository {
       .onConflictDoUpdate({ target: sessionAssetIndexState.sessionId, set: state })
       .run();
   }
+  private visibleBoundaryId(sessionId: string, messageId?: string): number | undefined {
+    if (!messageId) return undefined;
+    const id = this.messageRowId(sessionId, messageId);
+    if (id === undefined) throw new MessageDataCorruptionError(sessionId, messageId);
+    return id;
+  }
+
   private messageRowId(
     sessionId: string,
     messageId: string,
@@ -750,6 +1045,12 @@ function unconsumedSteeringTransfer(
   };
 }
 
+/**
+ * The requeue names the Turns that never consumed this message, so their row
+ * may move to the Turn that finally runs it. How the row was displayed does not
+ * matter: a teardown that could not finish leaves a peer message's row in its
+ * own display kind, not `steered_user`, and refusing it would conflict forever.
+ */
 function canTransferUnconsumedDisplay(
   stored: NormalizedDisplayMessage,
   input: Pick<UserMessageCommitInput, 'unconsumedFromTurnIds' | 'unstartedFromTurnIds'>,
@@ -799,7 +1100,9 @@ function canonicalJsonValue(value: unknown): unknown {
   );
 }
 
-function hasMessageProvenance(input: MessageUpsertInput): boolean {
+function hasMessageProvenance(
+  input: Pick<MessageUpsertInput, 'message' | 'source' | 'sourceContext'>,
+): boolean {
   return (
     input.message.source !== undefined ||
     input.message.sourceContext !== undefined ||
@@ -814,4 +1117,49 @@ function isForkOriginMessage(message: DisplayMessageRecord): boolean {
 
 function normalizeLimit(value: number | undefined, fallback: number): number {
   return Number.isFinite(value) && (value ?? 0) > 0 ? Math.floor(value as number) : fallback;
+}
+
+function messageListFilter(
+  sessionId: string,
+  options: ListMessagesOptions,
+  anchorId: number | undefined,
+  afterId: number | undefined,
+) {
+  return and(
+    eq(messageRows.sessionId, sessionId),
+    options.role ? eq(messageRows.role, options.role) : undefined,
+    queryRootFilter(options.queryRootKey),
+    anchorId === undefined ? undefined : lt(messageRows.id, anchorId),
+    systemEventFilter(options.systemEventsOnly),
+    afterId === undefined ? undefined : gt(messageRows.id, afterId),
+  );
+}
+
+function missingQueryAnchor(options: ListMessagesOptions, anchorId: number | undefined) {
+  return (
+    options.queryRootKey !== undefined && options.before !== undefined && anchorId === undefined
+  );
+}
+
+function queryRootFilter(queryRootKey: string | undefined) {
+  if (queryRootKey === undefined) return undefined;
+  const queryKey = sql<string>`json_extract(${messageRows.dataJson}, '$.query_key')`;
+  const steeringPrefix = `${queryRootKey}:s:`;
+  return or(
+    eq(queryKey, queryRootKey),
+    eq(sql<string>`substr(${queryKey}, 1, ${steeringPrefix.length})`, steeringPrefix),
+  );
+}
+
+function systemEventFilter(systemEventsOnly: boolean | undefined) {
+  // Some older sessions stored the event JSON as ordinary message content.
+  const content = sql`coalesce(json_extract(${messageRows.dataJson}, '$.msgContent'),
+    json_extract(${messageRows.dataJson}, '$.msg_content'))`;
+  return systemEventsOnly
+    ? sql`(coalesce(json_extract(${messageRows.dataJson}, '$.msgType'),
+                json_extract(${messageRows.dataJson}, '$.msg_type'),
+                json_extract(${messageRows.dataJson}, '$.messageType'),
+                json_extract(${messageRows.dataJson}, '$.message_type')) = ${MsgType.SystemEvent}
+                or (case when json_valid(${content}) then json_type(${content}, '$.eventType') end) = 'text')`
+    : undefined;
 }

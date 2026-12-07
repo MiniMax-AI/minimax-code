@@ -1,6 +1,6 @@
 import type { AppDb } from '../../infra/db/client.js';
-import type { UserMessageId } from '../session-system/shared/user-message-id.js';
-import type { AgentHostTurnProvenance } from './agent-host/contracts.js';
+import type { UserMessageId } from '../session-system/index.js';
+import type { AgentHostTurnProvenance } from '@mavis/harness';
 
 export type TurnAdmissionRejectionReason =
   | 'invalid-session'
@@ -22,6 +22,8 @@ export interface QueueIngressIdentity {
   readonly itemId: string;
   readonly userMessageId?: UserMessageId;
   readonly clientRequestId?: string;
+  /** Receipt ids bound to the admitted Turn with `clientRequestId`; existing ids are kept. */
+  readonly receiptAliases?: readonly string[];
   readonly provenance: AgentHostTurnProvenance;
 }
 
@@ -89,4 +91,37 @@ export interface TurnSessionAdmissionCapability {
     db: AppDb,
     input: { readonly sessionId: string },
   ): 'invalid-session' | 'session-deleting' | 'session-mutating' | undefined;
+}
+
+export type TurnSubmissionPreparationResult =
+  | {
+      readonly status: 'rejected';
+      readonly reason: TurnAdmissionRejectionReason;
+      readonly queueDisposition?: 'defer' | 'cancel';
+    }
+  | {
+      readonly status: 'ready';
+      /** Runs after the display input is durable and before AgentHost entry. */
+      beforeHost?(signal: AbortSignal): Promise<void>;
+      commit(): Promise<void>;
+      rollback(): Promise<void>;
+      compensate(): Promise<void>;
+    };
+
+/** Optional product preparation wrapped around durable Turn admission. */
+export interface TurnSubmissionPreparation {
+  prepare(input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly provenance: AgentHostTurnProvenance;
+    readonly queueItemId?: string;
+    readonly clientIntent?: string;
+    /**
+     * The display-owned query of this submission, present only when the user authored one.
+     * Admission runs before the user message is committed, so participants that need the
+     * current request cannot read it back from Session history.
+     */
+    readonly genuineUserQueryText?: string;
+    readonly userInputResume?: TurnAdmissionUserInputResume;
+  }): Promise<TurnSubmissionPreparationResult | undefined>;
 }

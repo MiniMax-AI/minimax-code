@@ -8,6 +8,10 @@
     ".": {
       "types": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./plugin-hook-permission-port": {
+      "types": "./src/plugin-hook-permission-port.ts",
+      "import": "./dist/plugin-hook-permission-port.js"
     }
   },
   "dependencies": {

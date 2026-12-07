@@ -1,5 +1,3 @@
-// ── Plugin Recommendation ────────────────────────────────────────
-
 /** Canonical marketplace plugin name accepted by `pluginRecommendation.dismissedPlugins`. */
 const PLUGIN_RECOMMENDATION_PLUGIN_NAME_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/u;
 const PLUGIN_RECOMMENDATION_PLUGIN_NAME_MAX_LENGTH = 80;

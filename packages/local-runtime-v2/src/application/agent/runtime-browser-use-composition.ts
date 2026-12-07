@@ -91,3 +91,7 @@ export function createRuntimeBrowserUseComposition(
     },
   };
 }
+
+export function ownsDesktopConversationCapabilities(runtimeOwnerKind: string | undefined): boolean {
+  return runtimeOwnerKind === 'electron' || runtimeOwnerKind === 'app-server';
+}

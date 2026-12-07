@@ -15,6 +15,7 @@ import type { TuiTurnProjection } from '../projection/turn-projection.js';
 import { createTuiSettledTurn, settleTuiRuntimeTurnProjection } from './turn-settlement.js';
 import { pendingQuestionnaireForTurn } from '../../../application/pending-questionnaire.js';
 import type { TuiInteractionPort } from '../../../runtime/port.js';
+import { BUNNY_TUI_AGENT_NAME } from '../../../product-context.js';
 
 export interface TuiRuntimeTurnSettlementOptions {
   readonly turnProjection: TuiTurnProjection;
@@ -37,6 +38,8 @@ export class TuiRuntimeTurnSettlement {
   private readonly advisorCalls = new Map<string, TuiAdvisorCallLedger>();
   /** Answers read from the live transcript before a rehydration could drop them. */
   private readonly capturedAnswers = new Map<string, string>();
+  /** The last answer each Session published, so a later silent Turn can report it unchanged. */
+  private readonly deliveredAnswers = new Map<string, string>();
 
   constructor(private readonly options: TuiRuntimeTurnSettlementOptions) {}
 
@@ -110,11 +113,13 @@ export class TuiRuntimeTurnSettlement {
     sessionId: string,
     turnId: string,
     status: TuiSettledTurn['status'],
+    silent = false,
   ): TuiSettledTurn | undefined {
     return createTuiSettledTurn(
       sessionId === this.options.currentSessionId() ? sessionId : undefined,
       turnId,
       status,
+      silent,
     );
   }
 
@@ -156,11 +161,44 @@ export class TuiRuntimeTurnSettlement {
       settledTurn.turnId,
       agentName,
     );
+    const unanswered =
+      settledTurn.status === 'succeeded' &&
+      !error &&
+      agentName === BUNNY_TUI_AGENT_NAME &&
+      projectedAnswer === null &&
+      capturedAnswer === undefined;
+    if (unanswered) {
+      const activeAgents = await this.refreshDelegatedAgentCount(settledTurn);
+      if (activeAgents > 0) {
+        // A peer wake can also end silently while earlier delegated work is pending.
+        // Preserve success for delegated hold; only the eventual delivery is a result.
+        writeTuiAutomationDiagnostic(
+          `[mcode-tui] automation result deferred for delegated work ` +
+            `(session=${settledTurn.sessionId}, turn=${settledTurn.turnId}, activeAgents=${activeAgents})`,
+        );
+        this.options.updateState({ lastSettledTurn: settledTurn });
+        return;
+      }
+    }
+    // A silent Turn (woken only by system events, no user input, no visible text) changes
+    // nothing the user received, so it reports the Session's last delivered answer. Without
+    // one, nothing was ever delivered and the Turn stays an `EMPTY_RESPONSE`.
+    const carriedAnswer =
+      unanswered && settledTurn.silent
+        ? this.deliveredAnswers.get(settledTurn.sessionId)
+        : undefined;
+    if (carriedAnswer !== undefined) {
+      writeTuiAutomationDiagnostic(
+        `[mcode-tui] automation result: silent Turn reports the last delivered answer ` +
+          `(answerChars=${carriedAnswer.length}, session=${settledTurn.sessionId}, turn=${settledTurn.turnId})`,
+      );
+    }
+    const fallbackAnswer = capturedAnswer ?? carriedAnswer;
     const result = createTuiAutomationTurnResult({
       settledTurn,
       agentName,
       transcript: this.options.transcript,
-      ...(capturedAnswer !== undefined ? { capturedAnswer } : {}),
+      ...(fallbackAnswer !== undefined ? { capturedAnswer: fallbackAnswer } : {}),
       durationMs,
       ...(error ? { error } : {}),
       ...(advisor ? { advisor } : {}),
@@ -180,6 +218,14 @@ export class TuiRuntimeTurnSettlement {
     }
 
     const status = settledStatus(result.status);
+    if (status === 'succeeded' && typeof result.answer === 'string' && result.answer.trim()) {
+      this.deliveredAnswers.delete(settledTurn.sessionId);
+      this.deliveredAnswers.set(settledTurn.sessionId, result.answer);
+      const oldest = this.deliveredAnswers.keys().next().value;
+      if (this.deliveredAnswers.size > MAX_OBSERVED_TURNS && oldest !== undefined) {
+        this.deliveredAnswers.delete(oldest);
+      }
+    }
     if (status === 'failed') {
       if (!failurePresented) {
         this.options.turnProjection.failTurn(

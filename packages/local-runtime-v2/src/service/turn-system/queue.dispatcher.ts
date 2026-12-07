@@ -15,7 +15,8 @@ import type {
   QueueTurnExecutor,
   TurnAdmissionRejectionReason,
 } from './contracts.js';
-import { parseBackgroundTaskOriginMetadata } from './agent-host/contracts.js';
+import { parseBackgroundTaskDeliveryOrigin } from '@mavis/harness';
+import { agentHostModelFromQueue } from './agent-host/index.js';
 
 export interface QueueDispatcherOptions {
   readonly queue: QueueDispatchCapability;
@@ -46,6 +47,7 @@ export interface QueueDispatcher {
   continuePaused(sessionId: string): Promise<QueueSteerDispatchResult>;
   recoverPending(input: { readonly processStartedAtMs: number }): Promise<void>;
   quiesceSession(sessionId: string): Promise<void>;
+  /** Lifts a quiesce whose deletion did not proceed and drains what queued up meanwhile. */
   resumeSession(sessionId: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -591,7 +593,11 @@ async function settleRejected(
   reason: TurnAdmissionRejectionReason,
 ): Promise<boolean> {
   if (reason !== 'invalid-session' && reason !== 'ingress-conflict' && reason !== 'invalid-input') {
-    await options.queue.release({ sessionId: claim.sessionId, claimId: claim.claimId });
+    await options.queue.release({
+      sessionId: claim.sessionId,
+      claimId: claim.claimId,
+      ...(reason === 'policy:subagent:concurrency-limit' ? { reason } : {}),
+    });
     return false;
   }
   await options.queue.reject({
@@ -662,12 +668,18 @@ function queueDeliveryIdentity(claim: QueueDispatchClaim) {
   };
 }
 
+/**
+ * A redelivery admits under a per-claim id (an earlier attempt may hold the
+ * item's own id) and keeps the item's id as a receipt alias, so a repeated
+ * request for that item still finds the Turn that consumed it.
+ */
 function queueClientRequestIdentity(claim: QueueDispatchClaim) {
   if (!claim.clientRequestId) return {};
-  const clientRequestId = claim.item.deliveryAttempts?.length
-    ? `queue-delivery:${claim.claimId}`
-    : claim.clientRequestId;
-  return { clientRequestId };
+  if (!claim.item.deliveryAttempts?.length) return { clientRequestId: claim.clientRequestId };
+  return {
+    clientRequestId: `queue-delivery:${claim.claimId}`,
+    receiptAliases: [claim.clientRequestId],
+  };
 }
 
 function exactRejectedResult(
@@ -700,7 +712,7 @@ function toAgentInput(
   const channelContext = claim.message.channelContext ?? item.channelContext;
   const model = toModel(item.model);
   const origin = isTrustedBackgroundQueueClaim(claim)
-    ? parseBackgroundTaskOriginMetadata(claim.message.origin)
+    ? parseBackgroundTaskDeliveryOrigin(claim.message.origin)
     : undefined;
   return {
     text:
@@ -710,11 +722,20 @@ function toAgentInput(
       ? item.immediateSendBatch.members.flatMap((member) => member.message.attachments)
       : claim.message.attachments
     ).map(toAttachment),
+    ...computerUseInput(claim, item),
     ...(origin ? { origin } : {}),
+    ...(claim.message.computerUse ? { computerUse: claim.message.computerUse } : {}),
     ...(channelContext ? { channelContext } : {}),
     ...(claim.message.quotedMessage ? { quotedMessage: claim.message.quotedMessage } : {}),
     ...(model ? { model } : {}),
   };
+}
+
+function computerUseInput(claim: QueueDispatchClaim, item: QueueDispatchClaim['item']) {
+  const enabled = item.immediateSendBatch
+    ? item.immediateSendBatch.members.some((member) => member.message.computerUse?.enable)
+    : claim.message.computerUse?.enable;
+  return enabled ? { computerUse: { enable: true as const } } : {};
 }
 
 function isTrustedBackgroundQueueClaim(claim: QueueDispatchClaim): boolean {
@@ -726,18 +747,7 @@ function isTrustedBackgroundQueueClaim(claim: QueueDispatchClaim): boolean {
 }
 
 function toModel(model: QueueDispatchClaim['item']['model']) {
-  if (!model) return undefined;
-  return {
-    ...(model.provider_id ? { providerId: model.provider_id } : {}),
-    ...(model.model_id ? { modelId: model.model_id } : {}),
-    ...(model.parameterSnapshot ? { parameterSnapshot: model.parameterSnapshot } : {}),
-    ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
-    ...(model.context_limit !== undefined ? { contextLimit: model.context_limit } : {}),
-    ...(typeof model.variant === 'string' ? { variant: model.variant } : {}),
-    ...(model.thinking !== undefined
-      ? { thinking: model.thinking.effort != null ? { effort: model.thinking.effort } : {} }
-      : {}),
-  };
+  return agentHostModelFromQueue(model);
 }
 
 function toAttachment(attachment: QueueMessageAttachment): AgentHostInputAttachment {

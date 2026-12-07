@@ -98,6 +98,9 @@ function applyModelIdentity(
   const modelId = key.slice(slash + 1);
   if (providerId !== model.providerId || modelId !== model.modelId) {
     delete model.parameterSnapshot;
+    // A rule trace described the previous identity; a changed model is not rule-chosen.
+    delete model.modelSource;
+    delete model.modelRuleId;
     // Limits and effort belong to their model. Only explicit replacements
     // may follow a changed identity; the catalog resolves any absent limits.
     for (const field of Object.values(MODEL_FIELDS)) delete model[field];
@@ -121,7 +124,8 @@ export function assertSessionModelSnapshot(
   expected: SessionModelSnapshot | undefined,
 ): void {
   if (!expected) return;
-  const fields = ['effectiveModel', ...Object.keys(MODEL_FIELDS)] as const;
+  const fields = ['effectiveModel', ...Object.keys(MODEL_FIELDS)];
+  if (Object.hasOwn(expected, 'bunnyModelPlan')) fields.push('bunnyModelPlan');
   for (const field of fields) {
     const key = field as keyof SessionModelSnapshot;
     if (!isDeepStrictEqual(current[key] ?? null, expected[key] ?? null)) {

@@ -2,6 +2,13 @@ import { isAdvisorReleasedInConfig, resolveAdvisorSwitch } from '@mavis/config';
 import type { ConversationModelThinkingSelection } from '@mavis/conversation-contract';
 import { lookupLocalModelLimits } from '../../../infra/config/model-catalog.js';
 import type { LocalConversationRuntimeConfig } from '../contracts.js';
+import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
+import { parseProviderId } from '../resolution/model-key.js';
+import {
+  BYOK_FALLBACK_CONTEXT_WINDOW,
+  CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW,
+  isCodexOAuthProviderConfig,
+} from '../resolution/model-resolver-byok.js';
 import {
   AgentModelSelectionError,
   resolveEffectiveAgentModelSelection,
@@ -25,6 +32,8 @@ export interface ResolvedAdvisorModel {
   readonly effort?: string;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
+  /** Proactive mode only: assistant steps between two reviews; the Turn then offers no tool. */
+  readonly reviewEverySteps?: number;
 }
 
 /** A stored parameter an execution read set aside because the model no longer accepts it. */
@@ -159,17 +168,52 @@ export function validateAdvisorModel(
   if (!resolved) {
     throw new AgentModelSelectionError('MODEL_SELECTION_INCOMPLETE', 'No advisor model selected.');
   }
-  return withLimitFallback(resolved);
+  return withLimitFallback(config, resolved);
 }
 
-/** Catalog limits first; otherwise the same global fallback the local model resolver uses. */
-function withLimitFallback(resolved: ResolvedAgentModelSelection): ResolvedAdvisorModel {
-  const fallback = lookupLocalModelLimits(resolved.providerId, resolved.modelId);
+/** Catalog limits first; otherwise the same fallback window the local model resolver uses. */
+function withLimitFallback(
+  config: LocalConversationRuntimeConfig,
+  resolved: ResolvedAgentModelSelection,
+): ResolvedAdvisorModel {
+  const isMinimaxApiRoute =
+    resolved.providerId === MINIMAX_API_PROVIDER_ID ||
+    (resolved.providerId === MANAGED_MINIMAX_PROVIDER_ID &&
+      config.minimaxModelSource === 'minimax_api_key');
+  const fallback = lookupLocalModelLimits(
+    isMinimaxApiRoute ? MANAGED_MINIMAX_PROVIDER_ID : resolved.providerId,
+    resolved.modelId,
+  );
+  const contextFallback = resolveAdvisorFallbackContextWindow(
+    config,
+    resolved.providerId,
+    isMinimaxApiRoute,
+    fallback,
+  );
   return {
     providerId: resolved.providerId,
     modelId: resolved.modelId,
     ...(resolved.effort === undefined ? {} : { effort: resolved.effort }),
-    contextWindow: resolved.contextWindow ?? fallback.contextWindow,
+    contextWindow: resolved.contextWindow ?? contextFallback,
     maxOutputTokens: resolved.maxOutputTokens ?? fallback.maxTokens,
   };
+}
+
+function resolveAdvisorFallbackContextWindow(
+  config: LocalConversationRuntimeConfig,
+  providerId: string,
+  isMinimaxApiRoute: boolean,
+  fallback: { readonly contextWindow: number; readonly fromCatalog: boolean },
+): number {
+  if (isMinimaxApiRoute) {
+    return fallback.fromCatalog ? fallback.contextWindow : BYOK_FALLBACK_CONTEXT_WINDOW;
+  }
+  const parsed = parseProviderId(providerId);
+  if (parsed?.source === 'custom_provider') {
+    const providerConfig = config.custom_provider?.[parsed.providerKey];
+    return isCodexOAuthProviderConfig(providerConfig)
+      ? CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW
+      : BYOK_FALLBACK_CONTEXT_WINDOW;
+  }
+  return fallback.contextWindow;
 }

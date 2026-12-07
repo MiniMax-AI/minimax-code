@@ -1,4 +1,4 @@
-import { SemanticReplayRegistry } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/events/semantic-replay-registry.js';
+import { SemanticReplayRegistry } from '../packages/harness/src/agent-host/events/semantic-replay-registry.js';
 import { createHash } from 'node:crypto';
 import {
   canonicalActiveHistoryRevision,
@@ -25,13 +25,13 @@ import { createMessageRepository } from '../packages/local-runtime-v2/src/servic
 import { createQueryCollapseState } from '../packages/local-runtime-v2/src/service/session-system/query-collapse-state.js';
 import { createQueueTurnAdmissionPriorityFence } from '../packages/local-runtime-v2/src/service/session-system/index.js';
 import { createTurnRepository } from '../packages/local-runtime-v2/src/service/turn-system/persistence/turn.repository.js';
-import { IncrementalSha256 } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/history/incremental-sha256.js';
+import { IncrementalSha256 } from '../packages/harness/src/agent-host/history/incremental-sha256.js';
 import {
   captureSemanticSnapshot,
   estimateSemanticValueSize,
-} from '../packages/local-runtime-v2/src/service/turn-system/agent-host/history/semantic-identity.js';
-import { DurableCanonicalHistoryStore } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/history/durable-canonical-history-store.js';
-import type { CanonicalHistoryChange } from '../packages/local-runtime-v2/src/service/turn-system/agent-host/history/contracts.js';
+} from '../packages/harness/src/agent-host/history/semantic-identity.js';
+import { DurableCanonicalHistoryStore } from '../packages/harness/src/agent-host/history/durable-canonical-history-store.js';
+import type { CanonicalHistoryChange } from '../packages/harness/src/agent-host/history/contracts.js';
 import { BpeTokenEstimator } from '../packages/agent-modules/context-manager/src/token-estimator.js';
 import { ensureCanonicalHistoryMaterialized } from '../packages/local-runtime-v2/src/service/session-system/messages/history/canonical-history-materializer.js';
 import { createSessionSystemCanonicalHistoryProvider } from '../packages/local-runtime-v2/src/service/session-system/messages/history/canonical-history-provider.js';

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   and,
   asc,
@@ -14,11 +15,17 @@ import {
 import { DEFAULT_PROJECT_ORDER_INDEX, projects } from '../../../../infra/db/schema/projects.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
 import { canonicalProjectWorkspaceDir } from '../../shared/workspace.js';
-import { recordProjectRemoval } from '../../shared/project-removal.js';
+import { listedFirstValues, moveProjectInList } from '../../shared/project-list-position.js';
+import {
+  recordProjectRemoval,
+  restoreSessionAfterProjectRemoval,
+} from '../../shared/project-removal.js';
+import { eligible } from '../sidebar/predicate.js';
 import { sessionAgentNamePredicate } from '../../sessions/repo/agent-name-predicate.js';
 import { projectTaskRootPredicate } from '../../sessions/repo/filters.js';
 import type {
   ProjectListOptions,
+  ProjectMetadataUpdate,
   ProjectRecentOptions,
   ProjectRepository,
   ProjectRepositoryOptions,
@@ -33,7 +40,12 @@ import {
   type RecentProjectCursor,
 } from './pagination.js';
 
-import { channelProjectPredicate, projectActivityExpression } from './activity.js';
+import {
+  channelProjectPredicate,
+  explicitWorkspaceProjectPredicate,
+  projectActivityExpression,
+  projectListActivityExpression,
+} from './activity.js';
 
 const projectSelection = {
   ...getTableColumns(projects),
@@ -47,6 +59,25 @@ export function createProjectRepository(options: ProjectRepositoryOptions): Proj
 }
 class DrizzleProjectRepository implements ProjectRepository {
   constructor(private readonly options: ProjectRepositoryOptions) {}
+  private async privateRoots(): Promise<readonly string[]> {
+    return (await this.options.privateWorkspaceRoots?.())?.map((root) => path.resolve(root)) ?? [];
+  }
+  private async isPrivateDirectory(dir: string): Promise<boolean> {
+    const resolved = path.resolve(dir);
+    return (await this.privateRoots()).some(
+      (root) => resolved === root || resolved.startsWith(root + path.sep),
+    );
+  }
+  private async userProjectPredicate() {
+    const roots = (await this.privateRoots()).map((root) => root.replaceAll('\\', '/'));
+    if (roots.length === 0) return undefined;
+    return and(
+      ...roots.map(
+        (root) =>
+          sql`(${projects.workspaceDir} IS NULL OR (replace(${projects.workspaceDir}, char(92), '/') <> ${root} AND substr(replace(${projects.workspaceDir}, char(92), '/'), 1, ${root.length + 1}) <> ${`${root}/`}))`,
+      ),
+    );
+  }
   async getById(projectId: number) {
     return decode(
       this.options.db
@@ -65,6 +96,14 @@ class DrizzleProjectRepository implements ProjectRepository {
         .get()?.projectId ?? undefined
     );
   }
+  /**
+   * Reads the Project a directory keys, including one under a private workspace root.
+   *
+   * The private rule governs creation (`ensureByWorkspaceDir`) and the lists
+   * (`userProjectPredicate`), not this read. A row that exists is the Project the sidebar
+   * shows and offers 「移除项目」/「置顶」/改名 on, and those writes are keyed by directory:
+   * pretending the row is absent sends them to the default Project instead of the named one.
+   */
   async getByWorkspaceDir(workspaceDir: string) {
     const canonical = canonicalProjectWorkspaceDir(workspaceDir);
     return canonical
@@ -89,6 +128,7 @@ class DrizzleProjectRepository implements ProjectRepository {
   async ensureByWorkspaceDir(workspaceDir: string, nowMs: number) {
     const canonical = canonicalProjectWorkspaceDir(workspaceDir);
     if (!canonical) return undefined;
+    if (await this.isPrivateDirectory(canonical)) return this.ensureDefault(nowMs);
     this.options.db
       .insert(projects)
       .values({
@@ -117,6 +157,7 @@ class DrizzleProjectRepository implements ProjectRepository {
     return value;
   }
   async listPage(options: ProjectListOptions) {
+    const userProjects = await this.userProjectPredicate();
     const includeHiddenProjects =
       options.includeHiddenProjects === true || options.includeHidden === true;
     const kind: ProjectPageKind = includeHiddenProjects ? 'catalog-all' : 'catalog-visible';
@@ -127,13 +168,14 @@ class DrizzleProjectRepository implements ProjectRepository {
       .select({
         project: projects,
         filteredSessionCount: sessionCountExpression,
-        latestActivityAtMs: projectActivityExpression,
+        listActivityAtMs: projectListActivityExpression,
       })
       .from(projects)
       .where(
         and(
+          userProjects,
           includeHiddenProjects ? undefined : eq(projects.hidden, 0),
-          gt(sessionCountExpression, 0),
+          projectSessionCountPredicate(options, sessionCountExpression),
           cursor?.kind === 'catalog-visible' || cursor?.kind === 'catalog-all'
             ? catalogCursorPredicate(cursor)
             : undefined,
@@ -142,19 +184,20 @@ class DrizzleProjectRepository implements ProjectRepository {
       .orderBy(
         desc(projects.pinned),
         asc(projects.orderIndex),
-        desc(projectActivityExpression),
+        desc(projectListActivityExpression),
         asc(projects.projectId),
       )
       .limit(limit + 1)
       .all()
-      .map(({ project, filteredSessionCount, latestActivityAtMs }) => ({
+      .map(({ project, filteredSessionCount, listActivityAtMs }) => ({
         ...requiredDecode(project),
         sessionCount: Number(filteredSessionCount),
-        latestActivityAtMs,
+        latestActivityAtMs: listActivityAtMs,
       }));
     return projectPageFromRows(values, limit, kind);
   }
   async listRecent(options: ProjectRecentOptions) {
+    const userProjects = await this.userProjectPredicate();
     const cursor = decodeProjectCursor(options.cursor, 'recent');
     const limit = normalizeProjectLimit(options.limit);
     const values = this.options.db
@@ -162,6 +205,7 @@ class DrizzleProjectRepository implements ProjectRepository {
       .from(projects)
       .where(
         and(
+          userProjects,
           isNotNull(projects.recentAtMs),
           cursor?.kind === 'recent' ? recentCursorPredicate(cursor) : undefined,
         ),
@@ -172,6 +216,60 @@ class DrizzleProjectRepository implements ProjectRepository {
       .map(requiredDecode);
     return projectPageFromRows(values, limit, 'recent');
   }
+  async setIcon(projectId: number, iconJson: string, nowMs: number) {
+    return this.setMetadata(projectId, { iconJson }, nowMs);
+  }
+  async setDisplayName(projectId: number, displayName: string | null, nowMs: number) {
+    return this.setMetadata(projectId, { displayName }, nowMs);
+  }
+  async setMetadata(projectId: number, metadata: ProjectMetadataUpdate, nowMs: number) {
+    // Metadata and any legacy removal boundary are committed together;
+    // updatedAt advances once and other metadata remains unchanged.
+    const { displayName, iconJson, boundMiniAppJson, workspaceRoots, unhide, relist } = metadata;
+    if (
+      displayName === undefined &&
+      iconJson === undefined &&
+      boundMiniAppJson === undefined &&
+      workspaceRoots === undefined &&
+      !unhide &&
+      !relist
+    ) {
+      return this.getById(projectId);
+    }
+    const extraDataPaths: SQL[] = [];
+    if (iconJson !== undefined) extraDataPaths.push(sql`'$.projectIcon', json(${iconJson})`);
+    if (workspaceRoots !== undefined) {
+      extraDataPaths.push(sql`'$.workspaceRoots', json(${JSON.stringify(workspaceRoots)})`);
+    }
+    if (boundMiniAppJson !== undefined) {
+      extraDataPaths.push(sql`'$.boundMiniApp', json(${boundMiniAppJson})`);
+    }
+    this.options.db.transaction(
+      (tx) => {
+        if (unhide) {
+          const project = tx.select().from(projects).where(eq(projects.projectId, projectId)).get();
+          if (project?.hidden && !JSON.parse(project.extraDataJson).sidebarRemoval) {
+            recordProjectRemoval(tx, project, project.updatedAtMs);
+          }
+        }
+        tx.update(projects)
+          .set({
+            ...(extraDataPaths.length > 0
+              ? {
+                  extraDataJson: sql`json_set(${projects.extraDataJson}, ${sql.join(extraDataPaths, sql`, `)})`,
+                }
+              : {}),
+            ...(displayName !== undefined ? { displayName } : {}),
+            ...(relist || unhide ? listedFirstValues(tx, nowMs, { unhide }) : {}),
+            updatedAtMs: sql`max(${projects.updatedAtMs} + 1, ${nowMs})`,
+          })
+          .where(eq(projects.projectId, projectId))
+          .run();
+      },
+      { behavior: 'immediate' },
+    );
+    return this.getById(projectId);
+  }
   async setPinned(projectId: number, pinned: boolean, nowMs: number) {
     return this.update(projectId, {
       pinned: pinned ? 1 : 0,
@@ -180,24 +278,63 @@ class DrizzleProjectRepository implements ProjectRepository {
     });
   }
   async setHidden(projectId: number, hidden: boolean, nowMs: number) {
-    this.options.db.transaction((tx) => {
-      const project = tx.select().from(projects).where(eq(projects.projectId, projectId)).get();
-      if (!project) return;
-      if (hidden) recordProjectRemoval(tx, project, nowMs);
-      tx.update(projects).set({ hidden: hidden ? 1 : 0, updatedAtMs: nowMs })
-        .where(eq(projects.projectId, projectId)).run();
-    });
-    return this.getById(projectId);
-  }
-  async putOrder(projectIds: readonly number[], nowMs: number) {
-    this.options.db.transaction((tx) =>
-      projectIds.forEach((projectId, orderIndex) => {
+    this.options.db.transaction(
+      (tx) => {
+        const project = tx
+          .select({ projectId: projects.projectId, hidden: projects.hidden })
+          .from(projects)
+          .where(eq(projects.projectId, projectId))
+          .get();
+        if (!project) return;
+        if (hidden) recordProjectRemoval(tx, project, nowMs);
         tx.update(projects)
-          .set({ pinned: 1, orderIndex, updatedAtMs: nowMs })
+          .set({
+            // A removed project that is shown again is listed first, like a new one.
+            ...(!hidden && project.hidden
+              ? listedFirstValues(tx, nowMs, { unhide: true })
+              : { hidden: hidden ? 1 : 0 }),
+            updatedAtMs: nowMs,
+          })
           .where(eq(projects.projectId, projectId))
           .run();
-      }),
+      },
+      { behavior: 'immediate' },
     );
+    return this.getById(projectId);
+  }
+  async restoreSessionAfterRemoval(sessionId: string, nowMs: number) {
+    return this.options.db.transaction(
+      (tx) =>
+        restoreSessionAfterProjectRemoval(tx, sessionId, nowMs, () =>
+          Boolean(
+            tx
+              .select({ id: sessions.sessionId })
+              .from(sessions)
+              .innerJoin(projects, eq(sessions.projectId, projects.projectId))
+              .where(and(eq(sessions.sessionId, sessionId), eligible(true)))
+              .get(),
+          ),
+        ),
+      { behavior: 'immediate' },
+    );
+  }
+  async putOrder(projectIds: readonly number[], nowMs: number) {
+    this.options.db.transaction(
+      (tx) =>
+        projectIds.forEach((projectId, orderIndex) => {
+          tx.update(projects)
+            .set({ pinned: 1, orderIndex, updatedAtMs: nowMs })
+            .where(eq(projects.projectId, projectId))
+            .run();
+        }),
+      { behavior: 'immediate' },
+    );
+  }
+  async moveListed(projectId: number, afterProjectId: number | null, nowMs: number) {
+    this.options.db.transaction((tx) => moveProjectInList(tx, projectId, afterProjectId, nowMs), {
+      behavior: 'immediate',
+    });
+    return this.getById(projectId);
   }
   async touchRecent(projectId: number, nowMs: number) {
     return this.update(projectId, { recentAtMs: nowMs, updatedAtMs: nowMs });
@@ -223,6 +360,30 @@ function projectRootPredicate(options: ProjectListOptions): SQL | undefined {
   );
 }
 
+/** Undefined when empty projects are listed too. */
+function projectSessionCountPredicate(
+  options: ProjectListOptions,
+  sessionCountExpression: Parameters<typeof gt>[0],
+) {
+  if (options.includeEmptyProjects === true) return undefined;
+  return hasSessionFilter(options)
+    ? gt(sessionCountExpression, 0)
+    : or(gt(sessionCountExpression, 0), explicitWorkspaceProjectPredicate);
+}
+
+/** Agent or purpose scoping lists only projects that have matching conversations. */
+function hasSessionFilter(options: ProjectListOptions): boolean {
+  const filter = options.sessionFilter;
+  return Boolean(
+    options.agentName ||
+    filter?.archived === true ||
+    filter?.includeSessionKinds?.length ||
+    filter?.excludeSessionKinds?.length ||
+    filter?.includePurposePrefix ||
+    filter?.excludePurposePrefix,
+  );
+}
+
 function catalogCursorPredicate(cursor: CatalogProjectCursor): SQL | undefined {
   const pinned = cursor.pinned ? 1 : 0;
   return or(
@@ -231,12 +392,12 @@ function catalogCursorPredicate(cursor: CatalogProjectCursor): SQL | undefined {
     and(
       eq(projects.pinned, pinned),
       eq(projects.orderIndex, cursor.orderIndex),
-      lt(projectActivityExpression, cursor.latestActivityAtMs),
+      lt(projectListActivityExpression, cursor.latestActivityAtMs),
     ),
     and(
       eq(projects.pinned, pinned),
       eq(projects.orderIndex, cursor.orderIndex),
-      eq(projectActivityExpression, cursor.latestActivityAtMs),
+      eq(projectListActivityExpression, cursor.latestActivityAtMs),
       gt(projects.projectId, cursor.projectId),
     ),
   );

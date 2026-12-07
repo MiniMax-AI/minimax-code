@@ -93,6 +93,10 @@ export interface ToolCall {
  *
  * 三帧共用同一个 `msg_id`（即 compactionId），持久化按 msg_id upsert，
  * 后一帧原地覆盖前一帧 —— 会话里最终只留一条压缩消息，其 kind 就是最新状态。
+ *
+ * `advisor_review`：主动顾问模式下 Runtime 发起的一次顾问审阅。它和工具调用一样，先以
+ * chunk 推送进行中的 `advisor_review` 调用，结束时以同一 `msg_id` 的完整消息落库；这个
+ * 调用只用于展示，不是主模型发起的，也不对应任何 canonical 消息。
  */
 export type MessageKind =
   | 'compaction_start'
@@ -102,7 +106,8 @@ export type MessageKind =
   | 'review_result'
   | 'review_failed'
   | 'review_aborted'
-  | 'review_interrupted';
+  | 'review_interrupted'
+  | 'advisor_review';
 
 /** Speaker role on a message. */
 export const Role = {
@@ -193,8 +198,8 @@ export interface AgentMessage {
   /** Unix-ms timestamp produced by the source runtime. */
   timestamp?: number;
   msg_content?: string;
-  /** Set when `msg_content` is runtime-authored rather than model output. */
-  msg_content_source?: 'system_error';
+  /** Identifies runtime error fallbacks and text explicitly delivered by send_to_user. */
+  msg_content_source?: 'system_error' | 'send_to_user';
   msg_type?: MsgType;
   role?: Role;
   thinking_content?: string;

@@ -100,7 +100,6 @@ export class StreamingPresentationPacer {
     this.units.delete(key);
   }
 
-  /** Forget units that are no longer rendered. */
   retain(activeKeys: ReadonlySet<string>): void {
     for (const key of [...this.units.keys()]) {
       if (!activeKeys.has(key)) this.release(key);

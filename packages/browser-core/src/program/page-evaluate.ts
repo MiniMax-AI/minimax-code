@@ -277,7 +277,6 @@ interface CdpEvaluation {
   readonly exceptionDetails?: unknown;
 }
 
-/** A paused request and the answer it gets. */
 interface PausedRequest {
   readonly requestId: string;
   readonly blocked: boolean;

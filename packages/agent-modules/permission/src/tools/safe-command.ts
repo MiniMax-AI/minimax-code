@@ -273,10 +273,6 @@ function isValidSedNArg(arg: string | undefined): boolean {
   return false;
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// git
-// ───────────────────────────────────────────────────────────────────────────
-
 const GIT_READ_ONLY_SUBCOMMANDS = ['status', 'log', 'diff', 'show', 'branch'];
 
 type GitOptionPattern =

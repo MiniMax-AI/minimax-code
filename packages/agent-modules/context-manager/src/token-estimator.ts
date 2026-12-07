@@ -50,7 +50,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { countTokens as countO200kBase } from 'gpt-tokenizer/model/gpt-4o';
+import { countTokens as countO200kBase } from 'gpt-tokenizer/encoding/o200k_base';
 import type { ContextCompactionSummaryMessage } from './types.js';
 
 export interface ContextTokenEstimate {
@@ -75,7 +75,6 @@ export interface TokenEstimator {
   estimateTextTokens(text: string): number;
   /** Return the shared stand-in used for one model-visible image/video block. */
   estimateVisualTokens(): number;
-  /** Estimate tokens for a single message. */
   estimateMessage(message: AgentMessage): number;
   /** Estimate tokens for an arbitrary sequence of messages (no ground truth). */
   estimateMessages(messages: AgentMessage[]): number;
