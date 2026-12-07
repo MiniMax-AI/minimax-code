@@ -1,7 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { initSync, parse } from "es-module-lexer";
 import {
   createPtcScriptHost,
   readPtcScriptCatalog,
@@ -1274,7 +1273,7 @@ async function initializeRuntimeTurnSystem(
         sessions: input.sessionSystem,
         safety: input.safety,
         ...capabilities,
-        ...ptcScriptHostOptions(input, ptcScriptsEnabled),
+        ...(await ptcScriptHostOptions(input, ptcScriptsEnabled)),
         turnCapabilities: input.turnCapabilities,
         // `sessionTitle.enabled: false` disables title generation: wire a
         // no-op so no title model request is issued. Read from the injected
@@ -1648,19 +1647,24 @@ const PTC_SCRIPT_RESOLUTION_ONLY_ROOTS: PtcScriptRoots = {
   workspaceDir: "/nonexistent/workspace",
 };
 const PTC_PROGRAM_BASE = "run_code.js";
-let ptcScriptLexerReady = false;
+type EsmLexerParse = typeof import("es-module-lexer")["parse"];
 
-function ptcScriptRefusedImport(content: string): string | undefined {
-  if (!ptcScriptLexerReady) {
-    initSync();
-    ptcScriptLexerReady = true;
-  }
-  let imports: ReturnType<typeof parse>[0];
-  try {
-    [imports] = parse(content);
-  } catch {
-    return undefined;
-  }
+function createPtcScriptRefusedImport(
+  initSync: () => void,
+  parse: EsmLexerParse,
+): (content: string) => string | undefined {
+  let lexerReady = false;
+  return (content: string): string | undefined => {
+    if (!lexerReady) {
+      initSync();
+      lexerReady = true;
+    }
+    let imports: ReturnType<EsmLexerParse>[0];
+    try {
+      [imports] = parse(content);
+    } catch {
+      return undefined;
+    }
   for (const item of imports) {
     if (item.d === -2 || item.n === undefined) continue;
     if (!item.n.trim()) continue;
@@ -1674,7 +1678,8 @@ function ptcScriptRefusedImport(content: string): string | undefined {
       return item.n;
     }
   }
-  return undefined;
+    return undefined;
+  };
 }
 
 function matchesAgentResourceInstanceSync(
@@ -1746,22 +1751,23 @@ function ptcScriptSkillRoots(
   }));
 }
 
-function ptcScriptHostOptions(
+async function ptcScriptHostOptions(
   input: RuntimeServiceOwnerInitializationInput,
   scriptsEnabled: boolean,
-): {
+): Promise<{
   readonly ptcScripts?: PtcScriptHost;
   readonly ptcScriptCatalog?: PtcScriptCatalogLoader;
   readonly ptcScriptCatalogInjected?: PtcScriptCatalogInjection;
-} {
+}> {
   if (!scriptsEnabled) return {};
+  const { initSync, parse } = await import("es-module-lexer");
   const config = () =>
     input.product.preparation.configBuilder.config() as LocalRuntimeConfig;
   const host = createPtcScriptHost({
     dataDir: () => config().dataDir,
     homeDir: () => homedir(),
     skillRoots: (scope) => ptcScriptSkillRoots(config(), scope),
-    refusedImport: ptcScriptRefusedImport,
+    refusedImport: createPtcScriptRefusedImport(initSync, parse),
   });
   return {
     ptcScripts: host,

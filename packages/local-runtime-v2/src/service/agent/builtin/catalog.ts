@@ -107,6 +107,10 @@ export class BuiltinAgentCatalog {
   private readonly freezeLocalPrompts: boolean;
   private readonly renderers: ReadonlyMap<string, BuiltinAgentRenderer>;
   private localPromptAssets?: Promise<ReadonlyMap<string, string>>;
+  private cachedAssetsKey?: string;
+  private cachedAssetsDir?: Promise<string>;
+  private cachedRoster?: Promise<string[]>;
+  private readonly cachedDefinitions = new Map<string, Promise<BuiltinAgentDefinition>>();
 
   constructor(options: BuiltinCatalogOptions = {}) {
     this.assetsDirOverride = options.assetsDir?.trim() || undefined;
@@ -148,8 +152,22 @@ export class BuiltinAgentCatalog {
 
   async readDefinition(name: string): Promise<BuiltinAgentDefinition> {
     const canonical = canonicalBuiltinName(name);
+    this.ensureAssetCacheScope();
+    const existing = this.cachedDefinitions.get(canonical);
+    if (existing) return existing;
+    const pending = this.loadDefinition(canonical, name);
+    this.cachedDefinitions.set(canonical, pending);
+    pending.catch(() => {
+      if (this.cachedDefinitions.get(canonical) === pending) {
+        this.cachedDefinitions.delete(canonical);
+      }
+    });
+    return pending;
+  }
+
+  private async loadDefinition(canonical: string, requestedName: string): Promise<BuiltinAgentDefinition> {
     if (!(await this.readRoster()).includes(canonical)) {
-      throw new Error(`Built-in Agent definition is not in the roster: ${name}`);
+      throw new Error(`Built-in Agent definition is not in the roster: ${requestedName}`);
     }
     const agentDir = join(await this.assetsDir(), canonical);
     const persona = await this.readLocalizedPersona(agentDir, 'en');
@@ -491,12 +509,19 @@ export class BuiltinAgentCatalog {
     );
   }
 
-  private async readRoster(): Promise<string[]> {
-    const raw = await readFile(join(await this.assetsDir(), BUILTIN_ROSTER_FILE), 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) throw new Error('Built-in Agent roster must be an array.');
-    const names = parsed.filter((value): value is string => typeof value === 'string');
-    return names.map((name) => canonicalBuiltinName(name));
+  private readRoster(): Promise<string[]> {
+    this.ensureAssetCacheScope();
+    const pending = (this.cachedRoster ??= (async () => {
+      const raw = await readFile(join(await this.assetsDir(), BUILTIN_ROSTER_FILE), 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) throw new Error('Built-in Agent roster must be an array.');
+      const names = parsed.filter((value): value is string => typeof value === 'string');
+      return names.map((name) => canonicalBuiltinName(name));
+    })());
+    pending.catch(() => {
+      if (this.cachedRoster === pending) this.cachedRoster = undefined;
+    });
+    return pending;
   }
 
   /**
@@ -698,23 +723,42 @@ export class BuiltinAgentCatalog {
     }
   }
 
-  private async assetsDir(): Promise<string> {
+  private ensureAssetCacheScope(): string | undefined {
     const configured = process.env.MAVIS_BUILTIN_AGENTS_V2_DIR?.trim() || this.assetsDirOverride;
-    const here = dirname(fileURLToPath(import.meta.url));
-    const candidates = configured
-      ? [configured]
-      : [
-          resolve(here, '../../../../assets/agents'),
-          resolve(here, 'assets/agents'),
-          resolve(process.cwd(), 'packages/local-runtime-v2/assets/agents'),
-          resolve(process.cwd(), 'assets/agents'),
-          resolve(process.cwd(), 'assets/local-runtime-v2/agents'),
-        ];
-    for (const candidate of candidates) {
-      const roster = await this.readOptionalFile(join(candidate, BUILTIN_ROSTER_FILE));
-      if (roster !== undefined) return candidate;
+    const key = configured ?? '';
+    if (this.cachedAssetsKey !== key) {
+      this.cachedAssetsKey = key;
+      this.cachedAssetsDir = undefined;
+      this.cachedRoster = undefined;
+      this.cachedDefinitions.clear();
     }
-    throw new Error('Local Runtime V2 built-in Agent assets are missing.');
+    return configured;
+  }
+
+  private assetsDir(): Promise<string> {
+    const configured = this.ensureAssetCacheScope();
+    const pending = (this.cachedAssetsDir ??= (async () => {
+      const here = dirname(fileURLToPath(import.meta.url));
+      const candidates = configured
+        ? [configured]
+        : [
+            resolve(here, '../../../../assets/agents'),
+            resolve(here, '../assets/agents'),
+            resolve(here, 'assets/agents'),
+            resolve(process.cwd(), 'packages/local-runtime-v2/assets/agents'),
+            resolve(process.cwd(), 'assets/agents'),
+            resolve(process.cwd(), 'assets/local-runtime-v2/agents'),
+          ];
+      for (const candidate of candidates) {
+        const roster = await this.readOptionalFile(join(candidate, BUILTIN_ROSTER_FILE));
+        if (roster !== undefined) return candidate;
+      }
+      throw new Error('Local Runtime V2 built-in Agent assets are missing.');
+    })());
+    pending.catch(() => {
+      if (this.cachedAssetsDir === pending) this.cachedAssetsDir = undefined;
+    });
+    return pending;
   }
 }
 
