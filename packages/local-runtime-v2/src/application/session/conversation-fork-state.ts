@@ -31,6 +31,14 @@ interface ForkStateOwners {
     }): Promise<void>;
     deleteSession(sessionId: string): Promise<void>;
   };
+  readonly ptcStore?: {
+    copySession(input: {
+      readonly sourceSessionId: string;
+      readonly targetSessionId: string;
+      readonly throughAssistantMessageId?: string;
+    }): Promise<void>;
+    deleteSession(sessionId: string): Promise<void>;
+  };
 }
 
 /** Adapts owner-level state capabilities into the Application Fork participant. */
@@ -64,12 +72,14 @@ export function createForkState(owners: ForkStateOwners): ForkSessionStatePort {
         }
       }
       await owners.permissions.copyForFork({ sourceSessionId, targetSessionId });
+      await owners.ptcStore?.copySession({ sourceSessionId, targetSessionId });
     },
     compensate: async ({ targetSessionId }) => {
       await Promise.all([
         owners.diff.deleteSession(targetSessionId),
         owners.questionnaires.deleteSession(targetSessionId),
         owners.permissions.deleteSession(targetSessionId),
+        owners.ptcStore?.deleteSession(targetSessionId) ?? Promise.resolve(),
       ]);
     },
   };

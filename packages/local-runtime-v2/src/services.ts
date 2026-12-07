@@ -1,4 +1,17 @@
+import { lstatSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
+import { initSync, parse } from "es-module-lexer";
+import {
+  createPtcScriptHost,
+  readPtcScriptCatalog,
+  renderPtcScriptCatalog,
+  type PtcScriptHost,
+  type PtcScriptRoots,
+  type PtcSkillRootInput,
+} from "@mavis/agent-tools";
+import { readConfiguredSkillRoots, type LocalRuntimeConfig } from "@mavis/local-runtime";
+import { logger as runtimeLogger } from "@mavis/shared/local-runtime-logging";
 import {
   ManagedSkillReceipts,
   type ManagedSkillReceiptStore,
@@ -38,8 +51,10 @@ import type {
   RunawayGuardOverride,
 } from "@mavis/config";
 import {
+  currentBetaResolutionContext,
   getRuntimeRegion,
   isLocalSourceProvenanceEnabled,
+  resolveBetaFeature,
 } from "@mavis/config";
 import type { RuntimeConversation } from "@mavis/conversation-contract";
 import type {
@@ -219,8 +234,10 @@ import {
   BUNNY_DATABASE_DIR,
   BUNNY_TRASH_DIR,
   ComposerSendBehaviorPreference,
+  createCoordinatorRoster,
   initializeSessionApplicationSystem,
   sessionIsCoordinator,
+  type CoordinatorRoster,
   type InitializedSessionApplicationSystem,
   type SessionLifecycleService,
   type SessionSystemOwner,
@@ -235,9 +252,15 @@ import {
   createLocalAgentHost,
   createSessionLLMRetryEventObserver,
   contextResetSessions,
+  normalizePtcScriptSpecifier,
+  report,
   requireHarnessHistory,
   type HarnessPluginHookConfig,
   type LocalAgentHostComposition,
+  type PtcScriptCatalogInjection,
+  type PtcScriptCatalogLoader,
+  type PtcSessionStore,
+  type PtcSessionStoreLogger,
   GlobalInstructions,
   hasPriorityUserQueueItem,
   initializeTurnSystem,
@@ -392,7 +415,21 @@ type ResolvedCreateRuntimeServicesOptions = Omit<
   readonly compatibility: V1ServiceCompatibility;
 };
 
+export interface RuntimePtcStoreBinding {
+  bind(store: PtcSessionStore | undefined): void;
+  notifyContextReset(sessionId: string): void;
+  readonly forkState: {
+    copySession(input: {
+      readonly sourceSessionId: string;
+      readonly targetSessionId: string;
+      readonly throughAssistantMessageId?: string;
+    }): Promise<void>;
+    deleteSession(sessionId: string): Promise<void>;
+  };
+}
+
 export interface PreparedRuntimeServices {
+  readonly ptcStoreBinding: RuntimePtcStoreBinding;
   readonly skillEnabledState: SkillEnabledState;
   readonly legacyCredentialMigrationReceipt: LegacyCredentialMigrationReceipt;
   readonly cliSunsetNotice: CliSunsetNotice;
@@ -406,13 +443,16 @@ export interface PreparedRuntimeServices {
 export function prepareRuntimeServices(options: {
   readonly db: AppDb;
   readonly runtimeOwnerKind?: string;
+  readonly logger?: { warn(fields: Record<string, unknown>, message: string): void };
 }): PreparedRuntimeServices {
+  const ptcStoreBinding = createRuntimePtcStoreBinding(options.logger);
   const skillEnabledState = new SkillEnabledState(options.db);
   const legacyCredentialMigrationReceipt = new LegacyCredentialMigrationReceipt(
     options.db,
   );
   const cliSunsetNotice = new CliSunsetNotice(options.db);
   return {
+    ptcStoreBinding,
     skillEnabledState,
     legacyCredentialMigrationReceipt,
     cliSunsetNotice,
@@ -462,6 +502,10 @@ export async function createRuntimeServices(
   };
   const browserUseComposition = createRuntimeBrowserUseComposition(options);
   const prepared = options.prepared ?? prepareRuntimeServices(options);
+  const optionsWithPrepared: ResolvedCreateRuntimeServicesOptions = {
+    ...options,
+    prepared,
+  };
   const nowMs = options.nowMs ?? Date.now;
   const processStartedAtMs = nowMs();
   const ownerLifecycle = createDeferredRuntimeOwnersLifecycle();
@@ -471,7 +515,7 @@ export async function createRuntimeServices(
   const { bindSessionSystem, inspector } =
     await createRuntimeInspector(options);
   const writeGlobalEvent = createServiceGlobalEventWriter(
-    options,
+    { ...options, ptcStoreBinding: prepared.ptcStoreBinding },
     state,
     browserUseComposition.service,
     sandbox,
@@ -494,30 +538,41 @@ export async function createRuntimeServices(
   const serviceLogger = resolvePluginServiceLogger(options.logger);
   const readAgentHostConfig =
     options.compatibility.agentHost.preparation.configBuilder.config;
-  const productionSessionComposition = createProductionSessionComposition({
-    ...options,
-    baseProduct: options.compatibility.agentHost,
-    compatibility: options.compatibility.sessionV2,
-    refreshOfficialModels:
-      options.compatibility.modelProvider?.refreshOfficialModels,
-    safety,
-    logger: serviceLogger,
-    nowMs,
-    publishGlobalEvent: writeGlobalEvent,
-    agentSessionPorts,
-    modelConfig: createLocalModelSystemConfigPort(readAgentHostConfig),
-    agentReferenceProjection: createRuntimeAgentReferenceProjection(
-      options.compatibility,
-      options.agentService,
-      serviceLogger,
-    ),
-    inspector,
-    internalTurnPromptReads,
-    miniappAvailable: resolveRuntimeMiniAppOptions(options) !== undefined,
-    browserUse: browserUseComposition.service,
-    promptSnapshots,
-    globalInstructions,
-  });
+  const coordinatorRoster = await readRuntimeCoordinatorRoster(
+    options.agentService,
+    serviceLogger,
+  );
+  let productionSessionComposition: ProductionSessionComposition;
+  try {
+    productionSessionComposition = createProductionSessionComposition({
+      ...options,
+      baseProduct: options.compatibility.agentHost,
+      compatibility: options.compatibility.sessionV2,
+      refreshOfficialModels:
+        options.compatibility.modelProvider?.refreshOfficialModels,
+      safety,
+      logger: serviceLogger,
+      nowMs,
+      publishGlobalEvent: writeGlobalEvent,
+      agentSessionPorts,
+      coordinatorRoster,
+      modelConfig: createLocalModelSystemConfigPort(readAgentHostConfig),
+      agentReferenceProjection: createRuntimeAgentReferenceProjection(
+        options.compatibility,
+        options.agentService,
+        serviceLogger,
+      ),
+      inspector,
+      internalTurnPromptReads,
+      miniappAvailable: resolveRuntimeMiniAppOptions(options) !== undefined,
+      browserUse: browserUseComposition.service,
+      promptSnapshots,
+      globalInstructions,
+    });
+  } catch (error) {
+    coordinatorRoster.close?.();
+    throw error;
+  }
   bindSessionSystem(productionSessionComposition.sessionSystem);
   const {
     bunnyStore,
@@ -544,7 +599,7 @@ export async function createRuntimeServices(
     ...lateBunny.ports,
     bunnyDb,
     skillReceipts,
-    options,
+    options: optionsWithPrepared,
     processStartedAtMs,
     product,
     preparation,
@@ -757,7 +812,9 @@ function createRuntimeGlobalEventSubscription(
 }
 
 function createServiceGlobalEventWriter(
-  options: CreateRuntimeServicesOptions,
+  options: CreateRuntimeServicesOptions & {
+    readonly ptcStoreBinding?: RuntimePtcStoreBinding;
+  },
   state: RuntimeServiceState,
   browserUse: BrowserUseService,
   sandbox: LocalSandboxService,
@@ -765,7 +822,10 @@ function createServiceGlobalEventWriter(
   return composeRuntimeGlobalEventWriter({
     isClosed: () => state.closed,
     nowMs: options.nowMs ?? Date.now,
-    notifyContextReset: (sessionId) => browserUse.notifyContextReset(sessionId),
+    notifyContextReset: (sessionId) => {
+      browserUse.notifyContextReset(sessionId);
+      options.ptcStoreBinding?.notifyContextReset(sessionId);
+    },
     notifySessionDeleted: (sessionId) => browserUse.clearSession(sessionId),
     notifyGreetingTurnTerminal: (turnId, status) =>
       state.agentApplication?.notifyGreetingTurnTerminal?.(turnId, status),
@@ -1148,6 +1208,11 @@ async function initializeRuntimeTurnSystem(
     input.options.partialStreamRecoverySurface !== undefined
       ? input.options.partialStreamRecoverySurface
       : input.options.runtimeOwnerKind === "electron";
+  const ptcScriptsEnabled = resolveBetaFeature(
+    "ptcScripts",
+    input.product.preparation.configBuilder.config().beta?.ptcScripts,
+    currentBetaResolutionContext(),
+  );
   let agentHost: LocalAgentHostComposition | undefined;
   input.options.compatibility.backgroundTasks.bindRuntimeOwner({
     ownerId: input.runtimeOwnerIdentity.createOwnerId("background-task"),
@@ -1209,6 +1274,7 @@ async function initializeRuntimeTurnSystem(
         sessions: input.sessionSystem,
         safety: input.safety,
         ...capabilities,
+        ...ptcScriptHostOptions(input, ptcScriptsEnabled),
         turnCapabilities: input.turnCapabilities,
         // `sessionTitle.enabled: false` disables title generation: wire a
         // no-op so no title model request is issued. Read from the injected
@@ -1288,6 +1354,7 @@ async function initializeRuntimeTurnSystem(
             }
           : {}),
       });
+      input.options.prepared?.ptcStoreBinding?.bind(production.ptcSessionStore);
       agentHost = production;
       return production.host;
     },
@@ -1490,6 +1557,7 @@ async function initializeSessionApplications(
       sessionFork: input.sessionSystem.fork,
       forkState: createForkState({
         ...input.options.compatibility.sessionV2,
+        ptcStore: input.options.prepared?.ptcStoreBinding?.forkState,
         plan: {
           documents: input.sessionSystem.planDocuments,
           modes: input.sessionSystem.sessions.interactionMode,
@@ -1571,4 +1639,302 @@ function initializeRuntimeSandbox(
     evalReporter: options.compatibility.sandbox.eval,
     sandboxDescriptors: options.overrides?.sandbox?.descriptors,
   });
+}
+
+const PTC_SCRIPT_RESOLUTION_ONLY_ROOTS: PtcScriptRoots = {
+  user: "/nonexistent/user/ptc",
+  skills: [],
+  homeDir: "/nonexistent/home",
+  workspaceDir: "/nonexistent/workspace",
+};
+const PTC_PROGRAM_BASE = "run_code.js";
+let ptcScriptLexerReady = false;
+
+function ptcScriptRefusedImport(content: string): string | undefined {
+  if (!ptcScriptLexerReady) {
+    initSync();
+    ptcScriptLexerReady = true;
+  }
+  let imports: ReturnType<typeof parse>[0];
+  try {
+    [imports] = parse(content);
+  } catch {
+    return undefined;
+  }
+  for (const item of imports) {
+    if (item.d === -2 || item.n === undefined) continue;
+    if (!item.n.trim()) continue;
+    try {
+      normalizePtcScriptSpecifier(
+        PTC_PROGRAM_BASE,
+        item.n,
+        PTC_SCRIPT_RESOLUTION_ONLY_ROOTS,
+      );
+    } catch {
+      return item.n;
+    }
+  }
+  return undefined;
+}
+
+function matchesAgentResourceInstanceSync(
+  dataDir: string,
+  agentName: string | undefined,
+  expectedInstanceId: string,
+): boolean {
+  if (
+    !agentName ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(
+      expectedInstanceId,
+    )
+  ) {
+    return false;
+  }
+  const agentsDir = path.resolve(dataDir, "agents");
+  const agentDir = path.resolve(agentsDir, agentName);
+  if (path.dirname(agentDir) !== agentsDir) return false;
+  const marker = path.join(agentDir, ".agent-instance-id");
+  try {
+    const directory = lstatSync(agentDir);
+    if (!directory.isDirectory() || directory.isSymbolicLink()) return false;
+    const before = lstatSync(marker);
+    if (!before.isFile() || before.isSymbolicLink() || before.size > 128)
+      return false;
+    const value = readFileSync(marker, "utf8").trim();
+    const after = lstatSync(marker);
+    return (
+      value === expectedInstanceId &&
+      after.isFile() &&
+      !after.isSymbolicLink() &&
+      after.ino === before.ino &&
+      after.dev === before.dev &&
+      after.mtimeMs === before.mtimeMs
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ptcScriptSkillRoots(
+  config: LocalRuntimeConfig,
+  scope: {
+    readonly agentName: string;
+    readonly workspaceDir: string;
+    readonly expectedAgentInstanceId?: string;
+    readonly excludeAgentResources?: boolean;
+  },
+): readonly PtcSkillRootInput[] {
+  const exclude =
+    scope.excludeAgentResources === true ||
+    (Boolean(scope.expectedAgentInstanceId) &&
+      !matchesAgentResourceInstanceSync(
+        config.dataDir,
+        scope.agentName,
+        scope.expectedAgentInstanceId!,
+      ));
+  return readConfiguredSkillRoots(
+    config,
+    scope.agentName,
+    scope.workspaceDir,
+    undefined,
+    exclude,
+  ).map((root) => ({
+    rootPath: root.rootPath,
+    ...(root.kind === "workspace"
+      ? { workspaceBoundary: path.dirname(path.dirname(root.rootPath)) }
+      : {}),
+  }));
+}
+
+function ptcScriptHostOptions(
+  input: RuntimeServiceOwnerInitializationInput,
+  scriptsEnabled: boolean,
+): {
+  readonly ptcScripts?: PtcScriptHost;
+  readonly ptcScriptCatalog?: PtcScriptCatalogLoader;
+  readonly ptcScriptCatalogInjected?: PtcScriptCatalogInjection;
+} {
+  if (!scriptsEnabled) return {};
+  const config = () =>
+    input.product.preparation.configBuilder.config() as LocalRuntimeConfig;
+  const host = createPtcScriptHost({
+    dataDir: () => config().dataDir,
+    homeDir: () => homedir(),
+    skillRoots: (scope) => ptcScriptSkillRoots(config(), scope),
+    refusedImport: ptcScriptRefusedImport,
+  });
+  return {
+    ptcScripts: host,
+    ptcScriptCatalog: async (sessionId) => {
+      const session =
+        await input.sessionSystem.sessions.repository.get(sessionId);
+      if (!session || session.toolCallMode !== "ptc")
+        return { status: "disabled" };
+      return {
+        status: "enabled",
+        load: async () => {
+          const catalog = readPtcScriptCatalog(
+            host.importable({
+              workspaceDir: session.workspaceDir,
+              agentName: session.agentName,
+              ...(session.isDefaultWorkspace
+                ? { isDefaultWorkspace: true }
+                : {}),
+            }),
+          );
+          const content = renderPtcScriptCatalog(catalog);
+          return content
+            ? {
+                content,
+                entries: catalog.entries.length,
+                truncated: catalog.hidden > 0,
+              }
+            : undefined;
+        },
+      };
+    },
+    ptcScriptCatalogInjected: (injected) =>
+      report(() =>
+        input.product.runner?.metricsClient?.histogram(
+          "ptc_script_catalog_entries",
+          injected.entries,
+          { truncated: injected.truncated ? "true" : "false" },
+        ),
+      ),
+  };
+}
+
+function createRuntimePtcStoreBinding(
+  logger?: PtcSessionStoreLogger,
+): RuntimePtcStoreBinding {
+  const sink = logger ?? runtimeLogger;
+  let store: PtcSessionStore | undefined;
+  let disabled = false;
+  const pending = new Set<string>();
+  return {
+    bind(bound) {
+      if (bound === undefined) {
+        store = undefined;
+        disabled = true;
+        pending.clear();
+        return;
+      }
+      store = bound;
+      for (const sessionId of pending) bound.markContextReset(sessionId);
+      pending.clear();
+    },
+    notifyContextReset(sessionId) {
+      if (store) store.markContextReset(sessionId);
+      else if (!disabled) pending.add(sessionId);
+    },
+    forkState: {
+      copySession: async ({
+        sourceSessionId,
+        targetSessionId,
+        throughAssistantMessageId,
+      }) => {
+        try {
+          await store?.copySession(
+            sourceSessionId,
+            targetSessionId,
+            throughAssistantMessageId
+              ? { throughAssistantMessageId }
+              : undefined,
+          );
+        } catch (error) {
+          try {
+            sink?.warn?.(
+              {
+                source_session_id: sourceSessionId,
+                target_session_id: targetSessionId,
+                error: describeError(error),
+              },
+              "ptc session store copy failed during fork",
+            );
+          } catch {
+            // Best-effort diagnostic only.
+          }
+        }
+      },
+      deleteSession: async (sessionId) => {
+        try {
+          await store?.deleteSession(sessionId);
+        } catch (error) {
+          try {
+            sink?.warn?.(
+              { session_id: sessionId, error: describeError(error) },
+              "ptc session store cleanup failed during fork compensation",
+            );
+          } catch {
+            // Best-effort diagnostic only.
+          }
+        }
+      },
+    },
+  };
+}
+
+const COORDINATOR_ROSTER_RETRY_DELAYS_MS: readonly number[] = [
+  5_000, 30_000, 120_000, 600_000,
+];
+
+async function readRuntimeCoordinatorRoster(
+  agents: Pick<LocalAgentService, "listBuiltinDefinitions">,
+  logger: Pick<PluginServiceLogger, "error" | "info">,
+): Promise<CoordinatorRoster> {
+  if (typeof agents.listBuiltinDefinitions !== "function") {
+    return createCoordinatorRoster([]);
+  }
+  try {
+    return createCoordinatorRoster(await agents.listBuiltinDefinitions());
+  } catch (error) {
+    logger.error(
+      { error: describeError(error) },
+      "Built-in coordinator Agents could not be read; every Session is ordinary",
+    );
+    let read: CoordinatorRoster | undefined;
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = (index: number) => {
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (closed) return;
+        void agents
+          .listBuiltinDefinitions()
+          .then((definitions) => {
+            if (closed) return;
+            read = createCoordinatorRoster(definitions);
+            logger.info(
+              { retry: index + 1 },
+              "Built-in coordinator Agents were read on retry",
+            );
+          })
+          .catch((retryError) => {
+            if (closed) return;
+            if (index + 1 < COORDINATOR_ROSTER_RETRY_DELAYS_MS.length) {
+              schedule(index + 1);
+              return;
+            }
+            logger.error(
+              {
+                error: describeError(retryError),
+                retries: COORDINATOR_ROSTER_RETRY_DELAYS_MS.length,
+              },
+              "Built-in coordinator Agents could not be read after retries; every Session stays ordinary",
+            );
+          });
+      }, COORDINATOR_ROSTER_RETRY_DELAYS_MS[index] ?? 0);
+      timer.unref?.();
+    };
+    schedule(0);
+    return {
+      coordinationOf: (agentName) => read?.coordinationOf(agentName),
+      available: () => read !== undefined,
+      close: () => {
+        closed = true;
+        if (timer) clearTimeout(timer);
+        timer = undefined;
+      },
+    };
+  }
 }

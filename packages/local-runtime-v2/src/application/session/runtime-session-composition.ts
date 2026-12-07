@@ -2,6 +2,10 @@ import { openBunnyStoreLazily, type LazyBunnyStoreClient } from '../../infra/db/
 import type { BunnyDb } from '../../infra/db/bunny-store.js';
 import { createAssignmentTaskRepository } from '../../service/session-system/assignment-tasks/index.js';
 import { ArtifactLibraryService } from '../../service/session-system/files/library/service.js';
+import {
+  createBunnyStoreSearchSpaceLinks,
+  storedMediaDescriptions,
+} from '../../service/bunny/index.js';
 import { initializeBunnySpaceReview } from '../../service/write-review/index.js';
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { isLocalSourceProvenanceEnabled } from '@mavis/config';
@@ -34,8 +38,10 @@ import {
 import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
 import {
   createCanonicalRecoveryLoggerAdapter,
+  createMessageSearchIndexObserver,
   initializeSessionSystem,
   QueueServiceError,
+  type CoordinatorRoster,
   type SessionAgentDefinitionBackfillSkip,
   type SessionBackfillDiagnostics,
   type SessionSystemFactPorts,
@@ -44,6 +50,7 @@ import {
 import {
   createFileApiRuntime,
   createProductionAgentPreparation,
+  createPtcStoreDecision,
   createProductionRootArchiveTitleModel,
   createProductionSessionTitleModel,
   createSessionModelRepair,
@@ -87,6 +94,8 @@ export interface RuntimeSessionCompositionInput {
   readonly compatibility: V1SessionCompatibility;
   readonly agentSessionPorts: AgentSessionPorts;
   readonly agentService: LocalAgentService;
+  /** Built-in coordinator Agents, read once from the bundled catalog. */
+  readonly coordinatorRoster?: CoordinatorRoster;
   readonly agentReferenceProjection: NonNullable<
     ProductionAgentProductCapabilities['inputPreparation']['agentReferenceProjection']
   >;
@@ -172,7 +181,12 @@ export function createProductionSessionComposition(
     logger: input.logger,
   });
   const preparation = createProductionAgentPreparation({
-    configBuilder: product.preparation.configBuilder,
+    configBuilder: {
+      ...product.preparation.configBuilder,
+      // One decision for this whole assembly: the Agent Host's store and the PTC
+      // prompt line that names it read this same getter, so they cannot disagree.
+      ptcStoreRequested: createPtcStoreDecision(product.preparation.configBuilder.config()),
+    },
     modelResolver: modelSystem.resolver,
   });
   const bunnyStore = openBunnyStoreLazily({ dataDir: input.dataDir, nowMs: input.nowMs });
@@ -195,7 +209,14 @@ export function createProductionSessionComposition(
       rootAgents: [BUNNY_AGENT_NAME],
       ...initializeBunnySpaceReview({ review: input.safety }),
     }),
+    ...(input.coordinatorRoster ? { coordinatorRoster: input.coordinatorRoster } : {}),
     sourceProjectionEnabled: isLocalSourceProvenanceEnabled(input.runtimeOwnerKind),
+    messageWriteObservers: [
+      createMessageSearchIndexObserver({
+        spaces: createBunnyStoreSearchSpaceLinks(bunnyDb),
+        descriptions: storedMediaDescriptions(bunnyDb),
+      }),
+    ],
     dataDir: input.dataDir,
     agents: input.agentSessionPorts.directory,
     rootAgents: input.agentSessionPorts.roots,

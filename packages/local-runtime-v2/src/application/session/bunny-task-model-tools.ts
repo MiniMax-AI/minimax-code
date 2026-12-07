@@ -31,8 +31,8 @@ function taskModelError(code: string, message: string): Error {
 }
 
 /**
- * Bunny's read and write of the task model. The user decides the model
- * (MCT-202611-KWIJTTR0): a name is saved only when it is exactly a catalog model's name, id or
+ * Bunny's read and write of the task model. The user decides the model:
+ * a name is saved only when it is exactly a catalog model's name, id or
  * provider/model, never the nearest one, and anything else leaves the setting as it was.
  */
 export function taskModelTools(

@@ -4394,3 +4394,110 @@ describe("runtime services primary family execution identity", () => {
     expect(info).not.toHaveBeenCalled();
   });
 });
+
+describe("0.8.5 PTC and Bunny composition wiring", () => {
+  it("resolves Session tool-call mode policy from PtcConfigView surface defaults and overrides", async () => {
+    const { createSessionToolCallModePolicy } = await import(
+      "./application/session/session-tool-call-mode-policy.js"
+    );
+    const { decideToolCallMode } = await import(
+      "./service/session-system/sessions/support/tool-call-mode.js"
+    );
+
+    const surfaceDefaultPolicy = createSessionToolCallModePolicy(() => ({
+      ptcSurfaceDefault: true,
+      beta: { ptc: true },
+    }));
+    expect(surfaceDefaultPolicy.current()).toEqual({
+      mode: "ptc",
+      source: "build",
+    });
+    expect(decideToolCallMode(surfaceDefaultPolicy, undefined).fields).toEqual({
+      toolCallMode: "ptc",
+    });
+
+    const launchDisabledPolicy = createSessionToolCallModePolicy(() => ({
+      ptcSurfaceDefault: true,
+      explicitPtc: false,
+      beta: { ptc: false },
+    }));
+    expect(launchDisabledPolicy.current()).toEqual({
+      mode: "native",
+      source: "user",
+    });
+    expect(decideToolCallMode(launchDisabledPolicy, undefined).fields).toEqual({
+      toolCallMode: "native",
+    });
+  });
+
+  it("resolves built-in prompt assets from module-relative paths even outside the repo cwd", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { resolveBuiltinPromptAssetsDir } = await import(
+      "./service/prompt-config/managed-desktop-prompts.js"
+    );
+
+    const prevCwd = process.cwd();
+    const prevEnv = process.env.MAVIS_BUILTIN_AGENTS_V2_DIR;
+    const emptyDir = mkdtempSync(join(tmpdir(), "mcode-prompt-assets-cwd-"));
+    delete process.env.MAVIS_BUILTIN_AGENTS_V2_DIR;
+    try {
+      process.chdir(emptyDir);
+      const resolved = await resolveBuiltinPromptAssetsDir();
+      expect(resolved).toMatch(/assets[\/]agents$/u);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevEnv !== undefined) {
+        process.env.MAVIS_BUILTIN_AGENTS_V2_DIR = prevEnv;
+      }
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wires ptcStoreRequested, ptcScripts, coordinatorRoster, and messageWriteObservers into runtime services", async () => {
+    const compatibility = defaultCompatibility();
+    const prevConfig = compatibility.agentHost.preparation.configBuilder.config;
+    compatibility.agentHost.preparation.configBuilder.config = () => ({
+      ...prevConfig(),
+      ptcSurfaceDefault: true,
+      beta: { ptc: true, ptcScripts: true, ptcStore: true },
+    });
+    mocked.agentService.listBuiltinDefinitions.mockResolvedValueOnce([
+      {
+        name: "bunny",
+        coordination: { role: "coordinator" },
+      } as never,
+    ]);
+
+    const services = await createRuntimeServices({
+      db: {} as AppDb,
+      dataDir: "/data/ptc-bunny",
+      logger: noopLogger,
+      scheduler: {} as SchedulerClient,
+      eventBus: new EventBus<GlobalEvent>(),
+      compatibility,
+      agentService: localAgentService,
+    });
+
+    try {
+      const prepBuilder = mocked.agentPreparationOptions?.["configBuilder"] as
+        | { readonly ptcStoreRequested?: () => boolean }
+        | undefined;
+      expect(prepBuilder?.ptcStoreRequested?.()).toBe(true);
+      expect(mocked.agentHostOptions?.["ptcScripts"]).toBeDefined();
+      expect(typeof mocked.agentHostOptions?.["ptcScriptCatalog"]).toBe(
+        "function",
+      );
+      const roster = mocked.sessionOptions?.["coordinatorRoster"] as
+        | { coordinationOf(name: string): { role: string } | undefined }
+        | undefined;
+      expect(roster?.coordinationOf("bunny")).toEqual({ role: "coordinator" });
+      expect(
+        Array.isArray(mocked.sessionOptions?.["messageWriteObservers"]),
+      ).toBe(true);
+    } finally {
+      await services.close();
+    }
+  });
+});

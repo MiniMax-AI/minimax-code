@@ -21,8 +21,8 @@ export interface AgentDeletePorts {
  * recovery path for an Agent whose `agent.md` no longer parses.
  *
  * Without the recovery branch, the lookup's `AgentConfigError` makes deletion
- * 500 as well and the user has no in-product way to remove the broken Agent
- * (MCT-202609-DBH04Q6E). Skipping the `isBuiltin` gate on that branch is safe
+ * 500 as well and the user has no in-product way to remove the broken Agent.
+ * Skipping the `isBuiltin` gate on that branch is safe
  * by construction: `repository.get()` resolves trusted builtin rows from the
  * DB without parsing user files, so an `AgentConfigError` can only originate
  * from the custom canonical parse path — the name is necessarily not a

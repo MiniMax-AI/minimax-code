@@ -323,7 +323,7 @@ function userTurnAttachmentPaths(messages: readonly unknown[]): string[] {
  * A list the assigner named is used as given, and the caller has already refused an unreadable
  * one. An empty list is the assigner saying "none". Naming nothing hands the task every readable
  * file the user attached in the dispatching Turn: the assigner sees those files, yet in practice
- * leaves the parameter out and only describes them in words (MCT-202611-RGZGEAHO), and a task
+ * leaves the parameter out and only describes them in words, and a task
  * that works from a description of a screenshot cannot check what the screenshot shows. A Turn
  * that dispatches several tasks hands each of them these files.
  *

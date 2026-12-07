@@ -1047,8 +1047,8 @@ export function composeBunnyOwners(
         displayName: async (name) => (await options.agentService.get(name)).displayName,
         currentRoot: async (name) =>
           (await sessionSystem.sessions.root.getRootSessionByAgent(name)).sessionId,
-        // `mavis`, or `main` on an install upgraded from a version that never seeded `mavis`
-        // (MCT-202611-A95KOAXJ). Any other Agent is used as named.
+        // `mavis`, or `main` on an install upgraded from a version that never seeded `mavis`.
+        // Any other Agent is used as named.
         taskAgent: async (named) => {
           const requested = named?.trim() || options.agentService.defaultExecutionAgentName;
           const primary = await options.agentService.resolvePrimaryExecutionIdentity(requested);

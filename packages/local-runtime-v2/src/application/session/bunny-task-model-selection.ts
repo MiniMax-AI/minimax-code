@@ -58,7 +58,7 @@ export function withTaskModelCheck(owners: BunnyTaskModelOwners, logger: PluginS
  * The model a task Bunny dispatches runs on: the task model the user saved, else Apollo's
  * `agent_config.bunny.default_task_model` while the setting was never written at all, else the
  * Runtime default; with the task default effort when none was chosen (requirement 5.1). Only the
- * user picks it: a model named on Bunny's behalf is ignored (MCT-202611-KWIJTTR0). A task model the
+ * user picks it: a model named on Bunny's behalf is ignored. A task model the
  * user saved, or cleared on purpose, is never replaced by the remote default.
  * Other assigners keep the model they named.
  */

@@ -2,8 +2,8 @@
  * Structured shortening of a run_code return value that does not fit the
  * outer result (PTC_LIMITS.maxOuterResultBytes, 64 KiB).
  *
- * Keeping only the beginning drops whole array elements: in MCT-202611-AVPBFEFS
- * a program returned four concurrent web_search results as one array, and the
+ * Keeping only the beginning drops whole array elements: when
+ * a program returned four concurrent web_search results as one array, the
  * hits in the second search plus the third and fourth searches never reached
  * the model. Instead the value is re-rendered from its JSON tree, trying in
  * order until it fits:

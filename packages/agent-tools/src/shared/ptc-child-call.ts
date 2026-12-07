@@ -10,7 +10,7 @@
  * value reaches the model, and that is cut at 64 KiB (harness runner/ptc
  * run-code-tool.ts). So child calls skip these caps and the program gets the
  * whole result; with a cut copy it had to page the same data in many small
- * calls (MCT-202610-WU32LQU4: 92 reads of one session). The size of a child
+ * calls (for example, 92 reads of one session). The size of a child
  * result is bounded by the PTC bridge instead (16 MiB per result, harness
  * execution/ptc/contracts.ts). Without `parentToolCallId` every tool keeps
  * its caps, text and details unchanged.

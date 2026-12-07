@@ -150,7 +150,7 @@ describe('runtime-allocated workspace grant', () => {
  * Contract between the runtime's grant sources and the real permission
  * engine: every path the runtime hands the Agent inside its private data
  * directory is readable with the resolved grant, and nothing next to it is.
- * MCT-202610-A2VA9DM3: the default Session workspace and an attachment were
+ * Without these grants, the default Session workspace and an attachment were
  * refused, the ask could not be auto-approved, and the turn waited for hours.
  */
 describe('runtime-handed paths with the real permission engine', () => {
@@ -464,7 +464,7 @@ describe('Bunny emergency rebuild files with the real permission engine', () => 
  * A Plugin Skill tells the Agent to read files next to its SKILL.md
  * (`references/*.md`). The Skill tool hands the Agent that location inside
  * the private data directory (`v2/plugin-cache/official/<digest>/skills/<skill>`).
- * MCT-202611-EF8GPZ1N: every such read was a private-data ask that Auto mode
+ * Without this grant, every such read was a private-data ask that Auto mode
  * could not approve, so @video-creater never started generating.
  */
 describe('Plugin Skills with the real permission engine', () => {
@@ -548,7 +548,7 @@ describe('Plugin Skills with the real permission engine', () => {
  * A Plugin Agent's prompt names files in its package through `${PLUGIN_ROOT}`,
  * which the runtime expands to the package root inside the private data
  * directory (`v2/plugin-cache/official/<digest>`). The Task Session running
- * that Agent reads its package; nothing else does (MCT-202611-EF8GPZ1N review).
+ * that Agent reads its package; nothing else does.
  */
 describe('Plugin Agent package with the real permission engine', () => {
   let root = '';

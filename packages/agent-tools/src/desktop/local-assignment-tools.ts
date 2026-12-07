@@ -35,7 +35,7 @@ export function assignmentOriginChannel(
 /**
  * Where a task created in this Turn answers: the Turn's own IM chat, or else the chat a task
  * report or verdict Turn answers in. Without the second, a fix task Bunny created while
- * reporting to a Feishu chat reported only to the desktop (MCT-202611-KTD5Z1PY).
+ * reporting to a Feishu chat reported only to the desktop.
  * `assignment_send` keeps reading only the Turn's own chat: a send from a report Turn must not
  * move another task's replies. Nor does a takeover read the report's chat: the runtime keeps the
  * chat of the task it takes over (`followUpOrigin`), which a report Turn must not override.
@@ -167,7 +167,7 @@ const reviewOfProperty = (description: string) =>
 /**
  * The files a new task starts with, as local paths. Left out, the runtime hands the task every
  * file the user attached in this Turn: Bunny sees those files but rarely names them, and a task
- * that only gets a description of a screenshot cannot check it (MCT-202611-RGZGEAHO). An empty
+ * that only gets a description of a screenshot cannot check it. An empty
  * list is how Bunny says "none". The runtime registers each path as an asset of the task's own
  * Session, so the task reads its own copy and never the assigner's.
  */
@@ -377,8 +377,8 @@ const CLAIM_VERDICT_TRIGGER =
 /**
  * `additionalProperties: false` is load-bearing here, unlike the `task` tool that deliberately
  * leaves it off (see `TASK_TOOL_DESCRIPTION`). `send_to_user` is where a model ends its turn, so a
- * second tool call smuggled in as an extra key (`invoke name="run_code"`, MCT-202611-TPXWEI01,
- * MCT-202611-ZVTHNHAF) used to pass validation with the key silently dropped: the model read the
+ * second tool call smuggled in as an extra key (`invoke name="run_code"`)
+ * used to pass validation with the key silently dropped: the model read the
  * success and reported a dispatch that never happened. Rejecting the call makes the model resend
  * it properly instead. Pi's `validateToolArguments` does not strip unknown keys, so the schema
  * alone is enough to turn this into a retryable error.
@@ -428,8 +428,7 @@ export interface SendToUserDelivery {
  * Display projection, the preemption notice and the plain-text follow-up all read this
  * one answer. Painting at the Start frame happens before Pi validates, so a call the
  * schema rejects must not paint: the model gets the validation error and resends, and
- * the rejected copy would otherwise stay on screen beside the resent one
- * (MCT-202611-NYQBDYSW).
+ * the rejected copy would otherwise stay on screen beside the resent one.
  */
 export function readSendToUserDelivery(args: unknown): SendToUserDelivery | undefined {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined;
@@ -502,7 +501,7 @@ function computerUseRefusal(
 
 /**
  * The task model is the user's choice in Bunny settings, never Bunny's: the tool takes no
- * `model`. A stale call that still sends one is not forwarded (MCT-202611-KWIJTTR0).
+ * `model`. A stale call that still sends one is not forwarded.
  */
 export function buildLocalAssignmentTools(deps: {
   sessionAdapter: LocalMavisSessionAdapter;

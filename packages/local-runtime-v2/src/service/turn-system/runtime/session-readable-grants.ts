@@ -15,9 +15,8 @@ import { pluginAgentKey } from '@mavis/harness';
  *
  * Rule: a feature that hands the Agent a path under the private data directory
  * must register a source, or every read of that path becomes an ask nobody
- * expects (MCT-202610-E6ZLNV7Z: tool outputs; MCT-202610-A2VA9DM3: attachments
- * and the default Session workspace; MCT-202611-EF8GPZ1N: Plugin Skill files and
- * a Plugin Agent's package).
+ * expects (tool outputs, attachments and the default Session workspace,
+ * Plugin Skill files, and a Plugin Agent's package).
  *
  * Sources only name candidate paths. The engine enforces the boundary: a grant
  * must be strictly inside the private tree and reached without a symlink, and
@@ -292,7 +291,7 @@ export function emergencyFilesGrantSource(input: {
  * running Turns captured. The Skill tool hands the Agent its SKILL.md location,
  * which for an official or local Plugin lies inside the private data directory
  * (`v2/plugin-cache/official/<digest>/skills/<skill>`), and the Skill tells
- * the Agent to read the files next to it (MCT-202611-EF8GPZ1N: `references/`).
+ * the Agent to read the files next to it (such as `references/`).
  *
  * Scope: that view holds the Skills of every Plugin enabled when the Turn
  * started, not only the ones the Agent loaded, and the Skill tool's per-Agent
