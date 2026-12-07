@@ -83,5 +83,5 @@ function isPeerSessionOrigin(
 }
 
 function neutralizeEnvelope(content: string): string {
-  return content.replace(/<\s*\/?\s*cross-session-message/gi, (tag) => tag.replace('<', '&lt;'));
+  return content.replace(/<\s*(?:\/\s*)?cross-session-message/gi, (tag) => `&lt;${tag.slice(1)}`);
 }

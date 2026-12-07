@@ -424,24 +424,40 @@ export function fallbackSessionTitle(userMessage: string): string {
   return Array.from(userMessage.replace(/\s+/gu, ' ').trim()).slice(0, TITLE_MAX_LEN).join('');
 }
 
+const SESSION_REFERENCE_OPEN = '<session-reference>';
+const SESSION_REFERENCE_CLOSE = '</session-reference>';
+
+function replaceSessionReferenceBlocks(input: string): string {
+  let out = '';
+  let cursor = 0;
+  for (;;) {
+    const start = input.indexOf(SESSION_REFERENCE_OPEN, cursor);
+    if (start === -1) break;
+    const payloadStart = start + SESSION_REFERENCE_OPEN.length;
+    const end = input.indexOf(SESSION_REFERENCE_CLOSE, payloadStart);
+    if (end === -1) break;
+    out += input.slice(cursor, start);
+    try {
+      const reference: unknown = JSON.parse(input.slice(payloadStart, end));
+      if (
+        reference &&
+        typeof reference === 'object' &&
+        'title' in reference &&
+        typeof reference.title === 'string'
+      ) {
+        out += reference.title.trim();
+      }
+    } catch {
+      // Malformed payload projects as empty text.
+    }
+    cursor = end + SESSION_REFERENCE_CLOSE.length;
+  }
+  return out + input.slice(cursor);
+}
+
 export function stripSessionTitleInjectedTags(input: string): string {
   // Project the visible Session name before model prompting or fallback truncation.
-  const withoutSessionReferences = input.replace(
-    /<session-reference>([\s\S]*?)<\/session-reference>/gu,
-    (_match, payload: string) => {
-      try {
-        const reference: unknown = JSON.parse(payload);
-        return reference &&
-          typeof reference === 'object' &&
-          'title' in reference &&
-          typeof reference.title === 'string'
-          ? reference.title.trim()
-          : '';
-      } catch {
-        return '';
-      }
-    },
-  );
+  const withoutSessionReferences = replaceSessionReferenceBlocks(input);
   const withoutInjectedTags = withoutSessionReferences.replace(INJECTED_TAG_RE, '');
   return parseAgentReferences(withoutInjectedTags)
     .segments.map((segment) =>

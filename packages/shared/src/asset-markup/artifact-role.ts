@@ -79,15 +79,43 @@ export function declaredArtifactRole(
   }
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
+function collapseSlashes(value: string): string {
+  let out = '';
+  let previousSlash = false;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index]!;
+    const isSlash = char === '/' || char === '\\';
+    if (isSlash) {
+      if (!previousSlash) out += '/';
+      previousSlash = true;
+    } else {
+      out += char;
+      previousSlash = false;
+    }
+  }
+  return out;
+}
+
+function trimLeadingDotSlashes(value: string): string {
+  let start = 0;
+  while (value.startsWith('./', start)) start += 2;
+  return value.slice(start);
+}
+
 function normalizedArtifactPath(path: string): string {
   const trimmed = path.trim();
-  if (isHttpUrl(trimmed)) return trimmed.replace(/\/+$/, '');
-  const localPath = trimmed
-    .replace(/^file:\/\//i, '')
-    .replace(/\\/g, '/')
-    .replace(/\/{2,}/g, '/')
-    .replace(/^(\.\/)+/, '')
-    .replace(/\/+$/, '');
+  if (isHttpUrl(trimmed)) return trimTrailingSlashes(trimmed);
+  const withoutScheme =
+    trimmed.length >= 7 && trimmed.slice(0, 7).toLowerCase() === 'file://'
+      ? trimmed.slice(7)
+      : trimmed;
+  const localPath = trimTrailingSlashes(trimLeadingDotSlashes(collapseSlashes(withoutScheme)));
   return /^[A-Za-z]:\//u.test(localPath) ? normalizeAssetPathKey(localPath) : localPath;
 }
 

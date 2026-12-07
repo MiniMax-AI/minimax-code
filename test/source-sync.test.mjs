@@ -242,6 +242,9 @@ test('performance request audit rejects truncated wire history and empty tool re
     { role: 'assistant', content: 'full history', tool_calls: [{ id: 'call_long_run_1', function: { name: 'bash', arguments: '{"command":"ls"}' } }] },
     { role: 'tool', tool_call_id: 'call_long_run_1', content: 'README.txt\n' }];
   assert.doesNotThrow(() => validateRequest({ messages }, responses, 2, process.cwd(), 'task'));
+  const catalogMsg = { role: 'user', content: '<system-reminder>\n<deferred-tool-catalog>\nThese tools are available on demand.\n</deferred-tool-catalog>\n</system-reminder>' };
+  assert.doesNotThrow(() => validateRequest({ messages: [catalogMsg, ...messages] }, responses, 2, process.cwd(), 'task'));
+  assert.throws(() => validateRequest({ messages: [catalogMsg, catalogMsg, ...messages] }, responses, 2, process.cwd(), 'task'), /task changed|conversation length/);
   assert.throws(() => validateRequest({ messages: messages.slice(0, 1) }, responses, 2, process.cwd(), 'task'), /conversation length/);
   assert.throws(() => validateRequest({ messages: [] }, responses, 1, process.cwd(), 'task'), /conversation length/);
   assert.throws(() => validateRequest({ messages: [messages[0], messages[2], messages[1]] }, responses, 2, process.cwd(), 'task'), /order changed/);

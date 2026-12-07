@@ -24,6 +24,18 @@ export function truncateConsoleValue(value: string, maxChars: number): string {
   return value.length <= maxChars ? value : `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
+function stripUrlQueryAndHash(value: string): string {
+  const queryIndex = value.indexOf('?');
+  const hashIndex = value.indexOf('#');
+  const cutIndex =
+    queryIndex === -1
+      ? hashIndex
+      : hashIndex === -1
+        ? queryIndex
+        : Math.min(queryIndex, hashIndex);
+  return cutIndex === -1 ? value : value.slice(0, cutIndex);
+}
+
 export function stripDiagnosticUrlSecrets(value: string): string {
   try {
     const url = new URL(value);
@@ -33,7 +45,7 @@ export function stripDiagnosticUrlSecrets(value: string): string {
     url.hash = '';
     return url.toString();
   } catch {
-    return value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1').replace(/[?#].*$/u, '');
+    return stripUrlQueryAndHash(value.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/iu, '$1'));
   }
 }
 

@@ -60,7 +60,15 @@ export interface OutboundMediaRef {
 const DELIVER_ASSETS_RE = /<(deliver-assets|deliver_assets)\b[^>]*>([\s\S]*?)<\/\1>/g;
 const ITEM_RE = /<item>([\s\S]*?)<\/item>/g;
 const MEDIA_TAG_RE = /<media\s+([^>]*?)\/>/g;
-const MEDIA_ATTR_RE = /(\w+)="([^"]*)"/g;
+
+function isAsciiWordCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
 
 function decodeAssetMarkupText(value: string): string {
   return value
@@ -147,13 +155,24 @@ function finalizeRef(ref: {
 /** Parse a self-closing `<media ... />` attribute string into a ref. */
 function parseMediaAttrs(attrString: string): OutboundMediaRef | null {
   const attrs: Record<string, string> = {};
-  MEDIA_ATTR_RE.lastIndex = 0;
-  let attrMatch: RegExpExecArray | null;
-  while ((attrMatch = MEDIA_ATTR_RE.exec(attrString)) !== null) {
-    const [, key, value] = attrMatch;
-    if (key && value !== undefined) {
-      attrs[key] = decodeAssetMarkupText(value);
+  let cursor = 0;
+  while (cursor < attrString.length) {
+    const eqQuote = attrString.indexOf('="', cursor);
+    if (eqQuote === -1) break;
+    let keyStart = eqQuote;
+    while (keyStart > cursor && isAsciiWordCode(attrString.charCodeAt(keyStart - 1))) {
+      keyStart -= 1;
     }
+    if (keyStart === eqQuote) {
+      cursor = eqQuote + 1;
+      continue;
+    }
+    const closeQuote = attrString.indexOf('"', eqQuote + 2);
+    if (closeQuote === -1) break;
+    const key = attrString.slice(keyStart, eqQuote);
+    const value = attrString.slice(eqQuote + 2, closeQuote);
+    attrs[key] = decodeAssetMarkupText(value);
+    cursor = closeQuote + 1;
   }
 
   const src = attrs['src']?.trim();

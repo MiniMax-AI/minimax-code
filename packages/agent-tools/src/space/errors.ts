@@ -93,6 +93,18 @@ export function toSpaceError(error: unknown): SpaceError {
 }
 
 /** Pre-signed URLs, bearer tokens and OAuth token-shaped strings never reach the model. */
+function stripUrlQueryAndHash(value: string): string {
+  const queryIndex = value.indexOf('?');
+  const hashIndex = value.indexOf('#');
+  const cutIndex =
+    queryIndex === -1
+      ? hashIndex
+      : hashIndex === -1
+        ? queryIndex
+        : Math.min(queryIndex, hashIndex);
+  return cutIndex === -1 ? value : value.slice(0, cutIndex);
+}
+
 export function sanitizeMessage(message: string): string {
   return message
     .replace(/https?:\/\/[^\s"'<>]+/giu, (url) => {
@@ -100,7 +112,7 @@ export function sanitizeMessage(message: string): string {
         const parsed = new URL(url);
         return `${parsed.origin}${parsed.pathname}`;
       } catch {
-        return url.replace(/[?#].*$/u, '');
+        return stripUrlQueryAndHash(url);
       }
     })
     .replace(/\bBearer\s+[^\s"',;]+/giu, 'Bearer <redacted>')

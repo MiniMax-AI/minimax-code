@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, scryptSync } from 'node:crypto';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, Context, Model, SimpleStreamOptions } from '@earendil-works/pi-ai';
 
@@ -340,7 +340,12 @@ function buildCalibrationCredentialScopes(
     .filter(([key]) => !REQUEST_CONTEXT_HEADERS.has(key))
     .sort(([left], [right]) => left.localeCompare(right));
   const credential = createHash('sha256')
-    .update(safeJsonStringify({ apiKey: options.apiKey ?? '', headers: normalizedHeaders }))
+    .update(
+      safeJsonStringify({
+        credential: credentialFingerprint(options.apiKey),
+        headers: fingerprintHeaders(normalizedHeaders),
+      }),
+    )
     .digest('hex');
   const isManagedOAuth =
     options.apiKey === MANAGED_PROVIDER_API_KEY_PLACEHOLDER &&
@@ -351,9 +356,11 @@ function buildCalibrationCredentialScopes(
   const transient = createHash('sha256')
     .update(
       safeJsonStringify({
-        apiKey: options.apiKey,
-        headers: normalizedHeaders.map(([key, value]): [string, string] =>
-          MANAGED_ROTATING_AUTH_HEADERS.has(key) ? [key, MANAGED_OAUTH_SCOPE_MARKER] : [key, value],
+        credential: credentialFingerprint(options.apiKey),
+        headers: fingerprintHeaders(
+          normalizedHeaders.map(([key, value]): [string, string] =>
+            MANAGED_ROTATING_AUTH_HEADERS.has(key) ? [key, MANAGED_OAUTH_SCOPE_MARKER] : [key, value],
+          ),
         ),
       }),
     )
@@ -393,4 +400,27 @@ function safeJsonStringify(value: unknown): string {
   } catch {
     return '[unserializable]';
   }
+}
+
+const SENSITIVE_AUTH_HEADERS = new Set([
+  'authorization',
+  'token',
+  'x-api-key',
+  'x-goog-api-key',
+  'proxy-authorization',
+]);
+
+function credentialFingerprint(secret: string | undefined): string {
+  if (!secret) return '';
+  return scryptSync(secret, 'mcode-remote-token-counter', 16, { N: 1024 }).toString('hex');
+}
+
+function fingerprintHeaders(
+  headers: ReadonlyArray<readonly [string, string]>,
+): Array<[string, string]> {
+  return headers.map(([key, value]): [string, string] =>
+    SENSITIVE_AUTH_HEADERS.has(key) && value !== MANAGED_OAUTH_SCOPE_MARKER
+      ? [key, credentialFingerprint(value)]
+      : [key, value],
+  );
 }

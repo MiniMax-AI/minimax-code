@@ -75,28 +75,33 @@ export function parseWatchInterval(input: string): ParsedInterval {
 }
 
 function parseDurationSeconds(raw: string, original: string): number {
-  // Match all <number><unit> tuples; reject anything left over.
-  const matches: RegExpExecArray[] = [];
-  const re = /(\d+)([smhdw])/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    matches.push(m);
+  // Linearly scan contiguous <number><unit> tuples; reject anything left over.
+  const tuples: Array<readonly [string, string]> = [];
+  let cursor = 0;
+  while (cursor < raw.length) {
+    let digitEnd = cursor;
+    while (digitEnd < raw.length) {
+      const code = raw.charCodeAt(digitEnd);
+      if (code < 48 || code > 57) break;
+      digitEnd += 1;
+    }
+    const unit = raw[digitEnd];
+    if (digitEnd === cursor || !unit || !Object.hasOwn(SECONDS_PER_UNIT, unit)) {
+      throw new Error(
+        `Cannot parse interval "${original}". Use forms like "30s", "5m", "1h30m", or a cron expression.`,
+      );
+    }
+    tuples.push([raw.slice(cursor, digitEnd), unit]);
+    cursor = digitEnd + 1;
   }
-  if (matches.length === 0) {
-    throw new Error(
-      `Cannot parse interval "${original}". Use forms like "30s", "5m", "1h30m", or a cron expression.`,
-    );
-  }
-  const consumed = matches.reduce((acc, mm) => acc + mm[0].length, 0);
-  if (consumed !== raw.length) {
+  if (tuples.length === 0) {
     throw new Error(
       `Cannot parse interval "${original}". Use forms like "30s", "5m", "1h30m", or a cron expression.`,
     );
   }
   let total = 0;
-  for (const mm of matches) {
-    const value = parseInt(mm[1]!, 10);
-    const unit = mm[2]!;
+  for (const [digits, unit] of tuples) {
+    const value = parseInt(digits, 10);
     const factor = SECONDS_PER_UNIT[unit];
     if (!factor) {
       throw new Error(`Unknown duration unit "${unit}" in "${original}".`);
