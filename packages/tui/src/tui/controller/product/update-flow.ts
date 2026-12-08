@@ -104,18 +104,12 @@ export class TuiUpdateFlow {
     if (this.stopped || requestSequence !== this.requestSequence) return;
 
     if (plan.kind === 'current') {
-      this.options.append(
-        plan.source === 'managed-installer'
-          ? `MCode ${plan.currentVersion} is current on ${plan.channel}.`
-          : `MCode ${plan.currentVersion} is current on @${plan.packageTag}.`,
-      );
+      this.options.append(`MCode ${plan.currentVersion} is current on @${plan.packageTag}.`);
       return;
     }
     if (plan.kind === 'ahead') {
       this.options.append(
-        `MCode ${plan.currentVersion} is newer than ${
-          plan.source === 'managed-installer' ? plan.channel : `@${plan.packageTag}`
-        } ${plan.latestVersion}.`,
+        `MCode ${plan.currentVersion} is newer than @${plan.packageTag} ${plan.latestVersion}.`,
       );
       return;
     }

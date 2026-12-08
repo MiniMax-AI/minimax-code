@@ -52,8 +52,7 @@ declare const __TUI_NPM_DIST_TAG__: McodeNpmDistTag | undefined;
 export type McodePackageManagerInstallSource =
   'npm-global' | 'npm-prefix' | 'pnpm-global' | 'yarn-global' | 'bun-global';
 
-export type McodeInstallSource =
-  'managed-installer' | McodePackageManagerInstallSource | 'unsupported';
+export type McodeInstallSource = McodePackageManagerInstallSource | 'unsupported';
 
 export interface McodePackageManagerCommand {
   readonly executable: string;
@@ -90,40 +89,25 @@ export interface ResolveLatestMcodeRegistryVersionDependencies {
 }
 
 export interface DetectMcodeInstallSourceDependencies {
-  readonly installRoot: string;
   readonly platform: NodeJS.Platform;
   readonly packageRoot: () => string | undefined;
   readonly npmGlobalPrefix: () => Promise<string>;
-  readonly managedInstall: (installRoot: string) => boolean;
   readonly prefixInstall: () => McodeNpmPrefixInstall | undefined;
 }
 
-export function isManagedMcodeInstallRoot(installRoot: string): boolean {
-  const metadataFile = path.join(installRoot, 'install.json');
-  try {
-    const metadata = JSON.parse(readFileSync(metadataFile, 'utf8')) as Record<string, unknown>;
-    return metadata.product === 'minimax-code' && metadata.updateOwner === 'mcode-installer';
-  } catch {
-    return false;
-  }
-}
-
 export async function detectMcodeInstallSource(
-  dependencies: Partial<DetectMcodeInstallSourceDependencies> & { installRoot: string },
+  dependencies: Partial<DetectMcodeInstallSourceDependencies> = {},
 ): Promise<McodeInstallSource> {
   const platform = dependencies.platform ?? process.platform;
   const resolved: DetectMcodeInstallSourceDependencies = {
-    installRoot: dependencies.installRoot,
     platform,
     packageRoot: dependencies.packageRoot ?? resolveMcodePackageRoot,
     npmGlobalPrefix:
       dependencies.npmGlobalPrefix ??
       (() => runText(platform === 'win32' ? 'npm.cmd' : 'npm', ['prefix', '--global'])),
-    managedInstall: dependencies.managedInstall ?? isManagedMcodeInstallRoot,
     prefixInstall: dependencies.prefixInstall ?? resolveMcodeNpmPrefixInstall,
   };
 
-  if (resolved.managedInstall(resolved.installRoot)) return 'managed-installer';
   if (resolved.prefixInstall()) return 'npm-prefix';
 
   const packageRoot = resolved.packageRoot();

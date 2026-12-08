@@ -14,12 +14,11 @@ import {
 export interface LocalPromptSnapshotSourceOptions {
   readonly config: Pick<PromptConfigService, 'capture' | 'captureBuiltin'>;
   readonly reader: PromptFileReader;
-  /** Complete remote bundle key set; optional local lookup candidates stay missing. */
-  readonly managedKeys: ReadonlySet<string>;
+  readonly managedKeys?: ReadonlySet<string>;
 }
 
 /**
- * Adapts the local encrypted prompt store to the host-neutral runtime port.
+ * Adapts packaged local prompt files to the host-neutral runtime port.
  * The opaque runtime snapshot is only a WeakMap key; prompt storage metadata
  * remains local to this adapter.
  */
@@ -41,12 +40,9 @@ export class LocalPromptSnapshotSource implements PromptSnapshotSource {
     if (!context) throw new TypeError('Prompt snapshot was not captured by this source.');
     try {
       const content = await this.options.reader.read(context, key);
-      if (content !== undefined) return { kind: 'found', content };
-      return context.storageMode === 'encrypted' && this.options.managedKeys.has(key)
-        ? { kind: 'invalid' }
-        : { kind: 'missing' };
+      return content !== undefined ? { kind: 'found', content } : { kind: 'missing' };
     } catch (error) {
-      if (context.storageMode === 'encrypted' || isPromptSnapshotInvalidError(error)) {
+      if (isPromptSnapshotInvalidError(error)) {
         return { kind: 'invalid' };
       }
       throw error;

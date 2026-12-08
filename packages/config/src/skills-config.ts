@@ -2,8 +2,7 @@
  * Skills external-source ingestion config (Unified Skill Ingestion).
  *
  * — user-authored skill directories that Mavis honours as external sources
- * independent of which runtime executes the agent session. See plan
- * `~/.claude/plans/ok-image-1-unified-tower.md`.
+ * independent of which runtime executes the agent session.
  *
  * Schema reasoning:
  *   - `enabled` master switch: legal/compliance kill-switch in case any

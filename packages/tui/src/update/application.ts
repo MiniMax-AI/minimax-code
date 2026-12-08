@@ -1,10 +1,4 @@
-import {
-  McodeUpdateService,
-  resolveMcodeInstallRoot,
-  type McodeUpdateApplyResult,
-  type McodeUpdateCheckResult,
-  type McodeUpdateRequest,
-} from './service.js';
+
 import {
   buildMcodePackageManagerCommand,
   bindMcodeNpmCommandToRuntime,
@@ -53,18 +47,6 @@ import {
   type McodeVersionedPrefixActivation,
 } from './versioned-prefix.js';
 
-interface ManagedUpdateService {
-  check(request?: McodeUpdateRequest): Promise<McodeUpdateCheckResult>;
-  apply(request?: McodeUpdateRequest): Promise<McodeUpdateApplyResult>;
-}
-
-interface McodeManagedUpdatePlan {
-  readonly source: 'managed-installer';
-  readonly currentVersion: string;
-  readonly latestVersion: string;
-  readonly channel: 'stable' | 'preview';
-}
-
 interface McodePackageManagerVersionPlan {
   readonly source: McodePackageManagerInstallSource;
   readonly currentVersion: string;
@@ -73,9 +55,6 @@ interface McodePackageManagerVersionPlan {
 }
 
 export type McodeUpdatePlan =
-  | (McodeManagedUpdatePlan & { readonly kind: 'current' })
-  | (McodeManagedUpdatePlan & { readonly kind: 'ahead' })
-  | (McodeManagedUpdatePlan & { readonly kind: 'available' })
   | (McodePackageManagerVersionPlan & { readonly kind: 'current' })
   | (McodePackageManagerVersionPlan & { readonly kind: 'ahead' })
   | {
@@ -103,7 +82,6 @@ export type McodeUpdateApplyOptions = McodePackageManagerRunOptions;
 
 export interface McodeUpdateApplicationOptions {
   readonly currentVersion: string;
-  readonly installRoot?: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly packageTag?: McodeNpmDistTag;
@@ -117,7 +95,6 @@ export interface McodeUpdateApplicationOptions {
 
 export interface McodeUpdateApplicationDependencies {
   readonly detectInstallSource: () => Promise<McodeInstallSource>;
-  readonly createManagedService: () => ManagedUpdateService;
   readonly resolveLatestPackageVersion: (tag: McodeNpmDistTag) => Promise<string>;
   readonly runPackageManager: (
     command: McodePackageManagerCommand,
@@ -159,7 +136,6 @@ export class McodeUpdateApplication {
   ) {
     this.currentVersion = options.currentVersion;
     const environment = options.environment ?? process.env;
-    const installRoot = options.installRoot ?? resolveMcodeInstallRoot(environment);
     const platform = options.platform ?? process.platform;
     this.platform = platform;
     this.environment = environment;
@@ -187,17 +163,8 @@ export class McodeUpdateApplication {
         dependencies.detectInstallSource ??
         (() =>
           detectMcodeInstallSource({
-            installRoot,
             platform,
             prefixInstall: () => this.prefixInstall,
-          })),
-      createManagedService:
-        dependencies.createManagedService ??
-        (() =>
-          new McodeUpdateService({
-            currentVersion: options.currentVersion,
-            installRoot,
-            environment,
           })),
       resolveLatestPackageVersion:
         dependencies.resolveLatestPackageVersion ??
@@ -250,16 +217,6 @@ export class McodeUpdateApplication {
 
   async inspect(): Promise<McodeUpdatePlan> {
     const source = await this.dependencies.detectInstallSource();
-    if (source === 'managed-installer') {
-      const result = await this.dependencies.createManagedService().check();
-      return {
-        kind: result.status,
-        source,
-        currentVersion: result.currentVersion,
-        latestVersion: result.latestVersion,
-        channel: result.channel,
-      };
-    }
     if (source === 'unsupported') {
       return {
         kind: 'manual',
@@ -335,24 +292,6 @@ export class McodeUpdateApplication {
   ): Promise<McodeUpdateOutcome> {
     if (plan.kind === 'manual' || plan.kind === 'current' || plan.kind === 'ahead') {
       throw new Error(`MCode update plan ${plan.kind} cannot be applied automatically.`);
-    }
-    if (plan.kind === 'available') {
-      const result = await this.dependencies.createManagedService().apply({
-        channel: plan.channel,
-        version: plan.latestVersion,
-        ...options,
-      });
-      return result.applied
-        ? {
-            applied: true,
-            message:
-              `MCode ${result.latestVersion} is installed. ` +
-              'Restart running MCode sessions to use it.',
-          }
-        : {
-            applied: false,
-            message: `MCode ${result.currentVersion} is already active.`,
-          };
     }
 
     if (plan.source === 'npm-prefix') {
