@@ -16,6 +16,7 @@
 
 - [Contributing](../CONTRIBUTING.md) · [Maintainers and review](maintainers.md) · [Security reporting](../SECURITY.md)
 - [Technical Report (PDF)](MiniMax_Code_Technical_Report.pdf): whole-system efficiency across Token, Attention, and Leverage layers.
+- [Technical Report walkthrough (HTML)](MiniMax-Code-Efficiency-Report.html): self-contained animated deck of the same report; download the file and open it in a browser.
 - [Architecture](architecture.md) · [Verification records](verification.md)
 
 ## Maintain and release
