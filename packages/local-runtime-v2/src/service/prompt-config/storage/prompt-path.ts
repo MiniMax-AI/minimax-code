@@ -28,17 +28,3 @@ export function promptPathWithin(root: string, relativePath: string): string {
   }
   return target;
 }
-
-export function promptCacheDirectoryName(cacheId: string): string {
-  const value = cacheId.startsWith('sha256:') ? cacheId.slice('sha256:'.length) : cacheId;
-  if (!/^[a-f0-9]{64}$/u.test(value)) {
-    throw new PromptConfigError('PROMPT_CACHE_ID_INVALID', 'Prompt cache identifier is invalid');
-  }
-  return value;
-}
-
-export function assertPromptScope(scopeId: string): void {
-  if (!/^[A-Za-z0-9_-]{1,160}$/u.test(scopeId)) {
-    throw new PromptConfigError('PROMPT_SCOPE_INVALID', 'Prompt storage scope is invalid');
-  }
-}

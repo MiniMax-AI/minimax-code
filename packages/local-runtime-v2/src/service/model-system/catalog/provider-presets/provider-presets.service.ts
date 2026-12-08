@@ -1,4 +1,4 @@
-import { getRuntimeRegion } from '@mavis/config';
+import { getRuntimeRegion, isBackgroundNetworkDisabled } from '@mavis/config';
 
 import type { ByokProviderPresetView, UserModelInputView } from '../../contracts.js';
 import { normalizeProviderBaseUrl } from '../../connectivity/provider-request.js';
@@ -88,6 +88,7 @@ export class ProviderPresetCatalog {
   }
 
   private startRefresh(): void {
+    if (isBackgroundNetworkDisabled()) return;
     if (refreshInFlight.has(this.refreshKey)) return;
     refreshAttemptedAt.set(this.refreshKey, (this.options.now ?? Date.now)());
     refreshInFlight.set(
@@ -147,6 +148,7 @@ export class ProviderPresetCatalog {
 async function resolvePinnedProviderIds(
   options: Parameters<typeof fetchPinnedProviderIdsConfig>[0],
 ): Promise<readonly string[] | undefined> {
+  if (!options.fetchImpl || isBackgroundNetworkDisabled()) return undefined;
   try {
     return parsePinnedProviderIds(await fetchPinnedProviderIdsConfig(options));
   } catch {

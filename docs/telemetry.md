@@ -20,6 +20,8 @@ MCODE_DISABLE_TELEMETRY=1 mcode
 DO_NOT_TRACK=1 mcode
 ```
 
+Setting `MCODE_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, or `MCODE_OFFLINE=1` also suppresses automatic startup update checks and background model-catalog refreshes (falling back to the cached or bundled catalog snapshot). Explicit commands such as `mcode update` and `/update` still run when invoked.
+
 Inspect the effective setting of every channel with `mcode telemetry status`. Run `mcode telemetry preview` to see a representative decoded usage-event request. Preview does not send a request. When usage telemetry is disabled, preview shows `request: null`, independently of the metrics and diagnostics settings.
 
 ## Usage-event data sent

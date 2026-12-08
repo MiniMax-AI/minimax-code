@@ -1,14 +1,10 @@
-import { getRuntimeBuildEnv, getRuntimeRegion } from '@mavis/config';
 import {
   BoundedInternalTurnPromptReadRegistry,
   type InternalTurnPromptReadRegistry,
   type PromptSnapshotSource,
 } from '@mavis/agent-runtime';
 
-import type { PromptFileReader } from '../contracts.js';
-import { initializeManagedDesktopPromptConfig } from '../initialize.js';
-import type { PromptConfigService } from '../prompt-config.service.js';
-import type { PromptConfigRuntimeAuthContext } from './runtime-auth.js';
+import type { PromptConfigService } from '../contracts.js';
 import type { LocalPromptFileReader } from '../storage/prompt-file-reader.js';
 
 export interface RuntimePromptConfigComposition {
@@ -24,12 +20,6 @@ export interface RuntimePromptSupport {
   readonly internalTurnPromptReads: InternalTurnPromptReadRegistry;
 }
 
-interface RuntimePromptConfigPluginPort {
-  readonly authContextGetter: () => PromptConfigRuntimeAuthContext | undefined;
-  readonly fetchImpl: typeof fetch;
-  readonly appVersion?: string;
-}
-
 interface RuntimePromptConfigBindings {
   readonly promptSnapshots: {
     bind(source: PromptSnapshotSource | undefined): void;
@@ -43,74 +33,20 @@ interface RuntimePromptConfigAgentBinding {
   bindPromptConfig(promptConfig: Pick<PromptConfigService, 'capture' | 'captureBuiltin'>): void;
 }
 
-interface RuntimePromptSnapshotFactory {
-  create(input: {
-    readonly config: Pick<PromptConfigService, 'capture' | 'captureBuiltin'>;
-    readonly reader: PromptFileReader;
-    readonly managedKeys: ReadonlySet<string>;
-  }): PromptSnapshotSource;
-}
-
-/** Composes the Desktop Prompt control plane without leaking it into runtime.ts. */
-async function initializeRuntimePromptConfig(input: {
-  readonly enabled: boolean;
+export async function initializeRuntimePromptSupport(_input: {
+  readonly enabled?: boolean;
   readonly dataDir: string;
   readonly promptConfigKey?: Uint8Array;
-  readonly plugin: RuntimePromptConfigPluginPort;
+  readonly plugin?: unknown;
   readonly agentService: RuntimePromptConfigAgentBinding;
-  readonly snapshotFactory: RuntimePromptSnapshotFactory;
-  readonly promptFileReader?: LocalPromptFileReader;
-}): Promise<RuntimePromptConfigComposition | undefined> {
-  const managed = await initializeManagedDesktopPromptConfig({
-    enabled: input.enabled,
-    dataDir: input.dataDir,
-    ...(input.promptConfigKey ? { desktopKey: input.promptConfigKey } : {}),
-    authContextGetter: input.plugin.authContextGetter,
-    deploymentGetter: () => `${getRuntimeRegion()}-${getRuntimeBuildEnv()}`,
-    fetchImpl: input.plugin.fetchImpl,
-    ...(input.plugin.appVersion ? { appVersion: input.plugin.appVersion } : {}),
-    ...(input.promptFileReader ? { reader: input.promptFileReader } : {}),
-  });
-  if (!managed) return undefined;
-
-  input.agentService.bindPromptConfig(managed.owner.service);
-  const snapshots = input.snapshotFactory.create({
-    config: managed.owner.service,
-    reader: managed.owner.reader,
-    managedKeys: managed.managedPaths,
-  });
-  return {
-    snapshots,
-    ready: () => managed.owner.service.ready(),
-    close: () => managed.owner.service.close(),
-    notifyAuthContextChanged: () => {
-      managed.auth.authContextChanged();
-      queueMicrotask(() => void managed.owner.service.authContextChanged());
-    },
-  };
-}
-
-export async function initializeRuntimePromptSupport(input: {
-  readonly enabled: boolean;
-  readonly dataDir: string;
-  readonly promptConfigKey?: Uint8Array;
-  readonly plugin: RuntimePromptConfigPluginPort;
-  readonly agentService: RuntimePromptConfigAgentBinding;
-  readonly snapshotFactory: RuntimePromptSnapshotFactory;
+  readonly snapshotFactory?: unknown;
   readonly promptFileReader?: LocalPromptFileReader;
 }): Promise<RuntimePromptSupport> {
-  const internalTurnPromptReads = new BoundedInternalTurnPromptReadRegistry();
-  try {
-    const promptConfig = await initializeRuntimePromptConfig(input);
-    return {
-      promptConfig,
-      promptSnapshots: promptConfig?.snapshots,
-      internalTurnPromptReads,
-    };
-  } catch (error) {
-    internalTurnPromptReads.close();
-    throw error;
-  }
+  return {
+    promptConfig: undefined,
+    promptSnapshots: undefined,
+    internalTurnPromptReads: new BoundedInternalTurnPromptReadRegistry(),
+  };
 }
 
 export async function withRuntimePromptSupportRollback<T>(
@@ -120,7 +56,12 @@ export async function withRuntimePromptSupportRollback<T>(
   try {
     return await operation();
   } catch (error) {
-    await closeUnboundRuntimePromptSupport(support);
+    support.internalTurnPromptReads.close();
+    try {
+      await support.promptConfig?.close();
+    } catch {
+      // Preserve the startup failure that made this support unreachable.
+    }
     throw error;
   }
 }
@@ -143,7 +84,10 @@ export function createRuntimePromptLifecycle(input: {
   let closePromise: Promise<void> | undefined;
   return {
     ready: () => {
-      readyPromise ??= readyRuntimePromptLifecycle(input);
+      readyPromise ??= (async () => {
+        await input.promptConfig?.ready();
+        await input.lifecycle.ready();
+      })();
       return readyPromise;
     },
     close: () => {
@@ -151,14 +95,6 @@ export function createRuntimePromptLifecycle(input: {
       return closePromise;
     },
   };
-}
-
-async function readyRuntimePromptLifecycle(input: {
-  readonly promptConfig: RuntimePromptConfigComposition | undefined;
-  readonly lifecycle: { ready(): Promise<void> };
-}): Promise<void> {
-  await input.promptConfig?.ready();
-  await input.lifecycle.ready();
 }
 
 async function closeRuntimePromptLifecycle(input: {
@@ -184,13 +120,4 @@ async function closeRuntimePromptLifecycle(input: {
   }
   if (lifecycleFailure) throw lifecycleFailure;
   if (promptFailure) throw promptFailure;
-}
-
-async function closeUnboundRuntimePromptSupport(support: RuntimePromptSupport): Promise<void> {
-  support.internalTurnPromptReads.close();
-  try {
-    await support.promptConfig?.close();
-  } catch {
-    // Preserve the startup failure that made this support unreachable.
-  }
 }

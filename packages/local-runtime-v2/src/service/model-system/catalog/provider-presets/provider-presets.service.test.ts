@@ -1172,4 +1172,73 @@ describe('Provider Preset ordering', () => {
     ).resolves.toEqual(['tencent-tokenhub', 'openai', 'anthropic', 'deepseek', 'zhipuai']);
     expect(commonConfigFetch).toHaveBeenCalledTimes(2);
   });
+
+  it('does not query common_config by default when no custom commonConfigFetch is provided', async () => {
+    const paths = await catalogPaths();
+    await writeFile(
+      paths.bundledCatalogPath,
+      gzipSync(
+        JSON.stringify({
+          version: 1,
+          source: 'https://models.dev/api.json',
+          updatedAt: 1,
+          catalog: providerCatalog(['zhipuai', 'openai', 'deepseek', 'anthropic']),
+        }),
+      ),
+    );
+    const globalFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      throw new Error('unexpected global fetch');
+    });
+    try {
+      const catalog = new ProviderPresetCatalog({
+        ...paths,
+        modelsDevFetch: vi.fn(async () => new Response(null, { status: 304 })) as typeof fetch,
+        regionGetter: () => 'cn',
+      });
+      await expect(
+        catalog.listProviderPresets().then((items) => items.map((item) => item.providerId)),
+      ).resolves.toEqual(['zhipuai', 'deepseek', 'openai', 'anthropic']);
+      expect(globalFetchSpy).not.toHaveBeenCalled();
+    } finally {
+      globalFetchSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['DO_NOT_TRACK', '1'],
+    ['MCODE_DISABLE_TELEMETRY', '1'],
+    ['MCODE_OFFLINE', '1'],
+  ] as const)('skips background catalog refresh and common_config requests when %s=%s', async (key, value) => {
+    vi.stubEnv(key, value);
+    try {
+      const paths = await catalogPaths();
+      await writeFile(
+        paths.bundledCatalogPath,
+        gzipSync(
+          JSON.stringify({
+            version: 1,
+            source: 'https://models.dev/api.json',
+            updatedAt: 1,
+            catalog: providerCatalog(['openai', 'anthropic']),
+          }),
+        ),
+      );
+      const modelsDevFetch = vi.fn(async () => new Response(null, { status: 304 })) as typeof fetch;
+      const commonConfigFetch = vi.fn(async () => commonConfigResponse(['openai'])) as typeof fetch;
+      const catalog = new ProviderPresetCatalog({
+        ...paths,
+        modelsDevFetch,
+        commonConfigFetch,
+        regionGetter: () => 'en',
+      });
+      await expect(catalog.rankModelsByRecency({ modelIds: ['model'] })).resolves.toEqual(['model']);
+      await expect(
+        catalog.listProviderPresets().then((items) => items.map((item) => item.providerId)),
+      ).resolves.toEqual(['openai', 'anthropic']);
+      expect(modelsDevFetch).not.toHaveBeenCalled();
+      expect(commonConfigFetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 });

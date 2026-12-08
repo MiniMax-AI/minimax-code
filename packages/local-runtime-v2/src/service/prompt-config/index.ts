@@ -1,7 +1,6 @@
-export type { PromptFileReader, PromptReadContext } from './contracts.js';
+export type { PromptConfigService, PromptFileReader, PromptReadContext } from './contracts.js';
 export { isPromptSnapshotInvalidError } from './errors.js';
 export { LocalPromptFileReader } from './storage/prompt-file-reader.js';
-export { PromptConfigService } from './prompt-config.service.js';
 export {
   initializeRuntimePromptSupport,
   withRuntimePromptSupportRollback,

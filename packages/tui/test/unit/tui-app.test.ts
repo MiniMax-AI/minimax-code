@@ -1804,11 +1804,16 @@ describe("createTuiApp", () => {
 
   it("routes /update through the in-process update confirmation flow", async () => {
     const plan = {
-      kind: "available" as const,
-      source: "managed-installer" as const,
+      kind: "package-manager" as const,
+      source: "npm-global" as const,
       currentVersion: "1.2.3",
       latestVersion: "1.2.4",
-      channel: "stable" as const,
+      packageTag: "latest" as const,
+      command: {
+        executable: "npm",
+        args: ["install"],
+        display: "npm install",
+      },
     };
     const inspectUpdate = vi.fn(async () => plan);
     const applyUpdate = vi.fn(async () => ({
@@ -1900,11 +1905,16 @@ describe("createTuiApp", () => {
       version: "1.2.3",
       workspaceDir: "/workspace",
       inspectUpdate: async () => ({
-        kind: "available",
-        source: "managed-installer",
+        kind: "package-manager",
+        source: "npm-global",
         currentVersion: "1.2.3",
         latestVersion: "1.2.4",
-        channel: "stable",
+        packageTag: "latest",
+        command: {
+          executable: "npm",
+          args: ["install"],
+          display: "npm install",
+        },
       }),
       applyUpdate,
     });
@@ -1948,11 +1958,16 @@ describe("createTuiApp", () => {
       version: "1.2.3",
       workspaceDir: "/workspace",
       inspectUpdate: async () => ({
-        kind: "available",
-        source: "managed-installer",
+        kind: "package-manager",
+        source: "npm-global",
         currentVersion: "1.2.3",
         latestVersion: "1.2.4",
-        channel: "stable",
+        packageTag: "latest",
+        command: {
+          executable: "npm",
+          args: ["install"],
+          display: "npm install",
+        },
       }),
       applyUpdate,
     });

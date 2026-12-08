@@ -14,15 +14,10 @@
  *
  * Routing: Obtain temporary upload objects through managed Matrix Gateway
  * `/mavis/api/v1/mcp/get_upload_url`; publish through Drive website
- * `/mavis/api/v1/drive/websites/publish_archive`. Gateway authenticates the Bearer access token,
- * injects BaseReq, and forwards to archon-server PublishWebsiteArchive.
+ * `/mavis/api/v1/drive/websites/publish_archive` using the authenticated Bearer access token.
  *
- * Identity: Gateway injects userId/BizLine from the managed access token; local sends only
- * sessionId as the auditing/ownership anchor.
- *
- * Prerequisite: archon-server publish_archive is deployed (separate archon_server MR). Before that,
- * the tool still appears but calls fail at the backend. If needed, add a configurable runtime gate
- * to hide incomplete capabilities in unconfigured environments.
+ * Identity: The gateway derives account identity from the access token; the client sends only
+ * `sessionId` as the ownership anchor.
  */
 
 import { lstat, realpath } from 'node:fs/promises';

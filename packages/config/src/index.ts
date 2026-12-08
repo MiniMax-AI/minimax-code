@@ -1,4 +1,8 @@
-export { isTelemetryChannelEnabled, type TelemetryChannel } from './telemetry-policy.js';
+export {
+  isBackgroundNetworkDisabled,
+  isTelemetryChannelEnabled,
+  type TelemetryChannel,
+} from './telemetry-policy.js';
 export { isLocalSourceProvenanceEnabled } from './source-provenance.js';
 export { isPtcTurnEnabled, type PtcTurnFacts } from './ptc-turn.js';
 export { resolveEffectivePtc, type PtcConfigView } from './effective-ptc.js';
