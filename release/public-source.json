@@ -42,6 +42,8 @@
     "THIRD_PARTY_NOTICES.md",
     "docs/README.md",
     "docs/architecture.md",
+    "docs/assets/desktop-download-en.png",
+    "docs/assets/desktop-download-zh.png",
     "docs/assets/hook-system-message-tui.png",
     "docs/assets/license.svg",
     "docs/assets/node.svg",
