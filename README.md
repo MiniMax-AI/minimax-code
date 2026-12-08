@@ -378,11 +378,11 @@ For now, code and documentation pull requests are accepted only from repository 
 
 ## Desktop app and support
 
-<a href="https://agent.minimax.io/download" title="Download MiniMax Code">
-  <img src="https://filecdn.minimax.chat/public/c3ebbd2e-f55b-48d7-adff-030abb63e06d.png" alt="MiniMax Code desktop app — click to download" width="100%" />
+<a href="https://code.minimax.io/about" title="Download MiniMax Code">
+  <img src="docs/assets/desktop-download-en.png" alt="MiniMax Code desktop app — click to download" width="100%" />
 </a>
 
-[Download for macOS or Windows](https://agent.minimax.io/download) · [Report a problem or ask a question](https://github.com/MiniMax-AI/minimax-code/issues/new/choose)
+[Download for macOS or Windows](https://code.minimax.io/about) · [Report a problem or ask a question](https://github.com/MiniMax-AI/minimax-code/issues/new/choose)
 
 This repository also hosts issue reporting for the MiniMax Code desktop app. The published source covers the terminal TUI, headless CLI, SDKs, ACP, and embedded local runtime; it does not include the desktop application's UI source. Select the affected product when filing an issue. For a desktop bug, include the app version, operating system, and a log upload ID if available from **Settings → General → Upload logs**. For a CLI bug, include `mcode --version`, your entry surface, and a minimal reproduction. Remove credentials and private project content from reports.
 
@@ -396,7 +396,7 @@ This repository also hosts issue reporting for the MiniMax Code desktop app. The
 | [Discord](https://minimax.io/discord) | Community discussion and feedback. |
 | [Feishu feedback group QR code](https://cdn.hailuoai.com/hailuo-video-web/public_assets/minimax_code_feishu_group_url.png) | Chinese-language community feedback. Scan with Feishu, or find the QR code in the Chinese desktop app under the user menu → **Contact us → Feishu**. |
 
-Follow [MiniMax on X](https://x.com/MiniMaxAgent) for updates. Keep vulnerability details, credentials, and private project content out of public issues and community chats.
+Follow [@MiniMax_Code on X](https://x.com/MiniMax_Code) for updates. Keep vulnerability details, credentials, and private project content out of public issues and community chats.
 
 ## License
 

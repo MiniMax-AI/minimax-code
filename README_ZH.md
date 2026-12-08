@@ -378,11 +378,11 @@ Remove-Item -LiteralPath "$env:USERPROFILE\.minimax" -Recurse -Force
 
 ## 桌面版与问题反馈
 
-<a href="https://agent.minimaxi.com/download" title="下载 MiniMax Code">
-  <img src="https://filecdn.minimax.chat/public/c3ebbd2e-f55b-48d7-adff-030abb63e06d.png" alt="MiniMax Code 桌面版 — 点击下载" width="100%" />
+<a href="https://code.minimax.cn/about" title="下载 MiniMax Code">
+  <img src="docs/assets/desktop-download-zh.png" alt="MiniMax Code 桌面版 — 点击下载" width="100%" />
 </a>
 
-[下载 macOS 或 Windows 桌面版](https://agent.minimaxi.com/download) · [报告问题或提问](https://github.com/MiniMax-AI/minimax-code/issues/new/choose)
+[下载 macOS 或 Windows 桌面版](https://code.minimax.cn/about) · [报告问题或提问](https://github.com/MiniMax-AI/minimax-code/issues/new/choose)
 
 本仓库同时承接 MiniMax Code 桌面版的问题反馈。公开源码范围涵盖终端 TUI、Headless CLI、双语言 SDK、ACP 及嵌入式本地运行时，不包含桌面客户端界面源码。提交 Issue 时请选择受影响的产品：桌面版问题请注明应用版本、操作系统及「设置 → 通用 → 上传日志」生成的日志上传 ID（如可用）；CLI 问题请注明 `mcode --version`、运行入口与最小复现步骤。报告中请移除凭据和私人项目内容。
 
@@ -396,7 +396,7 @@ Remove-Item -LiteralPath "$env:USERPROFILE\.minimax" -Recurse -Force
 | [Discord](https://minimax.io/discord) | 社区交流与讨论。 |
 | [飞书反馈群二维码](https://cdn.hailuoai.com/hailuo-video-web/public_assets/minimax_code_feishu_group_url.png) | 中文社区反馈。使用飞书扫码，或在中文版桌面应用的用户菜单 → **联系我们 → 飞书** 中查看二维码。 |
 
-欢迎关注 [MiniMax 的 X 账号](https://x.com/MiniMaxAgent) 获取最新动态。请勿在公开 Issue 或社区群聊中发布漏洞细节、凭据和私人项目内容。
+欢迎关注 [@MiniMax_Code 的 X 账号](https://x.com/MiniMax_Code) 获取最新动态。请勿在公开 Issue 或社区群聊中发布漏洞细节、凭据和私人项目内容。
 
 ## 许可
 
