@@ -39,7 +39,7 @@
 
 ## 技术报告
 
-[MiniMax Code 技术报告（PDF）](docs/MiniMax_Code_Technical_Report.pdf) —— *MiniMax Code: Delivering Intelligence Under Cost and Attention Constraints*
+[MiniMax Code 技术报告（PDF）](docs/MiniMax_Code_Technical_Report.pdf) —— *MiniMax Code: Harness Engineering for Agent Efficiency*
 
 Agent Harness 常被视作模型外的一层薄封装；然而在 230 道任务上用同一 M4 checkpoint 横向评测八款主流 Coding Harness 的结果表明，尽管第一梯队得分趋同，单任务 Token 消耗却相差近三倍。如果一个 Agent 靠消耗用户精力来换取算力节省，本质上只是把账单转嫁成了人类注意力税。为此，我们在非劣效质量门禁下将全系统效率定义为“单位稀缺资源产出的被采纳工作量”，并沿三个以人为中心的层级展开建模：**Token 效率**（*Token Efficiency*，消除每轮平方级上下文重复读取）、**注意力效率**（*Attention Efficiency*，通过非对称模型协同将开发者从多窗口盯屏监工中解放出来）与**杠杆效率**（*Leverage Efficiency*，将验证过的工作流沉淀为跨任务复利增值的 Skills、Plugins 与 Mini Apps）。围绕三层协同工程化的 MiniMax Code 位于帕累托前沿——以减少 **57% 的 Token**（不到单任务一半的 Token 成本）对齐 Claude Code 的前沿质量，没有任何一款 Harness 能在消耗更少 Token 的同时取得更高得分——并以 MIT 协议开源。
 
