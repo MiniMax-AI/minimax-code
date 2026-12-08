@@ -9,8 +9,9 @@
 <h1 align="center">MiniMax Code</h1>
 <p align="center">Open-source agentic coding harness and local runtime — terminal TUI, headless CLI, TypeScript &amp; Python SDKs, ACP server, and the Bunny multi-workline coordinator.</p>
 <p align="center">
+  <a href="https://code.minimax.io/about"><strong>Download MCode</strong></a> ·
+  <a href="#quick-start"><strong>Install CLI</strong></a> ·
   <a href="#technical-report">Technical Report</a> ·
-  <a href="#quick-start">Quick start</a> ·
   <a href="#core-capabilities">Capabilities</a> ·
   <a href="#programmatic-surfaces-cli-sdks-and-acp">SDKs &amp; ACP</a> ·
   <a href="#bunny-coordinator-preview">Bunny (Preview)</a> ·
@@ -19,6 +20,7 @@
 </p>
 <p align="center"><strong>English</strong> · <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
+  <a href="https://code.minimax.io/about"><img src="docs/assets/download.svg" alt="Download MiniMax Code: macOS, Windows, and CLI"></a>
   <img src="docs/assets/source-preview.svg" alt="Source preview">
   <img src="docs/assets/node.svg" alt="Compatibility: Node.js 22.19+, 24.2+, 25, and 26">
   <a href="LICENSE-STATUS.md"><img src="docs/assets/license.svg" alt="First-party default license: MIT"></a>
@@ -151,6 +153,8 @@ npx -y @minimax-ai/code-acp@latest acp
 ## Quick start
 
 ### 1. Install MCode
+
+> Looking for the desktop app? **[Download MiniMax Code for macOS or Windows →](https://code.minimax.io/about)** (see [Desktop app and support](#desktop-app-and-support)).
 
 Use the official installer for your platform. It installs the latest CLI, prepares a compatible Node.js runtime when needed, and does not require `sudo` or administrator privileges. Alpine / musl Linux is not supported by the one-command installer.
 

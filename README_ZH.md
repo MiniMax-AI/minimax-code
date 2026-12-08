@@ -9,8 +9,9 @@
 <h1 align="center">MiniMax Code</h1>
 <p align="center">开源 Agentic Coding Harness 与本地运行时 —— 涵盖交互式终端 TUI、Headless CLI、TypeScript 与 Python 官方 SDK、ACP 服务及 Bunny 多工作线协调器。</p>
 <p align="center">
+  <a href="https://code.minimax.cn/about"><strong>下载 MCode</strong></a> ·
+  <a href="#快速开始"><strong>安装 CLI</strong></a> ·
   <a href="#技术报告">技术报告</a> ·
-  <a href="#快速开始">快速开始</a> ·
   <a href="#核心能力">核心能力</a> ·
   <a href="#多端接入与-sdk">SDK 与 ACP</a> ·
   <a href="#bunny-协调器预览">Bunny 预览</a> ·
@@ -19,6 +20,7 @@
 </p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 <p align="center">
+  <a href="https://code.minimax.cn/about"><img src="docs/assets/download.svg" alt="下载 MiniMax Code：macOS、Windows 与 CLI"></a>
   <img src="docs/assets/source-preview.svg" alt="Source preview">
   <img src="docs/assets/node.svg" alt="Compatibility: Node.js 22.19+, 24.2+, 25, and 26">
   <a href="LICENSE-STATUS.md"><img src="docs/assets/license.svg" alt="First-party default license: MIT"></a>
@@ -151,6 +153,8 @@ npx -y @minimax-ai/code-acp@latest acp
 ## 快速开始
 
 ### 1. 安装 MCode
+
+> 需要桌面客户端？**[前往官网下载 macOS 或 Windows 桌面版 →](https://code.minimax.cn/about)**（详见[桌面版与问题反馈](#桌面版与问题反馈)）。
 
 按操作系统选择官方一键安装器。安装器会安装最新版 CLI，并在需要时自动准备兼容的 Node.js 运行时，无需 `sudo` 或管理员权限；一键安装器目前不支持 Alpine / musl Linux。
 
