@@ -35,11 +35,11 @@
 | **多端统一运行时** | 交互式终端 TUI（`mcode`）、Headless CI 执行与代码审查（`mcode exec` / `exec review`）、官方 [TypeScript](packages/code-sdk/README.md) 与 [Python](packages/code-sdk-python/README.md) SDK 及 [ACP](packages/code-acp/README.md) 编辑器服务。 |
 | **开放模型、MCP 与沙盒** | 支持 MiniMax 账号 / Token Plan 与四协议 BYOK（OpenAI、Anthropic、Gemini）、多模态体积预算、远程 MCP OAuth + `tool_search` 按需披露、Plugin V1 + Hooks、无头浏览器 `run_script` 与原生系统沙盒。 |
 
-<p align="center"><a href="docs/MiniMax_Code_Technical_Report.pdf">阅读技术报告（PDF） →</a> · <a href="docs/architecture.md">了解运行时架构边界 →</a> · <a href="packages/tui/CHANGELOG.zh-CN.md">查看 0.8.5 更新日志 →</a> · <a href="docs/demo.md">观看真实演示录像 →</a></p>
+<p align="center"><a href="docs/MiniMax_Code_Technical_Report_ZH.pdf">阅读技术报告（PDF） →</a> · <a href="docs/architecture.md">了解运行时架构边界 →</a> · <a href="packages/tui/CHANGELOG.zh-CN.md">查看 0.8.5 更新日志 →</a> · <a href="docs/demo.md">观看真实演示录像 →</a></p>
 
 ## 技术报告
 
-[MiniMax Code 技术报告（PDF）](docs/MiniMax_Code_Technical_Report.pdf) —— *MiniMax Code: Harness Engineering for Agent Efficiency*
+[MiniMax Code 技术报告（PDF）](docs/MiniMax_Code_Technical_Report_ZH.pdf) —— *MiniMax Code: Harness Engineering for Agent Efficiency*
 
 Agent Harness 常被视作模型外的一层薄封装；然而在 230 道任务上用同一 M4 checkpoint 横向评测八款主流 Coding Harness 的结果表明，尽管第一梯队得分趋同，单任务 Token 消耗却相差近三倍。如果一个 Agent 靠消耗用户精力来换取算力节省，本质上只是把账单转嫁成了人类注意力税。为此，我们在非劣效质量门禁下将全系统效率定义为“单位稀缺资源产出的被采纳工作量”，并沿三个以人为中心的层级展开建模：**Token 效率**（*Token Efficiency*，消除每轮平方级上下文重复读取）、**注意力效率**（*Attention Efficiency*，通过非对称模型协同将开发者从多窗口盯屏监工中解放出来）与**杠杆效率**（*Leverage Efficiency*，将验证过的工作流沉淀为跨任务复利增值的 Skills、Plugins 与 Mini Apps）。围绕三层协同工程化的 MiniMax Code 位于帕累托前沿——以减少 **57% 的 Token**（不到单任务一半的 Token 成本）对齐 Claude Code 的前沿质量，没有任何一款 Harness 能在消耗更少 Token 的同时取得更高得分——并以 MIT 协议开源。
 
@@ -383,7 +383,7 @@ Remove-Item -LiteralPath "$env:USERPROFILE\.minimax" -Recurse -Force
 - **使用指南**：[安装与更新](docs/installation.md) · [使用示例](docs/examples.md) · [TUI 更新日志（中文）](packages/tui/CHANGELOG.zh-CN.md) · [TUI 状态栏配置](packages/tui/docs/status-line-config.md)
 - **插件与扩展**：[开发一个 Plugin](docs/plugins/README.md) · [Plugin V1 包格式规范](docs/plugins/package-format-v1.md) · [Hook 消息机制](docs/hooks.md)
 - **SDK 与 ACP**：[TypeScript SDK](packages/code-sdk/README.md) · [Python SDK](packages/code-sdk-python/README.md) · [ACP 启动器](packages/code-acp/README.md)
-- **架构与治理**：[技术报告（PDF）](docs/MiniMax_Code_Technical_Report.pdf) · [全部文档索引](docs/README.md) · [架构与源码边界](docs/architecture.md) · [能力覆盖与隐私边界](docs/tui-capabilities.md) · [贡献指南](CONTRIBUTING.md) · [安全报告策略](SECURITY.md)
+- **架构与治理**：[技术报告（PDF）](docs/MiniMax_Code_Technical_Report_ZH.pdf) · [全部文档索引](docs/README.md) · [架构与源码边界](docs/architecture.md) · [能力覆盖与隐私边界](docs/tui-capabilities.md) · [贡献指南](CONTRIBUTING.md) · [安全报告策略](SECURITY.md)
 
 项目文档以英文为主，本页为 [英文 README](README.md) 的简体中文镜像译文。
 
