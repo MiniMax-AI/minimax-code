@@ -47,6 +47,7 @@ import type {
 import {
   resolveEffectiveAgentModelSelection,
   resolveLegacyMinimaxModel,
+  sanitizeStoredModelParameters,
   modelRefForModel,
   modelConfigForRef,
   withNativeAudioPdfCapabilities,
@@ -427,19 +428,21 @@ function logModelGateOutcome(
 
 /** Applies the selection priority once and records which tier actually won. */
 function selectRequestedModel(input: ResolveTurnModelSelectionInput): TurnModelSelection {
-  const override: LocalAgentModelOverride = input.requested ??
-    modelOverrideFromSession(input.session) ?? {
-      variant: input.config.defaultModelVariant,
-      thinking: input.config.defaultModelThinking,
-      contextLimit: input.config.defaultModelContextWindow,
-    };
-  const overrideProvider = override?.provider_id?.trim();
-  const overrideModelId = override?.model_id?.trim();
+  const explicitOrSession = input.requested ?? modelOverrideFromSession(input.session);
+  const overrideProvider = explicitOrSession?.provider_id?.trim();
+  const overrideModelId = explicitOrSession?.model_id?.trim();
   const base =
     overrideProvider && overrideModelId ? undefined : parseModelKey(input.config.defaultModel);
   const providerId = overrideProvider || base?.provider;
   const modelId = overrideModelId || base?.modelId;
   if (!providerId || !modelId) throw new Error('Model selection is incomplete.');
+  const override: LocalAgentModelOverride =
+    explicitOrSession ??
+    sanitizeStoredModelParameters(input.config, providerId, modelId, {
+      variant: input.config.defaultModelVariant,
+      thinking: input.config.defaultModelThinking,
+      contextLimit: input.config.defaultModelContextWindow,
+    });
   return {
     providerId,
     modelId,
@@ -509,6 +512,8 @@ export function createSessionModelRepair<TSession>(
             effectiveModel: input.effectiveModel,
             effectiveModelVariant: input.effectiveModelVariant,
             effectiveModelThinking: input.effectiveModelThinking,
+            effectiveModelContextWindow: null,
+            effectiveModelMaxOutputTokens: null,
           },
           ...(input.expectedModel ? [input.expectedModel] : []),
         );
@@ -677,11 +682,13 @@ export function modelRefFromConfig(
   const provider = overrideProvider || base?.provider;
   const modelId = overrideModelId || base?.modelId;
   if (!provider || !modelId) throw new Error('Model selection is incomplete.');
-  const selection: LocalAgentModelOverride = override ?? {
-    variant: config.defaultModelVariant,
-    thinking: config.defaultModelThinking,
-    contextLimit: config.defaultModelContextWindow,
-  };
+  const selection: LocalAgentModelOverride =
+    override ??
+    sanitizeStoredModelParameters(config, provider, modelId, {
+      variant: config.defaultModelVariant,
+      thinking: config.defaultModelThinking,
+      contextLimit: config.defaultModelContextWindow,
+    });
   return modelRefForSelection(
     config,
     {
@@ -983,11 +990,16 @@ function runtimeDefaultFields(
   config: LocalConversationRuntimeConfig,
   model: ModelReference,
 ): SessionModelFields {
+  const sanitized = sanitizeStoredModelParameters(config, model.providerId, model.modelId, {
+    variant: config.defaultModelVariant,
+    thinking: config.defaultModelThinking,
+    contextLimit: config.defaultModelContextWindow,
+  });
   return {
     effectiveModel: `${model.providerId}/${model.modelId}`,
-    effectiveModelVariant: config.defaultModelVariant ?? null,
-    effectiveModelThinking: config.defaultModelThinking ?? null,
-    effectiveModelContextWindow: config.defaultModelContextWindow ?? null,
+    effectiveModelVariant: sanitized.variant ?? null,
+    effectiveModelThinking: sanitized.thinking ?? null,
+    effectiveModelContextWindow: sanitized.contextLimit ?? null,
     effectiveModelMaxOutputTokens: null,
   };
 }

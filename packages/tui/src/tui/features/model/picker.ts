@@ -286,8 +286,29 @@ export class TuiModelPicker implements Component, Focusable {
     }, rollback);
   }
 
+  private defaultContextChoice(model: TuiModel): number | undefined {
+    const options = contextWindowOptions(model);
+    if (options.length < 2) return model.contextLimit;
+    if (model.contextLimit !== undefined && options.includes(model.contextLimit)) {
+      return model.contextLimit;
+    }
+    if (
+      model.providerKind !== 'minimax-managed' &&
+      model.contextLimit !== undefined &&
+      model.defaultContextLimit !== undefined &&
+      model.contextLimit > 0 &&
+      model.contextLimit <= model.defaultContextLimit
+    ) {
+      return model.contextLimit;
+    }
+    if (model.defaultContextLimit !== undefined && options.includes(model.defaultContextLimit)) {
+      return model.defaultContextLimit;
+    }
+    return options[0];
+  }
+
   private contextChoice(model: TuiModel): number | undefined {
-    return this.contextDrafts.get(modelKey(model)) ?? model.contextLimit;
+    return this.contextDrafts.get(modelKey(model)) ?? this.defaultContextChoice(model);
   }
 
   private renderContextControl(): string[] {
@@ -426,8 +447,14 @@ export class TuiModelPicker implements Component, Focusable {
       const choice =
         this.thinkingDrafts.get(modelKey(model)) ??
         (effort ? undefined : this.thinkingChoice(model));
-      const contextLimit = this.contextDrafts.get(modelKey(model));
-      const withContext = contextLimit === undefined ? model : { ...model, contextLimit };
+      const contextLimit = this.contextChoice(model);
+      const withContext =
+        contextLimit === model.contextLimit
+          ? model
+          : {
+              ...model,
+              ...(contextLimit === undefined ? {} : { contextLimit }),
+            };
       const applied = choice ? applyTuiThinkingChoice(withContext, choice) : withContext;
       // Models without effort levels keep the single-argument contract.
       if (effort) this.onSelectModel(applied, effort);

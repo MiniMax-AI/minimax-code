@@ -10,11 +10,13 @@ import { getConfig, getConfigPath, resetConfig, type Config } from './config.js'
 import { minimaxApiModels } from './byok-config.js';
 import { serializeConfigPreservingComments } from './comment-preserving-config-write.js';
 import {
+  CUSTOM_PROVIDER_ID_PREFIX,
   MANAGED_MINIMAX_PROVIDER_ID,
   MINIMAX_API_PROVIDER_ID,
   deliveredDefaultModelId,
   type ModelAvailabilityProviderView,
 } from './model-availability.js';
+import { isLegacyManagedMinimaxProvider } from './provider-auth-mode.js';
 
 const LOCAL_CONFIG_FILE_MODE = 0o600;
 const DANGEROUS_CONFIG_PATH_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
@@ -111,10 +113,16 @@ function replaceRetiredDefaultModels(
     const slash = value.indexOf('/');
     const providerId = slash > 0 ? value.slice(0, slash) : '';
     const modelId = value.slice(slash + 1).trim();
-    if (providerId !== MANAGED_MINIMAX_PROVIDER_ID && providerId !== MINIMAX_API_PROVIDER_ID)
+    const legacyManaged = isManagedLegacyDefaultProvider(raw, providerId);
+    if (
+      providerId !== MANAGED_MINIMAX_PROVIDER_ID &&
+      providerId !== MINIMAX_API_PROVIDER_ID &&
+      !legacyManaged
+    )
       continue;
     if (!modelId || listed.has(modelId)) continue;
-    const to = `${providerId}/${deliveredDefault}`;
+    const targetProviderId = legacyManaged ? MANAGED_MINIMAX_PROVIDER_ID : providerId;
+    const to = `${targetProviderId}/${deliveredDefault}`;
     raw[field] = to;
     if (field === 'defaultModel') {
       delete raw.defaultModelVariant;
@@ -124,6 +132,19 @@ function replaceRetiredDefaultModels(
     replaced.push({ field, from: value, to });
   }
   return replaced;
+}
+
+function isManagedLegacyDefaultProvider(raw: Record<string, unknown>, providerId: string): boolean {
+  if (!providerId.startsWith(CUSTOM_PROVIDER_ID_PREFIX)) return false;
+  const key = providerId.slice(CUSTOM_PROVIDER_ID_PREFIX.length);
+  const customProviders = isPlainRecord(raw.custom_provider) ? raw.custom_provider : undefined;
+  const entry =
+    customProviders && isPlainRecord(customProviders[key]) ? customProviders[key] : undefined;
+  const options = entry && isPlainRecord(entry.options) ? entry.options : undefined;
+  return isLegacyManagedMinimaxProvider(
+    providerId,
+    typeof options?.baseURL === 'string' ? options.baseURL : undefined,
+  );
 }
 
 export interface LocalModelContextCompareAndSetResult {
