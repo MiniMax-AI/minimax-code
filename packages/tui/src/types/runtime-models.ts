@@ -167,6 +167,7 @@ export interface TuiModel {
   variant?: string;
   supportedVariants?: string[];
   contextLimit?: number;
+  defaultContextLimit?: number;
   contextWindowOptions?: number[];
   contextWindowOptionHints?: Record<string, 'higher_usage'>;
   maxOutputTokens?: number;

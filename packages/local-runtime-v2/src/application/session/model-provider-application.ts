@@ -1,6 +1,10 @@
 import { publishBestEffort } from '../events.js';
 import { ThinkingLevel } from '@mavis/protocol';
-import { getRuntimePresetKey, resolveModelAvailability } from '@mavis/config';
+import {
+  getRuntimePresetKey,
+  resolveModelAvailability,
+  resolveModelReplacement,
+} from '@mavis/config';
 import {
   LocalModelProviderError,
   MANAGED_MINIMAX_PROVIDER_ID,
@@ -8,12 +12,14 @@ import {
   freezeManagedQueueModel,
   savedSessionModel,
   isLegacyMinimaxProvider,
+  isThinkingEffortDisabled,
   listLocalRuntimeModels,
   modelConfigForRef,
   modelRefForModel,
   type ManagedModelParameterSnapshot,
   parseSourceQualifiedModelKey,
   resolveLegacyMinimaxModel,
+  sanitizeStoredModelParameters,
   validateAdvisorModel,
   isAdvisorReleased,
   type AdvisorModelSelectionInput,
@@ -67,7 +73,7 @@ export class ModelProviderApplication {
     await this.refresh();
     const session = input.sessionId ? await this.deps.sessions.get(input.sessionId) : undefined;
     const config = this.deps.config();
-    const selected = this.resolveLegacySelection(config, modelSelectionFromSession(session));
+    const selected = this.resolveStaleSelection(config, modelSelectionFromSession(session));
     const models = listLocalRuntimeModels(config, selected, {
       cache: this.deps.providers.loadCacheData(),
       ...(this.deps.implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
@@ -79,12 +85,9 @@ export class ModelProviderApplication {
           effectiveModelContextWindow: config.defaultModelContextWindow,
           effectiveModelThinking: config.defaultModelThinking,
         };
-    const projected =
-      input.sessionId &&
-      selected &&
-      session?.effectiveModel !== `${selected.providerId}/${selected.modelId}`
-        ? catalog
-        : projectStoredParameters(catalog, stored);
+    const projected = bypassStoredParameters(input.sessionId, session, config, selected)
+      ? catalog
+      : projectStoredParameters(config, catalog, stored, !input.sessionId);
     return { models: projected, session, config };
   }
 
@@ -176,28 +179,25 @@ export class ModelProviderApplication {
     }
   }
 
-  private resolveLegacySelection(
+  private resolveStaleSelection(
     config: ReturnType<ModelProviderApplicationDeps['config']>,
     selected: ReturnType<typeof modelSelectionFromSession>,
   ): ReturnType<typeof modelSelectionFromSession> {
     const current = selected ?? parseSourceQualifiedModelKey(config.defaultModel);
     if (!current?.providerId || !current.modelId) return selected;
-    try {
-      const replacement = resolveLegacyMinimaxModel(config, {
-        providerId: current.providerId,
-        modelId: current.modelId,
-      });
-      return replacement ? { ...replacement, variant: null } : selected;
-    } catch (error) {
-      // Keep the picker available when no official model can serve this route.
-      if (
-        error instanceof LocalModelProviderError &&
-        error.code === 'MODEL_NOT_AVAILABLE_FOR_ROUTE'
-      ) {
-        return selected;
-      }
-      throw error;
-    }
+    const legacy = resolveLegacyMinimaxModel(config, {
+      providerId: current.providerId,
+      modelId: current.modelId,
+    });
+    const resolved = legacy ?? { providerId: current.providerId, modelId: current.modelId };
+    const outcome = resolveModelReplacement({
+      config,
+      ...resolved,
+      preset: getRuntimePresetKey(),
+      fallbacks: [parseSourceQualifiedModelKey(config.defaultModel)],
+    });
+    if (outcome.kind === 'replaced') return { ...outcome.model, variant: null };
+    return legacy ? { ...legacy, variant: null } : selected;
   }
 
   async refresh(): Promise<void> {
@@ -209,10 +209,8 @@ export class ModelProviderApplication {
   }
 
   async select(input: SelectRuntimeModelInput): Promise<boolean> {
-    const replacement = resolveLegacyMinimaxModel(this.deps.config(), input);
-    let selection: SelectRuntimeModelInput = replacement
-      ? { ...replacement, sessionId: input.sessionId, thinking: null }
-      : input;
+    const { replacement, selection: replaced } = this.replaceStaleSelection(input);
+    let selection: SelectRuntimeModelInput = replaced;
     const providerId = selection.providerId.trim();
     const modelId = selection.modelId.trim();
     if (!providerId || !modelId) {
@@ -246,6 +244,32 @@ export class ModelProviderApplication {
     await this.selectDefaultModel(modelKey, selection);
     this.publishDefaultModelChanged();
     return true;
+  }
+
+  private replaceStaleSelection(input: SelectRuntimeModelInput): {
+    readonly replacement?: { readonly providerId: string; readonly modelId: string };
+    readonly selection: SelectRuntimeModelInput;
+  } {
+    const config = this.deps.config();
+    const replacement = resolveLegacyMinimaxModel(config, input);
+    const providerId = input.providerId.trim();
+    const modelId = input.modelId.trim();
+    const retired =
+      !replacement && providerId && modelId
+        ? resolveModelReplacement({
+            config,
+            providerId,
+            modelId,
+            preset: getRuntimePresetKey(),
+            fallbacks: [parseSourceQualifiedModelKey(config.defaultModel)],
+          })
+        : undefined;
+    const model = replacement ?? (retired?.kind === 'replaced' ? retired.model : undefined);
+    if (!model) return { selection: input };
+    return {
+      ...(replacement ? { replacement } : {}),
+      selection: { ...model, sessionId: input.sessionId, thinking: null },
+    };
   }
 
   private publishDefaultModelChanged(): void {
@@ -512,19 +536,97 @@ function sessionLimitUpdate(
   };
 }
 
+function bypassStoredParameters(
+  sessionId: string | undefined,
+  session: ModelProviderSessionView | undefined,
+  config: ReturnType<ModelProviderApplicationDeps['config']>,
+  selected: ReturnType<typeof modelSelectionFromSession>,
+): boolean {
+  if (!selected) return false;
+  const selectedKey = `${selected.providerId}/${selected.modelId}`;
+  if (!sessionId) {
+    const configured = parseSourceQualifiedModelKey(config.defaultModel);
+    return !configured || `${configured.providerId}/${configured.modelId}` !== selectedKey;
+  }
+  return session?.effectiveModel !== selectedKey;
+}
+
 function projectStoredParameters(
+  config: ReturnType<ModelProviderApplicationDeps['config']>,
   catalog: ModelProviderModelEntry[],
   stored:
     | Pick<ModelProviderSessionView, 'effectiveModelContextWindow' | 'effectiveModelThinking'>
     | undefined,
+  sanitizeStored: boolean,
 ): ModelProviderModelEntry[] {
-  const contextLimit = stored?.effectiveModelContextWindow;
-  const thinking = stored?.effectiveModelThinking;
-  const context =
-    contextLimit && Number.isSafeInteger(contextLimit) && contextLimit > 0 ? { contextLimit } : {};
+  if (!sanitizeStored) {
+    const contextLimit = stored?.effectiveModelContextWindow;
+    const thinking = stored?.effectiveModelThinking;
+    const context =
+      contextLimit && Number.isSafeInteger(contextLimit) && contextLimit > 0
+        ? { contextLimit }
+        : {};
+    return catalog.map((entry) =>
+      entry.selected ? { ...entry, ...context, ...(thinking ? { thinking } : {}) } : entry,
+    );
+  }
   return catalog.map((entry) =>
-    entry.selected ? { ...entry, ...context, ...(thinking ? { thinking } : {}) } : entry,
+    entry.selected ? projectSelectedEntryParameters(config, entry, stored) : entry,
   );
+}
+
+function projectSelectedEntryParameters(
+  config: ReturnType<ModelProviderApplicationDeps['config']>,
+  entry: ModelProviderModelEntry,
+  stored:
+    | Pick<ModelProviderSessionView, 'effectiveModelContextWindow' | 'effectiveModelThinking'>
+    | undefined,
+): ModelProviderModelEntry {
+  const rawContextLimit = stored?.effectiveModelContextWindow;
+  const rawThinking = stored?.effectiveModelThinking;
+  const sanitized = sanitizeStoredModelParameters(config, entry.providerId, entry.modelId, {
+    ...(rawContextLimit && Number.isSafeInteger(rawContextLimit) && rawContextLimit > 0
+      ? { contextLimit: rawContextLimit }
+      : {}),
+    ...(rawThinking ? { thinking: rawThinking } : {}),
+  });
+  const contextLimit = projectedEntryContextLimit(entry, sanitized.contextLimit);
+  const thinking = projectedEntryThinking(entry, sanitized.thinking);
+  return {
+    ...entry,
+    ...(contextLimit === undefined ? {} : { contextLimit }),
+    ...(thinking === undefined ? {} : { thinking }),
+  };
+}
+
+function projectedEntryContextLimit(
+  entry: ModelProviderModelEntry,
+  contextLimit: number | undefined,
+): number | undefined {
+  if (contextLimit === undefined) return undefined;
+  if (entry.contextWindowOptions?.includes(contextLimit)) return contextLimit;
+  if (entry.providerKind !== 'minimax-managed') {
+    const maxLimit = entry.defaultContextLimit ?? entry.contextLimit;
+    if (maxLimit !== undefined && contextLimit <= maxLimit) return contextLimit;
+  }
+  return entry.contextWindowOptions?.length ? undefined : contextLimit;
+}
+
+function projectedEntryThinking(
+  entry: ModelProviderModelEntry,
+  thinking: ModelProviderSessionView['effectiveModelThinking'],
+): NonNullable<ModelProviderSessionView['effectiveModelThinking']> | undefined {
+  if (!thinking) return undefined;
+  const effort = thinking.effort;
+  if (!effort) return thinking;
+  if (entry.providerKind !== 'minimax-managed' && isThinkingEffortDisabled(effort)) {
+    return thinking;
+  }
+  if (!entry.effortOptions?.length) return thinking;
+  const matched = entry.effortOptions.some(
+    (option) => option.toLowerCase() === effort.toLowerCase(),
+  );
+  return matched ? thinking : undefined;
 }
 
 function thinkingSelectionUpdate(

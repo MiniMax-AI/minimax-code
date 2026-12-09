@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { LocalRuntimeApplication } from "./process-local-application-contract.js";
+import { createSessionModelRepair } from "../../service/turn-system/agent-host/preparation/session-model-selection.js";
+import type { LocalRuntimeConfig } from "../../service/model-system/index.js";
+import { ModelProviderApplication } from "./model-provider-application.js";
 import { createProcessLocalApplication } from "./process-local-application.js";
 
 describe("createProcessLocalApplication account and usage", () => {
@@ -314,5 +317,129 @@ describe("createProcessLocalApplication capabilities", () => {
       saveAndUse: false,
     });
     expect(application.events.watch).toEqual(expect.any(Function));
+  });
+});
+
+describe("ModelProviderApplication stale parameter recovery (#653)", () => {
+  const m4Catalog = {
+    limit: { context: 400_000, output: 128_000 },
+    contextWindowOptions: [400_000, 1_000_000],
+    thinking_config: { mode: "forced_on" as const },
+    thinking: { effortOptions: ["default", "low", "high"], defaultEffort: "default" },
+  };
+
+  it("does not leak a retired minimax-legacy 512k default onto M4 and allows selecting M4", async () => {
+    let savedConfig: LocalRuntimeConfig = {
+      dataDir: "/tmp/mcode-issue-653",
+      defaultModel: "custom_provider:minimax-legacy/retired-model",
+      defaultModelContextWindow: 512_000,
+      provider: {
+        minimax: {
+          options: { authMode: "managed-login" },
+          models: { "MiniMax-M4": m4Catalog, "MiniMax-M3.1-Flash": {} },
+          model_order: ["MiniMax-M4", "MiniMax-M3.1-Flash"],
+        },
+      },
+      custom_provider: {
+        "minimax-legacy": {
+          options: { baseURL: "https://agent.minimax.cn/mavis/api/v1/llm/v1" },
+          models: { "MiniMax-M3.1-Flash": {} },
+        },
+      },
+    };
+    const setDefaultModel = vi.fn(async (modelKey: string, variant?: string, options?: { contextLimit?: number }) => {
+      savedConfig = {
+        ...savedConfig,
+        defaultModel: modelKey,
+        defaultModelVariant: variant,
+        defaultModelContextWindow: options?.contextLimit,
+      };
+    });
+    const app = new ModelProviderApplication({
+      config: () => savedConfig,
+      providers: {
+        loadCacheData: () => ({ version: 1, model_status: {}, provider_status: {} }),
+        assertModelSelectable: () => undefined,
+      } as never,
+      sessions: { get: async () => undefined, update: vi.fn(), updateAdvisor: vi.fn() },
+      setDefaultModel,
+      setDefaultAdvisor: vi.fn(async () => undefined),
+    });
+
+    const listed = await app.list({});
+    const selected = listed.find((entry) => entry.selected);
+    expect(selected).toMatchObject({
+      providerId: "minimax",
+      modelId: "MiniMax-M4",
+      contextLimit: 400_000,
+    });
+    await expect(
+      app.select({
+        providerId: "minimax",
+        modelId: "MiniMax-M4",
+        contextLimit: selected?.contextLimit,
+        thinking: { effort: "default" },
+      }),
+    ).resolves.toBe(true);
+    expect(savedConfig.defaultModel).toBe("minimax/MiniMax-M4");
+    expect(savedConfig.defaultModelContextWindow).toBe(400_000);
+  });
+
+  it("sanitizes unscoped stale default parameters while keeping accepted same-model session echoes and clearing repaired session limits", async () => {
+    const config: LocalRuntimeConfig = {
+      dataDir: "/tmp/mcode-stale-default-sanitization",
+      defaultModel: "minimax/MiniMax-M4",
+      defaultModelContextWindow: 512_000,
+      defaultModelThinking: { effort: "removed-gear" },
+      provider: {
+        minimax: {
+          options: { authMode: "managed-login" },
+          models: { "MiniMax-M4": { ...m4Catalog, contextWindowOptions: [400_000] } },
+        },
+      },
+    };
+    const app = new ModelProviderApplication({
+      config: () => config,
+      providers: {
+        loadCacheData: () => ({ version: 1, model_status: {}, provider_status: {} }),
+        assertModelSelectable: () => undefined,
+      } as never,
+      sessions: {
+        get: async () => ({
+          effectiveModel: "minimax/MiniMax-M4",
+          effectiveModelContextWindow: 1_000_000,
+          effectiveModelThinking: { effort: "max" },
+        }),
+        update: vi.fn(),
+        updateAdvisor: vi.fn(),
+      },
+      setDefaultModel: vi.fn(async () => undefined),
+      setDefaultAdvisor: vi.fn(async () => undefined),
+    });
+
+    const unscoped = (await app.list({})).find((entry) => entry.selected);
+    expect(unscoped?.contextLimit).toBe(400_000);
+    expect(unscoped?.thinking).toBeUndefined();
+
+    const scoped = (await app.list({ sessionId: "s-1" })).find((entry) => entry.selected);
+    expect(scoped).toMatchObject({
+      contextLimit: 1_000_000,
+      thinking: { effort: "max" },
+    });
+
+    const mutateSession = vi.fn(async () => ({}));
+    await createSessionModelRepair({ mutateSession }).repairSessionModel({
+      sessionId: "s-repair",
+      effectiveModel: "minimax/MiniMax-M4",
+      effectiveModelVariant: null,
+      effectiveModelThinking: null,
+    });
+    expect(mutateSession).toHaveBeenCalledWith("s-repair", {
+      effectiveModel: "minimax/MiniMax-M4",
+      effectiveModelVariant: null,
+      effectiveModelThinking: null,
+      effectiveModelContextWindow: null,
+      effectiveModelMaxOutputTokens: null,
+    });
   });
 });

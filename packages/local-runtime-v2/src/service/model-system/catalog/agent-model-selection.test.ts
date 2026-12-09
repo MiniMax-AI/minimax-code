@@ -227,6 +227,81 @@ describe('resolveAgentModelSelection', () => {
   registerResolverBoundaryCoverageTest();
 });
 
+describe('runtime default parameter sanitization', () => {
+  it('drops unsupported defaultModelContextWindow and effort, replaces retired defaults, and preserves BYOK off', () => {
+    const staleM4Default: LocalConversationRuntimeConfig = {
+      ...config,
+      defaultModel: 'minimax/MiniMax-M4',
+      defaultModelContextWindow: 512_000,
+      defaultModelThinking: { effort: 'removed-gear' },
+      provider: {
+        ...config.provider,
+        minimax: {
+          options: { authMode: 'managed-login' },
+          models: {
+            'MiniMax-M4': {
+              limit: { context: 400_000, output: 128_000 },
+              contextWindowOptions: [400_000, 1_000_000],
+              thinking_config: { mode: 'forced_on' },
+              thinking: { effortOptions: ['default', 'low', 'high'], defaultEffort: 'default' },
+            },
+          },
+          model_order: ['MiniMax-M4'],
+        },
+      },
+    };
+    expect(
+      resolveEffectiveAgentModelSelection({ config: staleM4Default, sources: [] }),
+    ).toMatchObject({
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      contextWindow: 400_000,
+      effort: 'default',
+    });
+    expect(
+      resolveEffectiveAgentModelSelection({
+        config: {
+          ...staleM4Default,
+          defaultModel: 'minimax/MiniMax-M2.7',
+          defaultModelContextWindow: 200_000,
+        },
+        sources: [],
+        replaceRetired: true,
+      }),
+    ).toMatchObject({
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      contextWindow: 400_000,
+    });
+
+    const byokOffDefault: LocalConversationRuntimeConfig = {
+      ...config,
+      defaultModel: 'custom_provider:work/thinker',
+      defaultModelContextWindow: 450_000,
+      defaultModelThinking: { effort: 'off' },
+      custom_provider: {
+        work: {
+          models: {
+            thinker: {
+              limit: { context: 512_000, output: 16_000 },
+              contextWindowOptions: [512_000],
+              thinking: { effortOptions: ['low', 'medium', 'high'] },
+            },
+          },
+        },
+      },
+    };
+    expect(
+      resolveEffectiveAgentModelSelection({ config: byokOffDefault, sources: [] }),
+    ).toMatchObject({
+      providerId: 'custom_provider:work',
+      modelId: 'thinker',
+      contextWindow: 450_000,
+      effort: 'off',
+    });
+  });
+});
+
 // 要求显式强度的一级（换了模型的 task）：模型有可选强度却没给就报错，不替它选默认值。
 function registerExplicitEffortTests(): void {
   const select = (selection: AgentModelSelectionInput, runtimeConfig = config) =>

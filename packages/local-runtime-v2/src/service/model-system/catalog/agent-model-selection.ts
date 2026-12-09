@@ -9,7 +9,7 @@ import { ThinkingLevel } from '@mavis/protocol';
 import type { LocalConversationRuntimeConfig, LocalModelConfig } from '../contracts.js';
 import { MANAGED_MINIMAX_PROVIDER_ID } from '../identity.js';
 import { modelConfigForRef } from './list-models.js';
-import { resolveLegacyMinimaxModel } from './model-selection.js';
+import { resolveLegacyMinimaxModel, sanitizeStoredModelParameters } from './model-selection.js';
 import {
   CUSTOM_PROVIDER_ID_PREFIX,
   formatModelKey,
@@ -720,6 +720,14 @@ function withRuntimeDefault(
   const model = replacement
     ? formatModelKey(replacement.providerId, replacement.modelId)
     : config.defaultModel;
+  const sanitized =
+    !replacement && parsed
+      ? sanitizeStoredModelParameters(config, parsed.providerId, parsed.modelId, {
+          variant: config.defaultModelVariant,
+          thinking: config.defaultModelThinking,
+          contextLimit: config.defaultModelContextWindow,
+        })
+      : undefined;
   return [
     ...sources,
     {
@@ -727,15 +735,17 @@ function withRuntimeDefault(
       selection: model
         ? {
             model,
-            ...(!replacement
+            ...(sanitized
               ? {
-                  effort: config.defaultModelThinking?.effort,
-                  contextWindow: config.defaultModelContextWindow,
+                  effort: sanitized.thinking?.effort,
+                  contextWindow: sanitized.contextLimit,
                 }
               : {}),
           }
         : undefined,
-      usesRuntimeDefaultVariant: !replacement,
+      usesRuntimeDefaultVariant:
+        !replacement &&
+        (config.defaultModelVariant === undefined || sanitized?.variant !== undefined),
       // Route availability owns Runtime-default drift diagnostics. Agent-owned
       // groups are catalog-gated above; a retired default still reaches the
       // same stable route failure rather than becoming an ambiguous parse error.

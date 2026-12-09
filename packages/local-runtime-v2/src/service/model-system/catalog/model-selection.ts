@@ -31,6 +31,8 @@ import {
 import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
 import { modelConfigForRef } from './list-models.js';
 
+export { isThinkingEffortDisabled };
+
 export const LEGACY_MINIMAX_PROVIDER_ID = 'custom_provider:minimax-legacy';
 
 export function isLegacyMinimaxProvider(config: LocalRuntimeConfig, providerId: string): boolean {
@@ -156,24 +158,282 @@ export function savedSessionModel(
   };
 }
 
-/** Preserve the selected global effort when ordinary create supplies only its model identity. */
-function resolveCreateThinking(
+export interface StoredModelParametersInput {
+  readonly variant?: string;
+  readonly thinking?: ConversationModelThinkingSelection;
+  readonly contextLimit?: number;
+}
+
+export interface RuntimeDefaultModelSelection extends StoredModelParametersInput {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly replaced: boolean;
+}
+
+/**
+ * Drops stored variant, thinking effort, or context window values that the
+ * model's current catalog no longer accepts, falling back to catalog defaults.
+ */
+export function sanitizeStoredModelParameters(
   config: LocalRuntimeConfig,
-  requested: ConversationModelSelection,
   providerId: string,
   modelId: string,
-): ConversationModelSelection['thinking'] {
-  const fallback = parseSourceQualifiedModelKey(config.defaultModel);
-  const inheritsGlobalEffort =
+  params: StoredModelParametersInput,
+): StoredModelParametersInput {
+  const modelConfig = modelConfigForRef(config, providerId, modelId);
+  if (!modelConfig) {
+    return {
+      ...(params.variant === undefined ? {} : { variant: params.variant }),
+      ...(params.thinking === undefined ? {} : { thinking: params.thinking }),
+      ...(params.contextLimit === undefined ? {} : { contextLimit: params.contextLimit }),
+    };
+  }
+  const managed = providerId === 'minimax' && config.minimaxModelSource !== 'minimax_api_key';
+  const variant = sanitizeStoredVariant(modelConfig, managed, params.variant);
+  const thinking = sanitizeStoredThinking(modelConfig, managed, params.thinking);
+  const contextLimit = sanitizeStoredContextLimit(modelConfig, managed, params.contextLimit);
+  return {
+    ...(variant === undefined ? {} : { variant }),
+    ...(thinking === undefined ? {} : { thinking }),
+    ...(contextLimit === undefined ? {} : { contextLimit }),
+  };
+}
+
+type ResolvedCatalogModelConfig = NonNullable<ReturnType<typeof modelConfigForRef>>;
+
+const ALLOWED_MANAGED_VARIANTS = new Set(['', 'none-thinking', 'thinking']);
+const MAX_SAFE_CONTEXT_LIMIT = 2_147_483_647;
+
+function sanitizeStoredVariant(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  variant: string | undefined,
+): string | undefined {
+  if (variant === undefined || !managed) return variant;
+  if (!ALLOWED_MANAGED_VARIANTS.has(variant)) return undefined;
+  const mode = modelConfig.thinking_config?.mode;
+  const thinkingVariant = variant === 'thinking';
+  if (mode === 'forced_on' && !thinkingVariant) return undefined;
+  if (mode === 'forced_off' && thinkingVariant) return undefined;
+  return variant;
+}
+
+function isValidStoredEffortString(effort: unknown): effort is string {
+  return typeof effort === 'string' && effort.trim().length > 0 && effort === effort.trim();
+}
+
+function isAcceptedManagedStoredEffort(
+  modelConfig: ResolvedCatalogModelConfig,
+  effort: string,
+): boolean {
+  if (modelConfig.thinking_config?.mode === 'forced_off') return false;
+  const isBinarySwitch = effort === 'on' || effort === 'off';
+  if (!modelConfig.thinking?.effortOptions && modelConfig.variants && isBinarySwitch) return true;
+  if (modelConfig.parameterErrors?.effortOptions) return false;
+  const defaultEffort = normalizeModelThinkingEffort(modelConfig.thinking?.defaultEffort);
+  const options =
+    normalizeModelThinkingEffortOptions(modelConfig.thinking?.effortOptions) ??
+    (defaultEffort ? [defaultEffort] : []);
+  return options.includes(effort);
+}
+
+function isAcceptedUnmanagedStoredEffort(
+  modelConfig: ResolvedCatalogModelConfig,
+  effort: string,
+): boolean {
+  if (isThinkingEffortDisabled(effort)) {
+    return modelConfig.thinking_config?.mode !== 'forced_on';
+  }
+  const options = normalizeModelThinkingEffortOptions(modelConfig.thinking?.effortOptions);
+  return !options?.length || Boolean(matchEffortOption(options, effort));
+}
+
+function sanitizeStoredThinking(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  thinking: ConversationModelThinkingSelection | undefined,
+): ConversationModelThinkingSelection | undefined {
+  if (!thinking || thinking.effort === undefined) return thinking;
+  if (!isValidStoredEffortString(thinking.effort)) return undefined;
+  const accepted = managed
+    ? isAcceptedManagedStoredEffort(modelConfig, thinking.effort)
+    : isAcceptedUnmanagedStoredEffort(modelConfig, thinking.effort);
+  return accepted ? thinking : undefined;
+}
+
+function isPositiveContextWindow(value: number | undefined): value is number {
+  return (
+    value !== undefined &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= MAX_SAFE_CONTEXT_LIMIT
+  );
+}
+
+function isAcceptedManagedContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  contextLimit: number,
+): boolean {
+  if (modelConfig.parameterErrors?.contextOptions) return false;
+  const fallback =
+    typeof modelConfig.limit?.context === 'number' ? [modelConfig.limit.context] : [];
+  const allowed = modelConfig.contextWindowOptions ?? fallback;
+  return allowed.includes(contextLimit);
+}
+
+function isAcceptedUnmanagedContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  contextLimit: number,
+): boolean {
+  const options = modelConfig.contextWindowOptions;
+  const hasOptions = Array.isArray(options) && options.length > 0;
+  if (hasOptions && options.includes(contextLimit)) return true;
+  const maxContext = modelConfig.limit?.context;
+  if (typeof maxContext === 'number' && Number.isFinite(maxContext) && maxContext > 0) {
+    return contextLimit <= maxContext;
+  }
+  return !hasOptions;
+}
+
+function sanitizeStoredContextLimit(
+  modelConfig: ResolvedCatalogModelConfig,
+  managed: boolean,
+  contextLimit: number | undefined,
+): number | undefined {
+  if (!isPositiveContextWindow(contextLimit)) return undefined;
+  const accepted = managed
+    ? isAcceptedManagedContextLimit(modelConfig, contextLimit)
+    : isAcceptedUnmanagedContextLimit(modelConfig, contextLimit);
+  return accepted ? contextLimit : undefined;
+}
+
+/**
+ * Single read boundary for `config.defaultModel` and its companion parameters:
+ * resolves legacy aliases and retired official models (dropping stale parameters
+ * from the old model) and strips any parameter the active model's catalog rejects.
+ */
+export function readRuntimeDefaultModelSelection(
+  config: LocalRuntimeConfig,
+): RuntimeDefaultModelSelection | undefined {
+  const configured = parseSourceQualifiedModelKey(config.defaultModel);
+  if (!configured) return undefined;
+  const legacy = resolveLegacyMinimaxModel(config, configured);
+  const candidate = legacy ?? configured;
+  const outcome = resolveModelReplacement({
+    config,
+    providerId: candidate.providerId,
+    modelId: candidate.modelId,
+    preset: getRuntimePresetKey(),
+  });
+  if (outcome.kind === 'replaced') {
+    return {
+      providerId: outcome.model.providerId,
+      modelId: outcome.model.modelId,
+      replaced: true,
+    };
+  }
+  if (legacy) {
+    return { providerId: legacy.providerId, modelId: legacy.modelId, replaced: true };
+  }
+  return {
+    providerId: configured.providerId,
+    modelId: configured.modelId,
+    replaced: false,
+    ...sanitizeStoredModelParameters(config, configured.providerId, configured.modelId, {
+      variant: config.defaultModelVariant,
+      thinking: config.defaultModelThinking,
+      contextLimit: config.defaultModelContextWindow,
+    }),
+  };
+}
+
+/** Preserve the selected global effort when ordinary create supplies only its model identity. */
+function resolveCreateThinking(scope: {
+  readonly runtimeDefault: RuntimeDefaultModelSelection | undefined;
+  readonly config: LocalRuntimeConfig;
+  readonly requested: ConversationModelSelection;
+  readonly providerId: string;
+  readonly modelId: string;
+}): ConversationModelSelection['thinking'] {
+  const { runtimeDefault, config, requested, providerId, modelId } = scope;
+  const sameManagedDefault =
+    !runtimeDefault?.replaced &&
     providerId === 'minimax' &&
     config.minimaxModelSource !== 'minimax_api_key' &&
-    providerId === fallback?.providerId &&
-    modelId === fallback?.modelId &&
+    providerId === runtimeDefault?.providerId &&
+    modelId === runtimeDefault?.modelId;
+  const allowsEffort =
     requested.thinking === undefined &&
     requested.reasoning !== false &&
     requested.variant !== '' &&
     requested.variant !== 'none-thinking';
-  return inheritsGlobalEffort ? config.defaultModelThinking : requested.thinking;
+  return sameManagedDefault && allowsEffort ? runtimeDefault?.thinking : requested.thinking;
+}
+
+function hasExplicitCreateThinkingSwitch(input: ConversationModelSelection): boolean {
+  const effort = input.thinking?.effort;
+  return (
+    input.reasoning !== undefined ||
+    input.variant !== undefined ||
+    effort === 'on' ||
+    effort === 'off'
+  );
+}
+
+function disablesCreateThinking(input: ConversationModelSelection): boolean {
+  return (
+    input.reasoning === false ||
+    input.variant === '' ||
+    input.variant === 'none-thinking' ||
+    input.thinking?.effort === 'off'
+  );
+}
+
+function conflictsWithDefaultThinking(
+  input: ConversationModelSelection,
+  defaultThinking: ConversationModelThinkingSelection | undefined,
+): boolean {
+  if (disablesCreateThinking(input)) return true;
+  const enablesThinking =
+    input.reasoning === true || input.variant === 'thinking' || input.thinking?.effort === 'on';
+  return enablesThinking && isThinkingEffortDisabled(defaultThinking?.effort);
+}
+
+function applyRuntimeDefaultCreateParameters(
+  input: ConversationModelSelection,
+  runtimeDefault: RuntimeDefaultModelSelection | undefined,
+): ConversationModelSelection {
+  const variant = hasExplicitCreateThinkingSwitch(input)
+    ? input.variant
+    : (input.variant ?? runtimeDefault?.variant);
+  const contextLimit = input.contextLimit ?? runtimeDefault?.contextLimit;
+  const thinking = conflictsWithDefaultThinking(input, runtimeDefault?.thinking)
+    ? input.thinking
+    : (input.thinking ?? runtimeDefault?.thinking);
+  return {
+    ...input,
+    ...(variant === undefined ? {} : { variant }),
+    ...(contextLimit === undefined ? {} : { contextLimit }),
+    ...(thinking === undefined ? {} : { thinking }),
+  };
+}
+
+function resolveCreateModelIdentity(
+  input: ConversationModelSelection,
+  runtimeDefault: RuntimeDefaultModelSelection | undefined,
+): {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly usesRuntimeDefault: boolean;
+} {
+  const explicitProviderId = input.providerId?.trim();
+  const explicitModelId = input.modelId?.trim();
+  const providerId = explicitProviderId || runtimeDefault?.providerId;
+  const modelId = explicitModelId || runtimeDefault?.modelId;
+  if (!providerId || !modelId) {
+    throw new LocalModelProviderError(400, 'Model selection is incomplete', 'VALIDATION_ERROR');
+  }
+  return { providerId, modelId, usesRuntimeDefault: !explicitProviderId && !explicitModelId };
 }
 
 /** Resolves explicit create input before any Session record is written. */
@@ -181,25 +441,32 @@ export function resolveRequestedSessionModel(
   config: LocalRuntimeConfig,
   input: ConversationModelSelection,
 ): ConversationModelSelection {
-  const fallback = parseSourceQualifiedModelKey(config.defaultModel);
-  const requestedProviderId = input.providerId?.trim() || fallback?.providerId;
-  const requestedModelId = input.modelId?.trim() || fallback?.modelId;
-  if (!requestedProviderId || !requestedModelId)
-    throw new LocalModelProviderError(400, 'Model selection is incomplete', 'VALIDATION_ERROR');
+  const runtimeDefault = readRuntimeDefaultModelSelection(config);
+  const initial = resolveCreateModelIdentity(input, runtimeDefault);
   // A retired official model is replaced (its parameters do not carry over);
   // anything else is created as requested and the upstream decides.
   const outcome = resolveModelReplacement({
     config,
-    providerId: requestedProviderId,
-    modelId: requestedModelId,
+    providerId: initial.providerId,
+    modelId: initial.modelId,
     preset: getRuntimePresetKey(),
-    fallbacks: [fallback],
+    fallbacks: [runtimeDefault],
   });
   const replaced = outcome.kind === 'replaced';
-  const providerId = replaced ? outcome.model.providerId : requestedProviderId;
-  const modelId = replaced ? outcome.model.modelId : requestedModelId;
-  const requested: ConversationModelSelection = replaced ? { providerId, modelId } : input;
-  const thinking = resolveCreateThinking(config, requested, providerId, modelId);
+  const providerId = replaced ? outcome.model.providerId : initial.providerId;
+  const modelId = replaced ? outcome.model.modelId : initial.modelId;
+  let requested: ConversationModelSelection = input;
+  if (replaced) requested = { providerId, modelId };
+  else if (initial.usesRuntimeDefault) {
+    requested = applyRuntimeDefaultCreateParameters(input, runtimeDefault);
+  }
+  const thinking = resolveCreateThinking({
+    runtimeDefault,
+    config,
+    requested,
+    providerId,
+    modelId,
+  });
   const resolved = freezeManagedQueueModel(
     config,
     {},
@@ -334,21 +601,23 @@ function inheritedQueueSelection(
       context_limit: frozen.contextWindow,
       parameterSnapshot: frozen.parameterSnapshot,
     };
-  const key = session.effectiveModel ?? config.defaultModel ?? '';
-  const separator = key.indexOf('/');
-  const parameters = session.effectiveModel
-    ? session
-    : {
-        effectiveModelVariant: config.defaultModelVariant,
-        effectiveModelContextWindow: config.defaultModelContextWindow,
-        effectiveModelThinking: config.defaultModelThinking,
-      };
+  if (session.effectiveModel) {
+    const separator = session.effectiveModel.indexOf('/');
+    return {
+      provider_id: session.effectiveModel.slice(0, separator),
+      model_id: session.effectiveModel.slice(separator + 1),
+      variant: session.effectiveModelVariant ?? undefined,
+      context_limit: session.effectiveModelContextWindow ?? undefined,
+      thinking: session.effectiveModelThinking ?? undefined,
+    };
+  }
+  const runtimeDefault = readRuntimeDefaultModelSelection(config);
   return {
-    provider_id: key.slice(0, separator),
-    model_id: key.slice(separator + 1),
-    variant: parameters.effectiveModelVariant ?? undefined,
-    context_limit: parameters.effectiveModelContextWindow ?? undefined,
-    thinking: parameters.effectiveModelThinking ?? undefined,
+    provider_id: runtimeDefault?.providerId ?? '',
+    model_id: runtimeDefault?.modelId ?? '',
+    variant: runtimeDefault?.variant,
+    context_limit: runtimeDefault?.contextLimit,
+    thinking: runtimeDefault?.thinking,
   };
 }
 

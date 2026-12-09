@@ -90,6 +90,49 @@ describe("TuiModelPicker", () => {
     expect(model.contextLimit).toBe(512_000);
   });
 
+  it("falls back to defaultContextLimit on unsupported contextLimit while preserving BYOK smaller custom windows", () => {
+    const onSelect = vi.fn();
+    const poisonedM4 = {
+      providerId: "minimax",
+      modelId: "MiniMax-M4",
+      providerKind: "minimax-managed",
+      selected: true,
+      contextLimit: 512_000,
+      defaultContextLimit: 400_000,
+      contextWindowOptions: [400_000, 1_000_000],
+      effortOptions: ["default", "low", "high"],
+      defaultEffort: "default",
+    };
+    const picker = new TuiModelPicker([poisonedM4], onSelect, vi.fn());
+    const rendered = stripAnsi(picker.render(100).join("\n"));
+    expect(rendered).toContain("[ 400K ]");
+    expect(rendered).toContain("400K ctx");
+    expect(rendered).not.toContain("512K ctx");
+    picker.handleInput("\r");
+    expect(onSelect).toHaveBeenLastCalledWith(
+      expect.objectContaining({ contextLimit: 400_000 }),
+      "default",
+    );
+    picker.handleInput("\t");
+    expect(stripAnsi(picker.render(100).join("\n"))).toContain("[ 1M ]");
+
+    const byokSmaller = {
+      providerId: "custom_provider:work",
+      modelId: "byok-1",
+      providerKind: "custom",
+      selected: true,
+      contextLimit: 450_000,
+      defaultContextLimit: 512_000,
+      contextWindowOptions: [512_000],
+    };
+    const byokSelect = vi.fn();
+    const byokPicker = new TuiModelPicker([byokSmaller], byokSelect, vi.fn());
+    byokPicker.handleInput("\r");
+    expect(byokSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ contextLimit: 450_000 }),
+    );
+  });
+
   it("does not invent context choices and keeps the control usable in short viewports", () => {
     const onSelect = vi.fn();
     const fixed = {
