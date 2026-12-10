@@ -69,7 +69,11 @@ export function relistReturningProject(
     .where(
       and(
         eq(projects.projectId, project.projectId),
-        listedProjectPredicate(db, { internalRootIds, excludedSessionId: sessionId }),
+        listedProjectPredicate(db, {
+          internalRootIds,
+          projectId: project.projectId,
+          excludedSessionId: sessionId,
+        }),
       ),
     )
     .get();

@@ -65,18 +65,26 @@ export class SidebarQueryService {
         internalRootIds: q.internalRootIds,
         query: q,
       });
+      const counts = tx
+        .select({ projectId: s.projectId, total: sql<number>`count(*)`.as('total') })
+        .from(s)
+        .innerJoin(p, eq(p.projectId, s.projectId))
+        .where(sidebarPredicate(q))
+        .groupBy(s.projectId)
+        .as('sidebar_project_counts');
       const rows = tx
         .select({
           project: { ...getTableColumns(p), latestActivityAtMs: projectListActivityExpression },
-          matchedCount: count,
+          matchedCount: sql<number>`coalesce(${counts.total}, 0)`,
           // The cursor carries the same position the page is ordered by.
           listPosition: projectListPositionExpression,
         })
         .from(p)
+        .leftJoin(counts, eq(counts.projectId, p.projectId))
         .where(
           and(
             sidebarProjectPredicate(q),
-            hasFilters ? gt(count, 0) : isListedProject,
+            hasFilters ? gt(counts.total, 0) : isListedProject,
             tupleAfter(
               [
                 sql`${p.pinned}`,
