@@ -21,6 +21,7 @@
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 <p align="center">
   <a href="https://code.minimax.cn/about"><img src="docs/assets/download.svg" alt="下载 MiniMax Code：macOS、Windows 与 CLI"></a>
+  <a href="https://arxiv.org/abs/2612.13801"><img src="docs/assets/arxiv.svg" alt="arXiv: 2612.13801"></a>
   <img src="docs/assets/source-preview.svg" alt="Source preview">
   <img src="docs/assets/node.svg" alt="Compatibility: Node.js 22.19+, 24.2+, 25, and 26">
   <a href="LICENSE-STATUS.md"><img src="docs/assets/license.svg" alt="First-party default license: MIT"></a>
@@ -35,11 +36,11 @@
 | **多端统一运行时** | 交互式终端 TUI（`mcode`）、Headless CI 执行与代码审查（`mcode exec` / `exec review`）、官方 [TypeScript](packages/code-sdk/README.md) 与 [Python](packages/code-sdk-python/README.md) SDK 及 [ACP](packages/code-acp/README.md) 编辑器服务。 |
 | **开放模型、MCP 与沙盒** | 支持 MiniMax 账号 / Token Plan 与四协议 BYOK（OpenAI、Anthropic、Gemini）、多模态体积预算、远程 MCP OAuth + `tool_search` 按需披露、Plugin V1 + Hooks、无头浏览器 `run_script` 与原生系统沙盒。 |
 
-<p align="center"><a href="docs/MiniMax_Code_Technical_Report_ZH.pdf">阅读技术报告（PDF） →</a> · <a href="docs/architecture.md">了解运行时架构边界 →</a> · <a href="packages/tui/CHANGELOG.zh-CN.md">查看 0.8.5 更新日志 →</a> · <a href="docs/demo.md">观看真实演示录像 →</a></p>
+<p align="center"><a href="https://arxiv.org/abs/2612.13801">在 arXiv 阅读技术报告 →</a> · <a href="docs/MiniMax_Code_Technical_Report_ZH.pdf">中文版 PDF →</a> · <a href="docs/architecture.md">了解运行时架构边界 →</a> · <a href="packages/tui/CHANGELOG.zh-CN.md">查看 0.8.5 更新日志 →</a> · <a href="docs/demo.md">观看真实演示录像 →</a></p>
 
 ## 技术报告
 
-[MiniMax Code 技术报告（PDF）](docs/MiniMax_Code_Technical_Report_ZH.pdf) —— *MiniMax Code: Harness Engineering for Agent Efficiency*
+**MiniMax Code: Harness Engineering for Agent Efficiency** —— [arXiv:2612.13801](https://arxiv.org/abs/2612.13801) · [中文版 PDF](docs/MiniMax_Code_Technical_Report_ZH.pdf) · [英文原版 PDF](docs/MiniMax_Code_Technical_Report.pdf)
 
 Agent Harness 常被视作模型外的一层薄封装；然而在 230 道任务上用同一 M4 checkpoint 横向评测八款主流 Coding Harness 的结果表明，尽管第一梯队得分趋同，单任务 Token 消耗却相差近三倍。如果一个 Agent 靠消耗用户精力来换取算力节省，本质上只是把账单转嫁成了人类注意力税。为此，我们在非劣效质量门禁下将全系统效率定义为“单位稀缺资源产出的被采纳工作量”，并沿三个以人为中心的层级展开建模：**Token 效率**（*Token Efficiency*，消除每轮平方级上下文重复读取）、**注意力效率**（*Attention Efficiency*，通过非对称模型协同将开发者从多窗口盯屏监工中解放出来）与**杠杆效率**（*Leverage Efficiency*，将验证过的工作流沉淀为跨任务复利增值的 Skills、Plugins 与 Mini Apps）。围绕三层协同工程化的 MiniMax Code 位于帕累托前沿——以减少 **57% 的 Token**（不到单任务一半的 Token 成本）对齐 Claude Code 的前沿质量，没有任何一款 Harness 能在消耗更少 Token 的同时取得更高得分——并以 MIT 协议开源。
 
@@ -383,7 +384,7 @@ Remove-Item -LiteralPath "$env:USERPROFILE\.minimax" -Recurse -Force
 - **使用指南**：[安装与更新](docs/installation.md) · [使用示例](docs/examples.md) · [TUI 更新日志（中文）](packages/tui/CHANGELOG.zh-CN.md) · [TUI 状态栏配置](packages/tui/docs/status-line-config.md)
 - **插件与扩展**：[开发一个 Plugin](docs/plugins/README.md) · [Plugin V1 包格式规范](docs/plugins/package-format-v1.md) · [Hook 消息机制](docs/hooks.md)
 - **SDK 与 ACP**：[TypeScript SDK](packages/code-sdk/README.md) · [Python SDK](packages/code-sdk-python/README.md) · [ACP 启动器](packages/code-acp/README.md)
-- **架构与治理**：[技术报告（PDF）](docs/MiniMax_Code_Technical_Report_ZH.pdf) · [全部文档索引](docs/README.md) · [架构与源码边界](docs/architecture.md) · [能力覆盖与隐私边界](docs/tui-capabilities.md) · [贡献指南](CONTRIBUTING.md) · [安全报告策略](SECURITY.md)
+- **架构与治理**：[技术报告（arXiv）](https://arxiv.org/abs/2612.13801)（[中文 PDF](docs/MiniMax_Code_Technical_Report_ZH.pdf)） · [全部文档索引](docs/README.md) · [架构与源码边界](docs/architecture.md) · [能力覆盖与隐私边界](docs/tui-capabilities.md) · [贡献指南](CONTRIBUTING.md) · [安全报告策略](SECURITY.md)
 
 项目文档以英文为主，本页为 [英文 README](README.md) 的简体中文镜像译文。
 
@@ -410,6 +411,22 @@ Remove-Item -LiteralPath "$env:USERPROFILE\.minimax" -Recurse -Force
 | [飞书反馈群二维码](https://cdn.hailuoai.com/hailuo-video-web/public_assets/minimax_code_feishu_group_url.png) | 中文社区反馈。使用飞书扫码，或在中文版桌面应用的用户菜单 → **联系我们 → 飞书** 中查看二维码。 |
 
 欢迎关注 [@MiniMax_Code 的 X 账号](https://x.com/MiniMax_Code) 获取最新动态。请勿在公开 Issue 或社区群聊中发布漏洞细节、凭据和私人项目内容。
+
+## 引用
+
+如果 MiniMax Code 或三层 Agent 效率框架对你的研究与工程实践有所帮助，欢迎引用我们的技术报告：
+
+```bibtex
+@misc{minimaxcode2026harness,
+  title={MiniMax Code: Harness Engineering for Agent Efficiency},
+  author={{MiniMax Code} and Bowen Mao and Canyu Cai and Chenhao Zhang and Chunfu Zhou and Dian Li and Dongyang Lian and Fanjing Luo and Guang Zheng and Hanyu Wang and Haotian Long and Hezijian Xiao and Honglin Wang and Hongyan Li and Jiachen Yu and Jiahao Zheng and Jue Dong and Junjie Yan and Kewei Li and Li Xiong and Lirui Wang and Minlong Zhou and Peng Yu and Qihua Han and Qiyue Sun and Shijie Xie and Shuangyuan Wang and Sijie Tong and Tao He and Wenhui Gu and Xiaojie Wu and Xiaoyu Que and Xihao Song and Yan Zhang and Yixuan Diao and Yonghong Duan and Yuan He and Yuan Li and Yuping Guo and Yuting Tao and Zhen Wang and Zhixuan Li and Zijie Han},
+  year={2026},
+  eprint={2612.13801},
+  archivePrefix={arXiv},
+  primaryClass={cs.SE},
+  url={https://arxiv.org/abs/2612.13801}
+}
+```
 
 ## 许可
 
