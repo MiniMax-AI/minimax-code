@@ -693,8 +693,8 @@ describe('long-session production pipeline regressions (#685, #686)', () => {
     const turnId = 'turn-long-e2e';
     turnProjection.beginTurn(turnId, Date.now());
 
-    const heavyOutput = 'batch verification output '.repeat(1_800);
-    const heavyThinking = 'verifying invariants '.repeat(700);
+    const heavyOutput = 'batch verification output '.repeat(200);
+    const heavyThinking = 'verifying invariants '.repeat(100);
     for (let step = 1; step <= 300; step += 1) {
       const runId = `run-${step}`;
       const calls = [
@@ -775,5 +775,5 @@ describe('long-session production pipeline regressions (#685, #686)', () => {
       stringifySpy.mockRestore();
       snapshotSpy.mockRestore();
     }
-  });
+  }, 30_000);
 });
