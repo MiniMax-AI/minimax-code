@@ -163,19 +163,28 @@ class DrizzleProjectRepository implements ProjectRepository {
     const kind: ProjectPageKind = includeHiddenProjects ? 'catalog-all' : 'catalog-visible';
     const cursor = decodeProjectCursor(options.cursor, kind);
     const limit = normalizeProjectLimit(options.limit);
-    const sessionCountExpression = this.options.db.$count(sessions, projectRootPredicate(options));
+    const counts = this.options.db
+      .select({
+        projectId: sessions.projectId,
+        total: sql<number>`count(*)`.as('total'),
+      })
+      .from(sessions)
+      .where(projectRootPredicate(options))
+      .groupBy(sessions.projectId)
+      .as('project_root_counts');
     const values = this.options.db
       .select({
         project: projects,
-        filteredSessionCount: sessionCountExpression,
+        filteredSessionCount: sql<number>`coalesce(${counts.total}, 0)`,
         listActivityAtMs: projectListActivityExpression,
       })
       .from(projects)
+      .leftJoin(counts, eq(counts.projectId, projects.projectId))
       .where(
         and(
           userProjects,
           includeHiddenProjects ? undefined : eq(projects.hidden, 0),
-          projectSessionCountPredicate(options, sessionCountExpression),
+          projectSessionCountPredicate(options, counts.total),
           cursor?.kind === 'catalog-visible' || cursor?.kind === 'catalog-all'
             ? catalogCursorPredicate(cursor)
             : undefined,
@@ -354,7 +363,7 @@ const DEFAULT_PROJECT_SESSION_FILTER = {
 function projectRootPredicate(options: ProjectListOptions): SQL | undefined {
   return and(
     eq(sessions.columnarVersion, 3),
-    eq(sessions.projectId, projects.projectId),
+    isNotNull(sessions.projectId),
     sessionAgentNamePredicate(options.agentName),
     projectTaskRootPredicate(options.sessionFilter ?? DEFAULT_PROJECT_SESSION_FILTER),
   );

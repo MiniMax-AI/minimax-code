@@ -2778,6 +2778,7 @@
     "packages/local-runtime-v2/test/integration/mcp/local-mcp-public-facade.integration.test.ts",
     "packages/local-runtime-v2/test/integration/mcp/project-mcp.integration.test.ts",
     "packages/local-runtime-v2/test/integration/session-stop-cascade.integration.test.ts",
+    "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts",
     "packages/local-runtime-v2/test/integration/session-system-queue-repository.integration.test.ts",
     "packages/local-runtime-v2/test/unit/agent/agent-import.test.ts",
     "packages/local-runtime-v2/test/unit/agent/builtin/catalog.test.ts",

@@ -2,7 +2,7 @@ import { projectConversationRootPredicate } from '../../sessions/repo/filters.js
 import {
   and,
   eq,
-  exists as sqlExists,
+  inArray,
   isNull,
   ne,
   notInArray,
@@ -85,28 +85,31 @@ export function listedProjectPredicate(
     internalRootIds,
     query,
     excludedSessionId,
+    projectId,
   }: {
     internalRootIds: readonly string[];
     /** The sidebar query's own visibility inputs; absent where they are not known. */
     query?: Parameters<typeof eligible>[3];
     excludedSessionId?: string;
+    projectId?: number;
   },
 ): SQL {
-  const hasEligibleSession = (includeArchived: boolean) =>
-    sqlExists(
-      db
-        .select({ id: s.sessionId })
-        .from(s)
-        .where(
-          and(
-            eq(s.projectId, p.projectId),
-            excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId),
-            eligible(false, internalRootIds, includeArchived, query),
-            ordinarySidebarSession,
-          ),
-        )
-        .limit(1),
-    );
+  // Resolve projects with matching sessions once; scope single-project relist checks by project ID.
+  const hasEligibleSession = (includeArchived: boolean) => {
+    const candidates = db
+      .select({ id: s.projectId })
+      .from(s)
+      .innerJoin(p, eq(p.projectId, s.projectId))
+      .where(
+        and(
+          projectId === undefined ? undefined : eq(s.projectId, projectId),
+          excludedSessionId === undefined ? undefined : ne(s.sessionId, excludedSessionId),
+          eligible(false, internalRootIds, includeArchived, query),
+          ordinarySidebarSession,
+        ),
+      );
+    return inArray(p.projectId, projectId === undefined ? candidates : candidates.limit(1));
+  };
   return or(
     hasEligibleSession(false),
     and(eq(p.projectKind, 'workspace'), hasEligibleSession(true)),
