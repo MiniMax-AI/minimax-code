@@ -21,6 +21,7 @@
 <p align="center"><strong>English</strong> · <a href="README_ZH.md">简体中文</a></p>
 <p align="center">
   <a href="https://code.minimax.io/about"><img src="docs/assets/download.svg" alt="Download MiniMax Code: macOS, Windows, and CLI"></a>
+  <a href="https://arxiv.org/abs/2612.13801"><img src="docs/assets/arxiv.svg" alt="arXiv: 2612.13801"></a>
   <img src="docs/assets/source-preview.svg" alt="Source preview">
   <img src="docs/assets/node.svg" alt="Compatibility: Node.js 22.19+, 24.2+, 25, and 26">
   <a href="LICENSE-STATUS.md"><img src="docs/assets/license.svg" alt="First-party default license: MIT"></a>
@@ -35,11 +36,11 @@
 | **Multi-Surface Runtime** | Interactive terminal TUI (`mcode`), headless CI runner (`mcode exec` & `exec review`), official [TypeScript](packages/code-sdk/README.md) & [Python](packages/code-sdk-python/README.md) SDKs, and [ACP](packages/code-acp/README.md) editor server. |
 | **Open Models, MCP & Sandbox** | MiniMax Token Plan or 4-protocol BYOK (OpenAI, Anthropic, Gemini), multimodal media budgeting, remote MCP OAuth + `tool_search`, Plugin V1 + Hooks, headless Chrome `run_script`, and OS sandboxing. |
 
-<p align="center"><a href="docs/MiniMax_Code_Technical_Report.pdf">Read the Technical Report (PDF) →</a> · <a href="docs/architecture.md">Explore the runtime architecture →</a> · <a href="packages/tui/CHANGELOG.md">What's new in 0.8.5 →</a> · <a href="docs/demo.md">Watch recorded demos →</a></p>
+<p align="center"><a href="https://arxiv.org/abs/2612.13801">Read the Technical Report on arXiv →</a> · <a href="docs/architecture.md">Explore the runtime architecture →</a> · <a href="packages/tui/CHANGELOG.md">What's new in 0.8.5 →</a> · <a href="docs/demo.md">Watch recorded demos →</a></p>
 
 ## Technical Report
 
-[MiniMax Code Technical Report (PDF)](docs/MiniMax_Code_Technical_Report.pdf) — *MiniMax Code: Harness Engineering for Agent Efficiency*
+**MiniMax Code: Harness Engineering for Agent Efficiency** — [arXiv:2612.13801](https://arxiv.org/abs/2612.13801) · [arXiv PDF](https://arxiv.org/pdf/2612.13801) · [GitHub PDF](docs/MiniMax_Code_Technical_Report.pdf) · [简体中文 PDF](docs/MiniMax_Code_Technical_Report_ZH.pdf)
 
 Agent harnesses are often dismissed as thin wrappers around a model, yet running the same M4 checkpoint across eight mainstream coding harnesses on 230 tasks shows that while top-tier scores converge, per-task token cost varies nearly threefold. Because an agent that saves compute by exhausting its user merely shifts the bill into a human attention tax, we formulate whole-system efficiency—accepted work per unit of scarce resource under a non-inferiority quality gate—across three human-centered layers: *Token Efficiency* (eliminating quadratic context re-reading), *Attention Efficiency* (freeing developers from multi-window supervision via asymmetric model coordination), and *Leverage Efficiency* (packaging proven workflows into reusable skills, plugins, and Mini Apps that compound across tasks). Engineered across all three layers, MiniMax Code stands on the Pareto frontier—matching Claude Code's frontier quality using **57% fewer tokens** (less than half the token cost per task), with no harness scoring higher on fewer tokens—and is open-sourced under the MIT license.
 
@@ -383,7 +384,7 @@ Named profiles use `~/.minimax-<profile>`, and `MINIMAX_DATA_DIR` / `MAVIS_DATA_
 - **Guides**: [Installation and updates](docs/installation.md) · [Examples](docs/examples.md) · [TUI changelog](packages/tui/CHANGELOG.md) · [TUI status line](packages/tui/docs/status-line-config.md)
 - **Extensibility**: [Authoring a Plugin](docs/plugins/README.md) · [Plugin V1 package format](docs/plugins/package-format-v1.md) · [Hook messages](docs/hooks.md)
 - **SDKs & ACP**: [TypeScript SDK](packages/code-sdk/README.md) · [Python SDK](packages/code-sdk-python/README.md) · [ACP launcher](packages/code-acp/README.md)
-- **Project & governance**: [Technical Report (PDF)](docs/MiniMax_Code_Technical_Report.pdf) · [All documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Capabilities & privacy boundaries](docs/tui-capabilities.md) · [Contributor guide](CONTRIBUTING.md) · [Security policy](SECURITY.md)
+- **Project & governance**: [Technical Report (arXiv)](https://arxiv.org/abs/2612.13801) ([PDF](docs/MiniMax_Code_Technical_Report.pdf)) · [All documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Capabilities & privacy boundaries](docs/tui-capabilities.md) · [Contributor guide](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
 English is the primary documentation language. The [Simplified Chinese README](README_ZH.md) mirrors this page.
 
@@ -410,6 +411,22 @@ This repository also hosts issue reporting for the MiniMax Code desktop app. The
 | [Feishu feedback group QR code](https://cdn.hailuoai.com/hailuo-video-web/public_assets/minimax_code_feishu_group_url.png) | Chinese-language community feedback. Scan with Feishu, or find the QR code in the Chinese desktop app under the user menu → **Contact us → Feishu**. |
 
 Follow [@MiniMax_Code on X](https://x.com/MiniMax_Code) for updates. Keep vulnerability details, credentials, and private project content out of public issues and community chats.
+
+## Citation
+
+If you find MiniMax Code or our harness efficiency framework useful in your research or engineering work, please cite our technical report:
+
+```bibtex
+@misc{minimaxcode2026harness,
+  title={MiniMax Code: Harness Engineering for Agent Efficiency},
+  author={{MiniMax Code} and Bowen Mao and Canyu Cai and Chenhao Zhang and Chunfu Zhou and Dian Li and Dongyang Lian and Fanjing Luo and Guang Zheng and Hanyu Wang and Haotian Long and Hezijian Xiao and Honglin Wang and Hongyan Li and Jiachen Yu and Jiahao Zheng and Jue Dong and Junjie Yan and Kewei Li and Li Xiong and Lirui Wang and Minlong Zhou and Peng Yu and Qihua Han and Qiyue Sun and Shijie Xie and Shuangyuan Wang and Sijie Tong and Tao He and Wenhui Gu and Xiaojie Wu and Xiaoyu Que and Xihao Song and Yan Zhang and Yixuan Diao and Yonghong Duan and Yuan He and Yuan Li and Yuping Guo and Yuting Tao and Zhen Wang and Zhixuan Li and Zijie Han},
+  year={2026},
+  eprint={2612.13801},
+  archivePrefix={arXiv},
+  primaryClass={cs.SE},
+  url={https://arxiv.org/abs/2612.13801}
+}
+```
 
 ## License
 
