@@ -13,6 +13,10 @@ import { RuntimeEventStatus, RuntimeEventType, type IRuntimeEvent } from '@mavis
 export interface GatewayOutputOptions {
   /** Set only by the host's final authorized PTC catalog. */
   readonly ptcEnabled?: boolean;
+  /** Monotonic clock for microtask slice accounting; defaults to `performance.now`. */
+  readonly nowMs?: () => number;
+  /** Macrotask yield primitive; defaults to `setImmediate`. */
+  readonly yieldToLoop?: () => Promise<void>;
 }
 
 /**
@@ -37,11 +41,19 @@ export class GatewayOutputEventWriter implements PiEventWriter {
   private deliveryFailure: { readonly error: unknown } | undefined;
   private readonly ptcParentIds = new Set<string>();
   private ptcChildObserved = false;
+  private sliceStartedAtMs: number | undefined;
+  private sliceEvents = 0;
+  private sliceResetScheduled = false;
+  private readonly nowMs: () => number;
+  private readonly yieldToLoop: () => Promise<void>;
 
   constructor(
     private readonly inner: PiEventWriter,
     private readonly options: GatewayOutputOptions = {},
-  ) {}
+  ) {
+    this.nowMs = options.nowMs ?? (() => performance.now());
+    this.yieldToLoop = options.yieldToLoop ?? yieldToEventLoop;
+  }
 
   /** 最近一条 assistant 消息已经显示出去的内容（用户中止时落库用）。 */
   getApprovedPartial(): {
@@ -108,8 +120,36 @@ export class GatewayOutputEventWriter implements PiEventWriter {
   async appendEvents(events: IRuntimeEvent[]): Promise<void> {
     for (const event of events) {
       await this.pushRuntime(event);
-      await yieldToEventLoop();
+      await this.maybeYieldToEventLoop();
     }
+  }
+
+  private async maybeYieldToEventLoop(): Promise<void> {
+    const now = this.nowMs();
+    if (this.sliceStartedAtMs === undefined) {
+      this.sliceStartedAtMs = now;
+      this.sliceEvents = 0;
+      this.scheduleSliceReset();
+    }
+    this.sliceEvents += 1;
+    // Coalesce microtask bursts within an 8ms slice (capped at 64 events for subscriber
+    // ring backpressure) so heavy TUI frames cannot stall message_end on every single delta.
+    if (this.sliceEvents >= 64 || now - this.sliceStartedAtMs >= 8) {
+      this.sliceStartedAtMs = undefined;
+      this.sliceEvents = 0;
+      await this.yieldToLoop();
+    }
+  }
+
+  private scheduleSliceReset(): void {
+    if (this.sliceResetScheduled) return;
+    this.sliceResetScheduled = true;
+    const handle = setImmediate(() => {
+      this.sliceResetScheduled = false;
+      this.sliceStartedAtMs = undefined;
+      this.sliceEvents = 0;
+    });
+    handle.unref?.();
   }
 
   async drain(): Promise<void> {

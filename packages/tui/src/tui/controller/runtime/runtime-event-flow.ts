@@ -702,6 +702,9 @@ export class TuiRuntimeEventFlow {
       });
     }
     if (matchesCurrentSession && isCompactionEvent(event)) {
+      if (event.type === 'session.compaction.completed') {
+        this.options.controller.resetActiveTurnOutputRate?.();
+      }
       return this.options.controller.reconcileOwnerHistory(false).then(() => {
         this.options.onChanged();
         return true;
