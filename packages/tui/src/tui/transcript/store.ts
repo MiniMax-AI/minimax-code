@@ -21,6 +21,10 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
   private readonly indexById = new Map<string, number>();
   private readonly turnStarts: number[] = [];
   private readonly pendingTextDeltas = new Map<string, string>();
+  private readonly pendingSteerIds = new Set<string>();
+  private readonly questionIds = new Set<string>();
+  private readonly deferredEvictionIds = new Set<string>();
+  private evictedBeforeIndex = 0;
   private revisionValue = 0;
   private readonly cellRevisions = new Map<string, number>();
 
@@ -139,7 +143,17 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
       if (!previous || turnKey(previous) !== turnKey(next)) this.turnStarts.push(index);
     }
     this.cells.set(next.id, next);
+    this.syncAuxiliaryIndexes(next);
     if (current && turnKey(current) !== turnKey(next)) this.rebuildIndexes();
+    const existingIndex = current ? this.indexById.get(next.id) : undefined;
+    if (
+      existingIndex !== undefined &&
+      existingIndex < this.evictedBeforeIndex &&
+      ((next.kind === 'thinking' && (isUnsettledEvictionCell(next) || next.content.length > 0)) ||
+        (next.kind === 'tool' && (isUnsettledEvictionCell(next) || Boolean(next.detail))))
+    ) {
+      this.deferredEvictionIds.add(next.id);
+    }
     this.revisionValue += 1;
     this.cellRevisions.set(next.id, this.revisionValue);
     return { ...next };
@@ -148,8 +162,14 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
   remove(id: string): boolean {
     if (!this.cells.delete(id)) return false;
     this.cellRevisions.delete(id);
+    this.pendingSteerIds.delete(id);
+    this.questionIds.delete(id);
+    this.deferredEvictionIds.delete(id);
     const index = this.orderedIds.indexOf(id);
-    if (index >= 0) this.orderedIds.splice(index, 1);
+    if (index >= 0) {
+      this.orderedIds.splice(index, 1);
+      if (index < this.evictedBeforeIndex) this.evictedBeforeIndex -= 1;
+    }
     this.pendingTextDeltas.delete(id);
     this.rebuildIndexes();
     this.revisionValue += 1;
@@ -170,6 +190,7 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
     this.orderedIds.splice(sourceIndex, 1);
     const nextAnchorIndex = this.orderedIds.indexOf(anchorId);
     this.orderedIds.splice(nextAnchorIndex, 0, id);
+    this.evictedBeforeIndex = Math.min(this.evictedBeforeIndex, sourceIndex, nextAnchorIndex);
     this.rebuildIndexes();
     this.revisionValue += 1;
     return true;
@@ -180,9 +201,79 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
     if (sourceIndex === undefined || sourceIndex === this.orderedIds.length - 1) return false;
     this.orderedIds.splice(sourceIndex, 1);
     this.orderedIds.push(id);
+    this.evictedBeforeIndex = Math.min(this.evictedBeforeIndex, sourceIndex);
     this.rebuildIndexes();
     this.revisionValue += 1;
     return true;
+  }
+
+  /** Fast O(1) no-op when no active `pending-steer` user prompt is present. */
+  keepPendingSteersTrailing(): void {
+    if (this.pendingSteerIds.size === 0) return;
+    const ids = [...this.pendingSteerIds].sort(
+      (left, right) => (this.indexById.get(left) ?? 0) - (this.indexById.get(right) ?? 0),
+    );
+    for (const id of ids) {
+      this.moveToEnd(id);
+    }
+  }
+
+  /** Fast O(1) lookup of a turn's question cell without cloning the transcript. */
+  findTurnQuestion(
+    turnId: string,
+  ): { readonly id: string; readonly createdAtMs: number } | undefined {
+    if (this.questionIds.size === 0) return undefined;
+    let earliest: { id: string; index: number; createdAtMs: number } | undefined;
+    for (const id of this.questionIds) {
+      const cell = this.cells.get(id);
+      const index = this.indexById.get(id);
+      if (!cell || index === undefined || cell.kind !== 'question' || cell.turnId !== turnId) {
+        continue;
+      }
+      if (!earliest || index < earliest.index) {
+        earliest = { id, index, createdAtMs: cell.createdAtMs };
+      }
+    }
+    return earliest ? { id: earliest.id, createdAtMs: earliest.createdAtMs } : undefined;
+  }
+
+  /**
+   * Release heavy `thinking` text and tool `detail` strings from settled cells that have
+   * already scrolled past `anchorId` into native terminal scrollback. Summary metadata
+   * (`durationMs`, `title`, `toolSummary`, `user` / `assistant` prose) stays intact.
+   */
+  evictSettledPayloadsBefore(anchorId: string): number {
+    const anchorIndex = this.indexById.get(anchorId);
+    if (anchorIndex === undefined) return 0;
+    let evicted = 0;
+    if (this.deferredEvictionIds.size > 0) {
+      for (const id of this.deferredEvictionIds) {
+        const index = this.indexById.get(id);
+        const cell = this.cells.get(id);
+        if (index === undefined || !cell || (cell.kind !== 'thinking' && cell.kind !== 'tool')) {
+          this.deferredEvictionIds.delete(id);
+          continue;
+        }
+        if (index >= anchorIndex) continue;
+        if (isUnsettledEvictionCell(cell)) continue;
+        this.deferredEvictionIds.delete(id);
+        if (this.evictSettledCellPayload(id, cell)) evicted += 1;
+      }
+    }
+    if (anchorIndex <= this.evictedBeforeIndex) return evicted;
+    for (let index = this.evictedBeforeIndex; index < anchorIndex; index += 1) {
+      const id = this.orderedIds[index];
+      if (id === undefined) continue;
+      const cell = this.cells.get(id);
+      if (!cell || (cell.kind !== 'thinking' && cell.kind !== 'tool')) continue;
+      if (isUnsettledEvictionCell(cell)) {
+        this.deferredEvictionIds.add(id);
+        continue;
+      }
+      if (this.evictSettledCellPayload(id, cell)) evicted += 1;
+    }
+    this.evictedBeforeIndex = anchorIndex;
+    return evicted;
   }
 
   queueTextDelta(id: string, delta: string): void {
@@ -204,6 +295,14 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
         content: `${cell.content}${delta}`,
         updatedAtMs,
       });
+      const existingIndex = this.indexById.get(id);
+      if (
+        existingIndex !== undefined &&
+        existingIndex < this.evictedBeforeIndex &&
+        cell.kind === 'thinking'
+      ) {
+        this.deferredEvictionIds.add(id);
+      }
       updatedIds.push(id);
       this.cellRevisions.set(id, this.revisionValue + 1);
     }
@@ -221,7 +320,45 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
     this.indexById.clear();
     this.turnStarts.length = 0;
     this.pendingTextDeltas.clear();
+    this.pendingSteerIds.clear();
+    this.questionIds.clear();
+    this.deferredEvictionIds.clear();
+    this.evictedBeforeIndex = 0;
     if (hadCells) this.revisionValue += 1;
+  }
+
+  private evictSettledCellPayload(id: string, cell: TranscriptCell): boolean {
+    if (cell.kind === 'thinking' && cell.content.length > 0) {
+      const durationMs = cell.durationMs ?? Math.max(0, cell.updatedAtMs - cell.createdAtMs);
+      this.cells.set(id, { ...cell, content: '', durationMs });
+      this.revisionValue += 1;
+      this.cellRevisions.set(id, this.revisionValue);
+      return true;
+    }
+    if (cell.kind === 'tool' && cell.detail && cell.detail.length > 0) {
+      this.cells.set(id, { ...cell, detail: '' });
+      this.revisionValue += 1;
+      this.cellRevisions.set(id, this.revisionValue);
+      return true;
+    }
+    return false;
+  }
+
+  private syncAuxiliaryIndexes(cell: TranscriptCell): void {
+    if (
+      cell.kind === 'user' &&
+      cell.userPresentation === 'pending-steer' &&
+      (cell.status === 'pending' || cell.status === 'running')
+    ) {
+      this.pendingSteerIds.add(cell.id);
+    } else {
+      this.pendingSteerIds.delete(cell.id);
+    }
+    if (cell.kind === 'question') {
+      this.questionIds.add(cell.id);
+    } else {
+      this.questionIds.delete(cell.id);
+    }
   }
 
   replaceDurableProjection(projectDurable: () => void): void {
@@ -377,6 +514,10 @@ function findDurableCell(
     if (cell && !cell.ephemeral) return cell;
   }
   return undefined;
+}
+
+function isUnsettledEvictionCell(cell: TranscriptCell): boolean {
+  return cell.status === 'pending' || cell.status === 'running' || cell.status === 'blocked';
 }
 
 function isTurnFeedback(cell: TranscriptCell): boolean {

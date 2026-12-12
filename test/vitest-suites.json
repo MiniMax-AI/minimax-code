@@ -314,7 +314,11 @@
       "packages/tui/test/unit/tui-bunny-library.test.ts",
       "packages/tui/test/unit/tui-bunny-space.test.ts",
       "packages/tui/test/unit/tui/controller/product/bunny-context-reset.test.ts",
-      "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts"
+      "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts",
+      "packages/harness/src/agent-host/events/runtime-event-writer.test.ts",
+      "packages/harness/src/agent-host/runner/gateway/gateway-output-event-writer.test.ts",
+      "packages/local-runtime-v2/test/integration/infra-sse-primitives.integration.test.ts",
+      "packages/tui/test/unit/tui-transcript-performance.test.ts"
     ],
     "status-contract": [
       "packages/tui/test/unit/tui-build-mode-contract.test.ts"

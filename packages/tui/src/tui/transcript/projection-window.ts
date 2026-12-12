@@ -6,6 +6,8 @@ export interface TranscriptProjection {
   readonly foldedCells: number;
   readonly visitedCells: number;
   readonly windowRolls: number;
+  /** True when `afterCellId` matched in `source` and cells before it were skipped. */
+  readonly trimmedFromAnchor?: boolean;
 }
 
 export interface TranscriptCellLocation {
@@ -22,7 +24,9 @@ export interface TranscriptProjectionSource {
   readonly length: number;
   readonly revision?: number;
   /** Only return a revision for cells owned by this source, including their nested data. */
-  cellRevision?(cell: TranscriptCell): number | undefined;
+  cellRevision(cell: TranscriptCell): number | undefined;
+  /** Optional hook to release large offscreen payloads before a trimmed append-only anchor. */
+  evictSettledPayloadsBefore?(anchorId: string): number;
   readonly turnCount: number;
   cellAt(index: number): TranscriptCell | undefined;
   locateCell(id: string): TranscriptCellLocation | undefined;
@@ -55,7 +59,7 @@ export class TranscriptProjectionWindow {
    */
   project(
     input: readonly TranscriptCell[] | TranscriptProjectionSource,
-    options: { readonly appendOnly?: boolean } = {},
+    options: { readonly appendOnly?: boolean; readonly afterCellId?: string } = {},
   ): TranscriptProjection {
     const appendOnly = options.appendOnly === true;
     const source = Array.isArray(input)
@@ -71,30 +75,32 @@ export class TranscriptProjectionWindow {
         windowRolls: 0,
       };
     }
+    const turnCount = source.turnCount;
+    const afterCellId = appendOnly ? options.afterCellId : undefined;
     if (this.anchorCellId) {
       const anchor = source.locateCell(this.anchorCellId);
       if (anchor && appendOnly) {
         this.hiddenTurns = anchor.turnIndex;
-        return this.projectTurns(source, anchor.turnIndex, true);
+        return this.projectTurns(source, turnCount, anchor.turnIndex, true, false, afterCellId);
       }
       if (anchor) {
-        const projectedTurns = source.turnCount - anchor.turnIndex;
+        const projectedTurns = turnCount - anchor.turnIndex;
         const projectedTurnLimit = Math.max(
           normalizeLimit(this.maxInitialTurns),
           normalizeLimit(this.maxProjectedTurns),
         );
         if (projectedTurns <= projectedTurnLimit) {
           this.hiddenTurns = anchor.turnIndex;
-          return this.projectTurns(source, anchor.turnIndex);
+          return this.projectTurns(source, turnCount, anchor.turnIndex);
         }
         this.windowRolls += 1;
-        return this.anchorTrailingWindow(source, appendOnly);
+        return this.anchorTrailingWindow(source, turnCount, appendOnly, afterCellId);
       }
       this.anchorCellId = undefined;
       this.hiddenTurns = 0;
     }
 
-    return this.anchorTrailingWindow(source, appendOnly);
+    return this.anchorTrailingWindow(source, turnCount, appendOnly, afterCellId);
   }
 
   reset(): void {
@@ -106,35 +112,35 @@ export class TranscriptProjectionWindow {
 
   private anchorTrailingWindow(
     source: TranscriptProjectionSource,
+    turnCount: number,
     appendOnly: boolean,
+    afterCellId?: string,
   ): TranscriptProjection {
     // A new window starts a new fold baseline.
     this.appendOnlyFolds.clear();
     const retainedTurns = normalizeLimit(this.maxInitialTurns);
-    const firstTurn = Math.max(0, source.turnCount - retainedTurns);
+    const firstTurn = Math.max(0, turnCount - retainedTurns);
     const range = source.turnRange(firstTurn);
     this.anchorCellId = range ? source.cellAt(range.start)?.id : undefined;
     this.hiddenTurns = firstTurn;
-    return this.projectTurns(source, firstTurn, appendOnly, true);
+    return this.projectTurns(source, turnCount, firstTurn, appendOnly, true, afterCellId);
   }
 
   private projectTurns(
     source: TranscriptProjectionSource,
+    turnCount: number,
     firstTurn: number,
     appendOnly = false,
     establishing = false,
+    afterCellId?: string,
   ): TranscriptProjection {
     const limit = Math.max(2, normalizeLimit(this.maxCellsPerTurn));
     const cellBudget = Math.max(limit + 1, normalizeLimit(this.maxProjectedCells));
     // An established append-only window keeps every turn it already shows.
     const applyBudget = !appendOnly || establishing;
-    let effectiveFirstTurn = applyBudget ? source.turnCount : firstTurn;
+    let effectiveFirstTurn = applyBudget ? turnCount : firstTurn;
     let projectedCellCount = 0;
-    for (
-      let turnIndex = source.turnCount - 1;
-      applyBudget && turnIndex >= firstTurn;
-      turnIndex -= 1
-    ) {
+    for (let turnIndex = turnCount - 1; applyBudget && turnIndex >= firstTurn; turnIndex -= 1) {
       const range = source.turnRange(turnIndex);
       if (!range) continue;
       const turnLength = Math.max(0, range.end - range.start);
@@ -149,10 +155,17 @@ export class TranscriptProjectionWindow {
       this.hiddenTurns = effectiveFirstTurn;
     }
 
-    const projected: TranscriptCell[] = [];
+    const afterLocation =
+      !establishing && appendOnly && afterCellId ? source.locateCell(afterCellId) : undefined;
+    const skipBefore =
+      afterLocation && afterLocation.turnIndex >= effectiveFirstTurn ? afterLocation : undefined;
+    const startTurn = skipBefore ? skipBefore.turnIndex : effectiveFirstTurn;
+
+    let projected: TranscriptCell[] = [];
     let foldedCells = 0;
     let visitedCells = 0;
-    for (let turnIndex = effectiveFirstTurn; turnIndex < source.turnCount; turnIndex += 1) {
+    let trimmedFromAnchor = false;
+    for (let turnIndex = startTurn; turnIndex < turnCount; turnIndex += 1) {
       const range = source.turnRange(turnIndex);
       if (!range || range.end <= range.start) continue;
       const turnLength = range.end - range.start;
@@ -167,6 +180,20 @@ export class TranscriptProjectionWindow {
         else hidden = Math.min(fixed, Math.max(0, turnLength - 1));
       }
       if (hidden === 0) {
+        if (skipBefore && turnIndex === skipBefore.turnIndex && skipBefore.index > range.start) {
+          // `trimmedBeforeCellId` is only chosen at a PTC-safe cut boundary, so skipping
+          // directly to `skipBefore.index` yields the exact suffix without scanning prefix cells.
+          for (let index = skipBefore.index; index < range.end; index += 1) {
+            const cell = source.cellAt(index);
+            visitedCells += 1;
+            if (cell) projected.push(cell);
+          }
+          trimmedFromAnchor = true;
+          continue;
+        }
+        if (skipBefore && turnIndex === skipBefore.turnIndex && skipBefore.index === range.start) {
+          trimmedFromAnchor = true;
+        }
         projected.push(first);
         for (let index = range.start + 1; index < range.end; index += 1) {
           const cell = source.cellAt(index);
@@ -191,7 +218,7 @@ export class TranscriptProjectionWindow {
       );
       visitedCells += parents.visited;
       const folded = hidden - parents.cells.length - parents.children.length;
-      projected.push(
+      const turnCells: TranscriptCell[] = [
         parents.first,
         ...(folded > 0
           ? [
@@ -209,8 +236,26 @@ export class TranscriptProjectionWindow {
         ...parents.cells,
         ...parents.children,
         ...tail,
-      );
+      ];
+      if (skipBefore && turnIndex === skipBefore.turnIndex && afterCellId) {
+        const firstKept = turnCells.findIndex((cell) => cell.id === afterCellId);
+        if (firstKept >= 0) {
+          projected.push(...turnCells.slice(firstKept));
+          trimmedFromAnchor = true;
+        } else {
+          projected.push(...turnCells);
+        }
+      } else {
+        projected.push(...turnCells);
+      }
       foldedCells += folded;
+    }
+    if (!trimmedFromAnchor && afterCellId) {
+      const firstKept = projected.findIndex((cell) => cell.id === afterCellId);
+      if (firstKept >= 0) {
+        projected = projected.slice(firstKept);
+        trimmedFromAnchor = true;
+      }
     }
     return {
       cells: projected,
@@ -218,6 +263,7 @@ export class TranscriptProjectionWindow {
       foldedCells,
       visitedCells,
       windowRolls: this.windowRolls,
+      ...(trimmedFromAnchor ? { trimmedFromAnchor: true } : {}),
     };
   }
 }
@@ -244,6 +290,10 @@ class ArrayTranscriptProjectionSource implements TranscriptProjectionSource {
 
   get length(): number {
     return this.cells.length;
+  }
+
+  cellRevision(): undefined {
+    return undefined;
   }
 
   cellAt(index: number): TranscriptCell | undefined {
