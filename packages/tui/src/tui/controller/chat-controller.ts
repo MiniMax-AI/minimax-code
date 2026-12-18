@@ -825,6 +825,21 @@ export class TuiChatController {
       return this.turnProjection.applyStreamEvent(turnId, event);
     });
   }
+
+  resetActiveTurnOutputRate(): void {
+    if (!this.activeTurn && !this.state.activeTurnId) return;
+    this.outputRate.resetSamples();
+    if (
+      this.state.outputTokensPerSecond !== undefined ||
+      this.state.outputTokensPerSecondEstimated !== undefined
+    ) {
+      this.updateState({
+        outputTokensPerSecond: undefined,
+        outputTokensPerSecondEstimated: undefined,
+      });
+    }
+  }
+
   latestDurableMessageId(): string | undefined {
     return this.durableMessageAnchor;
   }

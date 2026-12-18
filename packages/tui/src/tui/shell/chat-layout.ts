@@ -60,6 +60,13 @@ export class TuiChatLayout implements Component {
   /** Rows above the transcript in the latest regular conversation frame. */
   private documentPreludeRows = 0;
   private discardedRows = 0;
+  private cachedInsetTranscript:
+    | {
+        readonly raw: readonly string[];
+        readonly padding: number;
+        readonly lines: readonly string[];
+      }
+    | undefined;
 
   takeDiscardedRows(): number {
     const rows = this.discardedRows;
@@ -189,6 +196,7 @@ export class TuiChatLayout implements Component {
     this.parts.tasks?.invalidate();
     this.parts.composer.invalidate();
     this.parts.status.invalidate();
+    this.cachedInsetTranscript = undefined;
     this.pendingFullscreenFrame = undefined;
     this.fullscreenFooterFrame = undefined;
     this.fullscreenBodyMouseTarget = undefined;
@@ -354,7 +362,20 @@ export class TuiChatLayout implements Component {
       ? insetPart(welcomePart.renderPreludeNotice(frame.contentWidth))
       : [];
     const transcriptPart = this.parts.transcript;
-    const transcript = insetPart(transcriptPart.render(frame.contentWidth));
+    const rawTranscript = transcriptPart.render(frame.contentWidth);
+    const transcript =
+      this.cachedInsetTranscript?.raw === rawTranscript &&
+      this.cachedInsetTranscript.padding === frame.horizontalPadding
+        ? this.cachedInsetTranscript.lines
+        : (() => {
+            const lines = insetPart(rawTranscript);
+            this.cachedInsetTranscript = {
+              raw: rawTranscript,
+              padding: frame.horizontalPadding,
+              lines,
+            };
+            return lines;
+          })();
     const stableAware = isStableRowsAwareComponent(transcriptPart);
     const transcriptFinalRows = stableAware
       ? Math.max(0, Math.min(transcript.length, transcriptPart.getStableRowCount()))

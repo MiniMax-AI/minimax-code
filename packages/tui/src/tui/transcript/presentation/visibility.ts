@@ -41,6 +41,14 @@ export class TranscriptVisibilityProjection implements TranscriptProjectionSourc
     return location ? location.turnIndex + 1 : 0;
   }
 
+  cellRevision(cell: TranscriptCell): number | undefined {
+    return this.source.cellRevision(cell);
+  }
+
+  evictSettledPayloadsBefore(anchorId: string): number {
+    return this.source.evictSettledPayloadsBefore?.(anchorId) ?? 0;
+  }
+
   readonly hideFromSourceMessage = (sourceMessageId: string | undefined): void => {
     if (this.hiddenFromSourceMessageId === sourceMessageId) return;
     this.hiddenFromSourceMessageId = sourceMessageId;

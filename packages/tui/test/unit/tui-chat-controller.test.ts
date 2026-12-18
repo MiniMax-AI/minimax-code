@@ -257,6 +257,23 @@ describe('TuiChatController', () => {
 
     expect(controller.snapshot().outputTokensPerSecond).toBe(63);
 
+    controller.applyRuntimeTurnEvent('turn-1', {
+      type: 'message',
+      message: { id: 'compaction-1', turnId: 'turn-1', role: 'assistant', kind: 'compaction' },
+    });
+    expect(controller.snapshot().outputTokensPerSecond).toBeUndefined();
+
+    controller.applyRuntimeTurnEvent('turn-1', {
+      type: 'message',
+      message: {
+        id: 'message-post-compaction',
+        turnId: 'turn-1',
+        role: 'assistant',
+        usage: { outputTokens: 200, requestDurationMs: 3_000, decodeDurationMs: 2_000 },
+      },
+    });
+    expect(controller.snapshot().outputTokensPerSecond).toBe(100);
+
     controller.beginRuntimeTurn('turn-2', 4_000);
     expect(controller.snapshot().outputTokensPerSecond).toBeUndefined();
   });

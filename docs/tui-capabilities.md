@@ -11,7 +11,8 @@ Multiple responses in a turn use total tokens divided by total generation time.
 
 Speed appears after the first response with both provider usage and generation timing;
 streaming text is not estimated. Confirmed speed stays visible during later requests
-and tools, duplicate messages do not count twice, and a new turn resets the samples.
+and tools, duplicate messages do not count twice, and a new turn or in-turn context
+compaction resets the samples.
 Messages without generation timing are excluded. Values below 10 tok/s use one decimal
 place; higher values are rounded to integers. Batched provider events measure the
 observed generation window, not server hardware throughput.

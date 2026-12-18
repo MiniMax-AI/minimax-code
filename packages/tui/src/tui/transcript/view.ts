@@ -243,13 +243,16 @@ export class TranscriptView implements Component {
       return this.frameCache.lines;
     }
 
-    const projection = this.projectionWindow.project(sourceCells, { appendOnly });
-    let projectedCells = projection.cells;
     if (!appendOnly) {
       this.trimmedBeforeCellId = undefined;
       this.replayCache.clear();
     }
-    if (this.trimmedBeforeCellId) {
+    const projection = this.projectionWindow.project(sourceCells, {
+      appendOnly,
+      ...(appendOnly && this.trimmedBeforeCellId ? { afterCellId: this.trimmedBeforeCellId } : {}),
+    });
+    let projectedCells = projection.cells;
+    if (this.trimmedBeforeCellId && !projection.trimmedFromAnchor) {
       const firstKept = projectedCells.findIndex((cell) => cell.id === this.trimmedBeforeCellId);
       // The source was replaced (new or switched Session); start from its projection.
       if (firstKept < 0) this.trimmedBeforeCellId = undefined;
@@ -368,6 +371,9 @@ export class TranscriptView implements Component {
       }
     }
     this.pruneUnitCaches(activeUnitKeys);
+    if (appendOnly && this.trimmedBeforeCellId) {
+      source?.evictSettledPayloadsBefore?.(this.trimmedBeforeCellId);
+    }
     this.stableRows = stableRows;
     // A frame that re-presented earlier streaming lines is behind its source;
     // the trailing render must build it again rather than reuse it.
@@ -378,7 +384,7 @@ export class TranscriptView implements Component {
           width: normalizedWidth,
           lines,
           source,
-          sourceRevision,
+          sourceRevision: source?.revision,
           presentationRevision,
           appendOnly,
           stableRows,

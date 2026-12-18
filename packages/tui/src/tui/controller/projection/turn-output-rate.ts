@@ -17,8 +17,15 @@ export class TuiTurnOutputRate {
   }
 
   apply(turnId: string, event: TuiStreamEvent): number | undefined {
+    if (turnId !== this.turnId) return this.value;
     if (
-      turnId !== this.turnId ||
+      event.type === 'messages-replaced' ||
+      (event.type === 'message' &&
+        (event.message.kind === 'compaction' || event.message.kind === 'context_reset'))
+    ) {
+      return this.resetSamples();
+    }
+    if (
       event.type !== 'message' ||
       event.message.role !== 'assistant' ||
       !event.message.id ||
@@ -47,6 +54,13 @@ export class TuiTurnOutputRate {
     const rate = duration > 0 ? tokens / (duration / 1_000) : undefined;
     this.value = nonnegativeFinite(rate) && rate > 0 ? rate : undefined;
     return this.value;
+  }
+
+  /** Clears pre-compaction samples while keeping the active Turn open for post-compaction steps. */
+  resetSamples(): undefined {
+    this.samples.clear();
+    this.value = undefined;
+    return undefined;
   }
 
   finalize(): number | undefined {
