@@ -88,9 +88,14 @@ export function stripLineNumberPrefix(line: string): string {
 
 /**
  * Normalize a text block that was copied verbatim from line-numbered read
- * output: if EVERY non-empty line carries a `N→` / `N\t` prefix, strip them
- * all and return the clean block; otherwise return null (the block is not
- * read-shaped — leave it untouched).
+ * output: if the entire block matches `addLineNumbers`'s current format
+ * (`NNNNNN→` right-aligned 6-wide, switching to unpadded `N→` at 7+ digits,
+ * 1-indexed consecutive integers, optional trailing newline), strip the
+ * prefixes and return the clean block; otherwise return null (the block is
+ * not read-shaped — leave it untouched).
+ *
+ * Legacy `N\t` prefixes are intentionally rejected here because they are
+ * byte-indistinguishable from numeric columns in TSV files.
  *
  * Consumed by the edit wrappers as a FAILURE-ONLY retry (Codex Review
  * !4027 P1): when the model copies `     2→foo` from read output into
@@ -99,22 +104,21 @@ export function stripLineNumberPrefix(line: string): string {
  * file content that happens to look line-numbered still matches exactly.
  */
 export function stripLineNumberPrefixesFromBlock(text: string): string | null {
-  if (!text) return null;
+  const first = /^ *([1-9]\d*)→/.exec(text);
+  if (!first) return null;
+  const start = Number(first[1]);
+  if (!Number.isSafeInteger(start)) return null;
+
   const lines = text.split('\n');
-  let sawPrefix = false;
-  const stripped: string[] = [];
-  for (const line of lines) {
-    if (line === '') {
-      // A block copied with a trailing newline ends in an unprefixed ''.
-      stripped.push(line);
-      continue;
-    }
-    const match = line.match(/^\s*\d+[→\t](.*)$/);
-    if (!match) return null;
-    sawPrefix = true;
-    stripped.push(match[1] ?? '');
+  for (const [i, line] of lines.entries()) {
+    if (line === '' && i === lines.length - 1) break;
+    const lineNumber = start + i;
+    if (!Number.isSafeInteger(lineNumber)) return null;
+    const prefix = `${String(lineNumber).padStart(6, ' ')}→`;
+    if (!line.startsWith(prefix)) return null;
+    lines[i] = line.slice(prefix.length);
   }
-  return sawPrefix ? stripped.join('\n') : null;
+  return lines.join('\n');
 }
 
 export interface LongLineTruncationResult {

@@ -23,6 +23,7 @@ interface EditReplacement {
 interface EditInputShape {
   path: string;
   edits: EditReplacement[];
+  replacedCount?: number;
 }
 
 function isStorageExhausted(error: unknown): boolean {
@@ -36,31 +37,45 @@ function isStorageExhausted(error: unknown): boolean {
 }
 
 /**
- * Strip read line-number prefixes from every edit block that is fully
- * prefix-shaped. Returns null when nothing changed (no retry warranted).
- * newText is normalized too: a model pasting numbered lines as the
- * replacement would otherwise write `     2→…` into the file.
+ * Matches pi's single-edit not-found error (`getNotFoundError` in
+ * `third_party/pi-mono/packages/coding-agent/src/core/tools/edit-diff.ts`).
+ * Duplicate matches, no-op replacements, missing-file errors, and write errors
+ * must surface directly without triggering a stripped retry.
+ */
+function isSingleEditNotFoundError(error: unknown, path: string): boolean {
+  return (
+    error instanceof Error && error.message.startsWith(`Could not find the exact text in ${path}. `)
+  );
+}
+
+/**
+ * Strip read line-number prefixes from a single-edit replacement when
+ * `oldText` matches `addLineNumbers`'s output format. Returns null when
+ * `oldText` is not line-numbered (numbering `newText` alone never triggers
+ * a retry). When `oldText` qualifies, `newText` is stripped only if it also
+ * matches `addLineNumbers` format; plain replacement text (such as TSV rows
+ * starting with numeric IDs) is preserved verbatim.
  */
 export function normalizeEditsForLineNumberRetry(
   edits: readonly EditReplacement[],
 ): EditReplacement[] | null {
-  let changed = false;
-  const normalized = edits.map((edit) => {
-    const oldText = stripLineNumberPrefixesFromBlock(edit.oldText) ?? edit.oldText;
-    const newText = stripLineNumberPrefixesFromBlock(edit.newText) ?? edit.newText;
-    if (oldText !== edit.oldText || newText !== edit.newText) changed = true;
-    return { ...edit, oldText, newText };
-  });
-  return changed ? normalized : null;
+  const [edit] = edits;
+  if (!edit || edits.length !== 1) return null;
+  const oldText = stripLineNumberPrefixesFromBlock(edit.oldText);
+  if (!oldText) return null;
+  const newText = stripLineNumberPrefixesFromBlock(edit.newText) ?? edit.newText;
+  return [{ oldText, newText }];
 }
 
 /**
- * Execute a pi edit; on failure, retry once with line-number prefixes
- * stripped from the edit blocks. The retry result carries
- * `details.line_number_prefixes_stripped: true` for observability. If the
- * retry fails too (or nothing was normalizable), the ORIGINAL error is
- * rethrown — the model should see the failure for the text it actually
- * sent. Storage exhaustion is the exception: never retry it or hide it behind
+ * Execute a pi edit; on single-edit exact-match failure, retry once with
+ * line-number prefixes stripped from the edit block. Full-file `replace_all`
+ * edits (`replacedCount !== undefined`) and non-mismatch errors (duplicate
+ * matches, write errors, storage exhaustion) are never retried. The retry
+ * result carries `details.line_number_prefixes_stripped: true` for
+ * observability. If the retry fails too (or nothing was normalizable), the
+ * ORIGINAL error is rethrown — the model should see the failure for the text
+ * it actually sent. Storage exhaustion is the exception: never hide it behind
  * an earlier text mismatch, since line-number normalization cannot fix it.
  */
 export async function executeEditWithLineNumberRetry(
@@ -71,7 +86,14 @@ export async function executeEditWithLineNumberRetry(
   try {
     return await tool.execute('', input, signal);
   } catch (originalError) {
-    if (signal?.aborted || isStorageExhausted(originalError)) throw originalError;
+    if (
+      signal?.aborted ||
+      isStorageExhausted(originalError) ||
+      input.replacedCount !== undefined ||
+      !isSingleEditNotFoundError(originalError, input.path)
+    ) {
+      throw originalError;
+    }
     const normalized = Array.isArray(input.edits)
       ? normalizeEditsForLineNumberRetry(input.edits)
       : null;

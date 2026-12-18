@@ -211,6 +211,7 @@
       "packages/local-runtime-v2/src/service/model-system/resolution/byok-error-attribution.test.ts",
       "packages/agent-tools/test/desktop/local-bash-output.test.ts",
       "packages/agent-tools/test/desktop/local-bash-timeout.test.ts",
+      "packages/agent-tools/test/desktop/local-edit-line-number-retry.test.ts",
       "packages/agent-tools/test/desktop/local-memory.test.ts",
       "packages/harness/src/agent-host/compaction/context-compaction.test.ts",
       "packages/harness/src/compaction/algorithm/compact-context.test.ts",
