@@ -290,13 +290,13 @@ describe('resolveOfficialTitleModelRef', () => {
     const withCloudFlash = managedConfig(
       {
         'MiniMax-M4': flagshipModelConfig,
-        'MiniMax-M5': flagshipModelConfig,
+        'MiniMax-M3': flagshipModelConfig,
         'MiniMax-M3.1-Flash': flashModelConfig,
       },
       {},
       { defaultFlashModel: 'MiniMax-M3.1-Flash' },
     );
-    for (const activeModel of ['MiniMax-M4', 'MiniMax-M5']) {
+    for (const activeModel of ['MiniMax-M4', 'MiniMax-M3']) {
       const resolved = resolveOfficialTitleModelRef(
         withCloudFlash,
         modelRef('minimax', activeModel),
