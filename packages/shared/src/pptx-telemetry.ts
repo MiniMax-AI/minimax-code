@@ -396,23 +396,61 @@ const MANAGED_FRAME_V1 = /^Mavis\.[A-Za-z0-9_.]{1,120}$/u;
 export const PPTX_ERROR_TRACE_FRAME_V1 =
   /^(?:(?:[A-Za-z0-9_$.<>[\]]{1,80}@)?[A-Za-z0-9_.-]{1,80}\.(?:m?js|tsx?|wasm):\d{1,7}(?::\d{1,7})?|Mavis\.[A-Za-z0-9_.]{1,120})$/u;
 
+const FRAME_DIGITS = /^\d+$/u;
+
 function frameFile(location: string): string | null {
-  const path = location.replace(/[?#].*$/u, '');
+  const q = location.indexOf('?');
+  const h = location.indexOf('#');
+  const cut = q === -1 ? h : h === -1 ? q : Math.min(q, h);
+  const path = cut === -1 ? location : location.slice(0, cut);
   const file = path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
   return FRAME_FILE_V1.test(file) ? file : null;
 }
 
+function splitTrailingLineCol(raw: string): { location: string; line: string; col: string } | null {
+  const lastColon = raw.lastIndexOf(':');
+  if (lastColon <= 0) return null;
+  const col = raw.slice(lastColon + 1);
+  if (!FRAME_DIGITS.test(col)) return null;
+  const prevColon = raw.lastIndexOf(':', lastColon - 1);
+  if (prevColon <= 0) return null;
+  const lineNo = raw.slice(prevColon + 1, lastColon);
+  if (!FRAME_DIGITS.test(lineNo)) return null;
+  return { location: raw.slice(0, prevColon), line: lineNo, col };
+}
+
 function parseFrame(line: string): string | null {
-  const managed = line.match(/^\s*at (Mavis\.[A-Za-z0-9_.]+)/u)?.[1];
-  if (managed) return MANAGED_FRAME_V1.test(managed) ? managed : null;
-  const v8 = line.match(/^\s*at (?:async )?(?:(.+?) \()?(.+):(\d+):(\d+)\)?\s*$/u);
-  const gecko = v8 ? null : line.match(/^\s*(.*?)@(.+):(\d+):(\d+)\s*$/u);
-  const match = v8 ?? gecko;
-  if (!match) return null;
-  const file = frameFile(match[2]!);
+  const trimmed = line.trim();
+  if (trimmed.startsWith('at Mavis.')) {
+    let end = 'at Mavis.'.length;
+    while (end < trimmed.length && /[A-Za-z0-9_.]/u.test(trimmed[end]!)) end += 1;
+    const managed = trimmed.slice(3, end);
+    return MANAGED_FRAME_V1.test(managed) ? managed : null;
+  }
+  let rawName = '';
+  let target = '';
+  if (trimmed.startsWith('at ')) {
+    let rest = trimmed.slice(3);
+    if (rest.startsWith('async ')) rest = rest.slice(6);
+    const open = rest.indexOf(' (');
+    if (open > 0 && rest.endsWith(')')) {
+      rawName = rest.slice(0, open);
+      target = rest.slice(open + 2, -1);
+    } else {
+      target = rest.endsWith(')') ? rest.slice(0, -1) : rest;
+    }
+  } else {
+    const atIdx = trimmed.indexOf('@');
+    if (atIdx === -1) return null;
+    rawName = trimmed.slice(0, atIdx);
+    target = trimmed.slice(atIdx + 1);
+  }
+  const parsed = splitTrailingLineCol(target);
+  if (!parsed) return null;
+  const file = frameFile(parsed.location);
   if (!file) return null;
-  const name = match[1]?.replace(/^new /u, '');
-  const frame = `${file}:${match[3]}:${match[4]}`;
+  const name = rawName.startsWith('new ') ? rawName.slice(4) : rawName;
+  const frame = `${file}:${parsed.line}:${parsed.col}`;
   return name && FRAME_NAME_V1.test(name) ? `${name}@${frame}` : frame;
 }
 

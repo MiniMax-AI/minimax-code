@@ -288,5 +288,10 @@ export function totalBytes(files: readonly DeployableFile[]): number {
 }
 
 export function sanitizeStem(name: string): string {
-  return name.replace(/[^A-Za-z0-9_-]/gu, '_').replace(/^_+|_+$/gu, '');
+  const replaced = name.replace(/[^A-Za-z0-9_-]/gu, '_');
+  let start = 0;
+  while (start < replaced.length && replaced.charCodeAt(start) === 95) start += 1;
+  let end = replaced.length;
+  while (end > start && replaced.charCodeAt(end - 1) === 95) end -= 1;
+  return replaced.slice(start, end);
 }

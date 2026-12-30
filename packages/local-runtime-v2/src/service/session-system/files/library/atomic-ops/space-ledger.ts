@@ -317,7 +317,9 @@ export function recordSpaceTaskHistoryEvents(
 function normalizeDirectoryPrefix(value: string): string {
   const normalized = value.replace(/\\/gu, '/');
   if (normalized === '/' || /^[A-Za-z]:\/$/u.test(normalized)) return normalized;
-  return normalized.replace(/\/+$/u, '');
+  let end = normalized.length;
+  while (end > 0 && normalized.charCodeAt(end - 1) === 47) end -= 1;
+  return normalized.slice(0, end);
 }
 
 function shouldComparePathsIgnoreCase(oldTrimmed: string, explicit: boolean | undefined): boolean {
@@ -327,7 +329,9 @@ function shouldComparePathsIgnoreCase(oldTrimmed: string, explicit: boolean | un
 
 function formatRelocatedRemainder(newDir: string, remainder: string): string {
   const useBackslash = newDir.includes('\\') && !newDir.includes('/');
-  const cleanNew = newDir.replace(/[\\/]+$/u, '');
+  let cleanEnd = newDir.length;
+  while (cleanEnd > 0 && (newDir[cleanEnd - 1] === '/' || newDir[cleanEnd - 1] === '\\')) cleanEnd -= 1;
+  const cleanNew = newDir.slice(0, cleanEnd);
   if (!remainder) return cleanNew || newDir;
   const sep = useBackslash ? '\\' : '/';
   const formatted = useBackslash ? remainder.replace(/\//gu, '\\') : remainder;

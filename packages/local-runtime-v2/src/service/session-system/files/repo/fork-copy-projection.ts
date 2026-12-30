@@ -175,10 +175,10 @@ export function rewriteForkAssetMarkup(
   };
 
   const rewritten = new MarkdownProtectedText(normalized)
-    .replace(/<preview_card\b[^>]*>[\s\S]*?<\/preview_card>/giu, (token) => rewriteToken(token))
-    .replace(/<item>[\s\S]*?<\/item>/giu, (token) => rewriteToken(token, true))
-    .replace(/<media\s+(?:[^>"']|"[^"]*"|'[^']*')*?\/>/giu, (token) => rewriteToken(token))
-    .replace(/<(deliver-assets|deliver_assets)\b[^>]*>\s*<\/\1>/giu, '').value;
+    .map((segment) => mapTagBlocksCaseInsensitive(segment, 'preview_card', false, (token) => rewriteToken(token)))
+    .map((segment) => mapExactDelimitedBlocksCaseInsensitive(segment, '<item>', '</item>', (token) => rewriteToken(token, true)))
+    .map((segment) => mapQuotedMediaSelfClosingTags(segment, (token) => rewriteToken(token)))
+    .map((segment) => stripEmptyDeliverAssetsBlocks(segment)).value;
 
   return touchedReplacement ? rewritten : content;
 }
@@ -223,7 +223,7 @@ function upsertMediaAttribute(token: string, attr: string, value: string | undef
     if (found || mediaAttrName(prefix) !== attr) return full;
     found = true;
     const quote = full.endsWith("'") ? "'" : '"';
-    return `${prefix}${quote}${escapeAssetMarkupPath(value, quote)}${quote}`;
+    return `${prefix}${quote}${escapeAssetMarkupPath(value)}${quote}`;
   });
   if (found) return updated;
   return token.replace(/\s*\/>$/u, ` ${attr}="${escapeAssetMarkupPath(value)}" />`);
@@ -288,9 +288,13 @@ function rewriteAssetTokenPath(token: string, sourcePath: string, targetPath: st
   return token.replace(/^(\s*path\s*:\s*).+$/imu, `$1${targetPath}`);
 }
 
-function escapeAssetMarkupPath(path: string, quote = '"'): string {
-  const base = path.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
-  return quote === "'" ? base.replace(/'/gu, '&#39;') : base.replace(/"/gu, '&quot;');
+function escapeAssetMarkupPath(path: string, _quote = '"'): string {
+  return path
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&#39;');
 }
 
 function jsonMessageRole(dataJson: string): string {
@@ -304,4 +308,127 @@ function jsonMessageRole(dataJson: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isXmlTagBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === '>' || ch === '/' || /\s/u.test(ch);
+}
+
+function mapTagBlocksCaseInsensitive(
+  source: string,
+  tagName: string,
+  allowSelfClose: boolean,
+  transform: (token: string) => string,
+): string {
+  const lower = source.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closeNeedle = `</${tagName}>`;
+  let out = '';
+  let pos = 0;
+  while (pos < source.length) {
+    const openIdx = lower.indexOf(openPrefix, pos);
+    if (openIdx === -1) break;
+    if (!isXmlTagBoundary(lower[openIdx + openPrefix.length])) {
+      out += source.slice(pos, openIdx + openPrefix.length);
+      pos = openIdx + openPrefix.length;
+      continue;
+    }
+    const gt = source.indexOf('>', openIdx + openPrefix.length);
+    if (gt === -1) break;
+    if (!allowSelfClose && source[gt - 1] === '/') {
+      out += source.slice(pos, gt + 1);
+      pos = gt + 1;
+      continue;
+    }
+    const closeIdx = lower.indexOf(closeNeedle, gt + 1);
+    if (closeIdx === -1) break;
+    const end = closeIdx + closeNeedle.length;
+    out += source.slice(pos, openIdx);
+    out += transform(source.slice(openIdx, end));
+    pos = end;
+  }
+  return pos === 0 ? source : out + source.slice(pos);
+}
+
+function mapExactDelimitedBlocksCaseInsensitive(
+  source: string,
+  openTag: string,
+  closeTag: string,
+  transform: (token: string) => string,
+): string {
+  const lower = source.toLowerCase();
+  let out = '';
+  let pos = 0;
+  while (pos < source.length) {
+    const openIdx = lower.indexOf(openTag, pos);
+    if (openIdx === -1) break;
+    const closeIdx = lower.indexOf(closeTag, openIdx + openTag.length);
+    if (closeIdx === -1) break;
+    const end = closeIdx + closeTag.length;
+    out += source.slice(pos, openIdx);
+    out += transform(source.slice(openIdx, end));
+    pos = end;
+  }
+  return pos === 0 ? source : out + source.slice(pos);
+}
+
+function mapQuotedMediaSelfClosingTags(source: string, transform: (token: string) => string): string {
+  const lower = source.toLowerCase();
+  let out = '';
+  let pos = 0;
+  while (pos < source.length) {
+    const openIdx = lower.indexOf('<media', pos);
+    if (openIdx === -1) break;
+    const after = source[openIdx + 6];
+    if (after === undefined || !/\s/u.test(after)) {
+      out += source.slice(pos, openIdx + 6);
+      pos = openIdx + 6;
+      continue;
+    }
+    let i = openIdx + 7;
+    let quote = '';
+    let closeEnd = -1;
+    while (i < source.length) {
+      const ch = source[i]!;
+      if (quote) {
+        if (ch === quote) quote = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '>') {
+        closeEnd = i + 2;
+        break;
+      }
+      if (ch === '>') break;
+      i += 1;
+    }
+    if (closeEnd === -1) {
+      const nextPos = Math.min(source.length, i + 1);
+      out += source.slice(pos, nextPos);
+      pos = nextPos;
+      continue;
+    }
+    out += source.slice(pos, openIdx);
+    out += transform(source.slice(openIdx, closeEnd));
+    pos = closeEnd;
+  }
+  return pos === 0 ? source : out + source.slice(pos);
+}
+
+function stripEmptyDeliverAssetsBlocks(source: string): string {
+  let result = source;
+  for (const tagName of ['deliver-assets', 'deliver_assets']) {
+    result = mapTagBlocksCaseInsensitive(result, tagName, false, (token) => {
+      const gt = token.indexOf('>');
+      const close = token.lastIndexOf('<');
+      if (gt !== -1 && close > gt && token.slice(gt + 1, close).trim() === '') return '';
+      return token;
+    });
+  }
+  return result;
 }

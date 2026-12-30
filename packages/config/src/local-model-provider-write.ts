@@ -491,10 +491,12 @@ function setNestedValue(
   value: unknown,
 ): void {
   const key = path.at(-1);
-  if (!key) throw new LocalModelProviderConfigValidationError('Invalid config path');
+  if (!key || DANGEROUS_CONFIG_PATH_SEGMENTS.has(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    throw new LocalModelProviderConfigValidationError('Invalid config path');
+  }
   let target = root;
   for (const segment of path.slice(0, -1)) {
-    if (!segment || DANGEROUS_CONFIG_PATH_SEGMENTS.has(segment)) {
+    if (!segment || DANGEROUS_CONFIG_PATH_SEGMENTS.has(segment) || segment === '__proto__' || segment === 'constructor' || segment === 'prototype') {
       throw new LocalModelProviderConfigValidationError('Invalid config path');
     }
     const current = target[segment];

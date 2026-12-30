@@ -110,7 +110,9 @@ function findNetworkShareAccess(
   if (!target) return undefined;
   if (isNetworkSharePath(target)) return target;
   if (workspaceDir && !isAbsolutePathLike(target) && isNetworkSharePath(workspaceDir)) {
-    return `${workspaceDir.replace(/[\\/]+$/, '')}/${target}`;
+    let end = workspaceDir.length;
+    while (end > 0 && (workspaceDir[end - 1] === '/' || workspaceDir[end - 1] === '\\')) end -= 1;
+    return `${workspaceDir.slice(0, end)}/${target}`;
   }
   return undefined;
 }

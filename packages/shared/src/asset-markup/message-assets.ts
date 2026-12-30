@@ -127,9 +127,15 @@ export function fileReferencePath(value: string): string {
 /** The coordinator and the renderer must compare deliveries in the task's workspace, never by basename. */
 export function workspaceAssetPathKey(path: string, workspaceDir?: string | null): string {
   const value = fileReferencePath(path.trim());
-  if (isHttpUrl(value)) return value.replace(/\/+$/u, '');
+  if (isHttpUrl(value)) {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+    return value.slice(0, end);
+  }
   if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value) || /^(?:data|blob):/iu.test(value)) return value;
-  const root = workspaceDir?.replace(/[\\/]+$/u, '');
+  let rootEnd = workspaceDir?.length ?? 0;
+  while (workspaceDir && rootEnd > 0 && (workspaceDir[rootEnd - 1] === '/' || workspaceDir[rootEnd - 1] === '\\')) rootEnd -= 1;
+  const root = workspaceDir?.slice(0, rootEnd);
   const relative =
     !value.startsWith('/') && !value.startsWith('~/') && !WINDOWS_ABSOLUTE.test(value);
   const absolute = workspaceDir && relative ? `${root}/${value}` : value;

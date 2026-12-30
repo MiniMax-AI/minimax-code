@@ -695,7 +695,16 @@ const MAVIS_PREVIEW_URL_AUTHORITY =
   /mavis-preview:\/\/preview\/artifact\/[a-f0-9]{32}\/(?!\.{1,2}(?:[/?#]|$))[A-Za-z0-9._~-]+/giu;
 const WINDOWS_OR_UNC_PATH = /(?:^|[^\p{L}\p{N}])(?:[A-Za-z]:[\\/]|\\\\)/u;
 const UNIX_ABSOLUTE_PATH = /(?:^|[^\p{L}\p{N}])\/(?!\/)/u;
-const NETWORK_PATH = /\/\/{1,}(?=[^/\s])/u;
+function hasNetworkPath(value: string): boolean {
+  for (let i = 0; i + 2 < value.length; i += 1) {
+    if (value.charCodeAt(i) !== 47 || value.charCodeAt(i + 1) !== 47) continue;
+    let j = i + 2;
+    while (j < value.length && value.charCodeAt(j) === 47) j += 1;
+    if (j < value.length && !/\s/u.test(value[j]!)) return true;
+    i = j - 1;
+  }
+  return false;
+}
 const LOCAL_DATA_URI = /(?:^|[^\p{L}\p{N}])(?:file|data):/iu;
 const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,255}$/u;
 
@@ -841,7 +850,7 @@ function string(value: unknown, name: string, max = 1024): string {
   if (
     WINDOWS_OR_UNC_PATH.test(scanValue) ||
     UNIX_ABSOLUTE_PATH.test(scanValue) ||
-    NETWORK_PATH.test(scanValue) ||
+    hasNetworkPath(scanValue) ||
     LOCAL_DATA_URI.test(scanValue) ||
     /base64,/iu.test(scanValue) ||
     scanValue.includes('<')

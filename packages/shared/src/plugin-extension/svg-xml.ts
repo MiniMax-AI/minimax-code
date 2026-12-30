@@ -36,8 +36,17 @@ export interface SvgVisitor {
 }
 
 /** A pseudo-attribute of an XML declaration. */
-const PSEUDO_ATTRIBUTE =
-  /[ \t\r\n]+(version|encoding|standalone)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')/uy;
+function skipXmlSpace(text: string, index: number): number {
+  let at = index;
+  while (at < text.length) {
+    const c = text.charCodeAt(at);
+    if (c !== 32 && c !== 9 && c !== 13 && c !== 10) break;
+    at += 1;
+  }
+  return at;
+}
+
+const PSEUDO_NAME = /(version|encoding|standalone)/uy;
 const PSEUDO_ORDER = /^version,(?:encoding,)?(?:standalone,)?$/u;
 
 /** The well-formed XML 1.0 declaration `source` opens with, and the encoding it names. */
@@ -48,15 +57,22 @@ function xmlDeclaration(source: string): { text: string; encoding: string } | un
   const values = new Map([['encoding', 'utf-8']]);
   let names = '';
   let at = '<?xml'.length;
-  for (
-    let match = matchAt(PSEUDO_ATTRIBUTE, source, at);
-    match;
-    match = matchAt(PSEUDO_ATTRIBUTE, source, at)
-  ) {
-    const [text, name = '', double, single] = match;
+  while (at < end) {
+    const afterSpace = skipXmlSpace(source, at);
+    if (afterSpace === at || afterSpace >= end) break;
+    const nameMatch = matchAt(PSEUDO_NAME, source, afterSpace);
+    if (!nameMatch) break;
+    const name = nameMatch[1] ?? '';
+    const eqIdx = skipXmlSpace(source, afterSpace + name.length);
+    if (source[eqIdx] !== '=') break;
+    const quoteIdx = skipXmlSpace(source, eqIdx + 1);
+    const quote = source[quoteIdx];
+    if (quote !== '"' && quote !== "'") break;
+    const closeQuote = source.indexOf(quote, quoteIdx + 1);
+    if (closeQuote === -1 || closeQuote >= end) break;
     names += `${name},`;
-    values.set(name, double ?? single ?? '');
-    at += text.length;
+    values.set(name, source.slice(quoteIdx + 1, closeQuote));
+    at = closeQuote + 1;
   }
   const encoding = values.get('encoding') ?? '';
   const wellFormed =
@@ -85,9 +101,8 @@ function isUtf8(encoding: string): boolean {
 /** Wider than an XML name; `QNAME` holds what it read to one. */
 const NAME = '[^\\s<>"\'=/!?\\\\]+';
 const TAG_NAME = new RegExp(NAME, 'uy');
-const ATTRIBUTE = new RegExp(`[ \\t\\r\\n]+(${NAME})[ \\t\\r\\n]*=[ \\t\\r\\n]*(["'])`, 'uy');
-const TAG_END = /[ \t\r\n]*(\/?)>/uy;
-const CLOSE_END = /[ \t\r\n]*>/uy;
+const TAG_END = /(\/?)>/uy;
+const CLOSE_END = />/uy;
 
 const NAME_START =
   'A-Z_a-z\\u00c0-\\u00d6\\u00d8-\\u00f6\\u00f8-\\u02ff\\u0370-\\u037d\\u037f-\\u1fff\\u200c-\\u200d' +
@@ -207,12 +222,13 @@ export class SvgReader {
   private closeTag(open: number): number | SvgRefusal {
     const { source } = this;
     const name = matchAt(TAG_NAME, source, open + 2)?.[0] ?? '';
-    const end = matchAt(CLOSE_END, source, open + 2 + name.length);
+    const endAt = skipXmlSpace(source, open + 2 + name.length);
+    const end = matchAt(CLOSE_END, source, endAt);
     const tag = this.open.pop();
     if (!end || tag?.name !== name) return refuse('markup', this.word(open));
     for (const prefix of tag.declares) this.bindings.get(prefix)?.pop();
     this.visitor.close();
-    return open + 2 + name.length + end[0].length;
+    return endAt + end[0].length;
   }
 
   private openTag(open: number): number | SvgRefusal {
@@ -221,22 +237,27 @@ export class SvgReader {
     if (name === undefined) return refuse('markup', source.slice(open, open + 2));
     const attributes = new Map<string, string>();
     let at = open + 1 + name.length;
-    for (
-      let match = matchAt(ATTRIBUTE, source, at);
-      match;
-      match = matchAt(ATTRIBUTE, source, at)
-    ) {
-      const [text, attribute = '', quote = ''] = match;
-      const from = at + text.length;
-      const value = this.value(attribute, quote, from);
+    for (;;) {
+      const afterSpace = skipXmlSpace(source, at);
+      if (afterSpace === at) break;
+      const attrName = matchAt(TAG_NAME, source, afterSpace)?.[0];
+      if (!attrName) break;
+      const eqIdx = skipXmlSpace(source, afterSpace + attrName.length);
+      if (source[eqIdx] !== '=') break;
+      const quoteIdx = skipXmlSpace(source, eqIdx + 1);
+      const quote = source[quoteIdx];
+      if (quote !== '"' && quote !== "'") break;
+      const from = quoteIdx + 1;
+      const value = this.value(attrName, quote, from);
       if (typeof value !== 'string') return value;
-      if (attributes.has(attribute)) return refuse('attribute', attribute);
-      attributes.set(attribute, readReferences(value) ?? '');
+      if (attributes.has(attrName)) return refuse('attribute', attrName);
+      attributes.set(attrName, readReferences(value) ?? '');
       at = from + value.length + 1;
     }
-    const end = matchAt(TAG_END, source, at);
+    const endAt = skipXmlSpace(source, at);
+    const end = matchAt(TAG_END, source, endAt);
     if (!end) return this.malformedTag(name, at);
-    const after = at + end[0].length;
+    const after = endAt + end[0].length;
     if (source.slice(open, after).includes('\\')) return refuse('escape', '\\');
     const closes = end[1] === '/';
     const refused =
@@ -346,7 +367,8 @@ export class SvgReader {
     if (source[end + 1] !== '/') return refuse('style-content', this.word(end));
     const closing = end + 2;
     const closed =
-      source.startsWith(name, closing) && matchAt(CLOSE_END, source, closing + name.length);
+      source.startsWith(name, closing) &&
+      matchAt(CLOSE_END, source, skipXmlSpace(source, closing + name.length));
     return closed ? undefined : refuse('style-unterminated');
   }
 }

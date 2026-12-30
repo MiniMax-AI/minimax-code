@@ -11,7 +11,9 @@ const startsWith = (bytes: Uint8Array, prefix: Uint8Array) =>
 
 /** Let callers retain their existing malformed-JSON handling. */
 export function parseAigcJson(text: string): unknown {
-  return (JSON.parse(text.replace(/\0+$/u, '')) as { AIGC?: unknown }).AIGC;
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 0) end -= 1;
+  return (JSON.parse(text.slice(0, end)) as { AIGC?: unknown }).AIGC;
 }
 
 function tiffReader(segment: Uint8Array, requireHeader: boolean) {

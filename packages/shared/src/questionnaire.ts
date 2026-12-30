@@ -569,8 +569,28 @@ export const ASK_USER_TOOL_NAME = 'ask_user' as const;
  * brackets must pair, so neither text in the middle of a label nor an ordinary
  * option that merely ends in a bracket is touched.
  */
-const RECOMMENDATION_MARKER_RE =
-  /\s*(?:\(\s*(?:recommended|推荐)\s*\)|（\s*(?:recommended|推荐)\s*）|\[\s*(?:recommended|推荐)\s*\]|［\s*(?:recommended|推荐)\s*］|【\s*(?:recommended|推荐)\s*】)\s*$/iu;
+const RECOMMENDATION_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['(', ')'],
+  ['（', '）'],
+  ['[', ']'],
+  ['［', '］'],
+  ['【', '】'],
+];
+
+function findTrailingRecommendationMarkerStart(value: string): number {
+  const trimmed = value.trimEnd();
+  for (const [open, close] of RECOMMENDATION_BRACKET_PAIRS) {
+    if (!trimmed.endsWith(close)) continue;
+    const openIdx = trimmed.lastIndexOf(open, trimmed.length - close.length - 1);
+    if (openIdx === -1) continue;
+    const inner = trimmed.slice(openIdx + open.length, trimmed.length - close.length).trim().toLowerCase();
+    if (inner !== 'recommended' && inner !== '推荐') continue;
+    let start = openIdx;
+    while (start > 0 && /\s/u.test(trimmed[start - 1]!)) start -= 1;
+    return start;
+  }
+  return -1;
+}
 
 /**
  * Drop every trailing marker, repeated ones included. A label that is nothing
@@ -589,9 +609,9 @@ export function stripTrailingRecommendationMarkers(label: string): {
   let current = label;
   let removed = 0;
   for (;;) {
-    const match = RECOMMENDATION_MARKER_RE.exec(current);
-    if (!match) return { label: current, removed };
-    const rest = current.slice(0, match.index);
+    const markerStart = findTrailingRecommendationMarkerStart(current);
+    if (markerStart === -1) return { label: current, removed };
+    const rest = current.slice(0, markerStart);
     if (!rest.trim()) return { label: current, removed };
     current = rest;
     removed += 1;

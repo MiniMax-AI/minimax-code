@@ -77,12 +77,11 @@ interface AppliedStaticMessage {
 }
 
 function unwrapReminderBody(block: string): string {
-  const trimmed = block.trim();
-  if (!trimmed) return '';
-  return trimmed
-    .replace(/^<system-reminder>\s*/u, '')
-    .replace(/\s*<\/system-reminder>$/u, '')
-    .trim();
+  let value = block.trim();
+  if (!value) return '';
+  if (value.startsWith('<system-reminder>')) value = value.slice('<system-reminder>'.length);
+  if (value.endsWith('</system-reminder>')) value = value.slice(0, -'</system-reminder>'.length);
+  return value.trim();
 }
 
 /**

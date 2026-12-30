@@ -4,8 +4,6 @@ import { mapMarkdownOutsideProtected } from '@mavis/shared/asset-markup';
 import { logger } from '../common/logger.js';
 import { WebsiteDeployTurnState } from './turn-state.js';
 
-const DELIVER_ASSETS_RE = /<deliver-assets>([\s\S]*?)<\/deliver-assets>/gu;
-const MEDIA_TAG_RE = /<media\s+([^>]*?)\s*\/>/gu;
 const ATTRIBUTE_RE = /([A-Za-z_][\w.-]*)\s*=\s*"([^"]*)"/gu;
 const RUNTIME_OWNED_ATTRIBUTE_RE = /(?:^|\s+)(?:node_id|cover)\s*=\s*(?:"[^"]*"|'[^']*')/giu;
 
@@ -58,10 +56,8 @@ export function projectWebsiteDeployText(
     candidateAttributesRemoved: 0,
   };
   const projected = mapMarkdownOutsideProtected(text, (unprotected) =>
-    unprotected.replace(DELIVER_ASSETS_RE, (wrapper, body: string) => {
-      const projectedBody = body.replace(
-        MEDIA_TAG_RE,
-        (mediaTag: string, rawAttributes: string) => {
+    mapDelimitedBlocks(unprotected, '<deliver-assets>', '</deliver-assets>', (wrapper, body) => {
+      const projectedBody = mapSelfClosingMediaTags(body, (mediaTag, rawAttributes) => {
           const attributes = parseXmlAttributes(rawAttributes);
           if (attributes.type !== 'website') return mediaTag;
 
@@ -87,8 +83,7 @@ export function projectWebsiteDeployText(
               ].join('')
             : '';
           return `<media${cleanAttributes ? ` ${cleanAttributes}` : ''}${runtimeAttributes} />`;
-        },
-      );
+      });
       return projectedBody === body ? wrapper : `<deliver-assets>${projectedBody}</deliver-assets>`;
     }),
   );
@@ -132,4 +127,57 @@ function escapeXmlAttribute(value: string): string {
     .replaceAll("'", '&apos;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;');
+}
+
+function mapDelimitedBlocks(
+  source: string,
+  openTag: string,
+  closeTag: string,
+  transform: (wrapper: string, body: string) => string,
+): string {
+  let out = '';
+  let pos = 0;
+  while (pos < source.length) {
+    const openIdx = source.indexOf(openTag, pos);
+    if (openIdx === -1) break;
+    const bodyStart = openIdx + openTag.length;
+    const closeIdx = source.indexOf(closeTag, bodyStart);
+    if (closeIdx === -1) break;
+    const wrapperEnd = closeIdx + closeTag.length;
+    out += source.slice(pos, openIdx);
+    out += transform(source.slice(openIdx, wrapperEnd), source.slice(bodyStart, closeIdx));
+    pos = wrapperEnd;
+  }
+  return pos === 0 ? source : out + source.slice(pos);
+}
+
+function mapSelfClosingMediaTags(
+  source: string,
+  transform: (mediaTag: string, rawAttributes: string) => string,
+): string {
+  let out = '';
+  let pos = 0;
+  while (pos < source.length) {
+    const openIdx = source.indexOf('<media', pos);
+    if (openIdx === -1) break;
+    const afterName = source[openIdx + 6];
+    if (afterName === undefined || !/\s/u.test(afterName)) {
+      out += source.slice(pos, openIdx + 6);
+      pos = openIdx + 6;
+      continue;
+    }
+    const closeIdx = source.indexOf('/>', openIdx + 7);
+    const gtIdx = source.indexOf('>', openIdx + 7);
+    if (gtIdx === -1) break;
+    if (closeIdx === -1 || gtIdx < closeIdx) {
+      out += source.slice(pos, gtIdx + 1);
+      pos = gtIdx + 1;
+      continue;
+    }
+    out += source.slice(pos, openIdx);
+    const rawAttributes = source.slice(openIdx + 6, closeIdx).trim();
+    out += transform(source.slice(openIdx, closeIdx + 2), rawAttributes);
+    pos = closeIdx + 2;
+  }
+  return pos === 0 ? source : out + source.slice(pos);
 }

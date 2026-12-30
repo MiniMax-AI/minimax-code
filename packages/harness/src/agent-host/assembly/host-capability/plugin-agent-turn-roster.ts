@@ -33,7 +33,6 @@ export const PLUGIN_AGENTS_UPDATE_HEADING =
 export const PLUGIN_AGENTS_CLEARED_BODY =
   'No Plugin subagents are currently enabled (earlier <plugin-agents> rosters in this session no longer apply).';
 
-const ROSTER_BLOCK_PATTERN = /<plugin-agents>[\s\S]*?<\/plugin-agents>/gu;
 // The description may be empty (`rosterDescription` trims it away), so the
 // colon alone ends an entry line.
 const ENTRY_LINE_PATTERN = /^- `[^`]+`:(?: |$)/u;
@@ -84,10 +83,11 @@ export function readPluginAgentTurnRoster(
  * reworded or truncated one — reads as no announcement at all.
  */
 export function parsePluginAgentsBlock(block: string): PluginAgentsAnnouncement | undefined {
-  const lines = block
+  let body = block.trim();
+  if (body.startsWith('<plugin-agents>')) body = body.slice('<plugin-agents>'.length);
+  if (body.endsWith('</plugin-agents>')) body = body.slice(0, -'</plugin-agents>'.length);
+  const lines = body
     .trim()
-    .replace(/^<plugin-agents>\s*/u, '')
-    .replace(/\s*<\/plugin-agents>$/u, '')
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
@@ -108,8 +108,18 @@ export function parsePluginAgentsBlock(block: string): PluginAgentsAnnouncement 
 export function readLastPluginAgentsAnnouncement(
   text: string,
 ): PluginAgentsAnnouncement | undefined {
-  const blocks = text.match(ROSTER_BLOCK_PATTERN);
-  if (!blocks) return undefined;
+  const openTag = '<plugin-agents>';
+  const closeTag = '</plugin-agents>';
+  const blocks: string[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const openIdx = text.indexOf(openTag, pos);
+    if (openIdx === -1) break;
+    const closeIdx = text.indexOf(closeTag, openIdx + openTag.length);
+    if (closeIdx === -1) break;
+    blocks.push(text.slice(openIdx, closeIdx + closeTag.length));
+    pos = closeIdx + closeTag.length;
+  }
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const block = blocks[index];
     if (block === undefined) continue;

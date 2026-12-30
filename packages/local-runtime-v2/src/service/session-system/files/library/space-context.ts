@@ -739,7 +739,9 @@ export function isSpaceConventionHeading(heading: string): boolean {
 
 function contextPathInSpace(spaceDir: string | undefined): string {
   if (!spaceDir) return SPACE_CONTEXT_FILE;
-  const trimmed = spaceDir.replace(/[\\/]+$/u, '');
+  let end = spaceDir.length;
+  while (end > 0 && (spaceDir[end - 1] === '/' || spaceDir[end - 1] === '\\')) end -= 1;
+  const trimmed = spaceDir.slice(0, end);
   const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
   return `${trimmed}${sep}${SPACE_CONTEXT_FILE}`;
 }

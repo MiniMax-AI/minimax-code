@@ -28,7 +28,6 @@ type MemoryBudget = ReturnType<typeof createMemoryContextBudget>;
 
 /** 资料被截断时的提示：资料是只读注入，模型读不到也不该去找原文件。 */
 const PROFILE_OMISSION_NOTICE = '[Earlier profile entries were omitted to fit the context budget.]';
-const HTML_COMMENT_RE = /<!--[\s\S]*?-->/gu;
 const PROFILE_HEADING_RE = /^### /gmu;
 
 /**
@@ -89,10 +88,15 @@ function stripLegacyHtmlComments(raw: string): string {
   const ranges = findMarkdownProtectedRanges(raw);
   let result = '';
   let cursor = 0;
-  for (const match of raw.matchAll(HTML_COMMENT_RE)) {
-    const start = match.index ?? 0;
+  let searchPos = 0;
+  while (searchPos < raw.length) {
+    const start = raw.indexOf('<!--', searchPos);
+    if (start === -1) break;
+    const closeIdx = raw.indexOf('-->', start + 4);
+    if (closeIdx === -1) break;
+    const end = closeIdx + 3;
+    searchPos = end;
     if (isIndexInMarkdownProtectedRange(start, ranges)) continue;
-    const end = start + match[0].length;
     const lineStart = raw.lastIndexOf('\n', start - 1) + 1;
     const nextNewline = raw.indexOf('\n', end);
     const lineEnd = nextNewline === -1 ? raw.length : nextNewline + 1;

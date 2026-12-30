@@ -179,8 +179,14 @@ export function readString(data: Record<string, unknown>, key: string): string |
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+function publicJsonReplacer(key: string, value: unknown): unknown {
+  if (key === 'stack') return undefined;
+  if (value instanceof Error) return { name: value.name, message: value.message };
+  return value;
+}
+
 export function json(data: unknown, init?: ResponseInit): Response {
-  return new Response(JSON.stringify(data), {
+  return new Response(JSON.stringify(data, publicJsonReplacer), {
     status: init?.status ?? 200,
     statusText: init?.statusText,
     headers: { ...JSON_HEADERS, ...(init?.headers ?? {}) },

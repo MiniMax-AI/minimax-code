@@ -50,8 +50,14 @@ export function splitPath(pathname: string): string[] {
   return pathname.split('/').filter(Boolean);
 }
 
+function publicJsonReplacer(key: string, value: unknown): unknown {
+  if (key === 'stack') return undefined;
+  if (value instanceof Error) return { name: value.name, message: value.message };
+  return value;
+}
+
 export function json(data: unknown, init?: ResponseInit): Response {
-  return new Response(JSON.stringify(data), {
+  return new Response(JSON.stringify(data, publicJsonReplacer), {
     status: init?.status ?? 200,
     statusText: init?.statusText,
     headers: { ...JSON_HEADERS, ...(init?.headers ?? {}) },

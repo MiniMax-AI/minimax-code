@@ -33,7 +33,14 @@ const UNSTREAMED_FAILURE_TRAILER_RE = new RegExp(
   'u',
 );
 
-const FULL_OUTPUT_RECEIPT_RE = /\n\n\[Full output: task_output with task_id=[^\]]+\]/u;
+function stripFullOutputReceipt(suffix: string): string {
+  const marker = '\n\n[Full output: task_output with task_id=';
+  const start = suffix.indexOf(marker);
+  if (start === -1) return suffix;
+  const close = suffix.indexOf(']', start + marker.length);
+  if (close === -1) return suffix;
+  return `${suffix.slice(0, start)}${suffix.slice(close + 1)}`;
+}
 
 export function stripManagedBashLogTrailers(
   full: string,
@@ -46,6 +53,6 @@ export function stripManagedBashLogTrailers(
     cleanedFull =
       withoutStreamed !== full ? withoutStreamed : full.replace(UNSTREAMED_FAILURE_TRAILER_RE, '');
   }
-  const cleanedSuffix = suffix.replace(FULL_OUTPUT_RECEIPT_RE, '');
+  const cleanedSuffix = stripFullOutputReceipt(suffix);
   return `${cleanedFull}${cleanedSuffix}`;
 }

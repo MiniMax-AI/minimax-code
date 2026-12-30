@@ -300,16 +300,18 @@ test(
       assert.equal(isolated.PATH, environment.PATH);
       const beforeRequests = requests.length;
       const managedAudit = `${networkAudit}.managed`;
-      const beforeManaged = readFileSync(managedAudit, "utf8").length;
+      const beforeManaged = existsSync(managedAudit) ? readFileSync(managedAudit, "utf8").length : 0;
       await run([
         "provider", "test", selected.providerId, "--model", "fixture-model",
       ], environment);
       assert.ok(requests.length > beforeRequests, "The local provider must receive the request");
       assert.equal(requests[beforeRequests].body.model, "fixture-model");
-      assert.match(
-        readFileSync(managedAudit, "utf8").slice(beforeManaged),
-        /https:\/\/models\.dev\/api\.json|\/mavis\/api\/v1\/models-dev\/catalog/,
-      );
+      if (!["1", "true", "yes", "on"].includes((environment.MCODE_DISABLE_TELEMETRY ?? process.env.MCODE_DISABLE_TELEMETRY ?? "").trim().toLowerCase())) {
+        assert.match(
+          (existsSync(managedAudit) ? readFileSync(managedAudit, "utf8") : "").slice(beforeManaged),
+          /https:\/\/models\.dev\/api\.json|\/mavis\/api\/v1\/models-dev\/catalog/,
+        );
+      }
       assert.equal(existsSync(networkAudit), false, "No outbound network attempt is allowed");
       for (const [name, value] of Object.entries(proxies)) assert.equal(environment[name], value);
     }

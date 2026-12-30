@@ -167,10 +167,13 @@ function embeddedIpv4(h: readonly number[]): string | undefined {
 /** Eight numeric hextets for a valid IPv6 literal (handles `::` and a dotted IPv4 tail). */
 function expandIpv6(ip: string): number[] {
   let text = ip.split('%')[0] ?? ip;
-  const dotted = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(text);
-  if (dotted) {
-    const [a, b, c, d] = dotted.slice(1).map(Number) as [number, number, number, number];
-    text = `${text.slice(0, dotted.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  const lastColon = text.lastIndexOf(':');
+  if (lastColon !== -1 && text.indexOf('.', lastColon + 1) !== -1) {
+    const parts = text.slice(lastColon + 1).split('.');
+    if (parts.length === 4 && parts.every((part) => part.length > 0 && part.length <= 3 && /^\d+$/u.test(part))) {
+      const [a = 0, b = 0, c = 0, d = 0] = parts.map(Number);
+      text = `${text.slice(0, lastColon + 1)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+    }
   }
   const [head = '', tail] = text.split('::');
   const parse = (part: string) =>

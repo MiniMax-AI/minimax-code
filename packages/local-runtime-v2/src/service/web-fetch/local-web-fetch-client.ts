@@ -341,19 +341,11 @@ function looksLikeDynamicHtmlShell(content: string): boolean {
     if (isEffectivelyEmptyHtml(rootMatch[3] ?? '')) return true;
   }
 
-  return isEffectivelyEmptyHtml(
-    body
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, '')
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, '')
-      .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/giu, ''),
-  );
+  return isEffectivelyEmptyHtml(extractPlainTextFromHtml(body));
 }
 
 function hasExecutableApplicationScript(content: string): boolean {
-  const scripts = content.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/giu);
-  for (const scriptMatch of scripts) {
-    const attributes = scriptMatch[1] ?? '';
-    const body = scriptMatch[2] ?? '';
+  for (const { attributes, body } of extractHtmlElementBlocks(content, 'script')) {
     const type = /\btype\s*=\s*["']([^"']+)["']/iu.exec(attributes)?.[1]?.toLowerCase();
     if (type && !['text/javascript', 'application/javascript', 'module'].includes(type)) {
       continue;
@@ -382,25 +374,106 @@ function hasExecutableApplicationScript(content: string): boolean {
   return false;
 }
 
+const IGNORED_TEXT_TAGS = new Set(['script', 'style', 'noscript']);
+
+function isTagNameBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === '>' || ch === '/' || /\s/u.test(ch);
+}
+
+function findClosingTagEnd(content: string, lower: string, tagName: string, from: number): { closeStart: number; closeEnd: number } | undefined {
+  const needle = `</${tagName}`;
+  let cursor = from;
+  while (cursor < lower.length) {
+    const idx = lower.indexOf(needle, cursor);
+    if (idx === -1) return undefined;
+    const after = lower[idx + needle.length];
+    if (isTagNameBoundary(after)) {
+      const gt = content.indexOf('>', idx + needle.length);
+      return gt === -1 ? { closeStart: idx, closeEnd: content.length } : { closeStart: idx, closeEnd: gt + 1 };
+    }
+    cursor = idx + needle.length;
+  }
+  return undefined;
+}
+
+function extractHtmlElementBlocks(content: string, tagName: string): Array<{ attributes: string; body: string }> {
+  const lower = content.toLowerCase();
+  const openNeedle = `<${tagName}`;
+  const blocks: Array<{ attributes: string; body: string }> = [];
+  let pos = 0;
+  while (pos < lower.length) {
+    const openIdx = lower.indexOf(openNeedle, pos);
+    if (openIdx === -1) break;
+    if (!isTagNameBoundary(lower[openIdx + openNeedle.length])) {
+      pos = openIdx + openNeedle.length;
+      continue;
+    }
+    const gt = content.indexOf('>', openIdx + openNeedle.length);
+    if (gt === -1) break;
+    const attributes = content.slice(openIdx + openNeedle.length, gt);
+    if (attributes.trimEnd().endsWith('/')) {
+      blocks.push({ attributes, body: '' });
+      pos = gt + 1;
+      continue;
+    }
+    const close = findClosingTagEnd(content, lower, tagName, gt + 1);
+    if (!close) break;
+    blocks.push({ attributes, body: content.slice(gt + 1, close.closeStart) });
+    pos = close.closeEnd;
+  }
+  return blocks;
+}
+
+function extractPlainTextFromHtml(content: string): string {
+  const lower = content.toLowerCase();
+  let out = '';
+  let i = 0;
+  while (i < content.length) {
+    const lt = content.indexOf('<', i);
+    if (lt === -1) {
+      out += content.slice(i);
+      break;
+    }
+    if (lt > i) out += content.slice(i, lt);
+    if (lower.startsWith('<!--', lt)) {
+      const commentEnd = content.indexOf('-->', lt + 4);
+      out += ' ';
+      i = commentEnd === -1 ? content.length : commentEnd + 3;
+      continue;
+    }
+    let nameStart = lt + 1;
+    if (lower[nameStart] === '/') nameStart += 1;
+    let nameEnd = nameStart;
+    while (nameEnd < lower.length && ((lower.charCodeAt(nameEnd) >= 97 && lower.charCodeAt(nameEnd) <= 122) || (lower.charCodeAt(nameEnd) >= 48 && lower.charCodeAt(nameEnd) <= 57))) {
+      nameEnd += 1;
+    }
+    const tagName = lower[lt + 1] !== '/' ? lower.slice(nameStart, nameEnd) : '';
+    const gt = content.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    out += ' ';
+    if (IGNORED_TEXT_TAGS.has(tagName) && isTagNameBoundary(lower[nameEnd])) {
+      const selfClosing = content.slice(lt + 1, gt).trimEnd().endsWith('/');
+      if (!selfClosing) {
+        const close = findClosingTagEnd(content, lower, tagName, gt + 1);
+        i = close ? close.closeEnd : content.length;
+        continue;
+      }
+    }
+    i = gt + 1;
+  }
+  return out;
+}
+
 function isEffectivelyEmptyHtml(content: string): boolean {
   return (
-    content
-      .replace(/<!--[\s\S]*?-->/gu, '')
-      .replace(/<[^>]+>/gu, '')
+    extractPlainTextFromHtml(content)
       .replace(/&nbsp;|&#160;|&#x0*a0;/giu, '')
       .replace(/\s+/gu, '') === ''
   );
 }
 
 function visibleText(content: string): string {
-  return content
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, ' ')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, ' ')
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/giu, ' ')
-    .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/<[^>]+>/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
+  return extractPlainTextFromHtml(content).replace(/\s+/gu, ' ').trim();
 }
 
 function createScopedAbortSignal(

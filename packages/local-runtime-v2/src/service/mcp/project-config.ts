@@ -185,19 +185,20 @@ function computeProjectMcpEntryDigest(template: ProjectMcpServerTemplate): strin
       }),
     );
   }
+  const callbackConfig = template.oauth
+    ? {
+        ...(template.oauth.callbackPort === undefined
+          ? {}
+          : { callbackPort: template.oauth.callbackPort }),
+      }
+    : null;
   return projectMcpDigest(
-    JSON.stringify({
-      type: template.type,
-      url: template.url,
-      headers: sortedEntries(template.headers),
-      oauth: template.oauth
-        ? {
-            ...(template.oauth.callbackPort === undefined
-              ? {}
-              : { callbackPort: template.oauth.callbackPort }),
-          }
-        : null,
-    }),
+    JSON.stringify([
+      template.type,
+      template.url,
+      sortedEntries(template.headers),
+      callbackConfig,
+    ]),
   );
 }
 

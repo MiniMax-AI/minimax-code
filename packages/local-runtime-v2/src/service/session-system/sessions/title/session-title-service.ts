@@ -459,7 +459,6 @@ async function settlePendingGenerations(operations: readonly Promise<void>[]): P
  * closing tag would only risk eating content the user meant to keep. See
  * knowledge/audits/2026-10-21-session-title-xml-suffix.md in mavis_harness.
  */
-const TRAILING_TITLE_DEBRIS_RE = /(?:<\/\s*)+(?:title\s*>?)?\s*$/iu;
 /** The matching opening tag at the start, attributes allowed. */
 const LEADING_TITLE_TAG_RE = /^<title(?:\s[^<>]*)?>/iu;
 
@@ -480,10 +479,26 @@ function stripTrailingTagDebris(input: string): string {
   let title = input.trim();
   let removedTitleClosing = false;
   for (;;) {
-    const debris = TRAILING_TITLE_DEBRIS_RE.exec(title);
-    if (!debris) break;
-    if (debris[0].toLowerCase().includes('title')) removedTitleClosing = true;
-    title = title.slice(0, debris.index).trim();
+    let candidate = title.trimEnd();
+    let sawTitle = false;
+    if (candidate.endsWith('>')) {
+      const withoutGt = candidate.slice(0, -1).trimEnd();
+      if (withoutGt.toLowerCase().endsWith('title')) {
+        candidate = withoutGt.slice(0, -5).trimEnd();
+        sawTitle = true;
+      }
+    } else if (candidate.toLowerCase().endsWith('title')) {
+      candidate = candidate.slice(0, -5).trimEnd();
+      sawTitle = true;
+    }
+    let slashCount = 0;
+    while (candidate.endsWith('</')) {
+      candidate = candidate.slice(0, -2).trimEnd();
+      slashCount += 1;
+    }
+    if (slashCount === 0) break;
+    if (sawTitle) removedTitleClosing = true;
+    title = candidate;
   }
   if (!removedTitleClosing) return title;
   for (;;) {
