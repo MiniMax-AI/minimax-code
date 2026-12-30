@@ -6,7 +6,10 @@ import {
   bunnyArtifactLibrary,
   bunnyAssignmentTaskEvents,
   bunnyAssignmentTasks,
+  bunnyInbox,
   bunnyMediaDescriptions,
+  bunnyOutbox,
+  bunnyOutboxCursors,
   bunnySettings,
   bunnyTaskTelemetry,
 } from './schema/bunny-store.js';
@@ -22,6 +25,15 @@ const RESTORED_BY_OWNERS: ReadonlySet<string> = new Set([
   getTableName(bunnyArtifactLibrary),
   getTableName(bunnyMediaDescriptions),
 ]);
+/**
+ * Delivery records, not Bunny's data: reset never empties them, and a backup's open inbox event
+ * or outlet position copied back would hand out again what was already delivered.
+ */
+const NOT_RESTORED: ReadonlySet<string> = new Set([
+  getTableName(bunnyInbox),
+  getTableName(bunnyOutbox),
+  getTableName(bunnyOutboxCursors),
+]);
 
 /**
  * Copies Bunny's rows back from a backup's Bunny-store copy, by ownership. The store also
@@ -34,7 +46,8 @@ const RESTORED_BY_OWNERS: ReadonlySet<string> = new Set([
  *   reset snapshot recorded;
  * - settings come back only for `bunny.` keys, replacing what initialization wrote;
  * - tasks stay in the store through initialization, so only tasks Bunny assigned that are
- *   gone since come back, with their events appended. Other assigners' rows are untouched.
+ *   gone since come back, with their events appended. Other assigners' rows are untouched;
+ * - the inbox, the outbox and its outlet positions stay as the live store has them.
  */
 export function restoreBunnyStore(bunny: BunnyDb, storePath: string): void {
   bunny.run(sql`ATTACH DATABASE ${storePath} AS ${sql.raw(SOURCE)}`);
@@ -42,9 +55,19 @@ export function restoreBunnyStore(bunny: BunnyDb, storePath: string): void {
     bunny.transaction((tx) => {
       for (const { name } of BUNNY_STORE_TABLE_METADATA) {
         if (name === TASKS || name === TASK_EVENTS || name === SETTINGS) continue;
-        if (RESTORED_BY_OWNERS.has(name)) continue;
+        if (RESTORED_BY_OWNERS.has(name) || NOT_RESTORED.has(name)) continue;
         copyRows(tx, name, { conflict: 'IGNORE' });
       }
+      tx.run(
+        sql`DELETE FROM main."local_runtime_bunny_proactive_suggestions"
+          WHERE status = 'candidate'
+            AND id NOT IN (
+              SELECT id FROM main."local_runtime_bunny_proactive_suggestions"
+              WHERE status = 'candidate'
+              ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC
+              LIMIT 1
+            )`,
+      );
       copyRows(tx, SETTINGS, {
         conflict: 'REPLACE',
         where: sql`key LIKE ${`${BUNNY_SETTING_PREFIX}%`}`,

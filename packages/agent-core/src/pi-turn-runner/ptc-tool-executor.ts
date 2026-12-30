@@ -11,6 +11,7 @@ import {
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import {
   readToolRejectionReason,
+  readTrustedHostReminders,
   type ProgrammaticToolResult,
   type PtcChildDeadline,
   type PtcChildDisplayResult,
@@ -94,25 +95,32 @@ export function createPtcToolExecutor<TCtx extends ToolExecutionContext>(
     if (!parent) return undefined;
     // Re-resolved here too, so no caller can push the deadline past the maximum.
     const requested = wallClockMs === undefined ? undefined : resolvePtcWallClock(wallClockMs).ms;
-    const existing = batches.get(parent);
-    if (existing) {
+    let clock = batches.get(parent);
+    if (clock) {
       // Raise, never restart: the batch keeps its first start, so splitting
       // work across several run_code calls in one response gains no time.
-      if (requested !== undefined && requested > existing.wallClockMs) {
-        existing.wallClockMs = requested;
+      if (requested !== undefined && requested > clock.wallClockMs) {
+        clock.wallClockMs = requested;
       }
-      return existing;
+    } else {
+      clock = {
+        id: `ptc_batch_${++nextBatchId}`,
+        startedAtMs: options.nowMs(),
+        wallClockMs: requested ?? PTC_DEFAULT_WALL_CLOCK_MS,
+        explicitByParentId: new Map(),
+        pauseCount: 0,
+        pausedSinceMs: undefined,
+        pausedMs: 0,
+      };
+      batches.set(parent, clock);
     }
-    const created: BatchClock = {
-      id: `ptc_batch_${++nextBatchId}`,
-      startedAtMs: options.nowMs(),
-      wallClockMs: requested ?? PTC_DEFAULT_WALL_CLOCK_MS,
-      pauseCount: 0,
-      pausedSinceMs: undefined,
-      pausedMs: 0,
-    };
-    batches.set(parent, created);
-    return created;
+    if (!clock.explicitByParentId.has(parentToolCallId)) {
+      clock.explicitByParentId.set(
+        parentToolCallId,
+        resolveCallExplicitTimeoutMs(parent, parentToolCallId),
+      );
+    }
+    return clock;
   };
 
   return {
@@ -166,12 +174,13 @@ export function createPtcToolExecutor<TCtx extends ToolExecutionContext>(
                 ? { ptcParentDescription: request.parentDescription.trim() }
                 : {}),
               // LocalBashTool reads this host capability. Other tools ignore it.
-              // Always false, even when the Turn itself may auto-promote: a
-              // program waits for its tools.bash to finish. Moving a long one
-              // to the background left the model polling task_output from the
-              // top level, one full request per poll, while waiting inside the
-              // program costs no tokens.
-              allowBashAutoPromotion: false,
+              // Forward the Turn's resolved capability (true only when native
+              // task_output is admitted) so long tools.bash calls can soft-yield
+              // at their foreground window without losing progress, while
+              // read-only roles without task_output stay foreground-only.
+              allowBashAutoPromotion:
+                (options.turn.input.toolConfig.context as { allowBashAutoPromotion?: boolean })
+                  .allowBashAutoPromotion === true,
               // Same deadline as the dispatch check above and the guest wall
               // clock, so a foreground Bash child cannot outlive its program;
               // a longer Bash timeout extends this one clock instead.
@@ -266,7 +275,7 @@ export function createPtcToolExecutor<TCtx extends ToolExecutionContext>(
           finalized.isError,
           finalized.failure,
           finalized.isErrorOrigin,
-          finalized.terminateAgent === true,
+          finalized.terminateAgent === true || finalized.result?.terminate === true,
           outcomeSources(runtimeTool, request),
           options.turn.input.toolConfig.context.ptcResultProjection,
           own,
@@ -540,6 +549,12 @@ function completedOutcome(
           readToolRejectionReason(own.thrown?.error))
         : undefined))
     : undefined;
+  const trustedReminders =
+    effectiveIsError && ownership.owned
+      ? (readTrustedHostReminders(result) ??
+        readTrustedHostReminders(own.returned?.result) ??
+        readTrustedHostReminders(own.thrown?.error))
+      : undefined;
   const builtinErrorCode =
     sources.evidenceSource === 'builtin' &&
     ownership.owned &&
@@ -593,6 +608,7 @@ function completedOutcome(
     isError: effectiveIsError,
     ...sources,
     ...(rejectionReason ? { rejectionReason } : {}),
+    ...(trustedReminders ? { trustedReminders } : {}),
     ...(error ? { error } : {}),
     ...(programmatic ? { programmatic } : {}),
     ...(ownership.owned ? {} : { resultRewritten: true as const }),
@@ -788,6 +804,13 @@ interface BatchClock {
    * Time spent paused for tool admission is not part of it.
    */
   wallClockMs: number;
+  /**
+   * Per-`run_code` explicit `timeout_ms` (or `undefined` when that call
+   * omitted/invalidated `timeout_ms`), recorded once by `getClock` so
+   * `childDeadline` never re-parses parent messages and sibling `run_code`
+   * calls do not override one another's implicit-lease eligibility.
+   */
+  readonly explicitByParentId: Map<string, number | undefined>;
   /** Children currently in their admission stage (see pauseClockDuringAdmission). */
   pauseCount: number;
   /** When the current pause began; set only while `pauseCount` is above zero. */
@@ -920,16 +943,31 @@ type ChildRecord = Pick<
  * reads it, and run_code reads it again through getBatch when the guest wall
  * clock fires, so the three never disagree.
  */
+function resolveCallExplicitTimeoutMs(
+  parent: AssistantMessage,
+  parentToolCallId: string,
+): number | undefined {
+  const block = parent.content.find(
+    (item) => item.type === 'toolCall' && item.id === parentToolCallId && item.name === 'run_code',
+  );
+  if (!block || block.type !== 'toolCall') return undefined;
+  const raw = isRecord(block.arguments) ? block.arguments.timeout_ms : undefined;
+  const resolved = resolvePtcWallClock(raw);
+  return resolved.source === 'requested' || resolved.source === 'capped' ? resolved.ms : undefined;
+}
+
 function childDeadline(
   clock: BatchClock,
   nowMs: () => number,
   logger: () => Partial<PiTurnRunnerLogger> | undefined,
   record: ChildRecord,
 ): PtcChildDeadline {
+  const explicitProgramTimeoutMs = clock.explicitByParentId.get(record.parent_tool_call_id);
   return {
     get atMs() {
       return deadlineOf(clock, nowMs());
     },
+    ...(explicitProgramTimeoutMs === undefined ? {} : { explicitProgramTimeoutMs }),
     extendForTimeout: (timeoutSeconds: number) => {
       const atMs = nowMs();
       const extension = extendForChildTimeout(clock, atMs, timeoutSeconds);
@@ -1065,9 +1103,7 @@ function builtinTaskOutputReads(
     !pollingNoProgress &&
     (isError || !details || details.ok === false || details.is_error === true)
   ) {
-    return [
-      { child_tool_call_id: childToolCallId, task_id: taskId, is_error: true },
-    ];
+    return [{ child_tool_call_id: childToolCallId, task_id: taskId, is_error: true }];
   }
   if (!details || receiptTaskId !== taskId) return [];
   const status =

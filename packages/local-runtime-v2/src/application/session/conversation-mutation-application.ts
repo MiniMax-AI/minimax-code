@@ -23,6 +23,7 @@ export { CONVERSATION_MUTATION_NOT_SUPPORTED } from "./conversation-mutation-err
  * capabilities.
  */
 export interface ConversationMutationPort {
+  readonly isExternalSession?: (sessionId: string) => boolean;
   readonly isActive: (sessionId: string) => boolean;
   readonly readPlanState?: (
     sessionId: string,

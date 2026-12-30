@@ -24,6 +24,8 @@ import type {
 } from '../execution/executor.js';
 import { turnYieldRunOptions } from '../execution/turn-execution-policy.js';
 import { forwardAbortSignals, type ForwardedAbortSignal } from '../turn-yield/abort-forwarding.js';
+import { isCoordinatorAgent, type AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
+import { nonCoordinatorBunnyToolRefusal } from './policy/mavis-moved-refusal.js';
 import { deriveLocalTurnRuntimeOutcome } from './turn-outcome.js';
 
 export interface LocalPiTurnRunner {
@@ -49,10 +51,12 @@ interface TurnEventIdentity {
 export function missingTurnToolMessage(
   toolName: string,
   childTools: readonly RuntimeTool[] | undefined,
+  coordination?: AgentCoordinationConfig,
 ): string | undefined {
   if (!childTools && toolName === 'run_code')
     return 'run_code is disabled for this turn. Use the current native tool catalog.';
-  return undefined;
+  if (isCoordinatorAgent(coordination)) return undefined;
+  return nonCoordinatorBunnyToolRefusal(toolName);
 }
 
 export function isTerminalStatus(event: Parameters<PiEventWriter['pushRuntime']>[0]): boolean {
@@ -157,7 +161,9 @@ export async function appendSyntheticCompleted(
   ]);
 }
 
-export function requireToolContext(input: LocalRuntimeTurnRunnerInput): LocalRuntimeTurnToolContext {
+export function requireToolContext(
+  input: LocalRuntimeTurnRunnerInput,
+): LocalRuntimeTurnToolContext {
   if (!input.toolContext) {
     throw new Error('LocalAgentTurnRunner requires a v2 LocalRuntimeTurnToolContext.');
   }
@@ -178,6 +184,35 @@ function llmPreemptionField(
   llmPreemption: LocalRuntimeTurnRunnerInput['llmPreemption'],
 ): Pick<RunTurnInput<LocalRuntimeTurnToolContext>, 'llmPreemption'> {
   return llmPreemption ? { llmPreemption } : {};
+}
+
+function runMessageFields(
+  input: LocalRuntimeTurnRunnerInput,
+): Pick<
+  RunTurnInput<LocalRuntimeTurnToolContext>,
+  'beforeUserMessages' | 'continuationMessages' | 'startMode' | 'history'
+> {
+  return {
+    ...(input.beforeUserMessages ? { beforeUserMessages: input.beforeUserMessages } : {}),
+    ...(input.continuationMessages ? { continuationMessages: input.continuationMessages } : {}),
+    ...(input.startMode ? { startMode: input.startMode } : {}),
+    ...(input.history ? { history: input.history } : {}),
+  };
+}
+
+function runTelemetryFields(
+  input: LocalRuntimeTurnRunnerInput,
+): Pick<
+  RunTurnInput<LocalRuntimeTurnToolContext>,
+  'captureToolTiming' | 'includeDetailedUsage' | 'caller'
+> {
+  return {
+    ...(input.captureToolTiming !== undefined
+      ? { captureToolTiming: input.captureToolTiming }
+      : {}),
+    ...(input.includeDetailedUsage === true ? { includeDetailedUsage: true } : {}),
+    ...(input.caller ? { caller: input.caller } : {}),
+  };
 }
 
 function toPiCoreInput(
@@ -201,19 +236,13 @@ function toPiCoreInput(
     workspaceDir: input.workspaceDir,
     systemPrompt: input.systemPrompt,
     userMessage: input.userMessage,
-    ...(input.beforeUserMessages ? { beforeUserMessages: input.beforeUserMessages } : {}),
-    ...(input.startMode ? { startMode: input.startMode } : {}),
+    ...runMessageFields(input),
     llm: input.llm,
-    ...(input.history ? { history: input.history } : {}),
     ...(input.signal ? { signal: input.signal } : {}),
     ...(input.hooks ? { hooks: input.hooks } : {}),
     ...(input.llmRetry ? { llmRetry: input.llmRetry } : {}),
     ...llmPreemptionField(input.llmPreemption),
-    ...(input.captureToolTiming !== undefined
-      ? { captureToolTiming: input.captureToolTiming }
-      : {}),
-    ...(input.includeDetailedUsage === true ? { includeDetailedUsage: true } : {}),
-    ...(input.caller ? { caller: input.caller } : {}),
+    ...runTelemetryFields(input),
     ...agentKindField(input.agentKind),
     ...wakeField(input.wake),
   };

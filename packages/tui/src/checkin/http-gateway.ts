@@ -12,7 +12,12 @@ import {
 } from '@mavis/config';
 
 import { createPublicGatewayRequest, publicGatewayOrigin } from '../runtime/public-gateway.js';
-import type { TuiDailyCheckinGateway } from './application.js';
+import {
+  SIGNIN_CREDITS_UNAVAILABLE_MESSAGE,
+  SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE,
+  TuiDailyCheckinError,
+  type TuiDailyCheckinGateway,
+} from './application.js';
 
 const STATUS_PATH = '/minimax-cloud/api/v1/signin/status';
 const CLAIM_PATH = '/minimax-cloud/api/v1/signin/claim';
@@ -79,7 +84,18 @@ export class TuiDailyCheckinHttpGateway implements TuiDailyCheckinGateway {
         response = await this.fetch(path, method, auth, controller.signal);
       }
       if (!response.ok) {
-        throw new Error(`Daily check-in request failed with HTTP ${response.status}.`);
+        if (response.status === 401) {
+          throw new TuiDailyCheckinError(
+            'auth-required',
+            'MiniMax Code sign-in expired. Run /login, then retry /checkin.',
+            { httpStatus: 401 },
+          );
+        }
+        throw new TuiDailyCheckinError(
+          'http',
+          `Daily check-in request failed with HTTP ${response.status}.`,
+          { httpStatus: response.status },
+        );
       }
       const body = (await response.json()) as {
         readonly base_resp?: { readonly status_code?: number; readonly status_msg?: string };
@@ -88,7 +104,14 @@ export class TuiDailyCheckinHttpGateway implements TuiDailyCheckinGateway {
       this.assertCurrentAccount(auth);
       const statusCode = body.base_resp?.status_code;
       if (typeof statusCode === 'number' && statusCode !== 0) {
-        throw new Error(body.base_resp?.status_msg || 'Daily check-in request failed.');
+        if (statusCode === SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE) {
+          throw new TuiDailyCheckinError(
+            'credits-unavailable',
+            SIGNIN_CREDITS_UNAVAILABLE_MESSAGE,
+            { statusCode },
+          );
+        }
+        throw new Error('Daily check-in request failed.');
       }
       if (body.data === null || body.data === undefined) {
         throw new Error('Daily check-in response data is missing.');
@@ -110,7 +133,10 @@ export class TuiDailyCheckinHttpGateway implements TuiDailyCheckinGateway {
     const accessToken = auth?.accessToken?.trim();
     const realUserID = auth?.realUserID?.trim();
     if (!accessToken || !realUserID) {
-      throw new Error('MiniMax Code sign-in is required. Run /login, then retry /checkin.');
+      throw new TuiDailyCheckinError(
+        'auth-required',
+        'MiniMax Code sign-in is required. Run /login, then retry /checkin.',
+      );
     }
     return { accessToken, realUserID };
   }
@@ -149,7 +175,10 @@ export class TuiDailyCheckinHttpGateway implements TuiDailyCheckinGateway {
   private assertCurrentAccount(auth: { readonly realUserID: string }): void {
     const current = this.options.authContextGetter();
     if (!current?.accessToken?.trim() || current.realUserID?.trim() !== auth.realUserID) {
-      throw new Error('MiniMax account changed during daily check-in. Retry /checkin.');
+      throw new TuiDailyCheckinError(
+        'account-changed',
+        'MiniMax account changed during daily check-in. Retry /checkin.',
+      );
     }
   }
 }
@@ -163,6 +192,9 @@ function assertExpectedAccount(
   expectedAccountKey: string | undefined,
 ): void {
   if (expectedAccountKey && accountKey(auth) !== expectedAccountKey) {
-    throw new Error('MiniMax account changed during daily check-in. Retry /checkin.');
+    throw new TuiDailyCheckinError(
+      'account-changed',
+      'MiniMax account changed during daily check-in. Retry /checkin.',
+    );
   }
 }

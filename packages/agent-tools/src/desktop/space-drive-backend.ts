@@ -33,8 +33,16 @@ import {
   type UpdateFavoriteParams,
 } from '../space/index.js';
 import {
+  accountOnHoldToolText,
+  isAccountOnHoldErrorCode,
+  isAccountOnHoldPayload,
+  readAccountHoldWindowFromPayload,
+} from '../account-hold.js';
+import { readMatrixAuthRequiredReason } from '../cloud/matrix-tools/types.js';
+import {
   DesktopGatewayHttpError,
   DesktopMatrixAuthError,
+  readGatewayErrorMessage,
   type DesktopGatewayQuery,
   type DesktopGatewayRequest,
 } from './matrix-client.js';
@@ -183,7 +191,12 @@ export class DesktopSpaceDriveBackend implements SpaceDriveBackend {
 
   async previewDelete(nodeId: string, signal?: AbortSignal): Promise<DriveDeletePreview> {
     return parseDeletePreview(
-      await this.request({ method: 'DELETE', route: filePath(nodeId), query: { dry_run: true }, signal }),
+      await this.request({
+        method: 'DELETE',
+        route: filePath(nodeId),
+        query: { dry_run: true },
+        signal,
+      }),
     );
   }
 
@@ -204,10 +217,7 @@ export class DesktopSpaceDriveBackend implements SpaceDriveBackend {
     );
   }
 
-  async batchMove(
-    params: BatchMoveParams,
-    signal?: AbortSignal,
-  ): Promise<DriveBatchItemResult[]> {
+  async batchMove(params: BatchMoveParams, signal?: AbortSignal): Promise<DriveBatchItemResult[]> {
     return parseBatchItemResults(
       await this.post(
         'batch/move',
@@ -284,7 +294,26 @@ export class DesktopSpaceDriveBackend implements SpaceDriveBackend {
     } catch (error) {
       throw gatewayFailure(error);
     }
-    throwIfDriveBusinessFailure(response);
+    // The gateway answers a hold with HTTP 200 and `errorCode`, so it is read
+    // before the drive business-failure mapping.
+    const serverMessage = readGatewayErrorMessage(response);
+    if (isAccountOnHoldPayload(response)) {
+      throw accountOnHoldSpaceError(
+        readAccountHoldWindowFromPayload(response)?.endAt,
+        serverMessage,
+      );
+    }
+    throwIfDriveBusinessFailure(response, serverMessage);
+    const gatewayCode = toDriveNumber(response.errorCode ?? response.error_code);
+    if (gatewayCode) {
+      throw new SpaceError(
+        'UPSTREAM',
+        serverMessage ?? 'Space request failed',
+        false,
+        undefined,
+        serverMessage,
+      );
+    }
     return response;
   }
 }
@@ -313,7 +342,21 @@ function filePath(nodeId: string, suffix?: string): string {
   return suffix ? `${base}/${suffix}` : base;
 }
 
+function accountOnHoldSpaceError(endAtMs: number | undefined, serverMessage?: string): SpaceError {
+  return new SpaceError(
+    'ACCOUNT_ON_HOLD',
+    accountOnHoldToolText(endAtMs),
+    false,
+    undefined,
+    serverMessage,
+  );
+}
+
 function gatewayFailure(error: unknown): unknown {
+  if (readMatrixAuthRequiredReason(error) === 'account_on_hold') {
+    const endAt = (error as { accountHoldEndAt?: unknown }).accountHoldEndAt;
+    return accountOnHoldSpaceError(typeof endAt === 'number' ? endAt : undefined);
+  }
   if (error instanceof DesktopMatrixAuthError) {
     return new SpaceError(
       'UNAUTHORIZED',
@@ -321,31 +364,34 @@ function gatewayFailure(error: unknown): unknown {
     );
   }
   if (error instanceof DesktopGatewayHttpError) {
+    if (isAccountOnHoldErrorCode(error.errorCode)) {
+      return accountOnHoldSpaceError(
+        readHoldEndAtFromText(error.responsePreview),
+        error.serverMessage,
+      );
+    }
     if (error.statusCode === 401) {
-      return new SpaceError(
-        'UNAUTHORIZED',
+      return spaceErrorFromHttpStatus(
+        error.statusCode,
         'Authentication failed. Ask the user to sign in to MiniMax Code again, then retry.',
+        error.serverMessage,
       );
     }
     return spaceErrorFromHttpStatus(
       error.statusCode,
-      `${httpErrorMessage(error.responsePreview) ?? `HTTP ${error.statusCode}`} (path=${error.pathname})`,
+      `${error.serverMessage ?? `HTTP ${error.statusCode}`} (path=${error.pathname})`,
+      error.serverMessage,
     );
   }
   // Network failures and timeouts: toSpaceError marks them retryable UPSTREAM.
   return error;
 }
 
-function httpErrorMessage(text: string): string | undefined {
-  if (!text.trim()) return undefined;
+/** Hold end carried by a non-2xx body preview, which is text rather than a parsed object. */
+function readHoldEndAtFromText(text: string): number | undefined {
   try {
-    const body = JSON.parse(text) as Record<string, unknown>;
-    const baseResp = body.base_resp as { status_msg?: unknown } | undefined;
-    for (const value of [body.error, body.message, baseResp?.status_msg]) {
-      if (typeof value === 'string' && value.trim()) return value.trim();
-    }
+    return readAccountHoldWindowFromPayload(JSON.parse(text) as unknown)?.endAt;
   } catch {
-    // Not JSON (a proxy page, a truncated body); fall back to the status.
+    return undefined;
   }
-  return undefined;
 }

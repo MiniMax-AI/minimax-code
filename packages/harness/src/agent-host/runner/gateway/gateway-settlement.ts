@@ -14,6 +14,7 @@ import type {
 } from '../../execution/executor.js';
 import { TurnVisibleTextWatch } from '../observability/turn-visible-text.js';
 import { appendSafetyReplacement } from '../output/safety-replacement.js';
+import { classifyTurnSafetyWithdrawal } from './safety-withdrawal.js';
 import { deriveLocalTurnRuntimeOutcome } from '../turn-outcome.js';
 import {
   appendCancelledTurn,
@@ -40,6 +41,7 @@ export interface GatewayRunnerState {
   recallFailure?: { readonly error: unknown };
   approvedPartial?: LocalRuntimeTurnRunnerResult['approvedPartial'];
   retractionVariant?: LocalRuntimeTurnRunnerResult['retractionVariant'];
+  reviewCode?: number;
   finalAttemptEventStart: number;
   /** 本轮第一段用户可见的文字，用于首字打点。 */
   readonly visibleText: TurnVisibleTextWatch;
@@ -93,10 +95,12 @@ export async function settleGatewayTurn(
     return;
   }
   if (isWithdrawnReply(outcome, writer)) {
+    state.reviewCode = outcome.code;
     await settleWithdrawnReply(scope, outcome);
     return;
   }
   if (writer.hasPtcChildCalls()) {
+    state.reviewCode = outcome.code;
     await recallRejectedMessage(input, state, writer, outcome.assistantMessageId);
     state.ptcSafetyStopped = true;
     await settleOutputRetraction(input, state);
@@ -107,6 +111,7 @@ export async function settleGatewayTurn(
     return;
   }
   // recall、exhausted，以及没给固答文本的 replace：整轮撤回。
+  state.reviewCode = outcome.code;
   await settleOutputRetraction(input, state);
 }
 
@@ -276,6 +281,7 @@ export function buildGatewayRunnerResult(
   const events = input.eventWriter.events;
   const outcome = deriveLocalTurnRuntimeOutcome(events);
   const reconcile = deriveReconcile(state, outcome.status);
+  const safetyWithdrawal = classifyTurnSafetyWithdrawal(state);
   const hasRetractionVariant = (state.retracted || state.networkStopped) && state.retractionVariant;
   return {
     events,
@@ -284,6 +290,7 @@ export function buildGatewayRunnerResult(
     ...(state.replyWithdrawn ? { replyWithdrawn: true as const } : {}),
     outcome,
     ...(reconcile ? { reconcile } : {}),
+    ...(safetyWithdrawal ? { safetyWithdrawal } : {}),
     ...(hasRetractionVariant ? { retractionVariant: state.retractionVariant } : {}),
     ...(state.approvedPartial ? { approvedPartial: state.approvedPartial } : {}),
     ...(state.finalAttemptEventStart > 0

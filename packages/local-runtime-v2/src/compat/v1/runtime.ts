@@ -1,7 +1,3 @@
-import type {
-  InternalTurnPromptReadRegistry,
-  PromptSnapshotSource,
-} from "@mavis/agent-runtime";
 import {
   backgroundTaskNotificationReceiptId,
   closeAgentDb,
@@ -31,6 +27,7 @@ import {
   type CreateLocalRuntimeHostOptions as V1CreateLocalRuntimeHostOptions,
   type LocalRuntimeProductHostOptions as V1LocalRuntimeProductHostOptions,
 } from "@mavis/local-runtime";
+import { parseSubagentConfig, resolveEffectivePtc } from "@mavis/config";
 import type { AgentReferenceResolver } from "@mavis/shared";
 import type {
   GlobalEventInput,
@@ -52,7 +49,7 @@ import type {
 import type { TurnSystemOwner } from "../../service/turn-system/index.js";
 import type { ContentSafetyReviewPort } from "../../service/content-safety/index.js";
 import type { CronService } from "../../service/cron/index.js";
-import type { PluginServiceCompatibility } from "../../service/plugin-system/index.js";
+import type { PluginServiceDependencies } from "../../service/plugin-system/index.js";
 import {
   createV1AgentHostProductCapabilities,
   createV1AttachmentRegistration,
@@ -70,7 +67,6 @@ import {
 
 type LocalRuntimeProductHostOptions = V1LocalRuntimeProductHostOptions & {
   readonly configSource?: "default" | "explicit";
-  readonly promptConfigKey?: Uint8Array;
   readonly miniAppSurface?: MiniAppPresenter;
 };
 
@@ -463,13 +459,6 @@ export interface V1ServiceCompatibility extends V1ProcessLocalSupport {
   readonly agentHost: V1AgentHostProductCapabilities;
   /** Neutral codec/storage infrastructure used by V2 product owners. */
   readonly generatedAssets: V1GeneratedAssetInfrastructure;
-  readonly promptConfig: { readonly autoUpdate: boolean } | undefined;
-  readonly promptSnapshots: {
-    bind(source: PromptSnapshotSource | undefined): void;
-  };
-  readonly internalTurnPromptReads: {
-    bind(registry: InternalTurnPromptReadRegistry | undefined): void;
-  };
   readonly attachmentRegistration: V1AttachmentRegistration;
   readonly channel: V1ChannelProductCapabilities;
   readonly backgroundTasks: {
@@ -518,7 +507,7 @@ export interface V1ServiceCompatibility extends V1ProcessLocalSupport {
   };
   readonly sessionV2: V1SessionCompatibility;
   readonly plugin: Omit<
-    PluginServiceCompatibility,
+    PluginServiceDependencies,
     "database" | "logger" | "mcp" | "listReservations"
   >;
   readonly mcp: Omit<
@@ -650,13 +639,6 @@ export function createV1RuntimeCompatibility(
             };
           },
         },
-        promptConfig: api.configGetter().promptConfig,
-        promptSnapshots: {
-          bind: (source) => api.bindPromptSnapshots(source),
-        },
-        internalTurnPromptReads: {
-          bind: (registry) => api.bindInternalTurnPromptReads(registry),
-        },
         attachmentRegistration: createV1AttachmentRegistration(host.apiHost),
         channel: createV1ChannelProductCapabilities(host.apiHost),
         backgroundTasks: buildBackgroundTaskCompatibility(api, notifications),
@@ -691,11 +673,25 @@ export function createV1RuntimeCompatibility(
         sessionV2: createV1SessionCompatibility(host),
         plugin: {
           dataDir: host.dataDir,
-          authContextGetter: options.authContextGetter ?? (() => undefined),
+          configGetter: () => { const c = host.apiHost.configGetter() as any; return { productionParity: c?.productionParity, offline: c?.offline, backgroundNetworkEnabled: c?.backgroundNetworkEnabled, plugins: c?.plugins }; },
+          ...((options as { readonly internalDefaultMarketplaceSources?: readonly string[] })
+            .internalDefaultMarketplaceSources
+            ? {
+                internalDefaultMarketplaceSources: (
+                  options as { readonly internalDefaultMarketplaceSources?: readonly string[] }
+                ).internalDefaultMarketplaceSources,
+              }
+            : {}),
+          listStandaloneSkills: async () => ({ skills: [], hasMore: false }),
+          authContextGetter: host.apiHost.authContextGetter ?? options.authContextGetter ?? (() => undefined),
+          ...(options.authContextInvalidator
+            ? { authContextInvalidator: options.authContextInvalidator }
+            : {}),
+          routingContextGetter: () => options.routingContextGetter?.(),
           fetchImpl: options.fetchImpl ?? globalThis.fetch,
           ...(options.appVersion ? { appVersion: options.appVersion } : {}),
           metrics: host.metricsClient,
-          skill: host.apiHost.skillService,
+          skill: { ...host.apiHost.skillService, onDidChangeRuntimeSkills: (listener: () => void) => host.apiHost.skillService.onDidChangeRuntimeSkills?.(listener) ?? (() => {}) } as any,
           standaloneSkillIdentities: () =>
             host.apiHost.skillHubStore.getInstalledIdentities(),
         },
@@ -786,6 +782,10 @@ function createV1ProcessLocalSupport(
   };
 }
 
+function readEffectivePtc(host: CreatedLocalRuntimeHost): boolean {
+  return resolveEffectivePtc(host.apiHost.configGetter()).mode === "ptc";
+}
+
 function createPeripheralApplication(
   host: CreatedLocalRuntimeHost,
   notifications: BackgroundTaskNotificationProjection,
@@ -799,9 +799,9 @@ function createPeripheralApplication(
     ),
     questionnaires: {
       getPending: async (input) =>
-        (await questionnaires.getPending(input))?.request ?? undefined,
+        ((await questionnaires.getPending(input)) as any) ?? undefined,
       getLatestPlanReview: async (input) =>
-        (await questionnaires.getLatestPlanReview(input))?.request ?? undefined,
+        ((await questionnaires.getLatestPlanReview(input)) as any) ?? undefined,
       reply: async (input) =>
         questionnaires.reply({
           agentName: input.agentName,
@@ -843,9 +843,12 @@ function createPeripheralApplication(
           [...requestIds],
           decision,
         ),
+      dismiss: ({ requestId }) =>
+        (host.apiHost.permissionRouteContext().approvalService as any).dismiss?.(requestId) ??
+        Promise.resolve(false),
     },
     account: {
-      getStatus: ({ sessionId, model } = {}) =>
+      getStatus: ({ sessionId, model }: { sessionId?: string; model?: any } = {}) =>
         host.apiHost.getProcessLocalAccountStatus(sessionId, model),
     },
     diagnostics: {
@@ -868,14 +871,13 @@ function createPeripheralApplication(
         });
         return host.apiHost.configGetter().promptSuggestion?.enabled === true;
       },
-      getPtcEnabled: async () =>
-        host.apiHost.configGetter().beta?.ptc === true,
+      getPtcEnabled: async () => readEffectivePtc(host),
       setPtcEnabled: async ({ enabled }) => {
         await host.apiHost.updateConfig({
           field: "beta.ptc",
           set: enabled,
         });
-        return host.apiHost.configGetter().beta?.ptc === true;
+        return readEffectivePtc(host);
       },
       getAdvisorEnabled: async () =>
         host.apiHost.configGetter().advisor?.enabled === true,
@@ -885,6 +887,16 @@ function createPeripheralApplication(
           set: enabled,
         });
         return host.apiHost.configGetter().advisor?.enabled === true;
+      },
+      getSubagentConcurrencyLimit: async () =>
+        parseSubagentConfig((host.apiHost.configGetter() as any).subagent).maxConcurrentPerSession,
+      setSubagentConcurrencyLimit: async ({ limit }) => {
+        await host.apiHost.updateConfig({
+          field: "subagent.maxConcurrentPerSession",
+          set: limit,
+        });
+        return parseSubagentConfig((host.apiHost.configGetter() as any).subagent)
+          .maxConcurrentPerSession;
       },
     },
     backgroundTasks: {
@@ -937,6 +949,17 @@ function createThreadGoalApplication(
   };
   return {
     isEnabled: () => integration.isEnabled(),
+    runningTurnId: (sessionId: string) => (integration as any).runningTurnId?.(requireGoalSessionId(sessionId)),
+    resume: async (sessionId: string) => {
+      requireEnabled();
+      const normalizedSessionId = requireGoalSessionId(sessionId);
+      await assertMutable(normalizedSessionId);
+      const state =
+        (await (integration as any).resumeGoal?.(normalizedSessionId)) ??
+        (await integration.patchGoal(normalizedSessionId, { status: 'active' }));
+      if (!state) throw goalNotFound(normalizedSessionId);
+      return { goal: toGlobalThreadGoal(state), outcome: 'started' as const };
+    },
     get: async (sessionId) => {
       requireEnabled();
       const state = await integration.getGoalForResponse(
@@ -1054,7 +1077,7 @@ function toGlobalThreadGoal(state: ThreadGoalState): GlobalThreadGoal {
     timeUsedSeconds: state.timeUsedSeconds,
     tokenBudget: state.tokenBudget,
     statusReason: state.statusReason,
-    executionWait: state.executionWait,
+    executionWait: state.executionWait as any,
     ...(state.lastVerification !== undefined
       ? {
           lastVerification: {

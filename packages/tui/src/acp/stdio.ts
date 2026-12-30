@@ -19,7 +19,9 @@ export interface ServeTuiAcpStdioOptions {
 }
 
 export async function serveTuiAcpStdio(options: ServeTuiAcpStdioOptions): Promise<void> {
-  const stream = acp.ndJsonStream(Writable.toWeb(options.output), Readable.toWeb(options.input));
+  // Node's toWeb declaration erases the stdio chunk type; ACP consumes bytes.
+  const input = Readable.toWeb(options.input) as ReadableStream<Uint8Array>;
+  const stream = acp.ndJsonStream(Writable.toWeb(options.output), input);
   const connection = createTuiAcpAgent({
     runtime: options.runtime,
     version: options.version,

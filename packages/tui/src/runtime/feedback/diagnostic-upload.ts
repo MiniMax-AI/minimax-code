@@ -23,13 +23,13 @@ const LOG_UPLOAD_API_BASE: Readonly<Record<MavisRegion, Readonly<Record<MavisBui
       dev: 'https://matrix-test.example.invalid',
       test: 'https://matrix-test.example.invalid',
       staging: 'https://matrix-pre.example.invalid',
-      prod: 'https://agent.minimaxi.com',
+      prod: 'https://code.minimax.cn',
     },
     en: {
       dev: 'https://matrix-overseas-test.example.invalid',
       test: 'https://matrix-overseas-test.example.invalid',
       staging: 'https://matrix-overseas-pre.example.invalid',
-      prod: 'https://agent.minimax.io',
+      prod: 'https://code.minimax.io',
     },
   };
 

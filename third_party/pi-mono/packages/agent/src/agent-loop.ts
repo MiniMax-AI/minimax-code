@@ -108,7 +108,7 @@ export function agentLoopContinue(
 	return stream;
 }
 
-export async function runAgentLoop(
+export function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -116,11 +116,22 @@ export async function runAgentLoop(
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
 ): Promise<AgentMessage[]> {
-	const newMessages: AgentMessage[] = [...prompts];
 	const currentContext: AgentContext = {
 		...context,
 		messages: [...context.messages, ...prompts],
 	};
+	return executeAgentLoop(prompts, currentContext, config, emit, signal, streamFn);
+}
+
+async function executeAgentLoop(
+	prompts: AgentMessage[],
+	currentContext: AgentContext,
+	config: AgentLoopConfig,
+	emit: AgentEventSink,
+	signal?: AbortSignal,
+	streamFn?: StreamFn,
+): Promise<AgentMessage[]> {
+	const newMessages: AgentMessage[] = [...prompts];
 
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });

@@ -1,4 +1,4 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, ne } from 'drizzle-orm';
 import type { AppDb } from '../../infra/db/client.js';
 import { messageRows } from '../../infra/db/schema/messages.js';
 import {
@@ -21,7 +21,7 @@ import {
 } from './contracts.js';
 import {
   closeNoteText,
-  requireKnownSpace,
+  resolveKnownSpaceOrGlobal,
   toWorkingStateEntry,
   workingStateCloseReason,
   workingStateKind,
@@ -241,9 +241,13 @@ class DeltaApplier {
   }
 
   private add(operation: Operation<'add'>, operationId: string): Written {
-    const fields = this.fields(operation);
-    validated(() => requireKnownSpace(this.tx, fields.scope));
+    const rawFields = this.fields(operation);
+    const fields = {
+      ...rawFields,
+      scope: resolveKnownSpaceOrGlobal(this.tx, rawFields.scope),
+    };
     const origin = this.source(operation.sourceMessageId);
+    const replaced = operation.supersedes ? this.active(operation.supersedes) : undefined;
     const duplicate = this.tx
       .select({ id: workingStateEntries.id })
       .from(workingStateEntries)
@@ -251,11 +255,11 @@ class DeltaApplier {
         and(
           eq(workingStateEntries.kind, fields.kind),
           eq(workingStateEntries.sourceMessageId, origin.messageId),
+          ...(replaced ? [ne(workingStateEntries.id, replaced.id)] : []),
         ),
       )
       .get();
     if (duplicate) throw new Drop('duplicate');
-    const replaced = operation.supersedes ? this.active(operation.supersedes) : undefined;
     const entry = this.writers.insert({
       ...fields,
       supersedes: replaced?.id ?? null,

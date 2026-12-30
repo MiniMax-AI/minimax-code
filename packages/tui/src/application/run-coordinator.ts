@@ -1,6 +1,14 @@
+import {
+  ACCOUNT_ON_HOLD_EXEC_ERROR_CODE,
+  ACCOUNT_ON_HOLD_MESSAGE,
+  isAccountOnHoldPlatformErrorCode,
+} from '../account-hold.js';
 import { BUNNY_TUI_AGENT_NAME } from '../product-context.js';
 import type { CliSendMessageReq } from '@mavis/local-runtime-v2/cli-service';
-import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
+import {
+  isAbandonedStreamClosingMessage,
+  isTurnLifecycleMessageKind,
+} from '@mavis/shared/turn-message-kind';
 
 import type { TuiTransportAttachment } from '../types/invocation.js';
 import {
@@ -67,6 +75,11 @@ export interface TuiRunRequest {
   };
   outputSchema?: Readonly<Record<string, unknown>>;
   executionDiagnostics?: boolean;
+  /**
+   * Opt-in for non-human automation/ACP entry points to forward `MCODE_EXECUTION_DEADLINE_AT_MS`
+   * when `policy.timeoutMs` is unset; ordinary interactive TUI turns omit it.
+   */
+  allowAmbientExecutionDeadline?: boolean;
   policy?: {
     timeoutMs?: number;
     maxSteps?: number;
@@ -127,6 +140,7 @@ export class TuiRunCoordinator {
   private activeRun?: ActiveRun;
   private retiringRun?: RetiringRun;
   private readonly nowMs: () => number;
+  private readonly reportedIgnoredAmbientDeadlines = new Set<string>();
 
   constructor(
     private readonly runtime: TuiRunRuntime,
@@ -164,6 +178,7 @@ export class TuiRunCoordinator {
     session: TuiSession,
     signal: AbortSignal,
     executionDeadlineAtMs?: number,
+    hasHardTimeout = false,
   ): AsyncGenerator<TuiStreamEvent> {
     const input = toSendMessageRequest(request, session, executionDeadlineAtMs);
     let accepted = false;
@@ -175,7 +190,7 @@ export class TuiRunCoordinator {
     } catch (error) {
       if (
         accepted ||
-        executionDeadlineAtMs !== undefined ||
+        hasHardTimeout ||
         !(error instanceof TuiFailure) ||
         error.code !== 'local_session_queue_paused' ||
         !request.onQueuePaused ||
@@ -237,12 +252,24 @@ export class TuiRunCoordinator {
         );
       }
       activeRun.sessionId = session.sessionId;
+      const hasHardTimeout = request.policy?.timeoutMs !== undefined;
       let executionDeadlineAtMs: number | undefined;
       if (request.policy?.timeoutMs !== undefined) {
         executionDeadlineAtMs = this.nowMs() + request.policy.timeoutMs;
         timeout = scheduleTimeoutChunks(() => {
           void this.stopActive(activeRun, 'timeout').catch(() => undefined);
         }, request.policy.timeoutMs);
+      } else if (request.allowAmbientExecutionDeadline === true || request.policy !== undefined) {
+        // Scoped to automation/ACP runs (`allowAmbientExecutionDeadline` or `request.policy`;
+        // both are omitted on ordinary human interactive TUI submissions): announce a fixed
+        // absolute wall-clock deadline so multi-turn automation shares one anchor without
+        // resetting per turn or disabling paused-queue recovery.
+        executionDeadlineAtMs = resolveAmbientExecutionDeadlineAtMs({
+          nowMs: this.nowMs(),
+          sessionId: session.sessionId,
+          turnId: request.turnId,
+          reportedIgnoredKeys: this.reportedIgnoredAmbientDeadlines,
+        });
       }
 
       const source = this.sendWithQueueRecovery(
@@ -250,6 +277,7 @@ export class TuiRunCoordinator {
         session,
         activeRun.controller.signal,
         executionDeadlineAtMs,
+        hasHardTimeout,
       )[Symbol.asyncIterator]();
       try {
         while (true) {
@@ -278,6 +306,13 @@ export class TuiRunCoordinator {
             // advisor review reports its own, like an advisor call.
             usageIncomplete ||= isTurnCompactionMessage(event.message, request.turnId);
             advisorCalls.observe(event);
+          } else if (
+            isCompletedAssistantMessage(event) &&
+            isAbandonedStreamClosingMessage(event.message)
+          ) {
+            // Closing frame of an abandoned mid-stream attempt before resend:
+            // never consumes a step, marks usage incomplete, or retracts a reply.
+            assistantDraft = '';
           } else if (isCompletedAssistantMessage(event)) {
             const responseUsage = responseUsageFromMessage(event.message, request.turnId);
             if (responseUsage) upsertResponseUsage(usageResponses, responseUsage);
@@ -554,6 +589,56 @@ export class TuiRunCoordinator {
   }
 }
 
+const MIN_PLAUSIBLE_EPOCH_DEADLINE_MS = 1_000_000_000_000;
+
+function parsePositiveSafeIntegerEnv(raw: string | undefined): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^\d+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function resolveAmbientExecutionDeadlineAtMs(options: {
+  readonly nowMs: number;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly reportedIgnoredKeys: Set<string>;
+  readonly env?: NodeJS.ProcessEnv;
+}): number | undefined {
+  const env = options.env ?? process.env;
+  const trimmed = env.MCODE_EXECUTION_DEADLINE_AT_MS?.trim();
+  if (!trimmed) return undefined;
+  const explicitDeadline = parsePositiveSafeIntegerEnv(trimmed);
+  if (explicitDeadline === undefined) {
+    const dedupeKey = `invalid:${trimmed}`;
+    if (!options.reportedIgnoredKeys.has(dedupeKey)) {
+      options.reportedIgnoredKeys.add(dedupeKey);
+      writeTuiAutomationDiagnostic(
+        `[mcode-tui] automation deadline: ignored invalid MCODE_EXECUTION_DEADLINE_AT_MS=${JSON.stringify(trimmed.slice(0, 64))} ` +
+          `(expected positive safe integer Unix epoch ms; session=${options.sessionId}, turn=${options.turnId})`,
+      );
+    }
+    return undefined;
+  }
+  if (explicitDeadline <= options.nowMs) {
+    const dedupeKey = `expired:${trimmed}`;
+    if (!options.reportedIgnoredKeys.has(dedupeKey)) {
+      options.reportedIgnoredKeys.add(dedupeKey);
+      const relativeHint =
+        options.nowMs >= MIN_PLAUSIBLE_EPOCH_DEADLINE_MS &&
+        explicitDeadline < MIN_PLAUSIBLE_EPOCH_DEADLINE_MS
+          ? '; value looks like a relative duration in ms rather than an absolute Unix epoch ms timestamp'
+          : '';
+      writeTuiAutomationDiagnostic(
+        `[mcode-tui] automation deadline: ignored expired MCODE_EXECUTION_DEADLINE_AT_MS=${explicitDeadline} ` +
+          `(nowMs=${options.nowMs}${relativeHint}; session=${options.sessionId}, turn=${options.turnId})`,
+      );
+    }
+    return undefined;
+  }
+  return explicitDeadline;
+}
+
 function toSendMessageRequest(
   request: TuiRunRequest,
   session: TuiSession,
@@ -668,6 +753,17 @@ function continuationFromEvent(event: TuiStreamEvent): TuiTurnRunError | undefin
   return questionnaireContinuationError();
 }
 
+/** 回合以平台封控错误码 40321 结束时，输出需求给 CLI 定的结构化错误。 */
+function accountOnHoldError(errorCode: number | string | undefined): TuiTurnRunError | undefined {
+  if (!isAccountOnHoldPlatformErrorCode(errorCode)) return undefined;
+  return {
+    category: 'runtime',
+    code: ACCOUNT_ON_HOLD_EXEC_ERROR_CODE,
+    message: ACCOUNT_ON_HOLD_MESSAGE,
+    retryable: false,
+  };
+}
+
 function questionnaireContinuationError(): TuiTurnRunError {
   return {
     category: 'runtime',
@@ -706,16 +802,22 @@ function failureFromEvent(event: TuiStreamEvent):
     return { status: 'failed', error: contentReviewRewindError(event.data) };
   }
   if (event.type === 'error') {
+    // 运行时把终止帧投影成 `type: 'error'`，封控的 40321 就挂在这个帧上；
+    // 不认它就会把封控降级成「等连接恢复再重试」。
     return {
       status: 'failed',
-      error: { category: 'runtime', message: event.message, retryable: true },
+      error: accountOnHoldError(event.errorCode) ?? {
+        category: 'runtime',
+        message: event.message,
+        retryable: true,
+      },
     };
   }
   if (event.type !== 'session-status') return undefined;
   if (event.status === 'error') {
     return {
       status: 'failed',
-      error: {
+      error: accountOnHoldError(event.errorCode) ?? {
         category: 'runtime',
         message: event.message ?? 'Runtime turn failed.',
         retryable: true,

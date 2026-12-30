@@ -1,7 +1,7 @@
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { createConnection } from 'node:net';
+import { request as httpRequest } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,10 +14,14 @@ import type {
   MiniAppRuntimeExit,
   ProcessMiniAppCandidate,
 } from '../../contracts.js';
+import { MINIAPP_LOOPBACK_HEALTH_PATH, MINIAPP_LOOPBACK_TOKEN_HEADER } from '../../contracts.js';
+import { deviceMiniAppCapacity } from '../../memory/capacity.js';
+import type { MiniAppRuntimeCapacity } from '../../memory/contracts.js';
 import { selectFailureAfterCleanup } from '../../supervisor/cleanup-settlement.js';
 import { MiniAppCleanupUnprovenError, markMiniAppRootTerminationProven } from '../../errors.js';
 import { sanitizeMiniAppRuntimeLogEvent } from '../../runtime-log.js';
 import type { MiniAppRunnerInitMessage } from './host-runner.js';
+import { isMiniAppListenPortErrorCode } from './host-runner.js';
 import {
   createDirectNodeRootTerminator,
   type DirectNodeRootTerminator,
@@ -35,15 +39,22 @@ const LOOPBACK_HOST = '127.0.0.1' as const;
 const PORT_MIN = 49_152;
 const PORT_MAX = 65_535;
 const PORT_COUNT = PORT_MAX - PORT_MIN + 1;
-const MAX_RUNNING_PLUGIN_SERVICES = 3;
+/**
+ * Odd, so it is coprime with PORT_COUNT (2^14): one launch walks a full permutation of the
+ * range without repeats. The first five raw candidates are pairwise >= 1637 ports apart, which
+ * keeps a Windows excluded-port block from swallowing the whole retry budget. Skipping reserved
+ * ports advances the cursor, so attempted ports keep the no-repeat guarantee but not the spacing.
+ */
+const PORT_STRIDE = 6_007;
 const runtimeObservations = new Set<Promise<void>>();
 interface SpawnLike {
   (command: string, args: string[], options: SpawnOptions): ChildProcess;
 }
 
-interface TcpConnectInput {
+interface ReadinessProbeInput {
   readonly host: typeof LOOPBACK_HOST;
   readonly port: number;
+  readonly loopbackToken: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
 }
@@ -72,7 +83,8 @@ interface NodeRuntimeOptions {
   readonly platform?: NodeJS.Platform;
   readonly env?: NodeJS.ProcessEnv;
   readonly spawn?: SpawnLike;
-  readonly connectPort?: (input: TcpConnectInput) => Promise<void>;
+  /** Resolves only when the port rejects anonymous health checks and accepts the Host token. */
+  readonly probeReadiness?: (input: ReadinessProbeInput) => Promise<void>;
   readonly createTerminator?: (
     child: ChildProcess,
     options: DirectNodeRootTerminatorOptions,
@@ -83,12 +95,16 @@ interface NodeRuntimeOptions {
   readonly ensureDirectory?: (directory: string) => Promise<void>;
   readonly resolveRealPath?: (target: string) => Promise<string>;
   readonly makeStartupToken?: () => string;
+  readonly makeLoopbackToken?: () => string;
+  readonly makeProcessGeneration?: () => string;
   readonly nowMs?: () => number;
   readonly wait?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly runnerStartTimeoutMs?: number;
-  readonly tcpConnectTimeoutMs?: number;
-  readonly tcpRetryMs?: number;
+  readonly readinessProbeTimeoutMs?: number;
+  readonly readinessRetryMs?: number;
   readonly maxPortAttempts?: number;
+  /** Physical memory the device limit is derived from; default `os.totalmem()`. */
+  readonly totalMemoryBytes?: number;
 }
 
 type ResolvedOptions = Required<
@@ -103,7 +119,7 @@ type ResolvedOptions = Required<
     | 'platform'
     | 'env'
     | 'spawn'
-    | 'connectPort'
+    | 'probeReadiness'
     | 'createTerminator'
     | 'createRuntimeDir'
     | 'lstatPath'
@@ -111,11 +127,13 @@ type ResolvedOptions = Required<
     | 'ensureDirectory'
     | 'resolveRealPath'
     | 'makeStartupToken'
+    | 'makeLoopbackToken'
+    | 'makeProcessGeneration'
     | 'nowMs'
     | 'wait'
     | 'runnerStartTimeoutMs'
-    | 'tcpConnectTimeoutMs'
-    | 'tcpRetryMs'
+    | 'readinessProbeTimeoutMs'
+    | 'readinessRetryMs'
     | 'maxPortAttempts'
   >
 > &
@@ -135,13 +153,16 @@ interface Attempt {
 
 interface PhysicalRootCapacity {
   acquire(pluginId: string): { release(): void };
+  snapshot(): MiniAppRuntimeCapacity;
 }
 
 export function createMiniAppNodeRuntimeAdapter(
   options: NodeRuntimeOptions,
 ): MiniAppNodeRuntimeFactory {
   const resolved = resolveOptions(options);
-  const physicalRoots = createPhysicalRootCapacity(MAX_RUNNING_PLUGIN_SERVICES);
+  const physicalRoots = createPhysicalRootCapacity(
+    deviceMiniAppCapacity(options.totalMemoryBytes ?? os.totalmem()),
+  );
   return {
     async prepare(input) {
       assertCapabilities(resolved, input.candidate);
@@ -172,6 +193,7 @@ export function createMiniAppNodeRuntimeAdapter(
         throw failure;
       }
     },
+    capacity: () => physicalRoots.snapshot(),
   };
 }
 
@@ -220,37 +242,53 @@ async function prepareRuntime(input: {
   readonly preferredPort?: number;
   readonly signal: AbortSignal;
   readonly onLog: Parameters<MiniAppNodeRuntimeFactory['prepare']>[0]['onLog'];
+  readonly onProcessGeneration?: Parameters<
+    MiniAppNodeRuntimeFactory['prepare']
+  >[0]['onProcessGeneration'];
   readonly dataDir: string;
   readonly runtimeDir: string;
 }): Promise<MiniAppNodeRuntime> {
+  // Each spawned process gets its own generation and loopbackToken.
+  let processGeneration = input.processGeneration;
+  let loopbackToken = input.options.makeLoopbackToken();
   let lastError: unknown;
+  const candidates = candidatePortSequence(input);
   for (let index = 0; index < input.options.maxPortAttempts; index += 1) {
-    const port = candidatePort(input, index);
+    throwIfAborted(input.signal);
+    const attemptInput = { ...input, processGeneration, loopbackToken } as const;
+    const port = candidates.next();
+    if (port === undefined) {
+      throw new MiniAppNodeRuntimeError('NO_CANDIDATE_PORT', 'No Host-approved port is available');
+    }
     const reservation = input.options.reservePort?.({
       pluginId: input.candidate.pluginId,
       port,
-      processGeneration: input.processGeneration,
+      processGeneration: attemptInput.processGeneration,
     });
     if (input.options.reservePort && !reservation) continue;
     const deadline = input.options.nowMs() + input.options.runnerStartTimeoutMs;
     let attempt: Attempt | undefined;
     try {
-      attempt = await spawnAttempt(input, port);
+      if (attemptInput.processGeneration !== input.processGeneration) {
+        input.onProcessGeneration?.(attemptInput.processGeneration);
+      }
+      attempt = await spawnAttempt(attemptInput, port, attemptInput.loopbackToken);
       const readinessSignal = AbortSignal.any([input.signal, attempt.fatal.signal]);
-      await waitForStarted(
-        attempt,
-        readinessSignal,
-        Math.min(input.options.runnerStartTimeoutMs, remaining(deadline, input.options.nowMs)),
-      );
-      await waitForTcp({
+      await waitForStarted(attempt, readinessSignal, {
+        deadline,
+        timeoutMs: input.options.runnerStartTimeoutMs,
+        nowMs: input.options.nowMs,
+      });
+      await waitForLoopbackReadiness({
         options: input.options,
         port,
+        loopbackToken: attemptInput.loopbackToken,
         signal: readinessSignal,
         deadline,
       });
       attempt.startupErrorCapture.complete();
       return preparedRuntime({
-        ...input,
+        ...attemptInput,
         attempt,
         port,
         reservation,
@@ -263,6 +301,8 @@ async function prepareRuntime(input: {
       attempt?.startupErrorCapture.attachFailure(failure, error);
       lastError = failure;
       if (!retryablePortError(failure) || index + 1 >= input.options.maxPortAttempts) throw failure;
+      processGeneration = input.options.makeProcessGeneration();
+      loopbackToken = input.options.makeLoopbackToken();
     }
   }
   throw (
@@ -298,6 +338,7 @@ async function cleanupFailedPreparation(
 async function spawnAttempt(
   input: Parameters<typeof prepareRuntime>[0],
   port: number,
+  loopbackToken: string,
 ): Promise<Attempt> {
   const init: MiniAppRunnerInitMessage = {
     type: 'miniapp:init',
@@ -312,7 +353,10 @@ async function spawnAttempt(
       startupToken: input.options.makeStartupToken(),
       nodeDigest: input.candidate.nodeDigest,
     },
+    loopbackToken,
     hostConnectorPolicy: input.candidate.hostConnectorPolicy,
+    agentPolicy: input.candidate.agentPolicy ?? { kind: 'deny-all' },
+    toolPolicy: input.candidate.toolPolicy ?? { kind: 'deny-all' },
   };
   const physicalRoot = input.physicalRoots.acquire(input.candidate.pluginId);
   let child: ChildProcess;
@@ -323,7 +367,8 @@ async function spawnAttempt(
       windowsHide: true,
       shell: false,
       env: runnerEnvironment(input.options.env),
-      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      serialization: 'json',
     });
   } catch (error) {
     physicalRoot.release();
@@ -355,7 +400,6 @@ async function spawnAttempt(
     processGeneration: input.processGeneration,
     onLog: input.onLog,
     fatal,
-    connectorEnabled: Boolean(connector),
   });
   let shutdownRequested = false;
   let resolveClosed: (exit: MiniAppRuntimeExit) => void = () => undefined;
@@ -433,7 +477,7 @@ function createPhysicalRootCapacity(maxPluginServices: number): PhysicalRootCapa
       if (occupants.size >= maxPluginServices) {
         throw new MiniAppNodeRuntimeError(
           'BUSY',
-          'At most three distinct MiniApp plugin services may run concurrently',
+          `At most ${maxPluginServices} distinct MiniApp plugin services may run concurrently`,
           { busyReason: 'capacity_busy' },
         );
       }
@@ -448,6 +492,7 @@ function createPhysicalRootCapacity(maxPluginServices: number): PhysicalRootCapa
         },
       };
     },
+    snapshot: () => ({ limit: maxPluginServices, occupiedPluginIds: [...occupants.keys()] }),
   };
 }
 
@@ -483,19 +528,21 @@ function createConnectorSession(
   child: ChildProcess,
   fatal: AbortController,
 ): MiniAppHostConnectorSession | undefined {
-  if (input.candidate.hostConnectorPolicy.kind !== 'allowlist') return undefined;
-  if (!child.stdout || !child.stdin || !input.options.hostConnectorSessionFactory) {
+  const { hostConnectorPolicy, agentPolicy, toolPolicy } = input.candidate;
+  if (!needsConnectorChannel(input.candidate)) return undefined;
+  if (!child.send || child.connected === false || !input.options.hostConnectorSessionFactory) {
     throw new MiniAppNodeRuntimeError(
       'HOST_CONNECTOR_UNAVAILABLE',
-      'Host Connector stdio or session factory is unavailable',
+      'Host Connector IPC or session factory is unavailable',
     );
   }
   return input.options.hostConnectorSessionFactory.create({
     pluginId: input.candidate.pluginId,
     processGeneration: input.processGeneration,
-    providers: input.candidate.hostConnectorPolicy.providers,
-    request: child.stdout,
-    response: child.stdin,
+    providers: hostConnectorPolicy.kind === 'allowlist' ? hostConnectorPolicy.providers : [],
+    ...(agentPolicy ? { agentPolicy } : {}),
+    ...(toolPolicy ? { toolPolicy } : {}),
+    transport: child,
     onFatal: (error) => fatal.abort(error),
   });
 }
@@ -506,7 +553,6 @@ function captureChildLogs(
     readonly processGeneration: string;
     readonly onLog: Parameters<MiniAppNodeRuntimeFactory['prepare']>[0]['onLog'];
     readonly fatal: AbortController;
-    readonly connectorEnabled: boolean;
   },
 ): void {
   child.on('message', (raw: unknown) => {
@@ -527,32 +573,47 @@ function captureChildLogs(
       }),
     );
   });
-  child.stderr?.on('data', (chunk: Buffer | string) => {
+  let logWindowStartedAt = Date.now();
+  let remainingLogBytes = 64 * 1024;
+  const captureStreamLog = (level: 'info' | 'error', chunk: Buffer | string) => {
+    const now = Date.now();
+    if (now - logWindowStartedAt >= 1_000) {
+      logWindowStartedAt = now;
+      remainingLogBytes = 64 * 1024;
+    }
+    if (remainingLogBytes <= 0) return;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const accepted = bytes.subarray(0, Math.min(4 * 1024, remainingLogBytes));
+    remainingLogBytes -= accepted.byteLength;
     options.onLog(
       sanitizeMiniAppRuntimeLogEvent({
         processGeneration: options.processGeneration,
-        level: 'error',
-        message: bytes.toString('utf8').trim(),
+        level,
+        message: accepted.toString('utf8').trim(),
         byteLength: bytes.byteLength,
         fieldKeys: [],
       }),
     );
-  });
-  if (!options.connectorEnabled) {
-    child.stdout?.once('data', () => {
-      options.fatal.abort(
-        new MiniAppNodeRuntimeError(
-          'HOST_CONNECTOR_PROTOCOL_VIOLATION',
-          'Mini App wrote to reserved stdout',
-        ),
-      );
-    });
-  }
+  };
+  child.stderr?.on('data', (chunk: Buffer | string) => captureStreamLog('error', chunk));
+  child.stdout?.on('data', (chunk: Buffer | string) => captureStreamLog('info', chunk));
 }
 
-function waitForStarted(attempt: Attempt, signal: AbortSignal, timeoutMs: number): Promise<void> {
+interface StartedDeadline {
+  readonly deadline: number;
+  readonly timeoutMs: number;
+  readonly nowMs: () => number;
+}
+
+function waitForStarted(
+  attempt: Attempt,
+  signal: AbortSignal,
+  budget: StartedDeadline,
+): Promise<void> {
   throwIfAborted(signal);
+  const remainingMs = deadlineBudget(budget.deadline, budget.nowMs);
+  if (remainingMs <= 0) return Promise.reject(readinessTimeout('started'));
+  const timeoutMs = Math.min(budget.timeoutMs, remainingMs);
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (error?: unknown) => {
@@ -589,10 +650,7 @@ function waitForStarted(attempt: Attempt, signal: AbortSignal, timeoutMs: number
         );
       }
     };
-    const timer = setTimeout(
-      () => finish(new MiniAppNodeRuntimeError('READINESS_TIMEOUT', 'Runner start timed out')),
-      Math.max(1, timeoutMs),
-    );
+    const timer = setTimeout(() => finish(readinessTimeout('started')), Math.max(1, timeoutMs));
     timer.unref();
     signal.addEventListener('abort', onAbort, { once: true });
     attempt.child.on('message', onMessage);
@@ -607,40 +665,62 @@ function waitForStarted(attempt: Attempt, signal: AbortSignal, timeoutMs: number
   });
 }
 
-async function waitForTcp(input: {
+async function waitForLoopbackReadiness(input: {
   readonly options: ResolvedOptions;
   readonly port: number;
+  readonly loopbackToken: string;
   readonly signal: AbortSignal;
   readonly deadline: number;
 }): Promise<void> {
   let lastError: unknown;
+  let lastRejection: unknown;
   for (;;) {
     throwIfAborted(input.signal);
+    const budget = deadlineBudget(input.deadline, input.options.nowMs);
+    if (budget <= 0) throw readinessTimeout('loopback-auth', lastRejection ?? lastError);
     try {
-      await input.options.connectPort({
+      await input.options.probeReadiness({
         host: LOOPBACK_HOST,
         port: input.port,
-        timeoutMs: Math.min(
-          input.options.tcpConnectTimeoutMs,
-          remaining(input.deadline, input.options.nowMs),
-        ),
+        loopbackToken: input.loopbackToken,
+        timeoutMs: Math.min(input.options.readinessProbeTimeoutMs, budget),
         signal: input.signal,
       });
       return;
     } catch (error) {
+      throwIfAborted(input.signal);
       lastError = error;
+      if (isProbeRejection(error)) lastRejection = error;
     }
-    const delay = Math.min(
-      input.options.tcpRetryMs,
-      remaining(input.deadline, input.options.nowMs),
-    );
-    await input.options.wait(delay, input.signal);
-    if (input.options.nowMs() >= input.deadline) {
-      throw new MiniAppNodeRuntimeError('READINESS_TIMEOUT', 'TCP readiness timed out', {
-        cause: lastError,
-      });
-    }
+    const left = deadlineBudget(input.deadline, input.options.nowMs);
+    // A capped final probe may time out at the deadline; keep the last status mismatch as the reason.
+    if (left <= 0) throw readinessTimeout('loopback-auth', lastRejection ?? lastError);
+    await input.options.wait(Math.min(input.options.readinessRetryMs, left), input.signal);
   }
+}
+
+/** Non-throwing time remaining before `deadline`, as observed through `nowMs`. */
+function deadlineBudget(deadline: number, nowMs: () => number): number {
+  return deadline - nowMs();
+}
+
+function readinessTimeout(
+  stage: 'started' | 'loopback-auth',
+  reason?: unknown,
+): MiniAppNodeRuntimeError {
+  if (stage === 'started') {
+    return new MiniAppNodeRuntimeError('READINESS_TIMEOUT', 'Runner start readiness timed out');
+  }
+  const message = 'Loopback auth probe readiness timed out';
+  return new MiniAppNodeRuntimeError(
+    'READINESS_TIMEOUT',
+    isProbeRejection(reason) ? `${message}: ${reason.message}` : message,
+    reason === undefined ? undefined : { cause: reason },
+  );
+}
+
+function isProbeRejection(error: unknown): error is MiniAppNodeRuntimeError {
+  return error instanceof MiniAppNodeRuntimeError && error.code === 'READINESS_PROBE_REJECTED';
 }
 
 function preparedRuntime(
@@ -698,6 +778,7 @@ function preparedRuntime(
     nodeDigest: input.candidate.nodeDigest,
     port: input.port,
     origin: `http://${LOOPBACK_HOST}:${input.port}`,
+    loopbackToken: input.attempt.init.loopbackToken,
     ...(input.attempt.connector ? { hostConnectorSession: input.attempt.connector } : {}),
     closed: input.attempt.closed,
     stop() {
@@ -777,7 +858,7 @@ function resolveOptions(options: NodeRuntimeOptions): ResolvedOptions {
     platform: process.platform,
     env: process.env,
     spawn: nodeSpawn,
-    connectPort: connectMiniAppPort,
+    probeReadiness: probeMiniAppLoopbackAuth,
     createTerminator: createDirectNodeRootTerminator,
     createRuntimeDir: () => mkdtemp(path.join(os.tmpdir(), 'mavis-miniapp-')),
     lstatPath: lstat,
@@ -789,12 +870,14 @@ function resolveOptions(options: NodeRuntimeOptions): ResolvedOptions {
     },
     resolveRealPath: realpath,
     makeStartupToken: randomUUID,
+    makeLoopbackToken: () => randomBytes(32).toString('base64url'),
+    makeProcessGeneration: randomUUID,
     nowMs: Date.now,
     wait: defaultWait,
     runnerStartTimeoutMs: 10_000,
-    tcpConnectTimeoutMs: 500,
-    tcpRetryMs: 50,
-    maxPortAttempts: 3,
+    readinessProbeTimeoutMs: 500,
+    readinessRetryMs: 50,
+    maxPortAttempts: 5,
   };
   const defined = Object.fromEntries(
     Object.entries(options).filter((entry) => entry[1] !== undefined),
@@ -816,6 +899,28 @@ function assertCapabilities(options: ResolvedOptions, candidate: ProcessMiniAppC
       'Host Connector session is unavailable',
     );
   }
+  // Agent calls share the connector IPC session, so its absence surfaces with the same code.
+  if (candidate.agentPolicy?.kind === 'allowlist' && !options.hostConnectorSessionFactory) {
+    throw new MiniAppNodeRuntimeError(
+      'HOST_CONNECTOR_UNAVAILABLE',
+      'Mini App Agent IPC session is unavailable',
+    );
+  }
+  if (candidate.toolPolicy?.kind === 'allowlist' && !options.hostConnectorSessionFactory) {
+    throw new MiniAppNodeRuntimeError(
+      'HOST_CONNECTOR_UNAVAILABLE',
+      'Mini App tool IPC session is unavailable',
+    );
+  }
+}
+
+/** Connector, Agent and tool access share one `miniapp:connector` IPC session. */
+function needsConnectorChannel(candidate: ProcessMiniAppCandidate): boolean {
+  return (
+    candidate.hostConnectorPolicy.kind === 'allowlist' ||
+    candidate.agentPolicy?.kind === 'allowlist' ||
+    candidate.toolPolicy?.kind === 'allowlist'
+  );
 }
 
 async function resolveDataDir(options: ResolvedOptions, pluginId: string): Promise<string> {
@@ -829,21 +934,32 @@ async function resolveDataDir(options: ResolvedOptions, pluginId: string): Promi
   return options.resolveRealPath(requested);
 }
 
-function candidatePort(input: Parameters<typeof prepareRuntime>[0], index: number): number {
+/**
+ * Candidate 0 is the persisted preferred port (or the plugin's stable hash, unchanged from
+ * earlier releases). The sequence is created once per launch and only moves forward, so a port
+ * that already failed is never retried even when other reservations change meanwhile.
+ */
+function candidatePortSequence(input: Parameters<typeof prepareRuntime>[0]): {
+  next(): number | undefined;
+} {
+  const pluginId = input.candidate.pluginId;
   const preferred = input.preferredPort;
-  const digest = createHash('sha256').update(input.candidate.pluginId).digest();
-  const base =
+  const digest = createHash('sha256').update(pluginId).digest();
+  const first =
     preferred !== undefined && preferred >= PORT_MIN && preferred <= PORT_MAX
       ? preferred
       : PORT_MIN + (digest.readUInt32BE(0) % PORT_COUNT);
-  let available = 0;
-  for (let offset = 0; offset < PORT_COUNT; offset += 1) {
-    const port = PORT_MIN + ((base - PORT_MIN + offset) % PORT_COUNT);
-    if (input.options.isPortReserved({ pluginId: input.candidate.pluginId, port })) continue;
-    if (available === index) return port;
-    available += 1;
-  }
-  throw new MiniAppNodeRuntimeError('NO_CANDIDATE_PORT', 'No Host-approved port is available');
+  let step = 0;
+  return {
+    next() {
+      while (step < PORT_COUNT) {
+        const port = PORT_MIN + ((first - PORT_MIN + step * PORT_STRIDE) % PORT_COUNT);
+        step += 1;
+        if (!input.options.isPortReserved({ pluginId, port })) return port;
+      }
+      return undefined;
+    },
+  };
 }
 
 function runnerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -866,41 +982,81 @@ function runnerEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return result;
 }
 
-function connectMiniAppPort(input: TcpConnectInput): Promise<void> {
-  if (input.signal.aborted) return Promise.reject(input.signal.reason);
-  return new Promise((resolve, reject) => {
-    const socket = createConnection({ host: input.host, port: input.port });
-    let settled = false;
-    const finish = (error?: unknown) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      input.signal.removeEventListener('abort', onAbort);
-      socket.removeListener('connect', onConnect);
-      socket.removeListener('error', onError);
-      socket.destroy();
-      if (error) reject(error);
-      else resolve();
-    };
-    const onConnect = () => finish();
-    const onError = (error: Error) => finish(error);
-    const onAbort = () => finish(input.signal.reason);
-    const timer = setTimeout(
-      () => finish(new MiniAppNodeRuntimeError('TCP_CONNECT_TIMEOUT', 'TCP connect timed out')),
-      Math.max(1, input.timeoutMs),
-    );
-    timer.unref();
-    socket.once('connect', onConnect);
-    socket.once('error', onError);
-    input.signal.addEventListener('abort', onAbort, { once: true });
-  });
+/**
+ * Proves the Host guard owns the port: an anonymous health check must be rejected
+ * before the authenticated one is answered by the guard itself.
+ */
+async function probeMiniAppLoopbackAuth(input: ReadinessProbeInput): Promise<void> {
+  const timeout = new AbortController();
+  const timer = setTimeout(
+    () =>
+      timeout.abort(
+        new MiniAppNodeRuntimeError(
+          'READINESS_PROBE_TIMEOUT',
+          'Loopback auth probe request timed out',
+        ),
+      ),
+    Math.max(1, input.timeoutMs),
+  );
+  timer.unref();
+  const signal = AbortSignal.any([input.signal, timeout.signal]);
+  try {
+    const anonymous = await requestLoopbackHealth(input, signal, undefined);
+    if (anonymous !== 401) {
+      throw probeRejected(`unauthenticated health probe expected 401, received ${anonymous}`);
+    }
+    const authenticated = await requestLoopbackHealth(input, signal, input.loopbackToken);
+    if (authenticated !== 204) {
+      throw probeRejected(`authenticated health probe expected 204, received ${authenticated}`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function remaining(deadline: number, now: () => number): number {
-  const value = deadline - now();
-  if (value <= 0)
-    throw new MiniAppNodeRuntimeError('READINESS_TIMEOUT', 'Readiness deadline expired');
-  return value;
+function probeRejected(message: string): MiniAppNodeRuntimeError {
+  return new MiniAppNodeRuntimeError('READINESS_PROBE_REJECTED', message);
+}
+
+function requestLoopbackHealth(
+  input: ReadinessProbeInput,
+  signal: AbortSignal,
+  token: string | undefined,
+): Promise<number> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (outcome: { readonly status: number } | { readonly error: unknown }) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if ('status' in outcome) {
+        resolve(outcome.status);
+        return;
+      }
+      request.destroy();
+      reject(outcome.error);
+    };
+    const request = httpRequest(
+      {
+        host: input.host,
+        port: input.port,
+        method: 'GET',
+        path: MINIAPP_LOOPBACK_HEALTH_PATH,
+        agent: false,
+        headers: token ? { [MINIAPP_LOOPBACK_TOKEN_HEADER]: token } : {},
+      },
+      (response) => {
+        response.on('error', () => undefined);
+        response.resume();
+        finish({ status: response.statusCode ?? 0 });
+      },
+    );
+    const onAbort = () => finish({ error: signal.reason });
+    request.on('error', (error) => finish({ error }));
+    signal.addEventListener('abort', onAbort, { once: true });
+    request.end();
+  });
 }
 
 function defaultWait(ms: number, signal: AbortSignal): Promise<void> {
@@ -923,8 +1079,9 @@ function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw signal.reason;
 }
 
+/** Only runner-confirmed listen failures are retryable; Host-side spawn/fs errors keep their raw code. */
 function retryablePortError(error: unknown): boolean {
-  return errorCode(error) === 'EADDRINUSE';
+  return isMiniAppListenPortErrorCode(errorCode(error));
 }
 
 function errorCode(error: unknown): string {

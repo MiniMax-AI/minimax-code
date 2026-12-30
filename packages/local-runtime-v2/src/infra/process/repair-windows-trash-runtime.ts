@@ -5,7 +5,8 @@ import path from 'node:path';
 import { logger } from '../logging/logger.js';
 import {
   clearTrashRuntimeCache,
-  inspectTrashRuntime,
+  inspectTrashRuntimeAsync,
+  runWithTrashShutdownTracking,
   type TrashRuntimeStatus,
 } from './ensure-trash-script.js';
 import { WINDOWS_TRASH_RUNTIME_FILES } from './trash-script-win.js';
@@ -13,24 +14,91 @@ import { WINDOWS_TRASH_RUNTIME_FILES } from './trash-script-win.js';
 const REPAIR_COOLDOWN_MS = 60_000;
 const lastRepairAttempts = new Map<string, number>();
 
+const CANCELLED_TRASH_STATUS: TrashRuntimeStatus = {
+  available: false,
+  reason: 'mavis-trash probe cancelled during shutdown',
+};
+
 /**
- * Repair only a verified content mismatch, using trusted bundled bytes. The
- * synchronous critical section serializes callers in this runtime. A second
- * process can still replace either file: never treat writing as proof of health.
+ * Repair only a verified content mismatch, using trusted bundled bytes.
+ * Serialized per dataDir without blocking the Runtime event loop so a slow
+ * Windows launcher probe never starves health heartbeats during an active Turn.
+ * A second process can still replace either file: never treat writing as proof of health.
  */
-export function inspectAndRepairWindowsTrashRuntime(
+const inflightWindowsTrashRepairs = new Map<string, Promise<void>>();
+
+export async function inspectAndRepairWindowsTrashRuntimeAsync(
   dataDir: string,
   probe?: (scriptPath: string, launcherPath: string) => boolean,
-): TrashRuntimeStatus {
-  const status = inspectTrashRuntime(dataDir, 'win32', probe);
-  if (status.available || status.diagnostics?.failure !== 'content-mismatch') return status;
+  options?: {
+    readonly isShuttingDown?: () => boolean;
+    readonly timeoutMs?: number;
+    readonly guardGraceMs?: number;
+    readonly workerSource?: string;
+    readonly treeKillWorkerSource?: string;
+    readonly createWorker?: Parameters<typeof inspectTrashRuntimeAsync>[3] extends infer O
+      ? O extends { readonly createWorker?: infer C }
+        ? C
+        : never
+      : never;
+  },
+): Promise<TrashRuntimeStatus> {
+  return runWithTrashShutdownTracking(dataDir, options?.isShuttingDown, async (isCancelled) => {
+    if (isCancelled()) return CANCELLED_TRASH_STATUS;
+    const key = path.resolve(dataDir).toLowerCase();
+    const previous = inflightWindowsTrashRepairs.get(key);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    inflightWindowsTrashRepairs.set(key, gate);
+    try {
+      if (previous) await previous;
+      if (isCancelled()) return CANCELLED_TRASH_STATUS;
+      return await runInspectAndRepairWindowsTrashRuntimeAsync({
+        dataDir,
+        key,
+        probe,
+        probeOptions: buildTrashProbeOptions(isCancelled, options),
+        isCancelled,
+      });
+    } finally {
+      if (inflightWindowsTrashRepairs.get(key) === gate) {
+        inflightWindowsTrashRepairs.delete(key);
+      }
+      release();
+    }
+  });
+}
 
-  const key = path.resolve(dataDir).toLowerCase();
-  const now = Date.now();
+function buildTrashProbeOptions(
+  isCancelled: () => boolean,
+  options?: Parameters<typeof inspectTrashRuntimeAsync>[3],
+): Parameters<typeof inspectTrashRuntimeAsync>[3] {
+  return { ...options, isCancelled };
+}
+
+function isRepairCoolingDown(key: string, now: number): boolean {
   for (const [directory, attemptedAt] of lastRepairAttempts) {
     if (now - attemptedAt >= REPAIR_COOLDOWN_MS) lastRepairAttempts.delete(directory);
   }
-  if (lastRepairAttempts.has(key)) {
+  return lastRepairAttempts.has(key);
+}
+
+async function runInspectAndRepairWindowsTrashRuntimeAsync(input: {
+  readonly dataDir: string;
+  readonly key: string;
+  readonly probe: ((scriptPath: string, launcherPath: string) => boolean) | undefined;
+  readonly probeOptions: ReturnType<typeof buildTrashProbeOptions>;
+  readonly isCancelled: () => boolean;
+}): Promise<TrashRuntimeStatus> {
+  const { dataDir, key, probe, probeOptions, isCancelled } = input;
+  const status = await inspectTrashRuntimeAsync(dataDir, 'win32', probe, probeOptions);
+  if (isCancelled()) return CANCELLED_TRASH_STATUS;
+  if (status.available || status.diagnostics?.failure !== 'content-mismatch') return status;
+
+  const now = Date.now();
+  if (isRepairCoolingDown(key, now)) {
     return {
       ...status,
       reason:
@@ -44,7 +112,8 @@ export function inspectAndRepairWindowsTrashRuntime(
   try {
     replaceWindowsTrashFiles(dataDir);
     clearTrashRuntimeCache(dataDir, 'win32');
-    repaired = inspectTrashRuntime(dataDir, 'win32', probe);
+    if (isCancelled()) return CANCELLED_TRASH_STATUS;
+    repaired = await inspectTrashRuntimeAsync(dataDir, 'win32', probe, probeOptions);
   } catch (error) {
     clearTrashRuntimeCache(dataDir, 'win32');
     logger.warn(

@@ -5,21 +5,29 @@ import type { PiTurnRunnerLogger } from '@mavis/agent-core/pi-turn-runner';
 
 import type { SessionContext } from '../../contracts/session.js';
 import {
+  arrivedThroughChannel,
   createSecretFreeTurnAssemblyContext,
   isComputerUseDefaultEligible,
+  isForegroundUserConversationInput,
 } from '../assembly-context.js';
-import { createCanonicalAgentHostUserInput } from '../canonical-user-input.js';
+import {
+  createCanonicalAgentHostUserInput,
+  isUserAuthoredTurnSource,
+} from '../canonical-user-input.js';
 import type { AgentHostDependencies, AgentHostRunInput } from '../contracts.js';
 import type { AgentHostTurnCapabilityView } from '../assembly/turn-capability-lifecycle.js';
 import {
   detectReferencedOfficialHostCapabilityPlugins,
   findTrustedHostCapabilityPlugin,
+  filterCanvasHostBindings,
+  type CanvasTurnAccess,
 } from '../assembly/local-turn-plugin-capabilities.js';
 import type { CanonicalHistorySnapshot } from '../history/contracts.js';
 import type {
   AgentExecutionSnapshot,
   AgentHostCanonicalUserInput,
   CredentialedTurnPreparation,
+  TurnRuntimeFactSource,
 } from './contracts.js';
 import { captureAgentHostSession } from './session-read.js';
 import {
@@ -32,6 +40,7 @@ import {
 } from './computer-use-grant-policy.js';
 import { copyCanonicalHistoryForPiCompatibility } from '../history/canonical-history-validation.js';
 import { readSessionAgentExecutionSnapshot } from './session-agent-execution-snapshot.js';
+import { isClientForegroundProvenance } from './turn-wake-reasons.js';
 import {
   continuationRunnerHistory,
   interruptedToolCallRunnerHistory,
@@ -81,7 +90,10 @@ export class AgentEventAssociationError extends Error {
 }
 
 export interface TurnPreflightResult<TAgent extends AgentExecutionSnapshot> {
+  readonly desktopCapabilities?: AgentHostTurnCapabilityView;
   readonly session: SessionContext;
+  /** True when a Task child Turn starts while its parent Session is in Plan Mode. */
+  readonly planReadOnlyChild?: true;
   readonly agent: TAgent;
   readonly preparation: CredentialedTurnPreparation;
   readonly history: CanonicalHistorySnapshot;
@@ -100,9 +112,90 @@ type TurnPreflightDependencies<TAgent extends AgentExecutionSnapshot> = Pick<
   | 'history'
   | 'preparation'
   | 'logger'
-  | 'internalTurnPromptReads'
-  | 'logger'
 >;
+
+const MAX_CONCURRENT_BACKGROUND_PREPARATIONS = 2;
+
+export class BackgroundTurnPreparationAbortedError extends Error {
+  override readonly name = 'BackgroundTurnPreparationAbortedError';
+
+  constructor(readonly reason?: unknown) {
+    super('Background turn preparation was aborted before acquiring a slot.');
+  }
+}
+
+class BackgroundTurnPreparationGate {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  async run<T>(signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+    await this.acquire(signal);
+    try {
+      return await work();
+    } finally {
+      this.release();
+    }
+  }
+
+  private acquire(signal: AbortSignal | undefined): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new BackgroundTurnPreparationAbortedError(signal.reason));
+    }
+    if (this.active < MAX_CONCURRENT_BACKGROUND_PREPARATIONS) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const grant = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = this.queue.indexOf(grant);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        reject(new BackgroundTurnPreparationAbortedError(signal?.reason));
+      };
+      this.queue.push(grant);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private release(): void {
+    const next = this.queue.shift();
+    if (next) {
+      next();
+      return;
+    }
+    this.active = Math.max(0, this.active - 1);
+  }
+}
+
+const backgroundPreparationGates = new WeakMap<object, BackgroundTurnPreparationGate>();
+const preparationGateOwners = new WeakMap<object, object>();
+
+/**
+ * Associates a per-Turn preparation wrapper (such as `withModelCredentials`)
+ * with its long-lived Runtime / Harness owner so concurrent background wakes
+ * across the Runtime share one bounded gate instead of creating a gate per Turn.
+ */
+export function registerPreparationGateOwner(wrapper: object, owner: object): void {
+  preparationGateOwners.set(wrapper, owner);
+}
+
+function backgroundPreparationGateFor(preparationOwner: object): BackgroundTurnPreparationGate {
+  let root = preparationOwner;
+  while (preparationGateOwners.has(root)) {
+    const parent = preparationGateOwners.get(root);
+    if (!parent || parent === root) break;
+    root = parent;
+  }
+  let gate = backgroundPreparationGates.get(root);
+  if (!gate) {
+    gate = new BackgroundTurnPreparationGate();
+    backgroundPreparationGates.set(root, gate);
+  }
+  return gate;
+}
 
 /**
  * Captures one immutable, secret-free execution scope before AgentRuntime
@@ -117,7 +210,7 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
 
   async prepare(
     input: AgentHostRunInput,
-    desktopCapabilities?: AgentHostTurnCapabilityView,
+    installedCapabilities?: AgentHostTurnCapabilityView,
   ): Promise<TurnPreflightResult<TAgent>> {
     const logContext = {
       sessionId: input.lease.sessionId,
@@ -130,8 +223,13 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
         this.dependencies.sessions.get(input.lease.sessionId),
       ),
     );
+    const planReadOnlyChild = await resolvePlanReadOnlyChild(
+      this.dependencies.sessions,
+      session,
+      input.request,
+    );
     const plan =
-      session.interactionMode === 'plan'
+      !planReadOnlyChild && session.interactionMode === 'plan'
         ? {
             active: true as const,
             canonicalPath: (
@@ -159,6 +257,13 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
     // unambiguous; the execution owner is a separate, behaviour-only field.
     validateAgentAssociation(storageOwnerName, snapshot);
     const turnRuntimeFacts = this.dependencies.turnRuntimeFacts?.snapshot();
+    const canvasAccess = canvasTurnAccess(
+      turnRuntimeFacts?.interactiveDesktop === true,
+      session,
+      snapshot,
+      input.request,
+    );
+    const desktopCapabilities = filterCanvasHostBindings(installedCapabilities, canvasAccess);
     const referencedComputerUsePlugins = detectReferencedOfficialHostCapabilityPlugins({
       capabilities: desktopCapabilities,
       capability: 'computer-use',
@@ -193,12 +298,8 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
     );
     const runnerHistory = resolveRunnerHistory(input.request, history);
     const canonicalUserInput = createCanonicalAgentHostUserInput(input.request);
-    const internalPromptRead = this.dependencies.internalTurnPromptReads?.take(input.lease.turnId);
-    const preparation = await observeAgentTurnSetupStage(
-      this.dependencies.logger,
-      logContext,
-      'agent_preparation',
-      () =>
+    const runObservedPreparation = () =>
+      observeAgentTurnSetupStage(this.dependencies.logger, logContext, 'agent_preparation', () =>
         this.dependencies.preparation.prepare({
           turnId: input.lease.turnId,
           request: input.request,
@@ -206,9 +307,18 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
           agent,
           history: runnerHistory,
           ...(desktopCapabilities ? { desktopCapabilities } : {}),
-          ...(internalPromptRead ? { promptRead: internalPromptRead } : {}),
         }),
-    );
+      );
+    // Foreground user-authored / client-initiated turns (including Goal first-turn kickoff
+    // and MiniApp actions) bypass throttling; unattended background continuations, cron,
+    // task wakes and inter-session sends share a bounded gate so a startup recovery storm
+    // cannot starve the event loop.
+    const preparation = bypassesBackgroundPreparationGate(input.request)
+      ? await runObservedPreparation()
+      : await backgroundPreparationGateFor(this.dependencies.preparation).run(
+          input.lease.signal,
+          runObservedPreparation,
+        );
     const effectiveUserInput = replaceRetryContinuationPrompt(canonicalUserInput, preparation);
     const assemblyContext = createSecretFreeTurnAssemblyContext({
       input,
@@ -218,10 +328,11 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
       history: copyCanonicalHistoryForPiCompatibility(runnerHistory.messages),
       canonicalUserInput: effectiveUserInput,
       ...(plan ? { plan } : {}),
-      ...(preparation.promptRead ? { promptRead: preparation.promptRead } : {}),
     });
     return {
+      ...(desktopCapabilities ? { desktopCapabilities } : {}),
       session,
+      ...planReadOnlyChildField(planReadOnlyChild),
       agent,
       preparation,
       history,
@@ -230,6 +341,80 @@ export class TurnPreflight<TAgent extends AgentExecutionSnapshot = AgentExecutio
       canonicalUserInput: effectiveUserInput,
     };
   }
+}
+
+function bypassesBackgroundPreparationGate(request: AgentHostRunInput['request']): boolean {
+  if (!isClientForegroundProvenance(request.provenance)) return false;
+  const members = request.immediateSendBatch?.members;
+  return !members || members.every((member) => isClientForegroundProvenance(member.provenance));
+}
+
+function isPureUserAuthoredTurn(request: AgentHostRunInput['request']): boolean {
+  if (!isUserInitiatedChildTurnProvenance(request.provenance)) return false;
+  const members = request.immediateSendBatch?.members;
+  return (
+    !members || members.every((member) => isUserInitiatedChildTurnProvenance(member.provenance))
+  );
+}
+
+function isUserInitiatedChildTurnProvenance(
+  provenance: AgentHostRunInput['request']['provenance'],
+): boolean {
+  const { source, sourceContext } = provenance;
+  if (source === 'turn-continuation') return sourceContext?.unattended !== true;
+  return source === 'questionnaire' || isUserAuthoredTurnSource(source);
+}
+
+function isBackgroundTaskCompletionWake(request: AgentHostRunInput['request']): boolean {
+  return (
+    request.provenance.source === 'background-task' &&
+    request.input.origin?.kind === 'background-task-terminal'
+  );
+}
+
+async function resolvePlanReadOnlyChild(
+  sessions: TurnPreflightDependencies<AgentExecutionSnapshot>['sessions'],
+  session: SessionContext,
+  request: AgentHostRunInput['request'],
+): Promise<true | undefined> {
+  if (
+    session.sessionKind !== 'task' ||
+    !session.parentSessionId ||
+    isPureUserAuthoredTurn(request) ||
+    isBackgroundTaskCompletionWake(request)
+  ) {
+    return undefined;
+  }
+  const parent = await sessions.get(session.parentSessionId);
+  return parent?.interactionMode === 'plan' ? true : undefined;
+}
+
+export function planReadOnlyChildField(planReadOnlyChild?: true): {
+  readonly planReadOnlyChild?: true;
+} {
+  return planReadOnlyChild ? { planReadOnlyChild: true } : {};
+}
+
+export function withoutPreflightHistory<
+  TPreflight extends Pick<TurnPreflightResult<AgentExecutionSnapshot>, 'history' | 'runnerHistory'>,
+>(preflight: TPreflight): TPreflight {
+  return {
+    ...preflight,
+    history: {
+      revision: preflight.history.revision,
+      messages: [],
+      ...(preflight.history.identityVector
+        ? { identityVector: preflight.history.identityVector }
+        : {}),
+    },
+    runnerHistory: {
+      revision: preflight.runnerHistory.revision,
+      messages: [],
+      ...(preflight.runnerHistory.identityVector
+        ? { identityVector: preflight.runnerHistory.identityVector }
+        : {}),
+    },
+  };
 }
 
 function resolveRunnerHistory(
@@ -491,6 +676,148 @@ function resolveComputerUseGrantSource(input: {
     },
     input.policy,
   );
+}
+
+/** Only visible main conversations own a local canvas. */
+function ownsCanvasDocument(session: SessionContext): boolean {
+  return (
+    session.sessionKind === 'conversation' &&
+    session.visibility !== 'hidden' &&
+    !session.archived &&
+    !session.miniAppOrigin &&
+    !session.sideChatOrigin &&
+    !session.originCronId &&
+    !session.purpose?.startsWith('code-review:') &&
+    session.interactionMode !== 'plan'
+  );
+}
+
+function isChannelOrCronCanvasTurn(request: AgentHostRunInput['request']): boolean {
+  const source = request.provenance.source;
+  return (
+    source === 'cron' ||
+    (source === 'turn-continuation' && request.provenance.sourceContext?.unattended === true) ||
+    source.startsWith('channel:') ||
+    (source === 'api' && arrivedThroughChannel(request))
+  );
+}
+
+function isReaderAgent(agent: AgentExecutionSnapshot): boolean {
+  return [agent.agentRole, agent.executionOwnerName ?? agent.agentName].some(
+    (role) => role === 'explore' || role === 'verifier',
+  );
+}
+
+function canvasSessionAccess(
+  desktop: boolean,
+  session: SessionContext,
+  agent: AgentExecutionSnapshot,
+): CanvasTurnAccess {
+  if (!desktop || !ownsCanvasDocument(session)) return 'none';
+  return isReaderAgent(agent) ? 'read' : 'interactive';
+}
+
+function canvasTurnAccess(
+  desktop: boolean,
+  session: SessionContext,
+  agent: AgentExecutionSnapshot,
+  request: AgentHostRunInput['request'],
+): CanvasTurnAccess {
+  if (
+    !desktop ||
+    !ownsCanvasDocument(session) ||
+    request.provenance.sourceContext?.remoteControl === true
+  )
+    return 'none';
+  const unattended = isChannelOrCronCanvasTurn(request);
+  if (!unattended && !isForegroundUserConversationInput(request)) return 'none';
+  if (isReaderAgent(agent)) return unattended ? 'background-read' : 'read';
+  return unattended ? 'document' : 'interactive';
+}
+
+function isSessionComputerUseEligible(session: SessionContext): boolean {
+  return (
+    session.sessionKind === 'conversation' &&
+    !session.originCronId &&
+    session.visibility !== 'hidden' &&
+    !session.archived
+  );
+}
+
+/**
+ * Session-scoped capability and Computer Use snapshot shared with manual
+ * `/compact`, so its `shared_prefix` model context matches an interactive
+ * foreground Turn of the same Session without mutating persisted selections.
+ */
+async function resolveSessionComputerUseSelected(input: {
+  readonly session: SessionContext;
+  readonly capabilities: AgentHostTurnCapabilityView | undefined;
+  readonly turnRuntimeFacts: TurnRuntimeFactSource;
+  readonly runtimeSnapshot: ReturnType<TurnRuntimeFactSource['snapshot']>;
+  readonly policy: ComputerUseGrantPolicy;
+}): Promise<boolean> {
+  const { session, capabilities, turnRuntimeFacts, runtimeSnapshot, policy } = input;
+  const trustedEnabled =
+    findTrustedHostCapabilityPlugin({
+      capabilities,
+      capability: 'computer-use',
+      pluginId: turnRuntimeFacts.computerUsePluginId,
+    }) !== undefined;
+  const readSelection = turnRuntimeFacts.readComputerUseSelection?.bind(turnRuntimeFacts);
+  const eligibleConversation = isSessionComputerUseEligible(session);
+  if (!trustedEnabled || !readSelection) return false;
+  if (runtimeSnapshot.computerUseRequiresInteractiveTurn && !eligibleConversation) return false;
+  if (await readSelection({ sessionId: session.sessionId })) return true;
+  const parentSessionId = computerUseInheritanceParent(session, policy);
+  if (parentSessionId && (await readSelection({ sessionId: parentSessionId }))) return true;
+  if (!eligibleConversation || !runtimeSnapshot.computerUseGloballyEnabled) return false;
+  return (await turnRuntimeFacts.resolveComputerUseDefault?.()) === 'enabled';
+}
+
+/**
+ * Session-scoped capability and Computer Use snapshot shared with manual
+ * `/compact`, so its `shared_prefix` model context matches an interactive
+ * foreground Turn of the same Session without mutating persisted selections.
+ */
+export async function prepareSessionModelPreflight<TAgent extends AgentExecutionSnapshot>(input: {
+  readonly session: SessionContext;
+  readonly snapshot: TAgent;
+  readonly installedCapabilities?: AgentHostTurnCapabilityView;
+  readonly turnRuntimeFacts?: TurnRuntimeFactSource;
+  readonly policy?: ComputerUseGrantPolicy;
+}): Promise<{
+  readonly desktopCapabilities?: AgentHostTurnCapabilityView;
+  readonly agent: TAgent;
+}> {
+  const runtimeFacts = input.turnRuntimeFacts?.snapshot();
+  const canvasAccess = canvasSessionAccess(
+    runtimeFacts?.interactiveDesktop === true,
+    input.session,
+    input.snapshot,
+  );
+  const desktopCapabilities = filterCanvasHostBindings(input.installedCapabilities, canvasAccess);
+  const executionAgent = freezeExecutionOwner(input.snapshot);
+  if (!input.turnRuntimeFacts || !runtimeFacts) {
+    return {
+      ...(desktopCapabilities ? { desktopCapabilities } : {}),
+      agent: executionAgent,
+    };
+  }
+  const selected = await resolveSessionComputerUseSelected({
+    session: input.session,
+    capabilities: desktopCapabilities,
+    turnRuntimeFacts: input.turnRuntimeFacts,
+    runtimeSnapshot: runtimeFacts,
+    policy: input.policy ?? COMPUTER_USE_GRANT_POLICY,
+  });
+  return {
+    ...(desktopCapabilities ? { desktopCapabilities } : {}),
+    agent: freezeTurnExecutionSnapshot(executionAgent, {
+      runtimeFacts,
+      selected,
+      grantSource: undefined,
+    }),
+  };
 }
 
 /** Materializes the behaviour owner so every later stage reads one frozen value. */

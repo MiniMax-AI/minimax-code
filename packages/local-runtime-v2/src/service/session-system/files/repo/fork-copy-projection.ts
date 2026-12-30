@@ -1,25 +1,48 @@
-import { collectMessageAssetItems } from '@mavis/shared/asset-markup';
+import {
+  collectMessageAssetItems,
+  MarkdownProtectedText,
+  normalizeNestedFilePathMediaSources,
+} from '@mavis/shared/asset-markup';
 import { and, desc, eq } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
 import { SESSION_ASSET_INDEX_VERSION } from '../index-policy.js';
 import { messageRows, sessionAssetIndexState } from '../../../../infra/db/schema/messages.js';
 
-export interface ForkAssetProjection {
+export interface ForkMergedAssetMeta {
+  readonly name?: string;
+  readonly type?: string;
+  readonly role?: 'deliverable' | 'evidence';
+  readonly nodeId?: string;
+  readonly coverPath?: string;
+}
+
+interface ForkAssetReplacement {
+  readonly targetPath?: string;
+  readonly targetAssetKey?: string;
+  readonly mergedMeta?: ForkMergedAssetMeta;
+}
+
+export interface ForkAssetProjection extends ForkAssetReplacement {
   readonly messageId: string;
   readonly assetKey: string;
-  readonly targetPath?: string;
 }
+
+type ReplacementValue = string | ForkAssetReplacement | undefined;
 
 export function reconcileForkDisplayAssets(
   db: AppDb,
   targetSessionId: string,
   outcomes: readonly ForkAssetProjection[],
 ): void {
-  const byMessage = new Map<string, Map<string, string | undefined>>();
+  const byMessage = new Map<string, Map<string, ForkAssetReplacement>>();
   for (const outcome of outcomes) {
     const replacements = byMessage.get(outcome.messageId) ?? new Map();
-    replacements.set(outcome.assetKey, outcome.targetPath);
+    replacements.set(outcome.assetKey, {
+      targetPath: outcome.targetPath,
+      targetAssetKey: outcome.targetAssetKey,
+      mergedMeta: outcome.mergedMeta,
+    });
     byMessage.set(outcome.messageId, replacements);
   }
   for (const [messageId, replacements] of byMessage) {
@@ -40,14 +63,20 @@ export function reconcileForkDisplayAssets(
 
 export function removeForkDisplayAssets(db: AppDb, targetSessionId: string): void {
   const rows = db
-    .select({ messageId: messageRows.messageId, dataJson: messageRows.dataJson })
+    .select({
+      messageId: messageRows.messageId,
+      role: messageRows.role,
+      dataJson: messageRows.dataJson,
+    })
     .from(messageRows)
     .where(eq(messageRows.sessionId, targetSessionId))
     .all();
   for (const row of rows) {
+    if ((row.role || jsonMessageRole(row.dataJson)) !== 'assistant') continue;
     const replacements = forkAssetRemovalMap(row.dataJson);
     if (replacements.size === 0) continue;
     const nextDataJson = rewriteForkDisplayAssetData(row.dataJson, replacements);
+    if (nextDataJson === row.dataJson) continue;
     db.update(messageRows)
       .set({ dataJson: nextDataJson })
       .where(
@@ -57,7 +86,7 @@ export function removeForkDisplayAssets(db: AppDb, targetSessionId: string): voi
   }
 }
 
-export function markAssetIndexCurrent(db: AppDb, sessionId: string, indexedAtMs: number): void {
+export function markAssetIndexCurrent(db: AppDb, sessionId: string, indexedAtMs: number): number {
   const latestRowId =
     db
       .select({ id: messageRows.id })
@@ -78,51 +107,92 @@ export function markAssetIndexCurrent(db: AppDb, sessionId: string, indexedAtMs:
     .values(state)
     .onConflictDoUpdate({ target: sessionAssetIndexState.sessionId, set: state })
     .run();
+  return latestRowId;
+}
+
+function rewriteStringProperty(
+  copy: Record<string, unknown>,
+  key: 'msg_content' | 'msgContent',
+  replacements: ReadonlyMap<string, ReplacementValue>,
+): boolean {
+  const current = copy[key];
+  if (typeof current !== 'string') return false;
+  const next = rewriteForkAssetMarkup(current, replacements);
+  if (next === current) return false;
+  copy[key] = next;
+  return true;
 }
 
 function rewriteForkDisplayAssetData(
   dataJson: string,
-  replacements: ReadonlyMap<string, string | undefined>,
+  replacements: ReadonlyMap<string, ReplacementValue>,
 ): string {
   try {
     const data: unknown = JSON.parse(dataJson);
-    if (!isRecord(data) || typeof data.msg_content !== 'string') return dataJson;
-    const msgContent = rewriteForkAssetMarkup(data.msg_content, replacements);
-    return msgContent === data.msg_content
-      ? dataJson
-      : JSON.stringify({ ...data, msg_content: msgContent });
+    if (!isRecord(data)) return dataJson;
+    const copy: Record<string, unknown> = { ...data };
+    const changedSnake = rewriteStringProperty(copy, 'msg_content', replacements);
+    const changedCamel = rewriteStringProperty(copy, 'msgContent', replacements);
+    return changedSnake || changedCamel ? JSON.stringify(copy) : dataJson;
   } catch {
     return dataJson;
   }
 }
 
+function unpackReplacement(entry: ReplacementValue): ForkAssetReplacement {
+  if (typeof entry === 'string' || entry === undefined) return { targetPath: entry };
+  return entry;
+}
+
 export function rewriteForkAssetMarkup(
   content: string,
-  replacements: ReadonlyMap<string, string | undefined>,
+  replacements: ReadonlyMap<string, ReplacementValue>,
 ): string {
+  const normalized = content.includes('<filepath')
+    ? normalizeNestedFilePathMediaSources(content)
+    : content;
+  const emittedCollidedKeys = new Set<string>();
+  let touchedReplacement = false;
+
   const rewriteToken = (token: string, wrapItem = false): string => {
     const parsed = collectMessageAssetItems(
       wrapItem ? `<deliver-assets>${token}</deliver-assets>` : token,
+      { includeDeclaredLinks: true },
     )[0];
     if (!parsed) return token;
     const key = forkAssetKey(parsed);
     if (!replacements.has(key)) return token;
-    const targetPath = replacements.get(key);
-    return targetPath ? rewriteAssetTokenPath(token, parsed.path, targetPath) : '';
+    touchedReplacement = true;
+    const { targetPath, targetAssetKey, mergedMeta } = unpackReplacement(replacements.get(key));
+    if (!targetPath) return '';
+    if (targetAssetKey && mergedMeta) {
+      if (emittedCollidedKeys.has(targetAssetKey)) return '';
+      emittedCollidedKeys.add(targetAssetKey);
+      const pathUpdated = rewriteAssetTokenPath(token, parsed.path, targetPath);
+      return applyMergedAssetMeta(pathUpdated, mergedMeta);
+    }
+    return rewriteAssetTokenPath(token, parsed.path, targetPath);
   };
-  return content
+
+  const rewritten = new MarkdownProtectedText(normalized)
     .replace(/<preview_card\b[^>]*>[\s\S]*?<\/preview_card>/giu, (token) => rewriteToken(token))
     .replace(/<item>[\s\S]*?<\/item>/giu, (token) => rewriteToken(token, true))
-    .replace(/<media\s+[^>]*?\/>/giu, (token) => rewriteToken(token))
-    .replace(/<(deliver-assets|deliver_assets)\b[^>]*>\s*<\/\1>/giu, '');
+    .replace(/<media\s+(?:[^>"']|"[^"]*"|'[^']*')*?\/>/giu, (token) => rewriteToken(token))
+    .replace(/<(deliver-assets|deliver_assets)\b[^>]*>\s*<\/\1>/giu, '').value;
+
+  return touchedReplacement ? rewritten : content;
 }
 
 function forkAssetRemovalMap(dataJson: string): Map<string, undefined> {
   try {
     const data: unknown = JSON.parse(dataJson);
-    if (!isRecord(data) || typeof data.msg_content !== 'string') return new Map();
+    if (!isRecord(data)) return new Map();
+    const contents = [data.msg_content, data.msgContent].filter(
+      (value): value is string => typeof value === 'string',
+    );
     return new Map(
-      collectMessageAssetItems(data.msg_content)
+      contents
+        .flatMap((content) => collectMessageAssetItems(content, { includeDeclaredLinks: true }))
         .map(forkAssetKey)
         .filter((key) => key.length > 0)
         .map((key) => [key, undefined] as const),
@@ -140,58 +210,96 @@ function forkAssetKey(asset: {
   return asset.path.trim() || asset.driveNodeId?.trim() || asset.artifactId?.trim() || '';
 }
 
-const ITEM_PATH_OPEN = '<path>';
-const ITEM_PATH_STOP_MARKERS = ['</path>', '</name>', '</type>', '<name>', '<type>', '</item>'];
+const MEDIA_QUOTED_ATTR_RE = /(\s+\w+\s*=\s*)(?:"([^"]*)"|'([^']*)')/gu;
 
-function rewriteItemTokenPath(token: string, escapedTargetPath: string): string {
-  const lower = token.toLowerCase();
-  const openIndex = lower.indexOf(ITEM_PATH_OPEN);
-  if (openIndex === -1) return token;
-  const valueStart = openIndex + ITEM_PATH_OPEN.length;
-  let stopIndex = -1;
-  for (const marker of ITEM_PATH_STOP_MARKERS) {
-    const index = lower.indexOf(marker, valueStart);
-    if (index !== -1 && (stopIndex === -1 || index < stopIndex)) stopIndex = index;
-  }
-  if (stopIndex === -1) return token;
-  return `${token.slice(0, valueStart)}${escapedTargetPath}${token.slice(stopIndex)}`;
+function mediaAttrName(prefix: string): string {
+  return prefix.replace(/=\s*$/u, '').trim().toLowerCase();
 }
 
-function rewriteYamlPathLine(token: string, targetPath: string): string {
-  const lines = token.split('\n');
-  for (let index = 0; index < lines.length; index += 1) {
-    const rawLine = lines[index]!;
-    const hasCr = rawLine.endsWith('\r');
-    const line = hasCr ? rawLine.slice(0, -1) : rawLine;
-    let cursor = 0;
-    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
-    if (line.slice(cursor, cursor + 4).toLowerCase() !== 'path') continue;
-    cursor += 4;
-    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
-    if (line[cursor] !== ':') continue;
-    cursor += 1;
-    while (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) cursor += 1;
-    if (cursor >= line.length) continue;
-    lines[index] = `${line.slice(0, cursor)}${targetPath}${hasCr ? '\r' : ''}`;
-    return lines.join('\n');
+function upsertMediaAttribute(token: string, attr: string, value: string | undefined): string {
+  if (!value) return token;
+  let found = false;
+  const updated = token.replace(MEDIA_QUOTED_ATTR_RE, (full, prefix: string) => {
+    if (found || mediaAttrName(prefix) !== attr) return full;
+    found = true;
+    const quote = full.endsWith("'") ? "'" : '"';
+    return `${prefix}${quote}${escapeAssetMarkupPath(value, quote)}${quote}`;
+  });
+  if (found) return updated;
+  return token.replace(/\s*\/>$/u, ` ${attr}="${escapeAssetMarkupPath(value)}" />`);
+}
+
+function upsertItemChildTag(
+  token: string,
+  tag: 'name' | 'type',
+  value: string | undefined,
+): string {
+  if (!value) return token;
+  const escaped = escapeAssetMarkupPath(value);
+  const tagRe = new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'iu');
+  if (tagRe.test(token)) return token.replace(tagRe, `<${tag}>${escaped}</${tag}>`);
+  return token.replace(/<\/item>$/iu, `<${tag}>${escaped}</${tag}></item>`);
+}
+
+function applyMergedAssetMeta(token: string, meta: ForkMergedAssetMeta): string {
+  if (/<media\s/iu.test(token)) {
+    let current = upsertMediaAttribute(token, 'name', meta.name);
+    current = upsertMediaAttribute(current, 'type', meta.type);
+    current = upsertMediaAttribute(current, 'role', meta.role);
+    current = upsertMediaAttribute(current, 'node_id', meta.nodeId);
+    return upsertMediaAttribute(current, 'cover', meta.coverPath);
+  }
+  if (/<item>/iu.test(token)) {
+    const withName = upsertItemChildTag(token, 'name', meta.name);
+    return upsertItemChildTag(withName, 'type', meta.type);
   }
   return token;
 }
 
-function rewriteAssetTokenPath(token: string, sourcePath: string, targetPath: string): string {
-  if (sourcePath === targetPath) return token;
-  const escaped = escapeAssetMarkupPath(targetPath);
-  if (/<media\s/iu.test(token)) {
-    return token.replace(/(\bsrc=")[^"]*(")/iu, `$1${escaped}$2`);
+function rewriteMediaTagPath(token: string, targetPath: string): string {
+  let hasNonEmptySrc = false;
+  for (const match of token.matchAll(MEDIA_QUOTED_ATTR_RE)) {
+    const name = mediaAttrName(match[1] ?? '');
+    const value = (match[2] ?? match[3] ?? '').trim();
+    if (name === 'src' && value.length > 0) hasNonEmptySrc = true;
   }
-  if (/<item>/iu.test(token)) {
-    return rewriteItemTokenPath(token, escaped);
-  }
-  return rewriteYamlPathLine(token, targetPath);
+  const targetAttr = hasNonEmptySrc ? 'src' : 'path';
+  let replaced = false;
+  return token.replace(MEDIA_QUOTED_ATTR_RE, (full, prefix: string) => {
+    if (replaced || mediaAttrName(prefix) !== targetAttr) return full;
+    replaced = true;
+    const quote = full.endsWith("'") ? "'" : '"';
+    return `${prefix}${quote}${escapeAssetMarkupPath(targetPath, quote)}${quote}`;
+  });
 }
 
-function escapeAssetMarkupPath(path: string): string {
-  return path.replace(/&/gu, '&amp;').replace(/"/gu, '&quot;').replace(/</gu, '&lt;');
+function rewriteAssetTokenPath(token: string, sourcePath: string, targetPath: string): string {
+  if (sourcePath === targetPath) return token;
+  if (/<media\s/iu.test(token)) {
+    return rewriteMediaTagPath(token, targetPath);
+  }
+  const escaped = escapeAssetMarkupPath(targetPath);
+  if (/<item>/iu.test(token)) {
+    return token.replace(
+      /(<path>)[\s\S]*?(?=<\/(?:path|name|type)>|<name>|<type>|<\/item>)/iu,
+      `$1${escaped}`,
+    );
+  }
+  return token.replace(/^(\s*path\s*:\s*).+$/imu, `$1${targetPath}`);
+}
+
+function escapeAssetMarkupPath(path: string, quote = '"'): string {
+  const base = path.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
+  return quote === "'" ? base.replace(/'/gu, '&#39;') : base.replace(/"/gu, '&quot;');
+}
+
+function jsonMessageRole(dataJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(dataJson);
+    return isRecord(parsed) && typeof parsed.role === 'string' ? parsed.role : '';
+  } catch {
+    return '';
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

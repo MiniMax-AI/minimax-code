@@ -1,10 +1,18 @@
+import { MAC_APPS_MARKETPLACE } from '@mavis/shared/plugin-id';
+import { supportsMacApps } from '../local/mac-app-roots.js';
 import { lstat } from 'node:fs/promises';
+import path from 'node:path';
 import { pluginMcpNameKey } from '@mavis/mcp';
+import { pluginIdKey } from '@mavis/shared';
 
 import type { PluginSnapshotBuildInputs, PluginSnapshotBuildOptions } from '../../contracts.js';
 import type { PluginMcpInventorySeed } from '../../mcp/runtime.js';
 import type { PluginPackageStorage } from './package-storage.js';
-import type { PluginRepositoryScope, SqlitePluginRepository } from './repository.js';
+import type {
+  OfficialPluginInstallationRecord,
+  PluginRepositoryScope,
+  SqlitePluginRepository,
+} from './repository.js';
 import type { PluginCapabilityReservations, PluginSnapshot } from './snapshot-builder.js';
 import { PluginSnapshotBuilder } from './snapshot-builder.js';
 
@@ -18,35 +26,80 @@ interface ReadSnapshotInputsOptions {
   readonly buildOptions: PluginSnapshotBuildOptions;
 }
 
-/** Reads package state while retaining a last-good local package during partial writes. */
-export async function readPluginSnapshotInputs(
-  input: ReadSnapshotInputsOptions,
-): Promise<PluginSnapshotBuildInputs> {
-  const scanned = await input.packageStorage.scanLocalPackages();
-  const localPackages = scanned.filter(
+export function readOfficialPluginInstallations(
+  repository: SqlitePluginRepository,
+  scope: PluginRepositoryScope | undefined,
+): readonly OfficialPluginInstallationRecord[] {
+  if (!scope) return [];
+  return repository.loadOfficialState(scope)?.installations ?? [];
+}
+
+export function readDisabledOfficialNames(
+  repository: SqlitePluginRepository,
+  scope: PluginRepositoryScope | undefined,
+): ReadonlySet<string> {
+  return new Set(
+    readOfficialPluginInstallations(repository, scope)
+      .filter((item) => !item.enabled)
+      .map((item) => item.name),
+  );
+}
+
+export interface LocalPluginScanStatus {
+  /** Only a complete scan can establish that an absent Mini App was uninstalled. */
+  readonly localScanComplete?: boolean;
+}
+
+async function readLocalPackages(input: ReadSnapshotInputsOptions) {
+  const scanned = await input.packageStorage.scanLocalPackagesWithStatus();
+  const localPackages = scanned.packages.filter(
     (entry) => !input.buildOptions.excludedLocalRoots?.has(entry.plugin.rootPath),
   );
   const scannedRoots = new Set(localPackages.map((entry) => entry.plugin.rootPath));
+  // An unlinked folder still exists, so only a registered linked root keeps its last good copy.
+  const linkedRoots = input.desiredSnapshot.localPlugins.some(
+    (previous) => previous.ownership === 'linked',
+  )
+    ? new Set(await input.packageStorage.listLinkedRoots())
+    : new Set<string>();
   for (const previous of input.desiredSnapshot.localPlugins) {
     if (
       scannedRoots.has(previous.rootPath) ||
       input.buildOptions.excludedLocalRoots?.has(previous.rootPath) ||
+      (previous.ownership === 'linked' && !linkedRoots.has(previous.rootPath)) ||
       !(await isExistingLocalPluginDirectory(previous.rootPath))
     ) {
       continue;
     }
-    localPackages.push({ plugin: previous.plugin, contentDigest: previous.contentDigest });
+    localPackages.push(lastGoodLocalPackage(previous));
     scannedRoots.add(previous.rootPath);
   }
-  const localRoots = new Set(localPackages.map((entry) => entry.plugin.rootPath));
-  if (input.pruneMissingLocalPlugins) input.repository.pruneMissingLocalPlugins(localRoots);
+  if (input.pruneMissingLocalPlugins && scanned.complete) {
+    input.repository.pruneMissingLocalPlugins(scannedRoots);
+    await pruneRemovedLocalMiniAppPermissions(input, localPackages);
+  }
+  return { localPackages, localScanComplete: scanned.complete };
+}
+
+/** Reads package state while retaining a last-good local package during partial writes. */
+export async function readPluginSnapshotInputs(
+  input: ReadSnapshotInputsOptions,
+): Promise<PluginSnapshotBuildInputs & LocalPluginScanStatus> {
+  const { localPackages, localScanComplete } = await readLocalPackages(input);
   const [officialPackages, reservations] = await Promise.all([
     input.buildOptions.officialState
       ? input.packageStorage.restoreOfficialPackagesFromState(input.buildOptions.officialState)
       : input.packageStorage.restoreOfficialPackages(input.scope),
     input.listReservations(),
   ]);
-  return { officialPackages, localPackages, reservations };
+  return {
+    localScanComplete,
+    officialPackages,
+    localPackages: localPackages.filter(
+      (entry) => entry.id?.marketplace !== MAC_APPS_MARKETPLACE || supportsMacApps(),
+    ),
+    reservations,
+  };
 }
 
 export function buildPluginSnapshotFromInputs(input: {
@@ -70,16 +123,19 @@ export function buildPluginSnapshotFromInputs(input: {
 export function buildPluginMarketplaceSnapshot(input: {
   readonly builder: PluginSnapshotBuilder;
   readonly revision: string;
-  readonly snapshotInputs: PluginSnapshotBuildInputs;
+  readonly snapshotInputs: PluginSnapshotBuildInputs & LocalPluginScanStatus;
   readonly isLocalEnabled: (root: string) => boolean;
-}): PluginSnapshot {
-  return input.builder.build({
-    revision: input.revision,
-    officialPackages: input.snapshotInputs.officialPackages,
-    localPackages: input.snapshotInputs.localPackages,
-    isLocalEnabled: input.isLocalEnabled,
-    reservations: input.snapshotInputs.reservations,
-  });
+}): PluginSnapshot & LocalPluginScanStatus {
+  return {
+    ...input.builder.build({
+      revision: input.revision,
+      officialPackages: input.snapshotInputs.officialPackages,
+      localPackages: input.snapshotInputs.localPackages,
+      isLocalEnabled: input.isLocalEnabled,
+      reservations: input.snapshotInputs.reservations,
+    }),
+    localScanComplete: input.snapshotInputs.localScanComplete === true,
+  };
 }
 
 export function buildCustomOnlySnapshot(input: {
@@ -91,10 +147,7 @@ export function buildCustomOnlySnapshot(input: {
 }): { readonly snapshot: PluginSnapshot; readonly inputs: PluginSnapshotBuildInputs } {
   const inputs: PluginSnapshotBuildInputs = {
     officialPackages: [],
-    localPackages: input.source.localPlugins.map((entry) => ({
-      plugin: entry.plugin,
-      contentDigest: entry.contentDigest,
-    })),
+    localPackages: input.source.localPlugins.map(lastGoodLocalPackage),
     reservations: input.reservations,
   };
   const snapshot = input.builder.build({
@@ -120,20 +173,61 @@ export function localSnapshotInventory(
   return inventory.filter((entry) => serverNames.has(entry.serverName));
 }
 
-export function removedPluginHookNames(
+/**
+ * Manifest names whose effective Plugin stops being effective when `next`
+ * replaces `current`: it was removed or disabled, or another PluginId took the
+ * name over. Shadowed copies are never effective, so changing them is silent.
+ * An effective Plugin keeps its PluginId across updates, including official
+ * updates that move it to a new content-addressed cache root.
+ */
+export function deactivatedPluginNames(
   current: PluginSnapshot,
   next: PluginSnapshot,
 ): readonly string[] {
-  const nextNames = new Set(
-    (next.turnCapabilities.hooks ?? []).map((handler) => handler.pluginName),
+  const nextOwners = new Map(
+    next.enabledPlugins.map((plugin) => [nameKey(plugin.name), pluginIdKey(plugin.id)]),
   );
-  return [
-    ...new Set(
-      (current.turnCapabilities.hooks ?? [])
-        .map((handler) => handler.pluginName)
-        .filter((pluginName) => !nextNames.has(pluginName)),
-    ),
-  ];
+  return current.enabledPlugins
+    .filter((plugin) => nextOwners.get(nameKey(plugin.name)) !== pluginIdKey(plugin.id))
+    .map((plugin) => plugin.name);
+}
+
+function nameKey(value: string): string {
+  return value.trim().normalize('NFKC').toLocaleLowerCase('en-US');
+}
+
+/** Rebuilds from the authored package so each build re-applies the engines gate. */
+function lastGoodLocalPackage(
+  projection: PluginSnapshot['localPlugins'][number],
+): PluginSnapshotBuildInputs['localPackages'][number] &
+  Pick<typeof projection, 'id' | 'ownership'> {
+  return {
+    plugin: projection.authoredPlugin ?? projection.plugin,
+    contentDigest: projection.contentDigest,
+    id: projection.id,
+    ownership: projection.ownership,
+    ...(projection.unavailableReason === 'SOURCE_MISSING'
+      ? { unavailableReason: projection.unavailableReason }
+      : {}),
+  };
+}
+
+/**
+ * Clears local grants only once the plugin directory is gone. A package that exists but no
+ * longer reads (a manifest the Agent broke, a field this Host does not know) keeps them, so
+ * fixing it does not silently re-enable what the user switched off.
+ */
+async function pruneRemovedLocalMiniAppPermissions(
+  input: ReadSnapshotInputsOptions,
+  localPackages: readonly { readonly plugin: { readonly name: string } }[],
+): Promise<void> {
+  const scannedNames = new Set(localPackages.map(({ plugin }) => plugin.name));
+  for (const pluginId of input.repository.listLocalMiniAppGrantOwners()) {
+    if (scannedNames.has(pluginId)) continue;
+    const root = input.packageStorage.localPluginRoot(pluginId);
+    if (path.basename(root) === pluginId && (await isExistingLocalPluginDirectory(root))) continue;
+    input.repository.deleteMiniAppGrants(pluginId, 'local');
+  }
 }
 
 async function isExistingLocalPluginDirectory(rootPath: string): Promise<boolean> {

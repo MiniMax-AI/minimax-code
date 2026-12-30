@@ -39,6 +39,7 @@ export interface CreateTuiAppOptions extends TuiUpdateOptions {
     acknowledge?: () => void;
   };
   workspaceDir: string;
+  region?: MavisRegion;
   workspaceRoots?: readonly TuiWorkspaceRoot[];
   homeDir?: string;
   terminal?: Terminal;
@@ -119,6 +120,7 @@ export interface TuiApp {
   resume(): Promise<void>;
   openSession(sessionId: string): Promise<void>;
   continueLatestSession(): Promise<boolean>;
+  showAccountHoldNotice(message: string): void;
   /** Internal startup chrome shown while the embedded Runtime is initializing. */
   setStartupStatus(status?: string): void;
   submit(input: string): Promise<void>;

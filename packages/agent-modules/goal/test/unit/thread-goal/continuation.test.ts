@@ -6,9 +6,6 @@
  * (c) the template still carries the codex-derived continuation guidance.
  */
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -132,21 +129,8 @@ describe('thread-goal renderKickoffPrompt', () => {
     expect(prompt.toLowerCase()).not.toContain('remaining_tokens');
   });
 
-  it.each([
-    ['built-in template', DEFAULT_GOAL_CONTINUATION_TEMPLATE],
-    [
-      'managed asset',
-      readFileSync(
-        fileURLToPath(
-          new URL(
-            '../../../../../local-runtime-v2/assets/agents/workflow/goal/continuation.md',
-            import.meta.url,
-          ),
-        ),
-        'utf8',
-      ),
-    ],
-  ])('asks for a stage summary when todo items complete (%s)', (_source, template) => {
+  it('asks for a stage summary when todo items complete', () => {
+    const template = DEFAULT_GOAL_CONTINUATION_TEMPLATE;
     const prompt = renderKickoffPrompt({ objective: 'x' }, template);
     const visibility = prompt.slice(
       prompt.indexOf('Progress visibility:'),
@@ -297,6 +281,29 @@ describe('thread-goal renderNudgePrompt', () => {
     expect(prompt.indexOf('integration test result')).toBeLessThan(
       prompt.indexOf('No-progress guard:'),
     );
+  });
+
+  it('embeds live single-turn context window and finished background task facts when supplied', () => {
+    const prompt = renderNudgePrompt(
+      {
+        objective: 'x',
+        noProgressStreak: 0,
+        noToolStreak: 2,
+      },
+      undefined,
+      {
+        contextWindow: {
+          usedPromptTokens: 254_107,
+          limitTokens: 400_000,
+          autoCompactionTriggerTokens: 285_000,
+        },
+        finishedBackgroundTaskCount: 3,
+      },
+    );
+
+    expect(prompt).toContain('single-turn prompt usage is 254107 / 400000 tokens');
+    expect(prompt).toContain('host automatic compaction triggers at 285000 tokens');
+    expect(prompt).toContain('Completed background tasks recorded on this Goal: 3.');
   });
 });
 

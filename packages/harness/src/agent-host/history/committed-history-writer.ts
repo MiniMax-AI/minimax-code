@@ -16,6 +16,7 @@ import type {
   TurnHistoryMutationCommit,
 } from './contracts.js';
 import {
+  compactionFailureCode,
   observeCompactionBestEffort,
   readCompactionAttemptId,
   readCompactionLifecycleMetadata,
@@ -535,6 +536,7 @@ export class AgentHostCommittedHistoryWriter {
         context,
         attemptId: metadata.attemptId,
         status: 'failed',
+        errorCode: compactionFailureCode(error),
         compactionId: metadata.compactionId,
         ...(metadata.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
         ...(modelRole === undefined ? {} : { modelRole }),
@@ -575,6 +577,7 @@ export class AgentHostCommittedHistoryWriter {
       context,
       attemptId,
       status: 'failed',
+      errorCode: compactionFailureCode(error),
       ...(metadata ? { compactionId: metadata.compactionId } : {}),
       ...(metadata?.tokenUsage === undefined ? {} : { tokenUsage: metadata.tokenUsage }),
       ...(modelRole === undefined ? {} : { modelRole }),

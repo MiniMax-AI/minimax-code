@@ -69,14 +69,19 @@ export type LibraryRootAgents = readonly string[];
 export interface CatalogVisibility {
   readonly assigned: BunnyAssignedSessions;
   readonly rootAgents: LibraryRootAgents;
+  /** Dispatched task sessions belonging to soft-deleted spaces (excluded even when visible). */
+  readonly excludedSessions?: readonly string[];
 }
 function libraryRootAgentCondition(rootAgents: LibraryRootAgents) {
   return sql`${sessions.agentName} in (select value from json_each(${JSON.stringify(rootAgents)}))`;
 }
-function visibleSessions(db: AppDb, { assigned, rootAgents }: CatalogVisibility) {
+function visibleSessions(db: AppDb, { assigned, rootAgents, excludedSessions }: CatalogVisibility) {
   return and(
     eq(sessions.columnarVersion, 3),
     sql`coalesce(${sessions.purpose}, '') <> 'bunny-initialized'`,
+    excludedSessions && excludedSessions.length > 0
+      ? sql`${sessions.sessionId} not in (select value from json_each(${JSON.stringify(excludedSessions)}))`
+      : undefined,
     or(
       ne(sessions.visibility, 'hidden'),
       assignedByBunnyCondition(assigned),
@@ -94,17 +99,6 @@ function visibleSessions(db: AppDb, { assigned, rootAgents }: CatalogVisibility)
         .where(eq(sessionSideChats.sideSessionId, sessions.sessionId)),
     ),
   );
-}
-export function findArtifactSourceSession(
-  db: AppDb,
-  visibility: CatalogVisibility,
-  sessionId: string,
-) {
-  return db
-    .select()
-    .from(sessions)
-    .where(and(eq(sessions.sessionId, sessionId), visibleSessions(db, visibility)))
-    .get();
 }
 function latestAssets(db: AppDb, visibility: CatalogVisibility) {
   return and(
@@ -271,6 +265,22 @@ function sessionDeliveries(db: AppDb, facts: BunnyCatalogFacts, scope: DeliveryS
   return source.as('catalog');
 }
 
+export function queryMessageDeliveries(
+  db: AppDb,
+  facts: BunnyCatalogFacts,
+  sessionId: string,
+  messageIds: readonly string[],
+): ArtifactCatalogRow[] {
+  const catalog = sessionDeliveries(db, facts, { sessionId });
+  return db
+    .select()
+    .from(catalog)
+    .where(
+      sql`${catalog.messageId} in (select value from json_each(${JSON.stringify(messageIds)}))`,
+    )
+    .all();
+}
+
 /** An imported file has no session: its ID pairs an empty session ID with its asset key. */
 export function findArtifactCatalogRow(
   db: AppDb,
@@ -420,6 +430,8 @@ export function spaceSourceSessions(
   spaceId: string,
   input: BunnyCatalogFacts & { readonly linked: readonly string[] },
 ) {
+  const assignedSet = new Set(input.assigned);
+  const ordinaryLinked = input.linked.filter((id) => !assignedSet.has(id));
   const catalog = sessionDeliveries(db, input, { spaceId });
   const sources = db
     .select({
@@ -431,9 +443,10 @@ export function spaceSourceSessions(
     .from(catalog)
     .where(and(eq(catalog.spaceId, spaceId), ne(catalog.sessionId, '')))
     .groupBy(catalog.sessionId)
-    .all();
+    .all()
+    .filter((row) => !assignedSet.has(row.id));
   const found = new Map(
-    (input.linked.length === 0
+    (ordinaryLinked.length === 0
       ? []
       : db
           .select({
@@ -444,14 +457,14 @@ export function spaceSourceSessions(
           .from(sessions)
           .where(
             and(
-              sql`${sessions.sessionId} in (select value from json_each(${JSON.stringify(input.linked)}))`,
+              sql`${sessions.sessionId} in (select value from json_each(${JSON.stringify(ordinaryLinked)}))`,
               visibleSessions(db, input),
             ),
           )
           .all()
     ).map((row) => [row.id, row]),
   );
-  const linked = input.linked.map((id) => {
+  const linked = ordinaryLinked.map((id) => {
     const row = found.get(id);
     return {
       id,
@@ -473,7 +486,34 @@ export function spaceSourceSessions(
   ];
 }
 
-export function pendingArtifactSessions(db: AppDb, visibility: CatalogVisibility): string[] {
+function spacePendingSessionCondition(facts: BunnyCatalogFacts, spaceId: string) {
+  const linkedToSpace: string[] = [];
+  const linkedElsewhere: string[] = [];
+  for (const [sessionId, linked] of facts.links) {
+    if (linked === spaceId) linkedToSpace.push(sessionId);
+    else linkedElsewhere.push(sessionId);
+  }
+  const inLinked =
+    linkedToSpace.length > 0
+      ? sql`${sessions.sessionId} in (select value from json_each(${JSON.stringify(linkedToSpace)}))`
+      : undefined;
+  if (facts.rootSpaceId !== spaceId) {
+    return inLinked ?? sql`0`;
+  }
+  const unlinkedRoot = and(
+    libraryRootCondition(facts.rootAgents),
+    linkedElsewhere.length > 0
+      ? sql`${sessions.sessionId} not in (select value from json_each(${JSON.stringify(linkedElsewhere)}))`
+      : undefined,
+  );
+  return inLinked ? or(inLinked, unlinkedRoot) : unlinkedRoot;
+}
+
+export function pendingArtifactSessions(
+  db: AppDb,
+  visibility: CatalogVisibility,
+  space?: { readonly facts: BunnyCatalogFacts; readonly spaceId: string },
+): string[] {
   return db
     .select({ sessionId: sessions.sessionId })
     .from(sessions)
@@ -481,6 +521,7 @@ export function pendingArtifactSessions(db: AppDb, visibility: CatalogVisibility
     .where(
       and(
         visibleSessions(db, visibility),
+        space ? spacePendingSessionCondition(space.facts, space.spaceId) : undefined,
         or(
           isNull(sessionAssetIndexState.sessionId),
           ne(sessionAssetIndexState.status, 'ready'),

@@ -130,8 +130,20 @@ export class PiTurnRunner {
    *
    * 返回值只在本轮因网关 content_error 结束时带 `contentReview` 结果，其余情况为空对象。
    */
-  async runTurn<TCtx extends ToolExecutionContext = ToolExecutionContext>(
+  runTurn<TCtx extends ToolExecutionContext = ToolExecutionContext>(
+    rawInput: PiRunTurnInput<TCtx>,
+  ): Promise<RunTurnResult> {
+    const initialMessages = [...(rawInput.history ?? [])];
+    const conversation = turnConversation(rawInput.history);
+    const sanitizedInput: PiRunTurnInput<TCtx> =
+      rawInput.history === undefined ? rawInput : { ...rawInput, history: undefined };
+    return this.executeTurn(sanitizedInput, { initialMessages }, conversation);
+  }
+
+  private async executeTurn<TCtx extends ToolExecutionContext>(
     input: PiRunTurnInput<TCtx>,
+    initialHolder: { initialMessages?: NonNullable<PiRunTurnInput<TCtx>['history']> },
+    conversation: ReturnType<typeof turnConversation>,
   ): Promise<RunTurnResult> {
     // Metrics recorder spans the whole turn; `finish` runs in the outer
     // `finally` so turn totals and busy time stay balanced on every exit path
@@ -151,7 +163,7 @@ export class PiTurnRunner {
         timing: input.turnTiming,
         agentKind: input.agentKind,
         wake: input.wake,
-        conversation: turnConversation(input.history),
+        conversation,
         visibleText: input.turnVisibleText,
         // A run stopped at its tail settles as aborted; only the abort reason tells it yielded.
         isYielded: () => input.isYieldStopped?.() === true || isRunYieldAbort(input.signal?.reason),
@@ -175,13 +187,18 @@ export class PiTurnRunner {
         sessionId: input.sessionId,
         turnId: input.turnId,
       });
-      const turn = newTurn(input, {
-        allocator: this.messageIdAllocator,
-        nowMs: this.now,
-        logger: this.logger,
-        metrics: recorder,
-        ...(llmCapture ? { llmCapture } : {}),
-      });
+      const turn = newTurn(
+        input,
+        {
+          allocator: this.messageIdAllocator,
+          nowMs: this.now,
+          logger: this.logger,
+          metrics: recorder,
+          ...(llmCapture ? { llmCapture } : {}),
+        },
+        initialHolder.initialMessages,
+      );
+      delete initialHolder.initialMessages;
 
       // 步骤 2 —— 宣告 turn 进入 running。写出第一帧 `session.status`
       // RuntimeEvent，让订阅方在任何 LLM / tool 输出到达之前就能看到 turn 启动。
@@ -214,6 +231,9 @@ export class PiTurnRunner {
       }
       recorder.observeAgent(agent, input.toolConfig.tools);
       const history = newHistory(turn, agent);
+      // Both Agent initialState and the history cursor have consumed initialMessages; drop the
+      // reference on turnState so mid-turn compaction can collect the pre-compaction message graph.
+      turn.initialMessages = [];
 
       // 步骤 4 —— 给 Agent 装 hook。tool hook 包裹 tool 执行的前后；LLM hook
       // 包裹每次模型调用，并把 compaction / 消息重写经由 history cursor 回灌。
@@ -270,7 +290,8 @@ export class PiTurnRunner {
       // 被解绑。
       let reason: Awaited<ReturnType<typeof runAgent>>;
       const unbindPreemption = input.llmPreemption?.bind({
-        preempt: () => (turn.preemption.active?.preempt() ? 'preempted' : 'not-streaming'),
+        preempt: (source) =>
+          turn.preemption.active?.preempt(source) ? 'preempted' : 'not-streaming',
       });
       try {
         reason = await runAgent(agent, turn, events.convergeAtIdle, events.dispatch);

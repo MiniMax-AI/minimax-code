@@ -86,6 +86,8 @@ export class EmergencyRebuilds {
     turn: EmergencyTurnScope,
     error: unknown,
   ): Promise<'repaired' | 'not_handled'> {
+    // 账号封控不是配置损坏也不是历史损坏：重做准备只会再撞一次，直接失败。
+    if (this.ports.isUnrepairablePreparationFailure?.(error) === true) return 'not_handled';
     const done = this.preparationRepairs.get(turn.emergency) ?? new Set();
     this.preparationRepairs.set(turn.emergency, done);
     try {

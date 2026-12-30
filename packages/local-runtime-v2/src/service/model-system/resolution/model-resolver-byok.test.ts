@@ -158,6 +158,22 @@ describe('custom BYOK planning', () => {
     ).toBeUndefined();
   });
 
+  it('returns absent for a switched-off model while its enabled sibling still plans', () => {
+    const byok = {
+      custom_provider: {
+        work: {
+          options: { apiKey: 'key', baseURL: 'https://work.example/v1' },
+          models: { model: { enabled: false }, other: { enabled: true } },
+        },
+      },
+    };
+
+    expect(planCustomProviderResolution({ ...planningBase, byok })).toBeUndefined();
+    expect(planCustomProviderResolution({ ...planningBase, modelId: 'other', byok })).toMatchObject(
+      { apiKey: 'key', baseUrl: 'https://work.example/v1' },
+    );
+  });
+
   it('fails closed when custom provider credentials are incomplete', () => {
     const base = {
       provider: 'custom_provider:work',

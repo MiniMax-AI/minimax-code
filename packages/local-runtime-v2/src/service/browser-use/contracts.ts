@@ -1,6 +1,7 @@
 import type { PiAfterToolCallHook, PiBeforeToolCallHook } from '@mavis/agent-core/pi-turn-runner';
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 import type { AgentExtension } from '@mavis/agent-runtime';
+import type { AskQuestionnaireRequest } from '@mavis/shared/questionnaire';
 import type { LocalBrowserAdapter, LocalBrowserToolExposure } from '@mavis/agent-tools/desktop';
 
 import type { BrowserUseMetricsClient } from './browser-use-metrics.js';
@@ -24,7 +25,7 @@ export interface BrowserUseConfigSnapshot {
   readonly browserUseToolingEnabled?: boolean;
   /** False: a Browser call inside run_code gets no automatic post-action screenshot. */
   readonly ptcPostActionScreenshot?: boolean;
-  /** `browser.compactInspect` (on by default): compact page reads, short Browser description and Skill. */
+  /** `browser.compactInspect` (on by default): compact page reads and matching tool description. */
   readonly compactInspect?: boolean;
 }
 
@@ -125,6 +126,7 @@ export interface BrowserUseTurnCapabilityInput {
   readonly turnId: string;
   readonly surface?: 'interactive' | 'task-child' | 'cli';
   readonly workspaceRoot: string;
+  readonly bunnyAssignment?: boolean;
   readonly baseTools: readonly RuntimeTool[];
   readonly allowedExtensionSkillNames?: readonly string[];
   /**
@@ -133,6 +135,13 @@ export interface BrowserUseTurnCapabilityInput {
    * operations, run_script becomes a Browser program.
    */
   readonly ptc?: boolean;
+  /**
+   * The Session's trusted profile keeps operator tools out (a coordinator's main conversation
+   * declares `blockOperatorTools`). Browser is withheld as a whole: no Browser tools, and the
+   * `skill` tool is not wrapped, so the bound Browser Skill cannot be read through this service
+   * either. Absent means the ordinary behaviour.
+   */
+  readonly operatorToolsBlocked?: boolean;
   readonly desktopCapabilities?: {
     readonly plugins?: readonly {
       readonly name: string;
@@ -173,16 +182,19 @@ export interface BrowserUseTurnReminder {
   readonly diagnostic?: Readonly<Record<string, unknown>>;
 }
 
-interface BrowserUseQuestionnaireAdmissionInput {
-  readonly request: {
-    readonly mode?: string;
-    readonly modePayload?: { readonly featureKey?: string };
+export interface BrowserUseQuestionnaireAdmissionInput {
+  readonly session?: { readonly purpose?: string };
+  readonly request: Pick<AskQuestionnaireRequest, 'mode' | 'modePayload' | 'requester'> &
+    Partial<Pick<AskQuestionnaireRequest, 'id' | 'steps'>>;
+  readonly browserHandoff?: {
+    id: string;
+    onBound(finish: () => Promise<void>): void;
   };
 }
 
 interface BrowserUseQuestionnaireAdmissionRejection {
   readonly status: 403;
-  readonly code: 'BROWSER_PLUGIN_MANAGED';
+  readonly code: 'BROWSER_PLUGIN_MANAGED' | 'BROWSER_HANDOFF_UNAVAILABLE';
   readonly message: string;
 }
 
@@ -208,7 +220,10 @@ export interface BrowserUseService {
   builtinSkillDescriptor(): BrowserUseBuiltinSkillDescriptor | undefined;
   admitQuestionnaireRequest(
     input: BrowserUseQuestionnaireAdmissionInput,
-  ): BrowserUseQuestionnaireAdmissionRejection | undefined;
+  ):
+    | BrowserUseQuestionnaireAdmissionRejection
+    | undefined
+    | Promise<BrowserUseQuestionnaireAdmissionRejection | undefined>;
   notifyContextReset(sessionId: string): void;
   clearSession(sessionId: string): void;
   close(): void;

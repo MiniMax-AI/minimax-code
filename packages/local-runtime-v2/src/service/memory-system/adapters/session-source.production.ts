@@ -39,6 +39,8 @@ export interface ProductionSessionSystemPortDeps {
    * next Turn: recall reads as off, exactly like the Session's own recall switch.
    */
   readonly memoryRecallOff?: (session: SessionRecordLike) => Promise<boolean>;
+  /** Whether a hidden root conversation belongs to a bundled coordinator that joins global Memory V2 recall/notes. */
+  readonly isCoordinatorAgent?: (agentName: string) => Promise<boolean> | boolean;
 }
 
 export function createProductionSessionSystemPort(
@@ -83,7 +85,10 @@ export function createProductionSessionSystemPort(
       const projectId = await deps.projects.getSessionProjectId(sessionId);
       const project = projectId === undefined ? undefined : await deps.projects.getById(projectId);
       const agentName = session.agentName.trim();
-      const memoryPolicy = await effectiveMemoryPolicy(session, deps.memoryRecallOff);
+      const [memoryPolicy, rootConversation] = await Promise.all([
+        effectiveMemoryPolicy(session, deps.memoryRecallOff),
+        isUserConversation(session, deps.isCoordinatorAgent),
+      ]);
       return {
         status: 'found',
         sessionId,
@@ -93,7 +98,7 @@ export function createProductionSessionSystemPort(
         workspaceDir: session.workspaceDir || undefined,
         createdAtMs: session.createdAtMs,
         updatedAtMs: session.updatedAtMs,
-        rootConversation: isUserConversation(session),
+        rootConversation,
         ...(memoryPolicy ? { memoryPolicy } : {}),
       };
     },
@@ -192,24 +197,42 @@ async function effectiveMemoryPolicy(
  * 未提升的 SideChat 以 hidden 存储，它仍是用户直接对话的会话；排除它会让 SideChat 缺少记忆工具，
  * 而它从主会话复制来的历史里留有这些工具的调用。
  */
-function isUserConversation(session: SessionRecordLike): boolean {
-  return (
-    // root 仅兼容历史会话；新建用户规划使用 branch。
-    (session.sessionType === 'branch' || session.sessionType === 'root') &&
-    !session.parentSessionId &&
-    session.sessionKind === 'conversation' &&
-    (session.visibility !== 'hidden' || session.sideChatOrigin !== undefined) &&
-    !session.archived &&
-    !session.originCronId
-  );
+async function isUserConversation(
+  session: SessionRecordLike,
+  isCoordinatorAgent: ProductionSessionSystemPortDeps['isCoordinatorAgent'],
+): Promise<boolean> {
+  if (
+    (session.sessionType !== 'branch' && session.sessionType !== 'root') ||
+    Boolean(session.parentSessionId) ||
+    session.sessionKind !== 'conversation' ||
+    session.archived ||
+    Boolean(session.originCronId)
+  ) {
+    return false;
+  }
+  if (session.visibility !== 'hidden' || session.sideChatOrigin !== undefined) {
+    return true;
+  }
+  try {
+    return (await isCoordinatorAgent?.(session.agentName)) === true;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * §2.3.1 抽取候选：未提升的 SideChat 由主会话的冻结副本与临时讨论组成，不作为记忆来源；
+ * §2.3.1 抽取候选：未提升的 SideChat 与隐藏会话（含协调者主对话和无项目任务）不作为自动记忆来源；
  * 提升为可见后按普通顶层对话处理。
  */
 function isCaptureSource(session: SessionRecordLike): boolean {
-  return isUserConversation(session) && session.visibility !== 'hidden';
+  return (
+    session.visibility !== 'hidden' &&
+    (session.sessionType === 'branch' || session.sessionType === 'root') &&
+    !session.parentSessionId &&
+    session.sessionKind === 'conversation' &&
+    !session.archived &&
+    !session.originCronId
+  );
 }
 
 /** 项目标注名：workspace 项目取目录 basename；default 项目不标注（§2.2）。 */

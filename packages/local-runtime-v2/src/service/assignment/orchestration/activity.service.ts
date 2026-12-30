@@ -2,7 +2,7 @@ import path from 'node:path';
 import { ToolCallStatus } from '@mavis/agent-core/protocol';
 import { MsgType, RespDataType } from '@mavis/agent-core/protocol/agent-message';
 import {
-  STALL_NO_PROGRESS,
+  resolveStallNoProgress,
   stallHungWork,
   stallRepeatedError,
 } from '../../coordinator-text/index.js';
@@ -47,6 +47,7 @@ type ActivityRun = {
   progress: number;
   /** Why the run is stalled, written for the user; absent while it makes progress. */
   stallReason?: string;
+  stalledAtMs?: number;
   calls: Map<string, number>;
   recentError?: { tool: string; text: string; count: number };
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -57,6 +58,14 @@ type ActivityRun = {
 
 type StallKind = 'no_progress' | 'repeated_error' | 'hung_work';
 
+export interface AssignmentStallNotification {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly kind: StallKind;
+  readonly reason: string;
+  readonly stalledAtMs: number;
+}
+
 export class AssignmentActivityService {
   private readonly activities = new Map<string, AssignmentActivity>();
   private readonly runs = new Map<string, ActivityRun>();
@@ -64,9 +73,8 @@ export class AssignmentActivityService {
   private eventWrites: Promise<void> = Promise.resolve();
   private readonly unsubscribe: () => void;
   /**
-   * A stall is shown, never reported: it is marked on the task, written to its
-   * history and cleared by the next progress (R5.5). Waiting for an approval
-   * or an answer is not a stall.
+   * A stall is marked on the task, written to its history and cleared by the next progress (R5.5).
+   * Waiting for an approval or an answer is not a stall.
    */
   constructor(
     private readonly options: AssignmentOptions,
@@ -79,6 +87,10 @@ export class AssignmentActivityService {
       readonly sessionId: string;
       readonly detail: string;
     }) => Promise<void>,
+    private readonly stallCallbacks?: {
+      readonly onStall?: (notification: AssignmentStallNotification) => Promise<unknown> | void;
+      readonly onStallCleared?: (sessionId: string) => Promise<unknown> | void;
+    },
   ) {
     this.unsubscribe = options.events.subscribe({
       next: (event) => {
@@ -110,6 +122,10 @@ export class AssignmentActivityService {
   /** Why the task's running round is stalled; undefined while it makes progress. */
   stallReason(id: string): string | undefined {
     return this.runs.get(id)?.stallReason;
+  }
+
+  stalledAtMs(id: string): number | undefined {
+    return this.runs.get(id)?.stalledAtMs;
   }
   async current(id: string): Promise<AssignmentActivity | undefined> {
     const current = this.activities.get(id);
@@ -181,6 +197,10 @@ export class AssignmentActivityService {
     run.progress++;
     if (run.stallReason !== undefined) {
       run.stallReason = undefined;
+      run.stalledAtMs = undefined;
+      if (this.stallCallbacks?.onStallCleared) {
+        this.eventWrites = this.runStallCleared(this.eventWrites, id);
+      }
       this.mark(id);
     }
     this.watchIdle(id, run);
@@ -243,7 +263,12 @@ export class AssignmentActivityService {
     if (this.runs.get(id) !== run || run.stallReason !== undefined) return;
     const quiet = this.options.nowMs() - run.lastProgressAt;
     if (quiet < IDLE_TIMEOUT_MS) return;
-    this.observeQuietRound(id, run, { status, working, quiet });
+    const { state, pendingQuestionCount, activityQuestionCount = pendingQuestionCount } = status;
+    this.observeQuietRound(id, run, {
+      status: { state, pendingQuestionCount: activityQuestionCount },
+      working,
+      quiet,
+    });
   }
   /**
    * The round has been quiet for at least the idle timeout. Work of its own stops counting
@@ -269,7 +294,7 @@ export class AssignmentActivityService {
     }
     if (limit !== undefined && hung)
       this.stall(id, run, 'hung_work', stallHungWork(Math.max(1, Math.round(limit / 60_000))));
-    else this.stall(id, run, 'no_progress', STALL_NO_PROGRESS);
+    else this.stall(id, run, 'no_progress', resolveStallNoProgress());
   }
   /**
    * Whether the round still has work running: a tool call dispatched and not returned, or a
@@ -281,13 +306,46 @@ export class AssignmentActivityService {
   }
   private stall(id: string, run: ActivityRun, kind: StallKind, reason: string): void {
     if (run.stallReason !== undefined) return;
+    const stalledAtMs = this.options.nowMs();
     run.stallReason = reason;
+    run.stalledAtMs = stalledAtMs;
     this.mark(id);
     const key = `${id}:${run.turnId}:stalled:${run.progress}`;
     this.eventWrites = this.recordStall(this.eventWrites, id, kind, key);
+    if (this.stallCallbacks?.onStall) {
+      this.eventWrites = this.runStallNotification(this.eventWrites, {
+        sessionId: id,
+        turnId: run.turnId,
+        kind,
+        reason,
+        stalledAtMs,
+      });
+    }
     // The round's own work never came back. A label alone would leave the task running for
     // ever and holding one of the user's slots, so it closes as done, keeping what it delivered.
     if (kind === 'hung_work') run.hungWork = this.closeHungRound(id, reason);
+  }
+  private async runStallNotification(
+    previous: Promise<void>,
+    notification: AssignmentStallNotification,
+  ): Promise<void> {
+    await previous;
+    try {
+      await this.stallCallbacks?.onStall?.(notification);
+    } catch (error) {
+      this.options.logger.warn(
+        { error, sessionId: notification.sessionId },
+        'Assignment stall notification failed',
+      );
+    }
+  }
+  private async runStallCleared(previous: Promise<void>, sessionId: string): Promise<void> {
+    await previous;
+    try {
+      await this.stallCallbacks?.onStallCleared?.(sessionId);
+    } catch (error) {
+      this.options.logger.warn({ error, sessionId }, 'Assignment stall clear notification failed');
+    }
   }
   private async closeHungRound(id: string, detail: string): Promise<void> {
     try {

@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
-import { getRuntimePresetKey, resolveModelAvailability } from '@mavis/config';
+import {
+  getConfig,
+  getRuntimePresetKey,
+  isBackgroundTelemetryDisabled,
+  resolveModelAvailability,
+} from '@mavis/config';
 import { logger as runtimeLogger } from '@mavis/shared/local-runtime-logging';
 import {
   SUBAGENT_MODEL_RULES_CONFIG_KEY,
@@ -46,6 +51,7 @@ export type SubagentModelRuleReason =
   | 'config_unavailable'
   | 'no_rule_match'
   | 'target_agent_has_model'
+  | 'target_agent_follows_parent'
   | 'task_specified_model'
   | 'target_unavailable'
   | 'error';
@@ -213,25 +219,31 @@ export function readSubagentModelRules(
 }
 
 /**
- * Applies the trigger conditions in order. Every non-substituting outcome keeps
- * today's inheritance, and names why.
+ * Applies the trigger conditions in order: an explicit task model, then the
+ * target Agent's own tier, then the configuration, then the rules. Every
+ * non-substituting outcome keeps today's inheritance, and names why.
  */
 export function decideSubagentModelRule(input: {
   readonly rules: ParsedSubagentModelRules;
   readonly catalog: SubagentModelRuleCatalog;
   /** `undefined` = the target Agent is Auto. */
   readonly targetAgentModel?: string;
+  /** The target Agent is the Follow tier: no rule ever applies to it. */
+  readonly targetAgentFollowsParent?: boolean;
   /** `undefined` = the task call wrote no model. */
   readonly taskModel?: string;
   readonly parentModel?: string;
 }): SubagentModelRuleDecision {
-  if (input.rules.state !== 'present') return { decision: 'kept', reason: 'config_unavailable' };
-  if (input.targetAgentModel !== undefined) {
-    return { decision: 'kept', reason: 'target_agent_has_model' };
-  }
   if (input.taskModel !== undefined) {
     return { decision: 'kept', reason: 'task_specified_model' };
   }
+  if (input.targetAgentModel !== undefined) {
+    return { decision: 'kept', reason: 'target_agent_has_model' };
+  }
+  if (input.targetAgentFollowsParent === true) {
+    return { decision: 'kept', reason: 'target_agent_follows_parent' };
+  }
+  if (input.rules.state !== 'present') return { decision: 'kept', reason: 'config_unavailable' };
   const rule = matchSubagentModelRule(input.rules.rules, input.parentModel);
   if (!rule) return { decision: 'kept', reason: 'no_rule_match' };
   if (!input.catalog.isAvailable(rule.targetModel)) {
@@ -278,7 +290,12 @@ export function createSubagentModelRuleRuntime(
     options.store ??
     createCommonConfigStore({
       keys: [SUBAGENT_MODEL_RULES_CONFIG_KEY],
-      ...(options.fetchValues ? { fetchValues: options.fetchValues } : {}),
+      ...(options.fetchValues
+        ? { fetchValues: options.fetchValues }
+        : {
+            remoteRefreshEnabled: () =>
+              !isBackgroundTelemetryDisabled(options.config ? options.config() : getConfig()),
+          }),
       onRefresh: (values) => logIfChanged(parseFetched(values)),
     });
   store.start();

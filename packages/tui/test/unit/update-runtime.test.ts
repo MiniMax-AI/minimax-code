@@ -1,5 +1,6 @@
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -144,14 +145,17 @@ fs.writeFileSync(path.join(root, 'node_modules/better-sqlite3/index.js'), ${JSON
     mkdirSync(path.dirname(npmCli), { recursive: true });
     mkdirSync(brewBin, { recursive: true });
     writeFileSync(npm, '#!/bin/sh\nexit 42\n', { mode: 0o755 });
-    writeFileSync(pinnedNode, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, { mode: 0o755 });
+    writeFileSync(pinnedNode, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
+      mode: 0o755,
+    });
     const packageRoot = path.join(
       prefix,
       'releases',
       '1.2.3',
       'lib',
       'node_modules',
-      '@minimax-ai', 'code',
+      '@minimax-ai',
+      'code',
     );
     mkdirSync(packageRoot, { recursive: true });
     writeFileSync(
@@ -275,6 +279,240 @@ fs.writeFileSync(path.join(root, 'node_modules/better-sqlite3/index.js'), 'modul
     expect(result.launcher).not.toContain('/Cellar/');
   });
 
+  it('heals receipts and launchers when mise upgrades Node and prunes the old version (#733)', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'mcode-update-runtime-'));
+    roots.push(root);
+    const writeStandaloneNodeWrapper = (target: string) => {
+      mkdirSync(path.dirname(target), { recursive: true });
+      writeFileSync(target, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
+        mode: 0o755,
+      });
+    };
+    const miseRoot = path.join(realpathSync(root), '.local', 'share', 'mise');
+    const upgradedInstall = path.join(miseRoot, 'installs', 'node', '26.15.1');
+    writeStandaloneNodeWrapper(path.join(upgradedInstall, 'bin', 'node'));
+    const npmCli = path.join(upgradedInstall, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    mkdirSync(path.dirname(npmCli), { recursive: true });
+    writeFileSync(npmCli, FAKE_NPM_CLI, { mode: 0o755 });
+    symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(upgradedInstall, 'bin', 'npm'));
+    const prunedInstall = path.join(miseRoot, 'installs', 'node', '26.13.1');
+
+    const result = await runNpmPrefixUpdate(root, path.join(prunedInstall, 'bin', 'node'), {
+      npmExecutable: path.join(prunedInstall, 'bin', 'npm'),
+    });
+    expect(result.outcome).toMatchObject({ applied: true });
+    expect(result.receiptNode).toBe(path.join(upgradedInstall, 'bin', 'node'));
+    expect(result.receiptNpm).toBe(path.join(upgradedInstall, 'bin', 'npm'));
+    const releaseLauncher = path.join(result.prefix, 'releases', '1.2.4', '.mcode-launcher');
+    expect(spawnSync(releaseLauncher, ['--version']).stdout.toString()).toBe('1.2.4\n');
+
+    // Simulate a subsequent nvm/mise upgrade + prune with unsupported 22.10.0 / 22.18.0 alongside 26.16.0
+    const nextInstall = path.join(miseRoot, 'installs', 'node', '26.16.0');
+    writeStandaloneNodeWrapper(path.join(nextInstall, 'bin', 'node'));
+    rmSync(upgradedInstall, { recursive: true, force: true });
+    const afterPrune = spawnSync(releaseLauncher, ['--version'], {
+      env: { ...process.env, PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+    });
+    expect(afterPrune.status).toBe(0);
+    expect(afterPrune.stdout).toBe('1.2.4\n');
+  });
+
+  it('completes inspect and apply when install.json directly records a live script shims/npm and skips unsupported 22.10/22.18 or cross-major shims (#733)', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'mcode-update-shims-'));
+    roots.push(root);
+    const realRoot = realpathSync(root);
+    const asdfRoot = path.join(realRoot, '.asdf');
+    const hostMajor = process.versions.node.split('.')[0]!;
+    const crossMajor = hostMajor === '22' ? '24' : '22';
+
+    // Actual active Node toolchain lives behind shims/node (e.g. custom ASDF_DATA_DIR, same major)
+    const activeToolchain = path.join(
+      realRoot,
+      'custom-asdf-data',
+      'installs',
+      'nodejs',
+      `${hostMajor}.91.0`,
+    );
+    const activeNode = path.join(activeToolchain, 'bin', 'node');
+    const activeNpm = path.join(activeToolchain, 'bin', 'npm');
+    const activeNpmCli = path.join(
+      activeToolchain,
+      'lib',
+      'node_modules',
+      'npm',
+      'bin',
+      'npm-cli.js',
+    );
+    mkdirSync(path.dirname(activeNode), { recursive: true });
+    mkdirSync(path.dirname(activeNpmCli), { recursive: true });
+    const preload = path.join(realRoot, 'set-active-execpath.cjs');
+    writeFileSync(
+      preload,
+      `Object.defineProperty(process, 'execPath', { value: ${JSON.stringify(activeNode)} });\n`,
+    );
+    writeFileSync(
+      activeNode,
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} --require ${JSON.stringify(preload)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(activeNpmCli, FAKE_NPM_CLI, { mode: 0o755 });
+    symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', activeNpm);
+
+    const shimNode = path.join(asdfRoot, 'shims', 'node');
+    const shimNpm = path.join(asdfRoot, 'shims', 'npm');
+    mkdirSync(path.dirname(shimNode), { recursive: true });
+    // Shim delegates via a custom manager helper command on user's PATH (outside /usr/bin:/bin)
+    const customManagerBin = path.join(realRoot, 'custom-manager-cli');
+    mkdirSync(customManagerBin, { recursive: true });
+    writeFileSync(
+      path.join(customManagerBin, 'fake-asdf-exec'),
+      `#!/bin/sh\nexec ${JSON.stringify(activeNode)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(shimNode, '#!/bin/sh\nexec fake-asdf-exec "$@"\n', { mode: 0o755 });
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${customManagerBin}:${prevPath ?? '/usr/bin:/bin'}`;
+    // Live plain script shim directly recorded in install.json with no adjacent npm-cli.js
+    writeFileSync(shimNpm, '#!/bin/sh\necho "raw script shim" >&2\nexit 88\n', { mode: 0o755 });
+
+    const prunedInstall = path.join(asdfRoot, 'installs', 'nodejs', `${hostMajor}.90.0`);
+    const result = await runNpmPrefixUpdate(root, path.join(prunedInstall, 'bin', 'node'), {
+      npmExecutable: shimNpm,
+    });
+    expect(result.outcome).toMatchObject({ applied: true });
+    // Pins the healed release directly to the concrete versioned binary (never dynamic shims/node) so
+    // switching shims/node to an unsupported project Node 20 later cannot break MCode startup!
+    expect(result.receiptNode).toBe(activeNode);
+    expect(result.receiptNpm).toBe(activeNpm);
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    // Also verify CLI startup process registration does not invoke shims/node synchronously
+    const probeMarker = path.join(realRoot, 'shim-probed-on-startup');
+    writeFileSync(
+      shimNode,
+      `#!/bin/sh\necho x >> ${JSON.stringify(probeMarker)}\necho "project node 20" >&2\nexit 97\n`,
+      { mode: 0o755 },
+    );
+    // Even when install.json points to a pruned directory + script shim, CLI startup registration never spawns shims/node,
+    // and a full resolveMcodeNpmPrefixInstall read probes a failing shim at most ONCE (never 3x).
+    const savedReceipt = readFileSync(path.join(result.prefix, 'install.json'), 'utf8');
+    writeFileSync(
+      path.join(result.prefix, 'install.json'),
+      JSON.stringify({
+        ...JSON.parse(savedReceipt),
+        nodeExecutable: path.join(prunedInstall, 'bin', 'node'),
+        npmExecutable: shimNpm,
+      }),
+    );
+    const entry124 = path.join(
+      result.prefix,
+      'releases',
+      '1.2.4',
+      'lib',
+      'node_modules',
+      '@minimax-ai',
+      'code',
+      'cli.js',
+    );
+    const { registerMcodePrefixProcess } = await import('../../src/update/prefix-update.js');
+    const unregister = registerMcodePrefixProcess(entry124);
+    unregister?.();
+    expect(existsSync(probeMarker)).toBe(false);
+    resolveMcodeNpmPrefixInstall(entry124);
+    expect(readFileSync(probeMarker, 'utf8').trim().split('\n')).toHaveLength(1);
+    // When npm is unrecoverable in an owned npm-prefix, detectMcodeInstallSource returns 'unsupported' instead of 'npm-global'
+    rmSync(shimNpm, { force: true });
+    const { detectMcodeInstallSource } = await import('../../src/update/install-source.js');
+    await expect(
+      detectMcodeInstallSource({
+        installRoot: path.join(realRoot, 'not-managed'),
+        packageRoot: () => path.dirname(entry124),
+        prefixInstall: () => resolveMcodeNpmPrefixInstall(entry124),
+      }),
+    ).resolves.toBe('unsupported');
+    writeFileSync(path.join(result.prefix, 'install.json'), savedReceipt);
+    const healedLauncher = path.join(result.prefix, 'releases', '1.2.4', '.mcode-launcher');
+    expect(spawnSync(healedLauncher, ['--version'], { encoding: 'utf8' }).stdout).toBe('1.2.4\n');
+
+    // Populate unsupported 22.10.0 and 22.18.0 siblings alongside supported 22.20.0; verify Unix
+    // launcher skips unsupported 22.x and picks 22.20.0, and refuses a cross-major shim when no 22.x exists.
+    for (const badVer of ['22.10.0', '22.18.0']) {
+      const badNode = path.join(asdfRoot, 'installs', 'nodejs', badVer, 'bin', 'node');
+      mkdirSync(path.dirname(badNode), { recursive: true });
+      writeFileSync(badNode, '#!/bin/sh\necho "unsupported old node" >&2\nexit 99\n', {
+        mode: 0o755,
+      });
+    }
+    const v2220Node = path.join(asdfRoot, 'installs', 'nodejs', '22.20.0', 'bin', 'node');
+    mkdirSync(path.dirname(v2220Node), { recursive: true });
+    writeFileSync(v2220Node, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
+      mode: 0o755,
+    });
+    // Rewrite a version-manager release launcher to pin missing 22.19.0
+    const vmUpdateRoot = mkdtempSync(path.join(os.tmpdir(), 'mcode-update-vm-launcher-'));
+    roots.push(vmUpdateRoot);
+    const vmNode = path.join(asdfRoot, 'installs', 'nodejs', `${hostMajor}.92.0`, 'bin', 'node');
+    const vmNpm = path.join(asdfRoot, 'installs', 'nodejs', `${hostMajor}.92.0`, 'bin', 'npm');
+    const vmNpmCli = path.join(
+      asdfRoot,
+      'installs',
+      'nodejs',
+      `${hostMajor}.92.0`,
+      'lib',
+      'node_modules',
+      'npm',
+      'bin',
+      'npm-cli.js',
+    );
+    mkdirSync(path.dirname(vmNode), { recursive: true });
+    mkdirSync(path.dirname(vmNpmCli), { recursive: true });
+    writeFileSync(vmNode, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`, {
+      mode: 0o755,
+    });
+    writeFileSync(vmNpmCli, FAKE_NPM_CLI, { mode: 0o755 });
+    symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', vmNpm);
+    const vmResult = await runNpmPrefixUpdate(vmUpdateRoot, vmNode, { npmExecutable: vmNpm });
+    const pinnedLauncher = path.join(vmResult.prefix, 'releases', '1.2.4', '.mcode-launcher');
+    const missing2219 = path.join(asdfRoot, 'installs', 'nodejs', '22.19.0', 'bin', 'node');
+    writeFileSync(
+      pinnedLauncher,
+      readFileSync(pinnedLauncher, 'utf8').replace(`node='${vmNode}'`, `node='${missing2219}'`),
+      { mode: 0o700 },
+    );
+    const fallbackRun = spawnSync(pinnedLauncher, ['--version'], {
+      env: { ...process.env, PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+    });
+    expect(fallbackRun.status).toBe(0);
+    expect(fallbackRun.stdout).toBe('1.2.4\n');
+
+    // When all supported same-major installs are removed and shims/node belongs to a different major,
+    // the launcher fails closed with exit 127 instead of loading native addons under another Node ABI.
+    rmSync(path.join(asdfRoot, 'installs', 'nodejs', '22.20.0'), { recursive: true, force: true });
+    const missingCrossMajor = path.join(
+      asdfRoot,
+      'installs',
+      'nodejs',
+      `${crossMajor}.19.0`,
+      'bin',
+      'node',
+    );
+    writeFileSync(
+      pinnedLauncher,
+      readFileSync(pinnedLauncher, 'utf8').replace(
+        `node='${missing2219}'`,
+        `node='${missingCrossMajor}'`,
+      ),
+      { mode: 0o700 },
+    );
+    const crossMajorRun = spawnSync(pinnedLauncher, ['--version'], {
+      env: { ...process.env, PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+    });
+    expect(crossMajorRun.status).toBe(127);
+  });
+
   it('falls back to the running Node when the receipt Node is unusable', async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'mcode-update-runtime-'));
     roots.push(root);
@@ -298,7 +536,8 @@ fs.writeFileSync(path.join(root, 'node_modules/better-sqlite3/index.js'), 'modul
       '1.0.0',
       'lib',
       'node_modules',
-      '@minimax-ai', 'code',
+      '@minimax-ai',
+      'code',
       'cli.js',
     );
     for (const entry of [legacyEntry, versionedEntry]) {
@@ -411,7 +650,8 @@ async function runNpmPrefixUpdate(
     '1.2.3',
     'lib',
     'node_modules',
-    '@minimax-ai', 'code',
+    '@minimax-ai',
+    'code',
   );
   mkdirSync(packageRoot, { recursive: true });
   writeFileSync(

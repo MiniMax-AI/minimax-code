@@ -36,7 +36,8 @@ export interface SessionRecoveryServiceOptions {
   readonly sessions: Pick<SessionRepository, 'listStalePiSessions' | 'update'> &
     Partial<Pick<SessionRepository, 'get'>>;
   /** Existing display and canonical stores, used only to close interrupted PTC turns. */
-  readonly messages?: Pick<MessageRepository, 'list' | 'upsert'>;
+  readonly messages?: Pick<MessageRepository, 'list' | 'upsert'> &
+    Partial<Pick<MessageRepository, 'listTurn'>>;
   readonly canonicalHistory?: Pick<SessionSystemCanonicalHistoryProvider, 'readActive' | 'append'> &
     Partial<Pick<SessionSystemCanonicalHistoryProvider, 'bindBeforeSettledRead'>>;
   readonly batchSize?: number;

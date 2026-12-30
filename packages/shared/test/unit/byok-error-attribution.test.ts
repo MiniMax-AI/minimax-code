@@ -24,6 +24,34 @@ describe('BYOK error attribution', () => {
     });
   });
 
+  it('retains the MiniMax route without changing the provider or its detail in a restored snapshot', () => {
+    const providerId = 'custom_provider:work';
+    const detail = '402 insufficient balance (1008)';
+    const raw = formatByokErrorAttribution({
+      providerId,
+      detail,
+      errorCode: 50110,
+      viaMiniMaxApi: true,
+    });
+    const message = parseByokErrorAttribution(raw)?.message;
+    for (const text of [raw, message, raw.slice(0, raw.indexOf('"errorSource"'))]) {
+      expect(parseByokErrorAttribution(text)).toMatchObject({
+        errorProviderId: providerId,
+        errorDetail: detail,
+        viaMiniMaxApi: true,
+      });
+      expect(byokProviderErrorDetail(text)).toBe(detail);
+    }
+    expect(
+      parseByokErrorAttribution(
+        raw.replace(
+          '"errorProviderId":"custom_provider:work"',
+          '"errorProviderId":"custom_provider:other"',
+        ),
+      )?.viaMiniMaxApi,
+    ).toBeUndefined();
+  });
+
   it('treats an attribution behind an [Error] prefix or spaces as already attributed', () => {
     const text = formatByokErrorAttribution({
       errorCode: 50111,

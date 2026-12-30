@@ -5,6 +5,7 @@ import {
 } from '../build-info.js';
 import type { RawTuiExecOptions } from '../headless/invocation.js';
 import type { MavisRegion } from '@mavis/config';
+import type { LoginAccountHoldCheck } from './auth-command.js';
 import { createTuiProgram, type TuiInteractiveLaunchRequest } from './program.js';
 import type { McodeProviderCliRequest } from './provider-command.js';
 import type { McodePluginCliRequest } from '../plugin/contract.js';
@@ -60,11 +61,12 @@ export interface RunTuiCliDependencies {
     systemPromptOverrides?: SystemPromptOverrides,
     ptc?: boolean,
     profile?: string,
+    config?: string,
   ) => Promise<void>;
   readonly runLogin?: (
     region?: MavisRegion,
     openBrowser?: boolean,
-    lane?: string,
+    accountHoldCheck?: LoginAccountHoldCheck,
   ) => Promise<string>;
   readonly runLogout?: (region?: MavisRegion) => Promise<string>;
   readonly runUpdate?: (version: string) => Promise<void>;
@@ -118,7 +120,7 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
     await createProgram({
       version: MINIMAX_CODE_VERSION,
       allowStartupEnvironmentSelection: dependencies.allowStartupEnvironmentSelection,
-      exposeBunny: dependencies.exposeBunny ?? dependencies.allowStartupEnvironmentSelection,
+      exposeBunny: dependencies.exposeBunny ?? true,
       exposeManagedBackendLane: shouldExposeTuiManagedBackendLane(),
       exposeAdvisor: isMcodeInternalFeatureReleased('advisor'),
       launchTui: async ({
@@ -165,20 +167,22 @@ export async function runTuiCli(dependencies: RunTuiCliDependencies = {}): Promi
         );
         completedCommandExitMode = 'natural';
       },
-      runAcp: async (lane, systemPromptOverrides, ptc, profile) => {
+      runAcp: async (lane, systemPromptOverrides, ptc, profile, config) => {
         const runAcp = dependencies.runAcp ?? defaultRunAcp;
-        await (profile !== undefined
-          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc, profile)
-          : ptc !== undefined
-            ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc)
-            : systemPromptOverrides
-              ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
-              : runAcp(MINIMAX_CODE_VERSION, lane));
+        await (config !== undefined
+          ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc, profile, config)
+          : profile !== undefined
+            ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc, profile)
+            : ptc !== undefined
+              ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides, ptc)
+              : systemPromptOverrides
+                ? runAcp(MINIMAX_CODE_VERSION, lane, systemPromptOverrides)
+                : runAcp(MINIMAX_CODE_VERSION, lane));
         completedCommandExitMode = 'natural';
       },
-      runLogin: async (region, openBrowser, lane) => {
+      runLogin: async (region, openBrowser, accountHoldCheck) => {
         const runLogin = dependencies.runLogin ?? defaultRunLogin;
-        processRef.stdout.write(`${await runLogin(region, openBrowser, lane)}\n`);
+        processRef.stdout.write(`${await runLogin(region, openBrowser, accountHoldCheck)}\n`);
         completedCommandExitMode = 'natural';
       },
       runLogout: async (region) => {
@@ -317,24 +321,27 @@ async function defaultRunAcp(
   systemPromptOverrides?: SystemPromptOverrides,
   ptc?: boolean,
   profile?: string,
+  config?: string,
 ): Promise<void> {
   const { runTuiAcpCommand } = await import('./run-acp-command.js');
-  await (profile !== undefined
-    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc, profile)
-    : ptc !== undefined
-      ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc)
-      : systemPromptOverrides
-        ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
-        : runTuiAcpCommand(version, {}, lane));
+  await (config !== undefined
+    ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc, profile, config)
+    : profile !== undefined
+      ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc, profile)
+      : ptc !== undefined
+        ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides, ptc)
+        : systemPromptOverrides
+          ? runTuiAcpCommand(version, {}, lane, systemPromptOverrides)
+          : runTuiAcpCommand(version, {}, lane));
 }
 
 async function defaultRunLogin(
   region?: MavisRegion,
   openBrowser = true,
-  lane?: string,
+  accountHoldCheck?: LoginAccountHoldCheck,
 ): Promise<string> {
   const { runTuiLogin } = await import('./auth-command.js');
-  return runTuiLogin({ region, openBrowser, lane });
+  return runTuiLogin({ region, openBrowser, accountHoldCheck });
 }
 
 async function defaultRunLogout(region?: MavisRegion): Promise<string> {
@@ -346,6 +353,7 @@ async function defaultRunUpdate(version: string): Promise<void> {
   const { runMcodeUpdate } = await import('./update.js');
   await runMcodeUpdate(version);
 }
+
 
 async function defaultRunProvider(
   request: McodeProviderCliRequest,

@@ -7,6 +7,11 @@ export interface SessionInputSummaryMessageHead {
   readonly contentHead?: string;
 }
 
+export interface SessionInputSummaryTurnEndAnchor {
+  readonly msgId: string;
+  readonly timestamp: number;
+}
+
 export interface SessionInputSummaryArtifact {
   readonly messageId: string;
   readonly messageCreatedAtMs: number;
@@ -21,7 +26,10 @@ export interface SessionInputSummaryArtifact {
 
 export interface SessionInputSummary {
   readonly userInput: SessionInputSummaryMessageHead;
+  /** Latest non-special assistant row with non-empty navigation text (Desktop preview). */
   readonly assistantResponse?: SessionInputSummaryMessageHead;
+  /** Latest non-special assistant row in the interval regardless of text (CLI/TUI Fork boundary). */
+  readonly turnEndAssistant?: SessionInputSummaryTurnEndAnchor;
   readonly artifacts: readonly SessionInputSummaryArtifact[];
   readonly fileChangeCount: number;
 }
@@ -33,10 +41,16 @@ export interface SessionInputSummaryPage {
   readonly nextCursor?: string;
 }
 
+export interface SessionInputSummaryReadTelemetry {
+  readonly scannedRows: number;
+  readonly dataJsonBytes: number;
+}
+
 export interface SessionInputSummaryListInput {
   readonly sessionId: string;
   readonly limit?: number;
   readonly before?: string;
+  readonly onTelemetry?: (telemetry: SessionInputSummaryReadTelemetry) => void;
 }
 
 export interface SessionInputNavigationDiff {
@@ -45,7 +59,10 @@ export interface SessionInputNavigationDiff {
 }
 
 export interface SessionInputNavigationDiffReader {
-  listSessionDiffs(sessionId: string): Promise<readonly SessionInputNavigationDiff[]>;
+  listSessionDiffs(
+    sessionId: string,
+    assistantMessageIds?: readonly string[],
+  ): Promise<readonly SessionInputNavigationDiff[]>;
 }
 
 export interface SessionInputSummaryReadiness {

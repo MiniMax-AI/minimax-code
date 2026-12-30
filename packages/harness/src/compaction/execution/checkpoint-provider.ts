@@ -1,5 +1,3 @@
-import { Buffer } from 'node:buffer';
-
 import type { AgentMessage, StreamFn, ThinkingLevel } from '@earendil-works/pi-agent-core';
 import { isContextOverflow, type AssistantMessage, type UserMessage } from '@earendil-works/pi-ai';
 import {
@@ -25,8 +23,6 @@ import {
 } from '@mavis/context-manager';
 
 import type { CheckpointSession } from '../algorithm/compact-context.js';
-import type { PromptSnapshotSource } from '@mavis/agent-core/prompt-read';
-
 import type { ContextCompactionHooks } from '../host-contracts.js';
 import type { CheckpointGeneration } from '../algorithm/checkpoint-format.js';
 import {
@@ -41,8 +37,8 @@ import {
   buildCheckpointControl,
   buildSharedPrefixCheckpointControl,
   CHECKPOINT_SYSTEM_PROMPT,
-  CHECKPOINT_SYSTEM_PROMPT_KEY,
 } from './checkpoint-prompt.js';
+import { serializedContextWithMessagesBytes } from './local-context-footprint.js';
 import {
   buildSharedPrefixCheckpointContext,
   sharedPrefixToolCallFallback,
@@ -102,7 +98,7 @@ export function checkpointGenerationObservers(
 export async function createCheckpointSession(
   options: CheckpointSessionOptions,
 ): Promise<CheckpointSession> {
-  const protocol = await readCheckpointSystemPrompt(options.promptSnapshots);
+  const protocol = CHECKPOINT_SYSTEM_PROMPT;
   const withBudget = (input: Omit<CheckpointProviderInput, 'maxOutputTokens'>) => ({
     ...input,
     maxOutputTokens: options.maxOutputTokens,
@@ -138,7 +134,6 @@ interface CheckpointProviderOptions {
   readonly apiKey?: NonNullable<Parameters<StreamFn>[2]>['apiKey'];
   readonly headers?: Readonly<Record<string, string>>;
   readonly payloadTransform?: NonNullable<Parameters<StreamFn>[2]>['onPayload'];
-  readonly promptSnapshots?: PromptSnapshotSource;
   readonly onRequestSettled?: (event: LLMRequestSettledEvent) => void;
   /** Absent: every request uses the isolated checkpoint shape. */
   readonly sharedPrefix?: CheckpointSharedPrefix;
@@ -554,7 +549,10 @@ function fitsCheckpointRequest(
     return false;
   }
   if (options.maxSerializedInputBytes === undefined) return true;
-  return Buffer.byteLength(strictStringify(context), 'utf8') <= options.maxSerializedInputBytes;
+  return (
+    serializedContextWithMessagesBytes(context, 'Checkpoint request must be JSON serializable.') <=
+    options.maxSerializedInputBytes
+  );
 }
 
 /**
@@ -570,7 +568,10 @@ function measureCheckpointRequest(
 } {
   return {
     inputTokens: estimateCheckpointInputTokens(context, model),
-    serializedBytes: Buffer.byteLength(strictStringify(context), 'utf8'),
+    serializedBytes: serializedContextWithMessagesBytes(
+      context,
+      'Checkpoint request must be JSON serializable.',
+    ),
   };
 }
 
@@ -612,18 +613,6 @@ function validatePositiveSafeInteger(value: number, field: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`Checkpoint ${field} must be a positive safe integer.`);
   }
-}
-
-async function readCheckpointSystemPrompt(source?: PromptSnapshotSource): Promise<string> {
-  if (!source) return CHECKPOINT_SYSTEM_PROMPT;
-  const snapshot = await source.capture();
-  const current = await source.read(snapshot, CHECKPOINT_SYSTEM_PROMPT_KEY);
-  if (current.kind === 'found') return current.content;
-  if (current.kind === 'missing') return CHECKPOINT_SYSTEM_PROMPT;
-
-  const builtinSnapshot = await source.captureBuiltin();
-  const fallback = await source.read(builtinSnapshot, CHECKPOINT_SYSTEM_PROMPT_KEY);
-  return fallback.kind === 'found' ? fallback.content : CHECKPOINT_SYSTEM_PROMPT;
 }
 
 /**

@@ -153,15 +153,18 @@ export function createSubagentExecutionEvents(options: {
       if (status !== 'started' && !origin) return;
       const session = await options.sessions.get(sessionId);
       if (!isDispatchedChild(session, sessionId)) return;
-      const modelFields = await resolveChildModelFactFields(options.sessions, sessionId, session);
+      const childFields = await resolveChildExecutionFactFields(
+        options.sessions,
+        sessionId,
+        session,
+      );
       await write({
         eventType: 'subagent.execution',
         parent_session_id: session.parentSessionId,
         child_session_id: sessionId,
         turn_id: turnId,
-        agent_name: session.agentName,
         status,
-        ...modelFields,
+        ...childFields,
       });
     },
     recover: async (sessionId) => {
@@ -206,32 +209,67 @@ function fallbackSessionModelKey(effectiveModel: string | null | undefined): str
   return sourceQualifiedModel(effectiveModel) ?? (effectiveModel?.trim() || undefined);
 }
 
-async function resolveChildModelFactFields(
+function definitionIdentityFields(
+  def: Awaited<ReturnType<SessionRepository['getSessionAgentDefinition']>>,
+  fallbackAgentName: string,
+): Pick<
+  ExecutionFact,
+  'agent_name' | 'agent_display_name' | 'plugin_name' | 'plugin_icon_url' | 'plugin_dark_icon_url'
+> {
+  const current = def?.definition.definitionVersion === 2 ? def.definition : undefined;
+  const pluginSource = current?.pluginSource;
+  if (!pluginSource) {
+    return { agent_name: current?.exactOwnerName?.trim() || fallbackAgentName };
+  }
+  return {
+    agent_name: current.exactOwnerName,
+    plugin_name: pluginSource.pluginName,
+    ...(pluginSource.displayName ? { agent_display_name: pluginSource.displayName } : {}),
+    ...(pluginSource.iconUrl ? { plugin_icon_url: pluginSource.iconUrl } : {}),
+    ...(pluginSource.darkIconUrl ? { plugin_dark_icon_url: pluginSource.darkIconUrl } : {}),
+  };
+}
+
+async function resolveChildExecutionFactFields(
   sessions: Pick<SessionRepository, 'get'> &
     Partial<Pick<SessionRepository, 'getSessionAgentDefinition'>>,
   sessionId: string,
   session: NonNullable<Awaited<ReturnType<SessionRepository['get']>>> & {
     readonly parentSessionId: string;
   },
-): Promise<Pick<ExecutionFact, 'sub_model' | 'parent_model' | 'sub_model_source'>> {
+): Promise<
+  Pick<
+    ExecutionFact,
+    | 'agent_name'
+    | 'agent_display_name'
+    | 'plugin_name'
+    | 'plugin_icon_url'
+    | 'plugin_dark_icon_url'
+    | 'sub_model'
+    | 'parent_model'
+    | 'sub_model_source'
+  >
+> {
   try {
     const [childDef, parentSession, parentDef] = await Promise.all([
       sessions.getSessionAgentDefinition?.(sessionId),
       sessions.get(session.parentSessionId),
       sessions.getSessionAgentDefinition?.(session.parentSessionId),
     ]);
+    const identity = definitionIdentityFields(childDef, session.agentName);
     const child = definitionModelKey(childDef);
     const parent = definitionModelKey(parentDef);
     const subModel = child.modelKey ?? fallbackSessionModelKey(session.effectiveModel);
     const parentModel = parent.modelKey ?? fallbackSessionModelKey(parentSession?.effectiveModel);
     return {
+      ...identity,
       ...(subModel ? { sub_model: subModel } : {}),
       ...(parentModel ? { parent_model: parentModel } : {}),
       ...(child.modelSource ? { sub_model_source: child.modelSource } : {}),
     };
   } catch {
-    // Model display fields are observational and must never block execution facts.
-    return {};
+    // Observational metadata must never block execution facts.
+    return { agent_name: session.agentName };
   }
 }
 

@@ -40,8 +40,9 @@ function ruleMatches(
   if (!permissionToolMatches(rule.ruleValue.toolName, toolName)) return false;
   const matcher = rule.ruleValue.matcher;
   if (matcher) return structuredMatcherMatches(matcher, toolName, input);
-  const content = rule.ruleValue.ruleContent;
-  if (!content) return true;
+  const rawContent = rule.ruleValue.ruleContent;
+  if (!rawContent) return true;
+  const content = normalizeRulePatternForInput(input, rawContent);
   const target = permissionInputTarget(toolName, input);
   if (!target) return false;
   if (target === content) return true;
@@ -60,16 +61,17 @@ function structuredMatcherMatches(
   if (matcher.kind === 'tool') return true;
   const target = permissionInputTarget(toolName, input);
   if (!target) return false;
+  const pattern = normalizeRulePatternForInput(input, matcher.pattern);
   if (matcher.kind === 'path') {
     if (!matchesPathAction(matcher.actions, toolName)) return false;
-    return target === matcher.pattern || matchesPathGlob(target, matcher.pattern);
+    return target === pattern || matchesPathGlob(target, pattern);
   }
-  if (target === matcher.pattern) return true;
-  if (matcher.pattern.endsWith(':*')) {
-    return matchesCommandPrefix(target, matcher.pattern.slice(0, -2));
+  if (target === pattern) return true;
+  if (pattern.endsWith(':*')) {
+    return matchesCommandPrefix(target, pattern.slice(0, -2));
   }
-  if (matcher.pattern.endsWith('*')) {
-    return matchesPlainWildcard(target, matcher.pattern.slice(0, -1), toolName);
+  if (pattern.endsWith('*')) {
+    return matchesPlainWildcard(target, pattern.slice(0, -1), toolName);
   }
   return false;
 }
@@ -105,16 +107,42 @@ function permissionInputTarget(
 ): string | undefined {
   const direct = input.command ?? input.path ?? input.filePath ?? input.file_path ?? input.pattern;
   if (typeof direct === 'string') return direct;
-  // URL field: extract host for matching against domain-level rules.
-  if (typeof input.url === 'string') {
-    try {
-      return new URL(input.url).host;
-    } catch {
-      return input.url;
-    }
-  }
+  if (typeof input.url === 'string') return extractUrlTarget(input.url);
   if (toolName === 'bash' && typeof input.cmd === 'string') return input.cmd;
   return safeJsonStringify(input);
+}
+
+/** Extract host (preserving non-default port, stripping FQDN trailing dot) for domain rules. */
+function extractUrlTarget(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return normalizeHostAuthority(parsed.host);
+  } catch {
+    return url;
+  }
+}
+
+function normalizeRulePatternForInput(input: Record<string, unknown>, pattern: string): string {
+  if (!hasParseableUrlInput(input)) return pattern;
+  return normalizeHostAuthority(pattern.trim());
+}
+
+function hasParseableUrlInput(input: Record<string, unknown>): boolean {
+  const direct = input.command ?? input.path ?? input.filePath ?? input.file_path ?? input.pattern;
+  if (typeof direct === 'string' || typeof input.url !== 'string') return false;
+  try {
+    return Boolean(new URL(input.url));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHostAuthority(authority: string): string {
+  const withPort = /^(.*?)(:\d+)$/u.exec(authority);
+  if (withPort?.[1] && withPort[2]) {
+    return `${withPort[1].replace(/\.$/u, '').toLowerCase()}${withPort[2]}`;
+  }
+  return authority.replace(/\.$/u, '').toLowerCase();
 }
 
 function safeJsonStringify(value: unknown): string | undefined {
@@ -129,17 +157,34 @@ function isPathLikeWildcard(pattern: string): boolean {
   return pattern.includes('*') && (pattern.includes('/') || pattern.includes('\\'));
 }
 
-function matchesPathGlob(target: string, pattern: string): boolean {
+export function matchesPermissionPathPattern(
+  target: string,
+  pattern: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed === '*') return true;
+  if (resolvePathForCompare(target, platform) === resolvePathForCompare(trimmed, platform)) {
+    return true;
+  }
+  return matchesPathGlob(target, trimmed, platform);
+}
+
+function matchesPathGlob(
+  target: string,
+  pattern: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   const globPattern = normalizeGlobPattern(pattern);
   if (globPattern.endsWith('/**/*')) {
-    return isPathAtOrBelow(target, globPattern.slice(0, -5));
+    return isPathAtOrBelow(target, globPattern.slice(0, -5), platform);
   }
   if (globPattern.endsWith('/**')) {
-    return isPathAtOrBelow(target, globPattern.slice(0, -3));
+    return isPathAtOrBelow(target, globPattern.slice(0, -3), platform);
   }
   if (globPattern.endsWith('/*') && !globPattern.endsWith('/**/*')) {
-    const base = resolvePathForCompare(globPattern.slice(0, -2));
-    const resolvedTarget = resolvePathForCompare(target);
+    const base = resolvePathForCompare(globPattern.slice(0, -2), platform);
+    const resolvedTarget = resolvePathForCompare(target, platform);
     if (!resolvedTarget.startsWith(`${base}/`)) return false;
     return !resolvedTarget.slice(base.length + 1).includes('/');
   }
@@ -169,14 +214,23 @@ function normalizeGlobPattern(value: string): string {
   return value.replaceAll('\\', '/').replace(/\/+$/, '') || '/';
 }
 
-function isPathAtOrBelow(target: string, base: string): boolean {
-  const resolvedTarget = resolvePathForCompare(target);
-  const resolvedBase = resolvePathForCompare(base);
+function isPathAtOrBelow(
+  target: string,
+  base: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const resolvedTarget = resolvePathForCompare(target, platform);
+  const resolvedBase = resolvePathForCompare(base, platform);
   return resolvedTarget === resolvedBase || resolvedTarget.startsWith(`${resolvedBase}/`);
 }
 
-function resolvePathForCompare(value: string): string {
+function resolvePathForCompare(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'win32' || /^[A-Za-z]:[\\/]/.test(value)) {
+    return path.win32.resolve(value).replaceAll('\\', '/').toLowerCase();
+  }
   const resolved = path.resolve(value.replaceAll('\\', path.sep));
-  const normalized = resolved.split(path.sep).join('/');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return resolved.split(path.sep).join('/');
 }

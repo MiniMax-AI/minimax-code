@@ -8,6 +8,7 @@ interface RuntimeInspectorOptions {
   readonly dataDir: string;
   readonly db: AppDb;
   readonly runtimeOwnerKind?: string;
+  readonly isCoordinatorAgent?: (agentName: string) => Promise<boolean>;
 }
 
 export async function createRuntimeInspector(options: RuntimeInspectorOptions): Promise<{
@@ -20,6 +21,7 @@ export async function createRuntimeInspector(options: RuntimeInspectorOptions): 
     db: options.db,
     resolveSession: createInspectorSessionResolver(options.dataDir, () => sessionSystem),
     runtimeOwnerKind: options.runtimeOwnerKind,
+    ...(options.isCoordinatorAgent ? { isCoordinatorAgent: options.isCoordinatorAgent } : {}),
   });
   const inspector = composition ? await composition : undefined;
   return {

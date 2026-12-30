@@ -39,8 +39,15 @@ import {
   commandHasExecutedHeredocBody,
   getShellPermissionCheckSurface,
 } from './bash-safety-scan.js';
-import { commandHasIoRedirect, evaluateWriteTarget } from './bash-write-target.js';
 import {
+  commandHasIoRedirect,
+  commandHasUnapprovedOptionWrite,
+  detectDangerousGitExecutionOption,
+  evaluateWriteTarget,
+  sedCommandHasWriteOrExec,
+} from './bash-write-target.js';
+import {
+  canonicalUnquotedCommandSurface,
   pureReadFirstWord,
   formatHardBlockedBashReason,
   normalizedNameCommand,
@@ -210,7 +217,6 @@ export function shellQuote(s: string): string {
   if (/^[a-zA-Z0-9_./:@=,-]+$/.test(s)) return s;
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
-
 
 /**
  * Check if a command is an `rm` command (first word is `rm`, optionally
@@ -1212,11 +1218,17 @@ function evaluateSingleSubcommand(
   };
   let permissionSurfaceCache: string[] | undefined;
   const getPermissionSurfaces = (): string[] => {
-    permissionSurfaceCache ??= getUnwrappedCandidates().map((candidate) =>
-      getShellPermissionCheckSurface(candidate),
-    );
+    const rawSurfaces = getUnwrappedCandidates().flatMap((candidate) => {
+      const surface = getShellPermissionCheckSurface(candidate);
+      const canonical = canonicalUnquotedCommandSurface(surface);
+      return canonical && canonical !== surface ? [surface, canonical] : [surface];
+    });
+    permissionSurfaceCache ??= [...new Set(rawSurfaces)];
     return permissionSurfaceCache;
   };
+  const canonicalCommand = canonicalUnquotedCommandSurface(command);
+  const subcommandSurfaces =
+    canonicalCommand && canonicalCommand !== command ? [command, canonicalCommand] : [command];
 
   // -------- COMMON LAYER --------
 
@@ -1439,7 +1451,7 @@ function evaluateSingleSubcommand(
 
   // Step 6: SUBCOMMAND_DANGEROUS → ask (default) / undecided (auto → LLM)
   for (const { pattern, category } of SUBCOMMAND_DANGEROUS_PATTERNS) {
-    if (pattern.test(command)) {
+    if (subcommandSurfaces.some((s) => pattern.test(s))) {
       return logLayer('subcommand-dangerous', {
         verdict: mode === 'auto' ? 'undecided' : 'ask',
         reason: {
@@ -1449,6 +1461,30 @@ function evaluateSingleSubcommand(
         },
       });
     }
+  }
+  for (const s of subcommandSurfaces) {
+    const gitExecCategory = detectDangerousGitExecutionOption(s);
+    if (gitExecCategory) {
+      return logLayer('subcommand-dangerous', {
+        verdict: mode === 'auto' ? 'undecided' : 'ask',
+        reason: {
+          type: 'safetyCheck',
+          description: `Subcommand-graded danger: ${gitExecCategory}`,
+          category: gitExecCategory,
+        },
+      });
+    }
+  }
+  if (subcommandSurfaces.some((s) => sedCommandHasWriteOrExec(s))) {
+    return logLayer('subcommand-dangerous', {
+      verdict: mode === 'auto' ? 'undecided' : 'ask',
+      reason: {
+        type: 'safetyCheck',
+        description:
+          'Subcommand-graded danger: sed w/W/e script directive (file write or command execution)',
+        category: 'sed w/W/e script directive',
+      },
+    });
   }
 
   // Step 6b: secret-read forms (env dump / named-credential read) → ask.
@@ -1510,7 +1546,12 @@ function evaluateSingleSubcommand(
     }
 
     for (const candidate of getUnwrappedCandidates()) {
-      const dangerousMatch = checkDangerousPatterns(candidate, bashCtx);
+      const candidateCanonical = canonicalUnquotedCommandSurface(candidate);
+      const dangerousMatch =
+        checkDangerousPatterns(candidate, bashCtx) ??
+        (candidateCanonical && candidateCanonical !== candidate
+          ? checkDangerousPatterns(candidateCanonical, bashCtx)
+          : null);
       if (!dangerousMatch) continue;
       return logLayer('soft-prescan', {
         verdict: mode === 'auto' ? 'undecided' : 'ask',
@@ -1552,7 +1593,8 @@ function evaluateSingleSubcommand(
   const safe =
     firstWord &&
     SAFE_BASH_FIRST_WORDS.has(firstWord) &&
-    !normalizedCommandNameHidesDanger(command, bashCtx);
+    !normalizedCommandNameHidesDanger(command, bashCtx) &&
+    !commandHasUnapprovedOptionWrite(command, bashCtx);
   const sigkill = isDestructiveKillCommand(command, firstWord);
   if (safe && !commandHasIoRedirect(command, bashCtx) && !sigkill) {
     return logLayer(
@@ -1591,6 +1633,7 @@ function normalizedCommandNameHidesDanger(command: string, bashCtx?: BashCheckCo
   if (normalized === undefined) return false;
   return (
     SUBCOMMAND_DANGEROUS_PATTERNS.some(({ pattern }) => pattern.test(normalized)) ||
+    Boolean(detectDangerousGitExecutionOption(normalized)) ||
     Boolean(matchHardBlockedBash(normalized, { nativeDelete: bashCtx?.nativeDelete })) ||
     Boolean(bashCommandIsSafe(normalized)) ||
     Boolean(checkDangerousPatterns(normalized, bashCtx))

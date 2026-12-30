@@ -10,6 +10,7 @@ import {
   modelConfigForRef,
   normalizeModelThinkingEffortOptions,
   parseSourceQualifiedModelKey,
+  resolveDefaultThinkingEffort,
   resolveLegacyMinimaxModel,
   resolveRequestedSessionModel,
   type LocalRuntimeConfig,
@@ -26,7 +27,12 @@ import type { PluginServiceLogger } from '../../service/plugin-system/index.js';
  */
 export type BunnyRemoteModelDefaults = Pick<
   BunnyRemotePolicy,
-  'defaultModel' | 'defaultTaskModel' | 'modelPresets' | 'defaultModelPresetId' | 'defaultModelPresetPending'
+  | 'defaultModel'
+  | 'defaultTaskModel'
+  | 'modelPresets'
+  | 'defaultModelPresetId'
+  | 'defaultModelPresetPending'
+  | 'opening'
 >;
 
 /** Which of the two remote defaults a resolution reads. */
@@ -415,6 +421,103 @@ export function bunnyPresetFields(
   };
 }
 
+/**
+ * Read-only projection of the model Bunny's main conversation actually runs on right now:
+ * an explicit model chosen on the root session wins, otherwise the usable remote main default,
+ * otherwise the Runtime default — carrying only an effort applicable to that model.
+ */
+export function resolveBunnyMainAssistantModel(
+  root: SessionRecord,
+  config: LocalRuntimeConfig | undefined,
+  remote?: BunnyRemoteModelDefaults,
+): BunnyTaskModel | undefined {
+  const explicit = root.effectiveModel
+    ? parseSourceQualifiedModelKey(root.effectiveModel)
+    : undefined;
+  if (explicit) return resolveExplicitMainAssistantModel(root, explicit, config);
+  return config ? resolveFallbackMainAssistantModel(config, remote) : undefined;
+}
+
+function buildBunnyAssistantModelView(
+  choice: { readonly providerId: string; readonly modelId: string },
+  effort: string | undefined,
+  contextLimit: number | null | undefined,
+): BunnyTaskModel {
+  return {
+    providerId: choice.providerId,
+    modelId: choice.modelId,
+    ...(effort ? { effort } : {}),
+    ...(typeof contextLimit === 'number' && contextLimit > 0 ? { contextLimit } : {}),
+  };
+}
+
+function resolveExplicitMainEffort(
+  root: SessionRecord,
+  choice: ModelChoice,
+  config: LocalRuntimeConfig | undefined,
+): string | undefined {
+  const variant = root.effectiveModelVariant;
+  if (variant === '' || variant === 'none-thinking') return undefined;
+  const storedEffort = root.effectiveModelThinking?.effort?.trim();
+  const levels = config ? effortLevels(config, choice) : undefined;
+  const entry = config ? modelConfigForRef(config, choice.providerId, choice.modelId) : undefined;
+  if (!entry || (storedEffort && levels?.includes(storedEffort))) return storedEffort;
+  return resolveDefaultThinkingEffort(levels, entry.thinking?.defaultEffort);
+}
+
+function resolveExplicitMainAssistantModel(
+  root: SessionRecord,
+  choice: ModelChoice,
+  config: LocalRuntimeConfig | undefined,
+): BunnyTaskModel {
+  const effort = resolveExplicitMainEffort(root, choice, config);
+  return buildBunnyAssistantModelView(choice, effort, root.effectiveModelContextWindow);
+}
+
+function usableRemoteMainModel(
+  config: LocalRuntimeConfig,
+  remote: BunnyRemoteModelDefaults | undefined,
+): ModelChoice | undefined {
+  const parsed = remote?.defaultModel
+    ? parseSourceQualifiedModelKey(remote.defaultModel.model.trim())
+    : undefined;
+  if (!parsed) return undefined;
+  return catalogModel(config, parsed.providerId, parsed.modelId).reason
+    ? undefined
+    : { providerId: parsed.providerId, modelId: parsed.modelId };
+}
+
+function pickFallbackMainEffort(
+  config: LocalRuntimeConfig,
+  fallback: ModelChoice,
+  preferredEffort: string | undefined,
+): string | undefined {
+  if (turnsThinkingOff(fallback)) return undefined;
+  const levels = effortLevels(config, fallback);
+  if (!levels?.length) return undefined;
+  return preferredEffort && levels.includes(preferredEffort) ? preferredEffort : levels.at(0);
+}
+
+function resolveFallbackMainAssistantModel(
+  config: LocalRuntimeConfig,
+  remote: BunnyRemoteModelDefaults | undefined,
+): BunnyTaskModel | undefined {
+  const remoteUsable = usableRemoteMainModel(config, remote);
+  const fallback = remoteUsable ?? runtimeDefaultModel(config);
+  if (!fallback) return undefined;
+  const preferredEffort = remoteUsable
+    ? remote?.defaultModel?.effort?.trim()
+    : fallback.thinking?.effort?.trim();
+  const effort = pickFallbackMainEffort(config, fallback, preferredEffort);
+  const windows = declaredContextWindows(
+    modelConfigForRef(config, fallback.providerId, fallback.modelId),
+  );
+  const remoteWindow = remoteUsable ? remote?.defaultModel?.contextWindow : undefined;
+  const contextLimit =
+    remoteWindow && windows?.includes(remoteWindow) ? remoteWindow : fallback.contextLimit;
+  return buildBunnyAssistantModelView(fallback, effort, contextLimit);
+}
+
 export function sessionMatchesBunnyPreset(
   root: SessionRecord,
   fields: ReturnType<typeof bunnyPresetFields>,
@@ -528,7 +631,9 @@ export async function withBunnyMainEffort(
   if (!config || !followsRecommendation(session)) return session;
   const { logger, remote } = context;
   try {
-    const preset = remote?.defaultModelPresetPending ? undefined : defaultPreset(config, remote, logger);
+    const preset = remote?.defaultModelPresetPending
+      ? undefined
+      : defaultPreset(config, remote, logger);
     if (preset)
       return await applyRecommendedPreset(records, session, bunnyPresetFields(config, preset));
     const selection = session.effectiveModel

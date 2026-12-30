@@ -1,6 +1,3 @@
-import type { PromptSnapshotSource } from '@mavis/agent-runtime';
-
-import { readPromptWithBuiltinFallback } from '../../../agent/index.js';
 import type { SessionRecord, SessionRepository } from '../repo/contract.js';
 import { TitleGenerationBudget } from '../title/title-generation-budget.js';
 import {
@@ -11,8 +8,6 @@ import {
   ARCHIVE_TITLE_PER_MESSAGE_CHAR_CAP,
   ARCHIVE_TITLE_RECENT_MESSAGE_LIMIT,
   ARCHIVE_TITLE_TIMEOUT_MS,
-  ARCHIVE_TITLE_SYSTEM_PROMPT_EN_KEY,
-  ARCHIVE_TITLE_SYSTEM_PROMPT_ZH_KEY,
   buildArchiveTitlePrompts,
   isArchiveTitleFallback,
 } from './archived-root-title.js';
@@ -47,7 +42,6 @@ export interface RootArchiveTitleServiceOptions {
   readonly sessions: Pick<SessionRepository, 'get' | 'update'>;
   readonly messages: ArchiveTitleMessageReader;
   readonly model: RootArchiveTitleModel;
-  readonly promptSnapshots?: PromptSnapshotSource;
   readonly facts?: RootArchiveTitleFactObserver;
   readonly locale?: () => string;
   readonly onFailure?: (input: {
@@ -183,14 +177,7 @@ export class RootArchiveTitleService {
     budget: TitleGenerationBudget,
   ): Promise<string | null> {
     try {
-      const systemPrompt = await readPromptWithBuiltinFallback({
-        source: this.options.promptSnapshots,
-        key:
-          locale.split('-')[0]?.toLowerCase() === 'zh'
-            ? ARCHIVE_TITLE_SYSTEM_PROMPT_ZH_KEY
-            : ARCHIVE_TITLE_SYSTEM_PROMPT_EN_KEY,
-        builtin: archiveTitleSystemPrompt(locale),
-      });
+      const systemPrompt = archiveTitleSystemPrompt(locale);
       budget.assertActive();
       return await this.options.model.summarize({
         session,

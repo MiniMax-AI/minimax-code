@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 
 import { and, asc, desc, eq, isNotNull, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 
@@ -6,8 +7,10 @@ import type { AppDb } from '../../../infra/db/client.js';
 import { cronDefinitions, cronRuns } from '../../../infra/db/schema/cron.js';
 import { CronRepositoryError } from '../errors.js';
 import {
+  type FailPendingCronRunsInput,
   type MarkCronRunFailedInput,
   type CronRun,
+  type CronExecutionInput,
   type CronRunPageQuery,
   type CronRunRepository,
   type CronRunTriggerSource,
@@ -44,6 +47,10 @@ export class SqliteCronRunRepository implements CronRunRepository {
         failedAtMs: sql<null>`NULL`.as('failed_at_ms'),
         errorCode: sql<null>`NULL`.as('error_code'),
         error: sql<null>`NULL`.as('error'),
+        deliveryInputJson: sql<null>`NULL`.as('delivery_input_json'),
+        retryAtMs: sql<null>`NULL`.as('retry_at_ms'),
+        retryAttempt: sql<number>`0`.as('retry_attempt'),
+        scheduledForMs: sql<null>`NULL`.as('scheduled_for_ms'),
       })
       .from(cronDefinitions)
       .where(and(eq(cronDefinitions.cronId, activeCronId), isNull(cronDefinitions.deletedAtMs)));
@@ -54,9 +61,15 @@ export class SqliteCronRunRepository implements CronRunRepository {
     return this.require(manualRunId);
   }
 
-  insertPendingScheduled(cronId: string, schedulerTriggerId: string, createdAtMs: number): CronRun {
+  insertPendingScheduled(
+    cronId: string,
+    schedulerTriggerId: string,
+    createdAtMs: number,
+    scheduledForMs: number,
+  ): CronRun {
     text(cronId, 'cronId');
     text(schedulerTriggerId, 'schedulerTriggerId');
+    timestamp(scheduledForMs, 'scheduledForMs');
     const existing = this.getBySchedulerTriggerId(schedulerTriggerId);
     if (existing) {
       if (existing.cronId !== cronId || existing.triggerSource !== 'scheduled') {
@@ -74,6 +87,7 @@ export class SqliteCronRunRepository implements CronRunRepository {
         schedulerTriggerId,
         triggerSource: 'scheduled',
         createdAtMs,
+        scheduledForMs,
       });
     } catch (error) {
       const raced = this.getBySchedulerTriggerId(schedulerTriggerId);
@@ -174,17 +188,22 @@ export class SqliteCronRunRepository implements CronRunRepository {
     return changes(result) === 1 ? this.require(runId) : undefined;
   }
 
-  attachSession(runId: string, sessionId: string): boolean {
+  attachSession(
+    runId: string,
+    sessionId: string,
+    deliveryInput?: CronExecutionInput,
+    options?: { readonly replaceSession?: boolean },
+  ): boolean {
     text(runId, 'runId');
     text(sessionId, 'sessionId');
     const result = this.db
       .update(cronRuns)
-      .set({ sessionId })
+      .set({ sessionId, deliveryInputJson: deliveryInput ? JSON.stringify(deliveryInput) : null })
       .where(
         and(
           eq(cronRuns.runId, runId),
           eq(cronRuns.status, 'pending'),
-          isNull(cronRuns.sessionId),
+          options?.replaceSession === true ? undefined : isNull(cronRuns.sessionId),
           isNotNull(cronRuns.executionClaimedAtMs),
         ),
       )
@@ -198,12 +217,32 @@ export class SqliteCronRunRepository implements CronRunRepository {
     );
   }
 
+  deferDelivery(runId: string, retryAtMs: number): boolean {
+    timestamp(retryAtMs, 'retryAtMs');
+    return (
+      changes(
+        this.db
+          .update(cronRuns)
+          .set({ retryAtMs, retryAttempt: sql`${cronRuns.retryAttempt} + 1` })
+          .where(
+            and(
+              eq(cronRuns.runId, runId),
+              eq(cronRuns.status, 'pending'),
+              isNotNull(cronRuns.sessionId),
+              isNotNull(cronRuns.deliveryInputJson),
+            ),
+          )
+          .run(),
+      ) === 1
+    );
+  }
+
   markDelivered(runId: string, deliveredAtMs: number): boolean {
     text(runId, 'runId');
     timestamp(deliveredAtMs, 'deliveredAtMs');
     const result = this.db
       .update(cronRuns)
-      .set({ status: 'delivered', deliveredAtMs })
+      .set({ status: 'delivered', deliveredAtMs, retryAtMs: null })
       .where(
         and(
           eq(cronRuns.runId, runId),
@@ -225,6 +264,7 @@ export class SqliteCronRunRepository implements CronRunRepository {
       .update(cronRuns)
       .set({
         status: 'failed',
+        retryAtMs: null,
         failedAtMs: input.failedAtMs,
         errorCode: input.errorCode,
         error: input.error ?? null,
@@ -241,6 +281,34 @@ export class SqliteCronRunRepository implements CronRunRepository {
     return sameTerminal(this.get(input.runId), 'failed');
   }
 
+  failPendingForCronId(input: FailPendingCronRunsInput): number {
+    text(input.cronId, 'cronId');
+    timestamp(input.failedAtMs, 'failedAtMs');
+    text(input.errorCode, 'errorCode');
+    return changes(
+      this.db
+        .update(cronRuns)
+        .set({
+          status: 'failed',
+          // A terminal Run is always claimed; a queued one is claimed by this settlement.
+          executionClaimedAtMs: sql`COALESCE(${cronRuns.executionClaimedAtMs}, ${input.failedAtMs})`,
+          retryAtMs: null,
+          failedAtMs: input.failedAtMs,
+          errorCode: input.errorCode,
+          error: input.error ?? null,
+        })
+        .where(
+          and(
+            eq(cronRuns.cronId, input.cronId),
+            eq(cronRuns.status, 'pending'),
+            // Queued (unclaimed) or deferred to a retry; a first attempt in flight finishes.
+            or(isNull(cronRuns.executionClaimedAtMs), isNotNull(cronRuns.retryAtMs)),
+          ),
+        )
+        .run(),
+    );
+  }
+
   deleteByCronId(cronId: string): number {
     text(cronId, 'cronId');
     return changes(this.db.delete(cronRuns).where(eq(cronRuns.cronId, cronId)).run());
@@ -253,10 +321,12 @@ export class SqliteCronRunRepository implements CronRunRepository {
     readonly requestId?: string;
     readonly triggerSource: CronRunTriggerSource;
     readonly createdAtMs: number;
+    readonly scheduledForMs?: number;
   }): CronRun {
     const runId = text(input.runId, 'runId');
     const cronId = text(input.cronId, 'cronId');
     timestamp(input.createdAtMs, 'createdAtMs');
+    if (input.scheduledForMs !== undefined) timestamp(input.scheduledForMs, 'scheduledForMs');
     this.db
       .insert(cronRuns)
       .values({
@@ -268,6 +338,7 @@ export class SqliteCronRunRepository implements CronRunRepository {
         sessionId: null,
         status: 'pending',
         createdAtMs: input.createdAtMs,
+        scheduledForMs: input.scheduledForMs ?? null,
         executionClaimedAtMs: null,
         deliveredAtMs: null,
         failedAtMs: null,
@@ -301,7 +372,13 @@ function mapRun(value: unknown): CronRun {
     triggerSource,
     status,
     createdAtMs: storedTimestamp(row.createdAtMs, 'createdAtMs'),
+    ...(row.scheduledForMs !== null
+      ? { scheduledForMs: storedTimestamp(row.scheduledForMs, 'scheduledForMs') }
+      : {}),
     ...optionalRunFields(row),
+    ...(row.deliveryInputJson ? { deliveryInput: parseDeliveryInput(row.deliveryInputJson) } : {}),
+    ...(row.retryAtMs !== null ? { retryAtMs: storedTimestamp(row.retryAtMs, 'retryAtMs') } : {}),
+    ...(row.retryAttempt > 0 ? { retryAttempt: row.retryAttempt } : {}),
   };
 }
 
@@ -376,4 +453,20 @@ function storedTimestamp(value: unknown, field: string): number {
 
 function sameTerminal(run: CronRun | undefined, status: 'delivered' | 'failed'): boolean {
   return run?.status === status;
+}
+
+const deliveryInputSchema = z.object({
+  agentName: z.string().min(1),
+  cronName: z.string().min(1),
+  prompt: z.string().min(1),
+  sessionTarget: z.discriminatedUnion('mode', [
+    z.object({ mode: z.literal('new') }),
+    z.object({ mode: z.literal('sessionId'), sessionId: z.string().optional() }),
+  ]),
+  model: z.string().nullable().optional(),
+  project: z.string().nullable().optional(),
+});
+
+function parseDeliveryInput(json: string): CronExecutionInput {
+  return deliveryInputSchema.parse(JSON.parse(json));
 }

@@ -383,6 +383,33 @@ class DefaultMcpOAuthService implements McpOAuthService {
     for (const attempt of ended) await this.emitCurrent(attempt.binding);
   }
 
+  async cancelAttempts(filter: {
+    namespace: string;
+    serverName?: string;
+    onlyUnauthorized?: boolean;
+  }): Promise<number> {
+    const candidates = this.attempts
+      .all()
+      .filter(
+        (attempt) =>
+          attempt.binding.namespace === filter.namespace &&
+          (filter.serverName === undefined ||
+            attempt.binding.target.serverName === filter.serverName),
+      );
+    const ended: AuthorizationAttempt[] = [];
+    for (const attempt of candidates) {
+      if (filter.onlyUnauthorized && (await this.canAuthorizeBinding(attempt.binding))) {
+        continue;
+      }
+      if (this.attempts.get(attempt.id) === attempt) {
+        this.finishAttempt(attempt, { outcome: 'cancelled' });
+        ended.push(attempt);
+      }
+    }
+    for (const attempt of ended) await this.emitCurrent(attempt.binding);
+    return ended.length;
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     this.lifetime.abort();
@@ -493,6 +520,9 @@ class DefaultMcpOAuthService implements McpOAuthService {
         },
       };
       this.assertOpen();
+      if (!(await this.canAuthorizeBinding(binding))) {
+        throw new McpOAuthError('MCP_OAUTH_ATTEMPT_NOT_FOUND');
+      }
       const timer = setTimeout(() => settleInBackground(this.expire(id)), ATTEMPT_TIMEOUT_MS);
       timer.unref();
       this.attempts.add({
@@ -510,6 +540,7 @@ class DefaultMcpOAuthService implements McpOAuthService {
         pending,
         lease: prepared.lease,
         timer,
+        controller: new AbortController(),
         settled: deferred(),
         consumed: false,
       });
@@ -520,11 +551,22 @@ class DefaultMcpOAuthService implements McpOAuthService {
     }
   }
 
-  private oauthFetch(binding: McpOAuthBinding): FetchLike {
+  private async canAuthorizeBinding(binding: McpOAuthBinding): Promise<boolean> {
+    if (!binding.canAuthorize) return true;
+    try {
+      return await binding.canAuthorize();
+    } catch {
+      return false;
+    }
+  }
+
+  private oauthFetch(binding: McpOAuthBinding, attemptSignal?: AbortSignal): FetchLike {
     return createGuardedFetch({
       fetchImpl: this.fetchImpl,
       privateNetwork: binding.privateNetwork,
-      signal: this.lifetime.signal,
+      signal: attemptSignal
+        ? AbortSignal.any([this.lifetime.signal, attemptSignal])
+        : this.lifetime.signal,
     });
   }
 
@@ -548,6 +590,14 @@ class DefaultMcpOAuthService implements McpOAuthService {
   ): Promise<{ errorCode?: McpOAuthErrorCode }> {
     attempt.consumed = true;
     try {
+      if (
+        this.attempts.get(attempt.id) !== attempt ||
+        !(await this.canAuthorizeBinding(attempt.binding))
+      ) {
+        this.finishAttempt(attempt, { outcome: 'cancelled' });
+        await this.emitCurrent(attempt.binding);
+        return { errorCode: 'MCP_OAUTH_ATTEMPT_NOT_FOUND' };
+      }
       const verdict = evaluateCallback(attempt, params);
       if (!verdict.ok)
         return await this.failAttempt(attempt, verdict.errorCode, verdict.oauthError);
@@ -561,9 +611,12 @@ class DefaultMcpOAuthService implements McpOAuthService {
           codeVerifier: attempt.codeVerifier,
           redirectUri: attempt.redirectUri,
           resource: new URL(discovery.resource),
-          fetchFn: this.oauthFetch(binding),
+          fetchFn: this.oauthFetch(binding, attempt.controller?.signal),
         });
       } catch (error) {
+        if (this.attempts.get(attempt.id) !== attempt || attempt.controller?.signal.aborted) {
+          return { errorCode: 'MCP_OAUTH_ATTEMPT_NOT_FOUND' };
+        }
         return await this.failAttempt(attempt, exchangeErrorCode(attempt, error));
       }
       const committed = await this.commitTokens(attempt, tokens);
@@ -592,7 +645,7 @@ class DefaultMcpOAuthService implements McpOAuthService {
     const now = this.now();
     const scope = tokens.scope ?? attempt.requestedScope;
     const { result: committed } = await this.store.update(attempt.credentialKey, async () => {
-      if (this.attempts.get(attempt.id) !== attempt) {
+      if (this.attempts.get(attempt.id) !== attempt || !(await this.canAuthorizeBinding(binding))) {
         return { mutation: { kind: 'keep' }, result: false };
       }
       return {
@@ -623,7 +676,13 @@ class DefaultMcpOAuthService implements McpOAuthService {
         result: true,
       };
     });
-    if (!committed) return false;
+    if (!committed) {
+      if (this.attempts.get(attempt.id) === attempt) {
+        this.finishAttempt(attempt, { outcome: 'cancelled' });
+        await this.emitCurrent(binding);
+      }
+      return false;
+    }
     this.finishAttempt(attempt, { outcome: 'authorized' });
     this.forget(attempt.credentialKey);
     if (binding.target.kind !== 'project') {

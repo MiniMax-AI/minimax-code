@@ -31,7 +31,7 @@ import type {
 } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { parseStreamingJson } from "../utils/json-parse.ts";
+import { parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.ts";
 import { notifyProviderError, withProviderEventObserver } from "../utils/provider-error.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.ts";
@@ -89,6 +89,55 @@ function isToolCallBlock(block: { type: string }): block is ToolCall {
 
 function isImageContentBlock(block: { type: string }): block is ImageContent {
 	return block.type === "image";
+}
+
+const TOP_LEVEL_REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"] as const;
+
+function isTopLevelReasoningField(value: string | undefined): boolean {
+	return value === "reasoning_content" || value === "reasoning" || value === "reasoning_text";
+}
+
+function extractTextParts(value: unknown): string {
+	if (typeof value === "string") {
+		return value;
+	}
+	if (!Array.isArray(value)) {
+		return "";
+	}
+	let result = "";
+	for (const part of value) {
+		if (typeof part === "string") {
+			result += part;
+		} else if (part && typeof part === "object") {
+			const text = (part as { text?: unknown }).text;
+			if (typeof text === "string") {
+				result += text;
+			}
+		}
+	}
+	return result;
+}
+
+function extractThinkingDeltaFromContentItem(item: Record<string, unknown>): string {
+	if ("thinking" in item) {
+		const thinking = extractTextParts(item.thinking);
+		if (thinking.length > 0) return thinking;
+	}
+	if ("reasoning" in item) {
+		const reasoning = extractTextParts(item.reasoning);
+		if (reasoning.length > 0) return reasoning;
+	}
+	if (typeof item.thought === "string" && item.thought.length > 0) {
+		return item.thought;
+	}
+	if (typeof item.text === "string" && item.text.length > 0) {
+		return item.text;
+	}
+	if ("summary" in item) {
+		const summary = extractTextParts(item.summary);
+		if (summary.length > 0) return summary;
+	}
+	return "";
 }
 
 export interface OpenAICompletionsOptions extends StreamOptions {
@@ -183,18 +232,23 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			type StreamingBlock = TextContent | ThinkingContent | StreamingToolCallBlock;
 			type StreamingToolCallDelta = NonNullable<ChatCompletionChunk.Choice.Delta["tool_calls"]>[number];
 
-			let textBlock: TextContent | null = null;
+			let contentBlock: TextContent | ThinkingContent | null = null;
 			let thinkingBlock: ThinkingContent | null = null;
 			let hasFinishReason = false;
+			const finishedBlocks = new Set<StreamingBlock>();
 			const toolCallBlocksByIndex = new Map<number, StreamingToolCallBlock>();
 			const toolCallBlocksById = new Map<string, StreamingToolCallBlock>();
 			const blocks = output.content as StreamingBlock[];
 			const getContentIndex = (block: StreamingBlock) => blocks.indexOf(block);
 			const finishBlock = (block: StreamingBlock) => {
+				if (finishedBlocks.has(block)) {
+					return;
+				}
 				const contentIndex = getContentIndex(block);
 				if (contentIndex === -1) {
 					return;
 				}
+				finishedBlocks.add(block);
 				if (block.type === "text") {
 					stream.push({
 						type: "text_end",
@@ -223,13 +277,47 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 					});
 				}
 			};
-			const ensureTextBlock = () => {
-				if (!textBlock) {
-					textBlock = { type: "text", text: "" };
-					blocks.push(textBlock);
-					stream.push({ type: "text_start", contentIndex: getContentIndex(textBlock), partial: output });
+			const appendContentTextDelta = (rawText: string) => {
+				const textDelta = sanitizeSurrogates(rawText);
+				if (textDelta.length === 0) {
+					return;
 				}
-				return textBlock;
+				if (!contentBlock || contentBlock.type !== "text") {
+					if (contentBlock) {
+						finishBlock(contentBlock);
+					}
+					contentBlock = { type: "text", text: "" };
+					blocks.push(contentBlock);
+					stream.push({ type: "text_start", contentIndex: getContentIndex(contentBlock), partial: output });
+				}
+				contentBlock.text += textDelta;
+				stream.push({
+					type: "text_delta",
+					contentIndex: getContentIndex(contentBlock),
+					delta: textDelta,
+					partial: output,
+				});
+			};
+			const appendContentThinkingDelta = (rawThinking: string) => {
+				const thinkingDelta = sanitizeSurrogates(rawThinking);
+				if (thinkingDelta.length === 0) {
+					return;
+				}
+				if (!contentBlock || contentBlock.type !== "thinking") {
+					if (contentBlock) {
+						finishBlock(contentBlock);
+					}
+					contentBlock = { type: "thinking", thinking: "" };
+					blocks.push(contentBlock);
+					stream.push({ type: "thinking_start", contentIndex: getContentIndex(contentBlock), partial: output });
+				}
+				contentBlock.thinking += thinkingDelta;
+				stream.push({
+					type: "thinking_delta",
+					contentIndex: getContentIndex(contentBlock),
+					delta: thinkingDelta,
+					partial: output,
+				});
 			};
 			const ensureThinkingBlock = (thinkingSignature: string) => {
 				if (!thinkingBlock) {
@@ -321,26 +409,39 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				}
 
 				if (choice.delta) {
-					if (
-						choice.delta.content !== null &&
-						choice.delta.content !== undefined &&
-						choice.delta.content.length > 0
-					) {
-						const block = ensureTextBlock();
-						block.text += choice.delta.content;
-						stream.push({
-							type: "text_delta",
-							contentIndex: getContentIndex(block),
-							delta: choice.delta.content,
-							partial: output,
-						});
+					const rawContent = (choice.delta as { content?: unknown }).content;
+					if (typeof rawContent === "string") {
+						appendContentTextDelta(rawContent);
+					} else if (Array.isArray(rawContent)) {
+						for (const item of rawContent) {
+							if (typeof item === "string") {
+								appendContentTextDelta(item);
+								continue;
+							}
+							if (!item || typeof item !== "object") {
+								continue;
+							}
+							const part = item as Record<string, unknown>;
+							if (
+								part.type === "thinking" ||
+								part.type === "reasoning" ||
+								part.type === "reasoning_text" ||
+								part.type === "thought"
+							) {
+								appendContentThinkingDelta(extractThinkingDeltaFromContentItem(part));
+								continue;
+							}
+							if ((part.type === "text" || part.type === "output_text") && typeof part.text === "string") {
+								appendContentTextDelta(part.text);
+							}
+						}
 					}
 
 					// Some endpoints return reasoning in reasoning_content (llama.cpp),
 					// or reasoning (other openai compatible endpoints)
 					// Use the first non-empty reasoning field to avoid duplication
 					// (e.g., chutes.ai returns both reasoning_content and reasoning with same content)
-					const reasoningFields = ["reasoning_content", "reasoning", "reasoning_text"];
+					const reasoningFields = TOP_LEVEL_REASONING_FIELDS;
 					const deltaFields = choice.delta as Record<string, unknown>;
 					let foundReasoningField: string | null = null;
 					for (const field of reasoningFields) {
@@ -352,20 +453,23 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 					}
 
 					if (foundReasoningField) {
-						const delta = deltaFields[foundReasoningField];
-						if (typeof delta === "string" && delta.length > 0) {
-							const thinkingSignature =
-								model.provider === "opencode-go" && foundReasoningField === "reasoning"
-									? "reasoning_content"
-									: foundReasoningField;
-							const block = ensureThinkingBlock(thinkingSignature);
-							block.thinking += delta;
-							stream.push({
-								type: "thinking_delta",
-								contentIndex: getContentIndex(block),
-								delta,
-								partial: output,
-							});
+						const rawDelta = deltaFields[foundReasoningField];
+						if (typeof rawDelta === "string" && rawDelta.length > 0) {
+							const delta = sanitizeSurrogates(rawDelta);
+							if (delta.length > 0) {
+								const thinkingSignature =
+									model.provider === "opencode-go" && foundReasoningField === "reasoning"
+										? "reasoning_content"
+										: foundReasoningField;
+								const block = ensureThinkingBlock(thinkingSignature);
+								block.thinking += delta;
+								stream.push({
+									type: "thinking_delta",
+									contentIndex: getContentIndex(block),
+									delta,
+									partial: output,
+								});
+							}
 						}
 					}
 
@@ -384,7 +488,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 							if (toolCall.function?.arguments) {
 								delta = toolCall.function.arguments;
 								block.partialArgs = (block.partialArgs ?? "") + toolCall.function.arguments;
-								block.arguments = parseStreamingJson(block.partialArgs);
+								block.arguments = parseStreamingJsonChunk(block.partialArgs, block.arguments);
 							}
 							stream.push({
 								type: "toolcall_delta",
@@ -890,13 +994,32 @@ export function convertMessages(
 						assistantMsg.content = assistantText;
 					}
 
-					// Use the signature from the first thinking block if available (for llama.cpp server + gpt-oss)
-					let signature = nonEmptyThinkingBlocks[0].thinkingSignature;
-					if (model.provider === "opencode-go" && signature === "reasoning") {
-						signature = "reasoning_content";
-					}
-					if (signature && signature.length > 0) {
-						(assistantMsg as any)[signature] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
+					// Select signed top-level reasoning blocks by signature/source so preceding unsigned
+					// delta.content thinking blocks do not shadow top-level reasoning replay.
+					const normalizeThinkingSignature = (rawSignature: string | undefined): string | undefined => {
+						if (!rawSignature || rawSignature.length === 0) {
+							return undefined;
+						}
+						if (model.provider === "opencode-go" && rawSignature === "reasoning") {
+							return "reasoning_content";
+						}
+						return rawSignature;
+					};
+					const signedThinkingBlocks = nonEmptyThinkingBlocks.filter(
+						(block) => normalizeThinkingSignature(block.thinkingSignature) !== undefined,
+					);
+					const primarySignedBlock =
+						signedThinkingBlocks.find((block) =>
+							isTopLevelReasoningField(normalizeThinkingSignature(block.thinkingSignature)),
+						) ?? signedThinkingBlocks[0];
+					const signature = normalizeThinkingSignature(primarySignedBlock?.thinkingSignature);
+					if (signature) {
+						const matchingBlocks = signedThinkingBlocks.filter(
+							(block) => normalizeThinkingSignature(block.thinkingSignature) === signature,
+						);
+						(assistantMsg as any)[signature] = matchingBlocks
+							.map((block) => sanitizeSurrogates(block.thinking))
+							.join("\n");
 					}
 				}
 			} else if (assistantText.length > 0) {
@@ -1132,7 +1255,8 @@ function detectCompat(model: Model<"openai-completions">): ResolvedOpenAIComplet
 	const isKimiCoding = /^https?:\/\/api\.kimi\.(?:com|ai)(?::\d+)?(?:\/|$)/i.test(baseUrl);
 	const isDashScope =
 		/^https?:\/\/(?:dashscope(?:-intl|-us)?|(?:coding(?:-intl)?|cn-hongkong)\.dashscope)\.aliyuncs\.com(?::\d+)?(?:\/|$)/i.test(baseUrl) ||
-		/^https?:\/\/[a-z0-9-]+\.(?:cn-beijing|cn-hongkong|ap-southeast-1|ap-northeast-1|eu-central-1|us-east-1)\.maas\.aliyuncs\.com(?::\d+)?(?:\/|$)/i.test(baseUrl);
+		/^https?:\/\/[a-z0-9-]+\.(?:cn-beijing|cn-hongkong|ap-southeast-1|ap-northeast-1|eu-central-1|us-east-1)\.maas\.aliyuncs\.com(?::\d+)?(?:\/|$)/i.test(baseUrl) ||
+		/^https?:\/\/(?:[a-z0-9-]+\.)*maas\.(?:qianwenaiapi|qwencloudapi)\.com(?::\d+)?(?:\/|$)/i.test(baseUrl);
 	const isSiliconFlow = /^https?:\/\/api\.siliconflow\.(?:cn|com)(?::\d+)?(?:\/|$)/i.test(baseUrl);
 	const isMistralApi = isMistralApiModel(model);
 	const isOpenRouter = provider === "openrouter" || baseUrl.includes("openrouter.ai");

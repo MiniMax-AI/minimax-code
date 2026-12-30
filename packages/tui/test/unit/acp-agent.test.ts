@@ -1936,7 +1936,7 @@ describe('MiniMax Code ACP agent', () => {
                 input: { hint: '[instructions]' },
               },
               {
-                name: 'btw',
+                name: 'side',
                 description: 'Ask a side question without adding to the conversation',
                 input: { hint: '<question>' },
               },
@@ -1995,7 +1995,7 @@ describe('MiniMax Code ACP agent', () => {
                 '- /mcp [filter] — Inspect MCP capabilities and project configuration',
                 '- /usage — Show session usage',
                 '- /compact [instructions] — Shorten the active conversation',
-                '- /btw <question> — Ask a side question without adding to the conversation',
+                '- /side <question> — Ask a side question without adding to the conversation',
               ].join('\n'),
             },
           },

@@ -57,7 +57,8 @@ export class SegmentCompactionCoordinator implements SegmentCompactionTurnPort {
       ports: core.ports,
       counter: core.counter,
       budget: (route, snapshot) => core.budget(route, snapshot),
-      footprint: (model, messages, snapshot) => core.footprint(model, messages, snapshot),
+      footprint: (model, messages, snapshot, sessionId) =>
+        core.footprint(model, messages, snapshot, sessionId),
       now: () => core.now(),
       formatTime: (ms) => core.formatTime(ms),
       prepare: (sessionId, turnId, current) => {
@@ -108,6 +109,7 @@ export class SegmentCompactionCoordinator implements SegmentCompactionTurnPort {
   forgetMainRequest(sessionId: string): void {
     this.core.prefixes.delete(sessionId);
     this.core.mainRequests.delete(sessionId);
+    this.core.invalidateUsageAnchor(sessionId);
   }
 
   /**
@@ -117,11 +119,13 @@ export class SegmentCompactionCoordinator implements SegmentCompactionTurnPort {
   observeMainRequest(input: PiLlmCallPreparedHookInput): PiLlmCallPreparedObservation | undefined {
     if (input.scope !== 'agent' || !this.core.sessions.has(input.sessionId)) return undefined;
     const { sessionId } = input;
-    this.core.prefixes.set(sessionId, {
+    const snapshot = {
       systemPrompt: input.systemPrompt,
       tools: input.tools,
       capturedAtMs: this.core.now(),
-    });
+    };
+    this.core.prefixes.set(sessionId, snapshot);
+    this.core.bindUsageAnchor(sessionId, input.model, snapshot);
     return {
       onPayload: (payload) => {
         const sent = fingerprintRequest(payload);

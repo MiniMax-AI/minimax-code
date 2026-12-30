@@ -20,7 +20,7 @@ export function isRuntimeMethodNotImplemented(error: unknown): boolean {
 }
 
 export function isRuntimeErrorCode(error: unknown, code: string): boolean {
-  return isRecord(error) && error.code === code;
+  return isRecord(error) && (error.code === code || error.key === code);
 }
 
 export function delayWithAbort(delayMs: number, signal: AbortSignal): Promise<void> {

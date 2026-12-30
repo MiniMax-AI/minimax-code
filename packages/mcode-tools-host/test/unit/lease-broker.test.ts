@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, stat, rm } from 'node:fs/promises';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -412,5 +413,36 @@ describe('mcode-tools auth lease broker', () => {
     cleanups.push(async () => client.close());
 
     await expect(client.getLease(30_000)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it('accepts leaseWaitTimeoutMs up to 40s, aligns server idleTimeoutMs above waitTimeoutMs, and rejects values above 40s', async () => {
+    const setTimeoutSpy = vi.spyOn(net.Socket.prototype, 'setTimeout');
+    try {
+      const defaultBroker = await fixture();
+      await expect(defaultBroker.client.getLease(0)).resolves.toMatchObject({ generation: 1 });
+      expect(setTimeoutSpy.mock.calls.some(([ms]) => ms === 40_000)).toBe(true);
+
+      setTimeoutSpy.mockClear();
+      const f = await fixture(40_000);
+      await expect(f.client.getLease(0)).resolves.toMatchObject({ generation: 1 });
+      expect(setTimeoutSpy.mock.calls.some(([ms]) => ms === 45_000)).toBe(true);
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'mcode-broker-timeout-cap-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    await expect(
+      startMcodeToolsAuthLeaseBroker({
+        dataDir,
+        leaseWaitTimeoutMs: 40_001,
+        session: {
+          getStatus: async () => ({ status: 'authenticated', generation: 1 }),
+          getAccessToken: async () => lease(1),
+          handleUnauthorized: async () => 'retry',
+          watch: () => () => undefined,
+        },
+      }),
+    ).rejects.toThrow('Invalid auth lease wait timeout.');
   });
 });

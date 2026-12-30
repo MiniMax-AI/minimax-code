@@ -194,6 +194,9 @@ async function createLocalRuntimeHostV2Internal(
             : {}),
         }),
     );
+    await database.applyPendingStartupCompactionAsync(
+      options.nowMs ? { nowMs: options.nowMs } : undefined,
+    );
     const resolvedDatabase = database;
     const initialization = await measureStageAsync("db_initialize_ms", () =>
       initializeDatabase({
@@ -301,6 +304,11 @@ async function createLocalRuntimeHostV2Internal(
       // V2 Turn system exists. V1-only hosts (and partial test graphs) keep
       // the probe unset, which means never suppress.
       bindAskUserSuppressionProbe(v1.apiHost, ownerRuntime.services.turnSystem);
+      const pendingDisplay = (ownerRuntime.services.sessionSystem as any)?.agentProjection?.pendingDisplay;
+      if (pendingDisplay) {
+        (v1.apiHost as any).prewritePendingAssistantDisplay = (question: unknown) => pendingDisplay.prewrite(question);
+      }
+      (v1.apiHost as any).coordinatorRoster = ownerRuntime.services.sessionSystem?.coordinatorOwnership?.roster;
     }
     const cliService = ownerRuntime
       ? createCliService(ownerRuntime.services)
@@ -756,14 +764,12 @@ function configureV1HostOptions(
   const {
     browserAdapter,
     browserToolExposure,
-    promptConfigKey,
     promptMode,
     systemPromptOverrides,
     ...v1Options
   } = options;
   void browserAdapter;
   void browserToolExposure;
-  void promptConfigKey;
   void promptMode;
   void systemPromptOverrides;
   // V2 owns the channel startup point: the V1 shell must build stores, APIs,
@@ -865,21 +871,19 @@ async function initializeOwnerRuntime(input: {
       },
       prepared,
       agentService: agentOwner.service,
-      promptFileReader: agentOwner.promptFileReader,
       ...(options.configSource ? { configSource: options.configSource } : {}),
       ...(options.nowMs ? { nowMs: options.nowMs } : {}),
       recoverPersistedState: startupExecutionEnabled,
       greetingEnabled: electronOwner && startupExecutionEnabled,
       runtimeOwnerKind: options.runtimeOwnerKind,
       browserUse: createBrowserUseServiceOptions(options),
-      ...(options.promptConfigKey
-        ? { promptConfigKey: options.promptConfigKey }
-        : {}),
       capabilityProfile: options.capabilityProfile,
       systemPromptOverrides: options.systemPromptOverrides,
       getRunawayGuardConfig: options.getRunawayGuardConfig,
       getPromptSuggestionPolicy: options.getPromptSuggestionPolicy,
       promptSuggestionSurface: options.promptSuggestionSurface,
+      partialStreamRecoverySurface: options.partialStreamRecoverySurface,
+      mergeRequestSurface: options.mergeRequestSurface,
       ...(options.getToolResultCompactionConfig
         ? {
             getToolResultCompactionConfig:

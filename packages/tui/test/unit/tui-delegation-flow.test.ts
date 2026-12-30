@@ -1689,6 +1689,382 @@ describe("TuiDelegationFlow", () => {
         ];
         await vi.advanceTimersByTimeAsync(1_000);
         expect(flow.backgroundTaskCount()).toBe(0);
+        // Across the seam before `session.start(turn-2)` arrives, handoff stays pending.
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-2'));
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+      } finally {
+        flow.stop();
+      }
+    });
+
+    it('does not hold notification handoff open for cold-attached historical settled Tasks', async () => {
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks: vi.fn(async () => [
+            bashTask({
+              status: 'succeeded',
+              endedAtMs: 200,
+              updatedAtMs: 200,
+              deliveredAtMs: 205,
+              notification: { state: 'settled', turnId: 'historical-turn' },
+            }),
+          ]),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        onChanged: vi.fn(),
+      });
+
+      await flow.refresh();
+      expect(flow.backgroundTaskCount()).toBe(0);
+      expect(flow.hasNotificationHandoffPending()).toBe(false);
+      flow.stop();
+    });
+
+    it('notifies onChanged when refresh() clears a pending notification handoff via activeRun without task changes', async () => {
+      vi.useFakeTimers();
+      const finished = { status: 'succeeded' as const, endedAtMs: 300, updatedAtMs: 300 };
+      let tasks: TuiBackgroundTask[] = [bashTask({ ...finished, notification: { state: 'pending' } })];
+      let activeTurnId: string | undefined;
+      const onChanged = vi.fn();
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks: vi.fn(async () => tasks),
+          getActiveRun: vi.fn(async (sessionId: string) => ({
+            schemaVersion: 1 as const,
+            sessionId,
+            state: activeTurnId ? ('running' as const) : ('idle' as const),
+            ...(activeTurnId ? { turnId: activeTurnId } : {}),
+            actions: { steer: false },
+          })),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        onChanged,
+      });
+
+      try {
+        await flow.refresh();
+        tasks = [bashTask({ ...finished, notification: { state: 'settled', turnId: 'turn-2' } })];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        // `session.start(turn-2)` was missed, and a subsequent `refresh()` sees `tasks` unchanged
+        // while `getActiveRun('root')` now reports `turn-2`. `onChanged` must fire after clearing.
+        activeTurnId = 'turn-2';
+        const adopted: Array<{ sessionId: string; turnId: string }> = [];
+        let sawClearedAfterAdoptDuringOnChanged = false;
+        const flowWithAdopt = new TuiDelegationFlow({
+          runtime: runtime({
+            listBackgroundTasks: vi.fn(async () => tasks),
+            getActiveRun: vi.fn(async (sessionId: string) => ({
+              schemaVersion: 1 as const,
+              sessionId,
+              state: activeTurnId ? ('running' as const) : ('idle' as const),
+              ...(activeTurnId ? { turnId: activeTurnId } : {}),
+              actions: { steer: false },
+            })),
+          }),
+          currentSession: () => ({ sessionId: 'root' }),
+          machineStatus: true,
+          adoptRuntimeTurn: (sessionId, turnId) => adopted.push({ sessionId, turnId }),
+          onChanged,
+        });
+        activeTurnId = undefined;
+        tasks = [bashTask({ ...finished, notification: { state: 'pending' } })];
+        await flowWithAdopt.refresh();
+        tasks = [bashTask({ ...finished, notification: { state: 'settled', turnId: 'turn-2' } })];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flowWithAdopt.hasNotificationHandoffPending()).toBe(true);
+
+        activeTurnId = 'turn-2';
+        onChanged.mockImplementation(() => {
+          if (!flowWithAdopt.hasNotificationHandoffPending() && adopted.length === 1) {
+            sawClearedAfterAdoptDuringOnChanged = true;
+          }
+        });
+        await flowWithAdopt.refresh();
+        expect(flowWithAdopt.hasNotificationHandoffPending()).toBe(false);
+        expect(adopted).toEqual([{ sessionId: 'root', turnId: 'turn-2' }]);
+        expect(sawClearedAfterAdoptDuringOnChanged).toBe(true);
+        flowWithAdopt.stop();
+      } finally {
+        flow.stop();
+      }
+    });
+
+    it('adopts the delivery Turn into shared projection before clearing handoff on session.start or poll', async () => {
+      vi.useFakeTimers();
+      const finished = { status: 'succeeded' as const, endedAtMs: 300, updatedAtMs: 300 };
+      let tasks: TuiBackgroundTask[] = [bashTask({ ...finished, notification: { state: 'pending' } })];
+      let liveProjectedTurnId: string | undefined;
+      const observedFrames: Array<{ handoff: boolean; liveTurnId: string | undefined }> = [];
+      let activeRunState: 'idle' | 'running' = 'idle';
+      let activeRunTurnId: string | undefined;
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks: vi.fn(async () => tasks),
+          getActiveRun: vi.fn(async (sessionId: string) => ({
+            schemaVersion: 1 as const,
+            sessionId,
+            state: activeRunState,
+            ...(activeRunTurnId ? { turnId: activeRunTurnId } : {}),
+            actions: { steer: false },
+          })),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        adoptRuntimeTurn: (_sessionId, turnId) => {
+          liveProjectedTurnId = turnId;
+        },
+        onChanged: () => {
+          observedFrames.push({
+            handoff: flow.hasNotificationHandoffPending(),
+            liveTurnId: liveProjectedTurnId,
+          });
+        },
+      });
+
+      try {
+        // Case A: `session.start` arrives while outer `getActiveRun` would still be delayed.
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-1'));
+        liveProjectedTurnId = undefined;
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-1'));
+        await vi.advanceTimersByTimeAsync(1_000);
+        tasks = [bashTask({ ...finished, notification: { state: 'settled', turnId: 'turn-2' } })];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        observedFrames.length = 0;
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-2'));
+        // Every rendered frame after `session.start(turn-2)` already sees `liveTurnId === 'turn-2'`.
+        expect(observedFrames.length).toBeGreaterThan(0);
+        expect(observedFrames.every((frame) => frame.handoff || frame.liveTurnId === 'turn-2')).toBe(
+          true,
+        );
+
+        // Case B: `session.start(turn-3)` is missed; background poll discovers running `turn-3`.
+        liveProjectedTurnId = undefined;
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-2'));
+        tasks = [
+          bashTask({
+            taskId: 'bash-next',
+            ...finished,
+            notification: { state: 'pending' },
+          }),
+        ];
+        await vi.advanceTimersByTimeAsync(1_000);
+        tasks = [
+          bashTask({
+            taskId: 'bash-next',
+            ...finished,
+            notification: { state: 'settled', turnId: 'turn-3' },
+          }),
+        ];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        observedFrames.length = 0;
+        activeRunState = 'running';
+        activeRunTurnId = 'turn-3';
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+        expect(liveProjectedTurnId).toBe('turn-3');
+        expect(observedFrames.every((frame) => frame.handoff || frame.liveTurnId === 'turn-3')).toBe(
+          true,
+        );
+      } finally {
+        flow.stop();
+      }
+    });
+
+    it('expires an unconfirmed notification handoff after 60s without re-arming from unchanged Task snapshots', async () => {
+      vi.useFakeTimers();
+      const finished = { status: 'succeeded' as const, endedAtMs: 300, updatedAtMs: 300 };
+      let tasks: TuiBackgroundTask[] = [bashTask({ ...finished, notification: { state: 'pending' } })];
+      const listBackgroundTasks = vi.fn(async () => tasks);
+      const onChanged = vi.fn();
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks,
+          getActiveRun: vi.fn(async (sessionId: string) => ({
+            schemaVersion: 1 as const,
+            sessionId,
+            state: 'idle' as const,
+            actions: { steer: false },
+          })),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        onChanged,
+      });
+
+      try {
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-1'));
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-1'));
+        await vi.advanceTimersByTimeAsync(1_000);
+        tasks = [bashTask({ ...finished, notification: { state: 'settled', turnId: 'turn-lost' } })];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        onChanged.mockClear();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+        expect(onChanged).toHaveBeenCalled();
+
+        // Subsequent time advances must neither re-arm `turn-lost` nor keep polling forever.
+        const callsAtExpiry = listBackgroundTasks.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+        expect(listBackgroundTasks.mock.calls.length).toBe(callsAtExpiry);
+      } finally {
+        flow.stop();
+      }
+    });
+
+    it('does not re-arm expired or already delivered Task rows after >256 later root Turns evict observedRootTurnIds', async () => {
+      vi.useFakeTimers();
+      const finished = { status: 'succeeded' as const, endedAtMs: 300, updatedAtMs: 300 };
+      let tasks: TuiBackgroundTask[] = [
+        bashTask({ taskId: 'bash-delivered', ...finished, notification: { state: 'pending' } }),
+        bashTask({ taskId: 'bash-expired', ...finished, notification: { state: 'pending' } }),
+      ];
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks: vi.fn(async () => tasks),
+          getActiveRun: vi.fn(async (sessionId: string) => ({
+            schemaVersion: 1 as const,
+            sessionId,
+            state: 'idle' as const,
+            actions: { steer: false },
+          })),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        onChanged: vi.fn(),
+      });
+
+      try {
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-1'));
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-1'));
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        // Task 1 delivers into `turn-delivered` (observed), Task 2 settles into `turn-expired` (expires).
+        tasks = [
+          bashTask({
+            taskId: 'bash-delivered',
+            ...finished,
+            notification: { state: 'settled', turnId: 'turn-delivered' },
+          }),
+          bashTask({
+            taskId: 'bash-expired',
+            ...finished,
+            notification: { state: 'settled', turnId: 'turn-expired' },
+          }),
+        ];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-delivered'));
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-delivered'));
+        // `turn-expired` is still unconfirmed until the 60s bound elapses.
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+
+        // Advance through >256 subsequent root Turns so both `turn-delivered` and `turn-expired`
+        // are evicted from the bounded `observedRootTurnIds` FIFO set, while `listBackgroundTasks`
+        // keeps returning both historical settled Task rows.
+        for (let i = 0; i < 300; i += 1) {
+          const turnId = `later-turn-${i}`;
+          await flow.handleRuntimeEvent(rootLifecycle('session.start', turnId));
+          await flow.handleRuntimeEvent(rootLifecycle('session.finish', turnId));
+        }
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+        expect(flow.backgroundTaskCount()).toBe(0);
+
+        // If Runtime rebinds an already-consumed settled Task to a brand-new delivery Turn during
+        // the live Session, the new `(taskId, turnId)` pair still arms handoff protection.
+        tasks = [
+          bashTask({
+            taskId: 'bash-delivered',
+            ...finished,
+            notification: { state: 'settled', turnId: 'turn-rebound' },
+          }),
+          tasks[1]!,
+        ];
+        await flow.refresh();
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-rebound'));
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+      } finally {
+        flow.stop();
+      }
+    });
+
+    it('stops background polling when a poll-adopted delivery Turn finishes with a missed terminal event, and skips adoptRuntimeTurn on non-handoff starts', async () => {
+      vi.useFakeTimers();
+      const finished = { status: 'succeeded' as const, endedAtMs: 300, updatedAtMs: 300 };
+      let tasks: TuiBackgroundTask[] = [
+        bashTask({ taskId: 'bash-1', ...finished, notification: { state: 'pending' } }),
+      ];
+      let activeRunState: 'idle' | 'running' = 'idle';
+      let activeRunTurnId: string | undefined;
+      const adoptedTurns: string[] = [];
+      const listBackgroundTasks = vi.fn(async () => tasks);
+      const flow = new TuiDelegationFlow({
+        runtime: runtime({
+          listBackgroundTasks,
+          getActiveRun: vi.fn(async (sessionId: string) => ({
+            schemaVersion: 1 as const,
+            sessionId,
+            state: activeRunState,
+            ...(activeRunTurnId ? { turnId: activeRunTurnId } : {}),
+            actions: { steer: false },
+          })),
+        }),
+        currentSession: () => ({ sessionId: 'root' }),
+        machineStatus: true,
+        adoptRuntimeTurn: (_sessionId, turnId) => adoptedTurns.push(turnId),
+        onChanged: vi.fn(),
+      });
+
+      try {
+        // Ordinary root `session.start` with no pending handoff must NOT call `adoptRuntimeTurn`.
+        await flow.handleRuntimeEvent(rootLifecycle('session.start', 'turn-ordinary'));
+        expect(adoptedTurns).toEqual([]);
+        await flow.handleRuntimeEvent(rootLifecycle('session.finish', 'turn-ordinary'));
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        // Settle into `turn-poll-adopted`, miss both `session.start` and `session.finish`.
+        tasks = [
+          bashTask({
+            taskId: 'bash-1',
+            ...finished,
+            notification: { state: 'settled', turnId: 'turn-poll-adopted' },
+          }),
+        ];
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(flow.hasNotificationHandoffPending()).toBe(true);
+
+        // Poll 1 observes `running` / `turn-poll-adopted`, adopts it, and clears the handoff latch.
+        activeRunState = 'running';
+        activeRunTurnId = 'turn-poll-adopted';
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(adoptedTurns).toEqual(['turn-poll-adopted']);
+        expect(flow.hasNotificationHandoffPending()).toBe(false);
+
+        // `turn-poll-adopted` finishes without `session.finish` reaching `handleRuntimeEvent`.
+        // Next poll observes `idle`, self-heals `rootRunActive`, and stops future 1s polling.
+        activeRunState = 'idle';
+        activeRunTurnId = undefined;
+        await vi.advanceTimersByTimeAsync(1_000);
+        const callsAfterSelfHeal = listBackgroundTasks.mock.calls.length;
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(listBackgroundTasks.mock.calls.length).toBe(callsAfterSelfHeal);
       } finally {
         flow.stop();
       }

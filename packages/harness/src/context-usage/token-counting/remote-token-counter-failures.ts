@@ -1,4 +1,4 @@
-import { createHash, scryptSync } from 'node:crypto';
+import { createHash } from 'node:crypto';
 
 import { MANAGED_PROVIDER_API_KEY_PLACEHOLDER } from '../token-counter-adapters/managed-login.js';
 import type { RemoteTokenCountContext } from '../token-counter-adapters/types.js';
@@ -73,8 +73,8 @@ export class RemoteTokenCounterFailures {
       provider: ctx.model.provider,
       model: ctx.model.id,
       counterUrl,
-      credential: credentialFingerprint(ctx.apiKey),
-      headers: fingerprintHeaders(normalizedHeaders),
+      apiKey: ctx.apiKey,
+      headers: normalizedHeaders,
     });
     const isManagedOAuth =
       ctx.apiKey === MANAGED_PROVIDER_API_KEY_PLACEHOLDER &&
@@ -88,11 +88,9 @@ export class RemoteTokenCounterFailures {
       provider: ctx.model.provider,
       model: ctx.model.id,
       counterUrl,
-      credential: credentialFingerprint(ctx.apiKey),
-      headers: fingerprintHeaders(
-        normalizedHeaders.map(([key, value]): [string, string] =>
-          MANAGED_ROTATING_AUTH_HEADERS.has(key) ? [key, MANAGED_OAUTH_SCOPE_MARKER] : [key, value],
-        ),
+      apiKey: ctx.apiKey,
+      headers: normalizedHeaders.map(([key, value]): [string, string] =>
+        MANAGED_ROTATING_AUTH_HEADERS.has(key) ? [key, MANAGED_OAUTH_SCOPE_MARKER] : [key, value],
       ),
     });
     return { credential, transient };
@@ -171,37 +169,4 @@ function retryDelay(value: string | null | undefined, now: number): number {
   const seconds = Number(value);
   const delay = Number.isFinite(seconds) ? seconds * 1_000 : Date.parse(value) - now;
   return Number.isFinite(delay) ? Math.max(0, delay) : 0;
-}
-
-const SENSITIVE_AUTH_HEADERS = new Set([
-  'authorization',
-  'token',
-  'x-api-key',
-  'x-goog-api-key',
-  'proxy-authorization',
-]);
-
-const CREDENTIAL_FINGERPRINT_CACHE_LIMIT = 32;
-const credentialFingerprintCache = new Map<string, string>();
-
-function credentialFingerprint(secret: string | undefined): string {
-  if (!secret) return '';
-  const cached = credentialFingerprintCache.get(secret);
-  if (cached !== undefined) return cached;
-  const derived = scryptSync(secret, 'mcode-remote-token-counter', 16, { N: 1024 }).toString('hex');
-  if (credentialFingerprintCache.size >= CREDENTIAL_FINGERPRINT_CACHE_LIMIT) {
-    credentialFingerprintCache.delete(credentialFingerprintCache.keys().next().value!);
-  }
-  credentialFingerprintCache.set(secret, derived);
-  return derived;
-}
-
-function fingerprintHeaders(
-  headers: ReadonlyArray<readonly [string, string]>,
-): Array<[string, string]> {
-  return headers.map(([key, value]): [string, string] =>
-    SENSITIVE_AUTH_HEADERS.has(key) && value !== MANAGED_OAUTH_SCOPE_MARKER
-      ? [key, credentialFingerprint(value)]
-      : [key, value],
-  );
 }

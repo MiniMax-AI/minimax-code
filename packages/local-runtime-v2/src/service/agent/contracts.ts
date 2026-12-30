@@ -6,14 +6,13 @@ import type {
   ResolvedAgentCapabilities,
 } from '@mavis/config';
 import type { AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
-import type { PromptReadScope } from '@mavis/agent-runtime';
 
 import type {
   AgentConfigError,
   BuiltinCanonicalAgentConfigForWrite,
   CanonicalAgentConfig,
 } from './storage/canonical-agent-config.js';
-import type { PromptReadContext } from '../prompt-config/index.js';
+import type { AgentModelMode } from './storage/agent-model-mode.js';
 
 export type AgentCreationSource = 'manual' | 'auto' | 'builtin';
 export type AgentPromptSurface = 'interactive' | 'task-child' | 'cli';
@@ -178,6 +177,8 @@ export interface AgentConfiguredDefinition {
   readonly description: string;
   readonly model?: string;
   readonly effort?: string;
+  /** Wire-level tier marker; storage validates it against `AgentModelMode`. */
+  readonly modelMode?: string;
   /** Omitted inherits the runtime ceiling; [] explicitly disables it. */
   readonly tools?: readonly string[];
   readonly disallowedTools?: readonly string[];
@@ -530,11 +531,11 @@ export interface AgentProfileRequest {
   readonly bunnyMemory?: boolean;
   /** Local config.yaml `bunny.verdictGate`: Bunny's prompt keeps its review-dispatch paragraphs. */
   readonly bunnyVerdictGate?: boolean;
+  /** Non-Chinese app locale (`isBunnyEnglishLocale()`): Bunny's prompt renders pure English examples. */
+  readonly bunnyNonZhLocale?: boolean;
   /** A local Desktop conversation that renders inline terminal and model actions. */
   readonly inlineActions?: boolean;
   readonly dataDirToken?: string;
-  /** Immutable prompt version captured before this model call starts. */
-  readonly promptReadContext?: PromptReadContext | PromptReadScope;
   /**
    * The Session runs in PTC mode (`toolCallMode: 'ptc'`). The prompt gets the PTC section when
    * isPtcTurnEnabled accepts it, exactly as the tool catalog decides from the same Session mode.
@@ -563,6 +564,8 @@ export interface AgentCapabilityCeiling {
 export interface AgentConfigurationSelection {
   readonly model?: string;
   readonly effort?: string;
+  /** Follow tier; mutually exclusive with `model`. Absent = Auto. */
+  readonly modelMode?: AgentModelMode;
   readonly contextWindow?: number;
   readonly maxOutputTokens?: number;
   readonly tools?: readonly string[];
@@ -678,6 +681,8 @@ export interface BuiltinAgentDefinition {
   readonly role: string;
   readonly legacyNames: readonly string[];
   readonly identity: AgentStoreIdentity;
+  /** Bundled descriptions across all locales so uncustomized rows switch with the UI locale. */
+  readonly defaultDescriptions?: readonly string[];
   readonly capabilityOverride?: AgentCapabilityConfig;
   /** Bundled `x-mavis.coordination`; only the built-in catalog can supply it. */
   readonly coordination?: AgentCoordinationConfig;

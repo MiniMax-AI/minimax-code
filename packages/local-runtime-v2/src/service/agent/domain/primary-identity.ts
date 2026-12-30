@@ -117,6 +117,8 @@ export interface LegacyProfileOverlayInput {
   readonly legacyConfig: AgentStoreConfig | null;
   /** Package seed identity for the canonical row; equal values count as unset. */
   readonly seedIdentity: AgentStoreIdentity;
+  /** All bundled default descriptions across locales; equal values count as unset. */
+  readonly seedDefaultDescriptions?: readonly string[];
   /** Product-locked primary display name never adopts a legacy value. */
   readonly primaryDisplayNameLocked: boolean;
 }
@@ -143,7 +145,7 @@ export function planLegacyProfileOverlay(
       'description',
       input.canonicalIdentity?.description,
       input.legacyIdentity?.description,
-      input.seedIdentity.description,
+      [input.seedIdentity.description, ...(input.seedDefaultDescriptions ?? [])],
     ),
     ...overlayField(
       'avatar',
@@ -165,14 +167,15 @@ function overlayField(
   field: keyof LegacyProfileOverlayPlan,
   canonicalValue: string | undefined,
   legacyValue: string | undefined,
-  seedDefault: string | undefined,
+  seedDefaults: string | undefined | readonly (string | undefined)[],
 ): Partial<Record<keyof LegacyProfileOverlayPlan, string>> {
   const legacy = legacyValue?.trim();
-  const seed = seedDefault?.trim() ?? '';
-  if (!legacy || legacy === seed) return {};
+  const rawSeeds = Array.isArray(seedDefaults) ? seedDefaults : [seedDefaults];
+  const seeds = new Set(rawSeeds.map((s) => s?.trim()).filter((s): s is string => Boolean(s)));
+  if (!legacy || seeds.has(legacy)) return {};
   const canonical = canonicalValue?.trim() ?? '';
   // A canonical value the user already changed always wins; the legacy row
   // stays as read-only history.
-  if (canonical !== '' && canonical !== seed) return {};
+  if (canonical !== '' && !seeds.has(canonical)) return {};
   return { [field]: legacy };
 }

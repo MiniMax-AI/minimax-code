@@ -26,8 +26,31 @@ export const RUNTIME_TRANSPORT_DEFAULT_STREAM_WINDOW = 16;
 /** Trust-boundary cap for one window/credit grant. */
 export const RUNTIME_TRANSPORT_MAX_STREAM_WINDOW = 256;
 
+/**
+ * Consumer scope for a long-lived runtime stream. Requests that carry
+ * different scopes are independent consumers of the same endpoint, so a newer
+ * one never supersedes an older one. Same meaning as the `_mavis_stream_scope`
+ * query used by event streams; the header form serves generated clients that
+ * cannot append query parameters.
+ */
+export const RUNTIME_TRANSPORT_STREAM_SCOPE_HEADER = 'x-mavis-stream-scope';
+
 /** Header map with plain-object shape so frames stay structured-clonable. */
 export type RuntimeTransportHeaders = Record<string, string>;
+
+/**
+ * Adds the stream-scope header to request options when `scope` is set and
+ * returns the options unchanged otherwise, so unscoped requests keep their
+ * exact shape.
+ */
+export function withRuntimeTransportStreamScope<T extends object>(
+  options: T,
+  scope: string | undefined,
+): T & { headers?: RuntimeTransportHeaders } {
+  return scope
+    ? { ...options, headers: { [RUNTIME_TRANSPORT_STREAM_SCOPE_HEADER]: scope } }
+    : options;
+}
 
 /** Client -> server: start a request. `body` is absent for body-less methods. */
 export interface RuntimeTransportRequestFrame {

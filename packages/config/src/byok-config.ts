@@ -59,12 +59,74 @@ function applyModelContextLimits<
   );
 }
 
+const MANAGED_ONLY_MINIMAX_EFFORT = 'default';
+
+function isManagedOnlyMinimaxEffort(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().toLowerCase() === MANAGED_ONLY_MINIMAX_EFFORT;
+}
+
+function stripManagedOnlyModelThinking<
+  T extends { thinking?: { effortOptions?: string[]; defaultEffort?: string } },
+>(model: T): T {
+  const thinking = model.thinking;
+  if (!thinking) return model;
+  const currentOptions = Array.isArray(thinking.effortOptions) ? thinking.effortOptions : undefined;
+  const nextOptions = currentOptions?.filter((option) => !isManagedOnlyMinimaxEffort(option));
+  const optionsChanged =
+    currentOptions !== undefined &&
+    nextOptions !== undefined &&
+    nextOptions.length !== currentOptions.length;
+  const rawDefault =
+    typeof thinking.defaultEffort === 'string' ? thinking.defaultEffort.trim() : undefined;
+  const keepDefault =
+    rawDefault !== undefined &&
+    !isManagedOnlyMinimaxEffort(rawDefault) &&
+    (!nextOptions || nextOptions.some((option) => option.trim() === rawDefault));
+  const defaultChanged = thinking.defaultEffort !== undefined && !keepDefault;
+  if (!optionsChanged && !defaultChanged) return model;
+
+  const rest: Record<string, unknown> = { ...thinking };
+  delete rest.effortOptions;
+  delete rest.defaultEffort;
+  const nextThinking: Record<string, unknown> = {
+    ...rest,
+    ...(nextOptions && nextOptions.length > 0 ? { effortOptions: nextOptions } : {}),
+    ...(keepDefault && rawDefault ? { defaultEffort: rawDefault } : {}),
+  };
+  const clone = { ...model };
+  if (Object.keys(nextThinking).length > 0) {
+    clone.thinking = nextThinking as T['thinking'];
+  } else {
+    delete clone.thinking;
+  }
+  return clone;
+}
+
+/**
+ * Managed Token Plan sends `default` to `biz-gateway` for server-side fallback
+ * rewriting; direct MiniMax Open Platform routes expose and send concrete levels only.
+ */
+function stripManagedOnlyMinimaxEfforts<
+  T extends { thinking?: { effortOptions?: string[]; defaultEffort?: string } },
+>(models: Record<string, T>): Record<string, T> {
+  let changed = false;
+  const stripped = Object.fromEntries(
+    Object.entries(models).map(([modelId, model]) => {
+      const next = stripManagedOnlyModelThinking(model);
+      if (next !== model) changed = true;
+      return [modelId, next];
+    }),
+  );
+  return changed ? stripped : models;
+}
+
 /** The API route shares the managed catalog, with its own user Context selections. */
 export function minimaxApiModels<
   T extends {
     enabled?: boolean;
     limit?: { context?: number };
     contextWindowOptions?: ModelConfig['contextWindowOptions'];
+    thinking?: { effortOptions?: string[]; defaultEffort?: string };
   },
 >(config: {
   provider?: Record<string, { models?: Record<string, T>; catalogModels?: Record<string, T> }>;
@@ -73,7 +135,9 @@ export function minimaxApiModels<
   const provider = config.provider?.minimax;
   const models = provider?.catalogModels ?? provider?.models ?? MINIMAX_MODELS;
   return applyModelContextLimits(
-    Object.fromEntries(Object.entries(models).filter(([, model]) => model.enabled !== false)),
+    stripManagedOnlyMinimaxEfforts(
+      Object.fromEntries(Object.entries(models).filter(([, model]) => model.enabled !== false)),
+    ),
     config.minimax_api?.modelContextLimits,
   );
 }

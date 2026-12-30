@@ -8,8 +8,9 @@ import {
 import {
   ASSIGNMENT_ERROR,
   assignmentTakenOver,
-  NESTED_TASK_REFUSAL,
+  resolveNestedTaskRefusal,
 } from '../../coordinator-text/index.js';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import type { SessionAssignment, SessionRecord } from '../../session-system/index.js';
 
 /**
@@ -21,6 +22,12 @@ import type { SessionAssignment, SessionRecord } from '../../session-system/inde
 /** An error carrying the `code` the tool layer maps to a refusal the assigner can read. */
 export function coded(message: string, code: string): Error {
   return Object.assign(new Error(message), { code });
+}
+
+export function stopPendingMessage(): string {
+  return isBunnyEnglishLocale()
+    ? 'The task is still stopping; try again shortly.'
+    : '任务还在停止中，请稍后再试';
 }
 
 /**
@@ -40,12 +47,14 @@ export function assertBunnyAssigner(
       code: 'ASSIGNMENT_NOT_BUNNY',
     });
   if (isTaskSession)
-    throw Object.assign(new Error(NESTED_TASK_REFUSAL), { code: 'ASSIGNMENT_NESTED_TASK' });
+    throw Object.assign(new Error(resolveNestedTaskRefusal()), { code: 'ASSIGNMENT_NESTED_TASK' });
 }
 
 /** A queued task waits for its start; a cancelled or taken-over one is over. */
 export function refuseSend(current: SessionAssignment | undefined): void {
-  if (current?.pendingStart) throw new Error(ASSIGNMENT_ERROR.sendQueued);
+  if (current?.pendingStart || current?.dispatchState === 'dispatching') {
+    throw new Error(ASSIGNMENT_ERROR.sendQueued);
+  }
   const completion = current?.completion;
   // A cancelled task is over: carrying the work on is a new task.
   if (completion?.state === 'cancelled')
@@ -86,6 +95,13 @@ export async function requireReadableAttachments(
     turnMessages && attachments?.length
       ? await turnUserAttachmentPaths(turnId, turnMessages)
       : undefined;
+  await requireDispatchAttachmentFiles(attachments, userAttached);
+}
+
+export async function requireDispatchAttachmentFiles(
+  attachments: readonly string[] | undefined,
+  userAttached?: ReadonlySet<string>,
+): Promise<void> {
   const refusals = await refusedDispatchAttachments(attachments, { userAttached });
   if (!refusals.length) return;
   throw coded(

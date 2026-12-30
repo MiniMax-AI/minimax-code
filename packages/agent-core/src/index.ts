@@ -17,7 +17,6 @@
  */
 
 export * from './protocol/index.js';
-export * from './prompt-read.js';
 export { collectFetchedWebSources } from '@mavis/shared/fetched-web-sources';
 export { shellSourceStages } from '@mavis/shared/shell-source-stages';
 export { readMcpInvokeArguments } from '@mavis/shared/mcp-invoke-arguments';
@@ -53,3 +52,25 @@ export {
   readMiniAppSuggestion,
   type MiniAppSuggestionBrief,
 } from '@mavis/shared/miniapp-suggestion';
+
+export type PromptReadSnapshot = Readonly<Record<string, never>>;
+export type PromptTemplateRead =
+  | { readonly kind: 'found'; readonly content: string }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'invalid' };
+export interface PromptSnapshotSource {
+  capture(): Promise<PromptReadSnapshot>;
+  captureBuiltin(): Promise<PromptReadSnapshot>;
+  read(snapshot: PromptReadSnapshot, key: string): Promise<PromptTemplateRead>;
+}
+export interface PromptReadScope {
+  readonly source: PromptSnapshotSource;
+  readonly snapshot: PromptReadSnapshot;
+}
+export interface InternalTurnPromptReadRegistry {
+  reserve(turnId: string): boolean;
+  remember(turnId: string, scope: PromptReadScope): void;
+  rebind(fromTurnId: string, toTurnId: string): void;
+  discard(turnId: string): void;
+  consume?(turnId: string): PromptReadScope | undefined;
+}

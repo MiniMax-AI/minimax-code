@@ -16,7 +16,12 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { ManagedAuthTokenGetter, PermissionPromptProvider } from './host-ports.js';
+import type {
+  AccountHoldReporter,
+  ManagedAuthTokenGetter,
+  ManagedBackendRoutingHeadersGetter,
+  PermissionPromptProvider,
+} from './host-ports.js';
 import type { PermissionMode } from './types.js';
 
 // ─── Permission-owned cross-cutting helpers ────────────────────────────
@@ -277,7 +282,9 @@ export function isManagedRuntime(): boolean {
 // ─── Permission-specific port slots ──────────────────────────────────────
 
 let _managedAuthTokenGetter: ManagedAuthTokenGetter = () => undefined;
+let _managedBackendRoutingHeadersGetter: ManagedBackendRoutingHeadersGetter = () => ({});
 let _promptProvider: PermissionPromptProvider | undefined;
+let _accountHoldReporter: AccountHoldReporter | undefined;
 
 /**
  * Managed-login token used as the cloud classifier Bearer credential.
@@ -287,9 +294,25 @@ export function getPermissionManagedAuthToken(): string | undefined {
   return _managedAuthTokenGetter();
 }
 
+/**
+ * Managed-backend routing headers (bedrock swimlane) for the cloud gateway request.
+ * Empty when the host registered no getter or the build carries no lane.
+ */
+export function getPermissionManagedBackendRoutingHeaders(): Record<string, string> {
+  return _managedBackendRoutingHeadersGetter();
+}
+
 /** Host-resolved permission prompt content. */
 export function getPermissionPrompt(name: string): string | undefined {
   return _promptProvider?.resolvePrompt(name);
+}
+
+/**
+ * Host-owned passive account-hold reporter for platform response bodies.
+ * Undefined when the host registered none — the caller then reports nothing.
+ */
+export function getPermissionAccountHoldReporter(): AccountHoldReporter | undefined {
+  return _accountHoldReporter;
 }
 
 export interface PermissionHostUtils {
@@ -297,6 +320,14 @@ export interface PermissionHostUtils {
   runtimeConfigProvider?: PermissionRuntimeConfigProvider;
   /** Managed-login token getter for the cloud classifier Bearer header. */
   managedAuthTokenGetter?: ManagedAuthTokenGetter;
+  /** Managed-backend routing headers (bedrock swimlane) for the cloud gateway request. */
+  managedBackendRoutingHeadersGetter?: ManagedBackendRoutingHeadersGetter;
+  /**
+   * OPTIONAL: passive account-hold reporter. The cloud gateway client hands it
+   * every parsed response body so a server-side 40321 refusal is recorded
+   * locally; the host decides whether the body carries a hold.
+   */
+  accountHoldReporter?: AccountHoldReporter;
   /** Optional prompt resolver for classifier prompts and operator overrides. */
   promptProvider?: PermissionPromptProvider;
   logger?: Logger;
@@ -317,7 +348,11 @@ export interface PermissionHostUtils {
 export function configurePermissionHost(opts: PermissionHostUtils): void {
   if (opts.runtimeConfigProvider) _runtimeConfigProvider = opts.runtimeConfigProvider;
   if (opts.managedAuthTokenGetter) _managedAuthTokenGetter = opts.managedAuthTokenGetter;
+  if (opts.managedBackendRoutingHeadersGetter) {
+    _managedBackendRoutingHeadersGetter = opts.managedBackendRoutingHeadersGetter;
+  }
   if (opts.promptProvider) _promptProvider = opts.promptProvider;
+  if (opts.accountHoldReporter) _accountHoldReporter = opts.accountHoldReporter;
   if (opts.logger) _logger = opts.logger;
   if (opts.metricsReporter) _metricsReporter = opts.metricsReporter;
   if (opts.backgroundCtx) _backgroundCtxFactory = opts.backgroundCtx;
@@ -328,7 +363,9 @@ export function configurePermissionHost(opts: PermissionHostUtils): void {
 export function resetPermissionHostForTesting(): void {
   _runtimeConfigProvider = fallbackRuntimeConfigProvider;
   _managedAuthTokenGetter = () => undefined;
+  _managedBackendRoutingHeadersGetter = () => ({});
   _promptProvider = undefined;
+  _accountHoldReporter = undefined;
   _logger = noopLogger;
   _metricsReporter = noopMetricsReporter;
   _backgroundCtxFactory = () => ({ traceId: randomUUID().replaceAll('-', '') });

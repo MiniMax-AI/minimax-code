@@ -23,6 +23,7 @@ export {
   LocalGrepToolDef,
   LocalReadToolDef,
   LocalWriteToolDef,
+  readPtcBashSdkDescriptions,
   type LocalBashToolInput,
   type LocalEditToolInput,
   type LocalGlobToolInput,
@@ -45,3 +46,8 @@ export {
 export { runPiBash, type PiBashOptions, type PiBashResult } from './pi-bash.js';
 export { CoreGrepTool, type CoreGrepToolOptions, type CoreSearchToolOptions } from './grep-tool.js';
 export { CoreGlobTool } from './glob-tool.js';
+export {
+  formatManagedBashFailureOutput,
+  formatManagedBashFullOutputReceipt,
+  stripManagedBashLogTrailers,
+} from './managed-bash-log-trailers.js';

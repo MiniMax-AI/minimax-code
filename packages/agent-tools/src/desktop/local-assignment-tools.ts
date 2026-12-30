@@ -20,8 +20,8 @@ import type {
 
 /**
  * The IM chat of the current turn, as an address the task can keep. Only
- * routing fields are copied: the WeChat context token and the inbound message
- * id stay with the channel. Undefined on desktop turns or an incomplete address.
+ * routing fields are copied. QQ also needs the incoming message id for reports.
+ * Undefined on desktop turns or for an incomplete address.
  * The sender counts as part of the address: the runtime's delivery gate checks a
  * coordinator chat's creator by it, so an address without one could never be
  * answered, and is not kept.
@@ -59,6 +59,7 @@ function originAddress(channel: object | undefined): AssignmentOriginChannelAddr
   const senderId = text('senderId');
   if (!platform || !clientName || !chatId || !chatType || !senderId) return undefined;
   const threadId = text('threadId');
+  const sourceMessageId = platform === 'qq' ? text('sourceMessageId') : undefined;
   return {
     platform,
     clientName,
@@ -66,6 +67,7 @@ function originAddress(channel: object | undefined): AssignmentOriginChannelAddr
     chatType,
     senderId,
     ...(threadId ? { threadId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
   };
 }
 
@@ -129,8 +131,8 @@ function storedCriterion(item: Static<typeof doneWhenItem>): string {
  *
  * **Off** (the default), dispatching a separate review assignment is disabled: neither
  * `assignment_claim_verdict` nor `assignment_create.review_of` is on the tool surface, and a raw
- * call that still passes `review_of` is rejected with guidance to verify via a `verifier` or
- * `explore` sub-agent instead.
+ * call that still passes `review_of` is rejected with guidance to verify via a `verifier`
+ * sub-agent instead.
  *
  * **On** (`bunny.verdictGate: true`), `assignment_claim_verdict` appears with the claim moment in
  * front of its description, and `assignment_create` gains `review_of` with the trigger rule and
@@ -142,7 +144,7 @@ function storedCriterion(item: Static<typeof doneWhenItem>): string {
  */
 const REVIEW_OF_DESCRIPTION_OFF =
   'Only for independent reviews. The runtime attaches the original goal, completion criteria, final reply and deliverables to the first message. ' +
-  'Supply the user request and review priorities. Omit for an ordinary task.';
+  'Supply the user request and review priorities. Omit for an ordinary task or when using executor.';
 /** When to reach for `review_of` at all, and what filling it costs the checked task. */
 const REVIEW_OF_TRIGGER =
   'Decide whether the result needs independent review based on the cost of a mistake. ' +
@@ -190,8 +192,7 @@ const attachmentPaths = Type.Optional(
   Type.Array(requiredText('Readable local regular file to attach'), {
     description:
       'Local files to send with the follow-up, usually from the user’s current attachments. ' +
-      'This operation checks readability only; the path exclusions and size limits for new tasks do not apply, ' +
-      'because this operation cannot distinguish files the user supplied this turn. ' +
+      'Ordinary follow-ups check readability only. External follow-ups also require attachment support and check sensitive paths, size and file origin before sending. ' +
       'Omit or pass an empty array to send no files. The task receives its own copies.',
   }),
 );
@@ -217,6 +218,25 @@ const computerUseProperty = Type.Optional(
 );
 
 const createSchema = Type.Object({
+  executor: Type.Optional(
+    Type.Object(
+      {
+        plugin_id: requiredText(
+          'External assistant plugin_id from external-assistants. Respect the named choice or match a specific capability to the task. With executor, omit model, effort, agent_name and computer_use. The assistant controls its own model.',
+        ),
+        harness_id: Type.Optional(
+          requiredText('Assistant id when the plugin offers more than one'),
+        ),
+        target_ref: Type.Optional(requiredText('The exact target_ref for the selected bot')),
+      },
+      { additionalProperties: false },
+    ),
+  ),
+  external_prompt: Type.Optional(
+    requiredText(
+      'When executor is set, send only this standalone request to the assistant. Keep internal review criteria, notes and budgets local.',
+    ),
+  ),
   title: requiredText(
     "Official title shown in lists, cards and task links. Use a short, stable label, usually two to six words, written in the user's language: the language of the user's own messages, not the language of the state block, existing names or this description. Preserve relevant product names and IDs as the user writes them. Put instructions, steps, status and progress in content. Use a title the user specified verbatim. See <naming>.",
   ),
@@ -254,12 +274,36 @@ const createSchema = Type.Object({
       'Execution agent. Defaults to the user’s primary agent. Specify only when the user names an agent.',
     ),
   ),
+  model: Type.Optional(
+    requiredText(
+      'Omit with executor. Temporary model override for this task only (`<provider>/<model>`, display name, or model ID). ' +
+        'Omit by default to use the configured global task model in settings (including on takes_over). ' +
+        'Pass only when the user explicitly specifies a model for this task, when taking over a task that used a user-specified model to keep that model, or when the user picks a temporary model to continue a blocked task; never guess or choose a model yourself. ' +
+        'Check bunny_task_model_list first when the exact catalog name is not in context.',
+    ),
+  ),
+  effort: Type.Optional(
+    requiredText(
+      'Omit with executor. Temporary thinking effort for this task (for example low, medium, high, or on/off on switch-based models). ' +
+        'Omit by default so the runtime selects the model’s highest supported thinking effort. ' +
+        'Pass only when the user explicitly specifies a reasoning level; unsupported values fail with the model’s valid options.',
+    ),
+  ),
   request_id: Type.Optional(requiredText('Idempotency key for retries')),
+  closes_question_ids: Type.Optional(
+    Type.Array(
+      requiredText('Active open_question ledger entry ID resolved by dispatching this task'),
+      {
+        description:
+          'Optional working-state open_question entry IDs that this dispatch resolves. Closed as answered in the same transaction when the task is accepted (immediately or queued); non-existent, non-question or already-closed IDs are ignored.',
+      },
+    ),
+  ),
   takes_over: Type.Optional(
     requiredText(
       'Session ID of your own open task to take over, including running, stopped, failed or waiting for user input. Closed, canceled or superseded tasks cannot be taken over. Use assignment_send to continue a completed task. ' +
         'Use takeover for an unrecoverable execution error or a conversation too long to resume. Do not cancel first. For rework, send the request to the original task with assignment_send. ' +
-        'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Describe previous progress and file locations for the replacement.',
+        'The original stops and closes as superseded before its replacement starts. Omit space to inherit its space. Omitting model uses the global task model in settings; pass model explicitly to keep a user-specified model from the original task or to switch temporarily without changing settings. Describe previous progress and file locations for the replacement.',
     ),
   ),
   computer_use: computerUseProperty,
@@ -281,6 +325,39 @@ const createSchemaWithReviewTrigger = Type.Object({
   review_of: reviewOfProperty(REVIEW_OF_TRIGGER + REVIEW_OF_DESCRIPTION_OFF),
   takes_over: takesOverSchemaProperty,
   computer_use: computerUseSchemaProperty,
+});
+
+const SSH_PROJECT_DESCRIPTION_SUFFIX =
+  ' For an SSH project, pass the runtime_id from project_list (or runtime_id:relative/sub/dir).' +
+  ' If the default task model uses a custom provider, omit model to use the SSH host default unless the user specifies a model.';
+
+const sshSkillsProperty = Type.Optional(
+  Type.Array(requiredText('Skill name required on the target SSH host'), {
+    description:
+      'Optional skill names that must be installed on the target SSH host before the task starts.',
+  }),
+);
+
+const sshReuseWorktreeOfProperty = Type.Optional(
+  requiredText(
+    'Optional session ID of an earlier task on the same SSH project whose existing Git worktree should be reused instead of creating another .worktrees/ directory.',
+  ),
+);
+
+function withSshAssignmentSchema(base: typeof createSchema) {
+  const baseProjectDesc = base.properties.project.description ?? '';
+  return Type.Object({
+    ...base.properties,
+    project: Type.Optional(requiredText(baseProjectDesc + SSH_PROJECT_DESCRIPTION_SUFFIX)),
+    skills: sshSkillsProperty,
+    reuse_worktree_of: sshReuseWorktreeOfProperty,
+  });
+}
+
+const createSchemaSsh = withSshAssignmentSchema(createSchema);
+const createSchemaWithReviewTriggerSsh = Type.Object({
+  ...createSchemaSsh.properties,
+  review_of: createSchemaWithReviewTrigger.properties.review_of,
 });
 
 const SEND_REASONS = ['rework', 'supplement', 'decision'] as const;
@@ -323,11 +400,10 @@ const summarySchema = Type.Object({
       user_asked_recheck: Type.Optional(
         Type.Boolean({
           description:
-            'Set true only when the user explicitly asks you to review a task again after stopping its review. ' +
-            'Otherwise leave the review stopped; you may not independently restart the review or close the task. ' +
-            'The tool rejects the conclusion with ASSIGNMENT_CONCLUSION_NOT_RECORDED. ' +
-            'When requested, inspect the deliverable again and pass true only after it passes. ' +
-            'The conclusion will be recorded as your new review.',
+            'This flag applies to a review the user stopped or an unverified external delivery. ' +
+            'Wait for the user to explicitly ask you to re-check and conclude. Then check again and set true only if it passes. ' +
+            'Otherwise omit the item. The tool rejects premature closure with ASSIGNMENT_CONCLUSION_NOT_RECORDED. ' +
+            'Never resend an external request to perform this check.',
         }),
       ),
     }),
@@ -377,8 +453,8 @@ const CLAIM_VERDICT_TRIGGER =
 /**
  * `additionalProperties: false` is load-bearing here, unlike the `task` tool that deliberately
  * leaves it off (see `TASK_TOOL_DESCRIPTION`). `send_to_user` is where a model ends its turn, so a
- * second tool call smuggled in as an extra key (`invoke name="run_code"`)
- * used to pass validation with the key silently dropped: the model read the
+ * second tool call smuggled in as an extra key (`invoke name="run_code"`, MCT-202611-TPXWEI01,
+ * MCT-202611-ZVTHNHAF) used to pass validation with the key silently dropped: the model read the
  * success and reported a dispatch that never happened. Rejecting the call makes the model resend
  * it properly instead. Pi's `validateToolArguments` does not strip unknown keys, so the schema
  * alone is enough to turn this into a retryable error.
@@ -386,13 +462,11 @@ const CLAIM_VERDICT_TRIGGER =
 const sendToUserSchema = Type.Object(
   {
     content: Type.Optional(
-      Type.Union(
-        [Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
-        {
-          description:
-            'Each entry is one bubble. Usually send one or two. Keep related reasons and a complete list in the same entry. Omit with end_turn=true only for a system-only turn or after replying to the latest user input.',
-        },
-      ),
+      Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
+        description:
+          'Each entry is one bubble. Usually send one or two. Keep related reasons and a complete list in the same entry. Omit with end_turn=true only for a system-only turn or after replying to the latest user input.',
+      }),
     ),
     quote_question: Type.Optional(
       Type.Boolean({
@@ -410,6 +484,8 @@ const sendToUserSchema = Type.Object(
   { additionalProperties: false },
 );
 export const SEND_TO_USER_TOOL_NAME = 'send_to_user';
+/** Consecutive invalid send_to_user calls in one turn before forcing turn termination. */
+const SEND_TO_USER_MAX_CONSECUTIVE_FAILURES = 3;
 const SEND_TO_USER_DESCRIPTION =
   'Your only channel for speaking to the user. Send chat replies and task reports as an array of Markdown strings in content. Use one entry for a single message. You may send the first point as soon as it is ready and follow up later. See <turn> for timing and end_turn, and <replies> for writing. When referring to a known task, link its title to #bunny/task/<actual-session-id>. A short answer can simply include the link.';
 
@@ -428,7 +504,8 @@ export interface SendToUserDelivery {
  * Display projection, the preemption notice and the plain-text follow-up all read this
  * one answer. Painting at the Start frame happens before Pi validates, so a call the
  * schema rejects must not paint: the model gets the validation error and resends, and
- * the rejected copy would otherwise stay on screen beside the resent one.
+ * the rejected copy would otherwise stay on screen beside the resent one
+ *.
  */
 export function readSendToUserDelivery(args: unknown): SendToUserDelivery | undefined {
   if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined;
@@ -440,22 +517,67 @@ export function readSendToUserDelivery(args: unknown): SendToUserDelivery | unde
   } catch {
     return undefined;
   }
+  // Backward compatibility: the published schema uses a plain string[] (no anyOf) so proxies and
+  // providers that drop anyOf properties still pass `content`, while callers or models that still
+  // send a single string (or a stringified JSON array) remain accepted here.
+  const rawStringContent = typeof candidate.content === 'string' ? candidate.content : undefined;
+  if (rawStringContent !== undefined) {
+    if (!rawStringContent.trim()) return undefined;
+    candidate.content = [rawStringContent];
+  }
   Value.Convert(sendToUserSchema, candidate);
   if (!Value.Check(sendToUserSchema, candidate)) return undefined;
-  const content = candidate.content;
-  if (Array.isArray(content)) {
-    if (!content.every((text) => typeof text === 'string' && text.trim())) return undefined;
+  if (rawStringContent !== undefined) {
+    const unpacked = unpackStringifiedContentArray(rawStringContent);
+    if (unpacked) {
+      return {
+        content: unpacked.join('\n\n'),
+        messages: unpacked,
+        quoteQuestion: candidate.quote_question === true,
+      };
+    }
     return {
-      content: content.join('\n\n'),
-      messages: content,
+      content: rawStringContent,
       quoteQuestion: candidate.quote_question === true,
     };
   }
-  if (typeof content !== 'string' || !content.trim()) return undefined;
+  const content = candidate.content;
+  if (
+    !Array.isArray(content) ||
+    !content.every((text) => typeof text === 'string' && text.trim())
+  ) {
+    return undefined;
+  }
   return {
-    content,
+    content: content.join('\n\n'),
+    messages: content,
     quoteQuestion: candidate.quote_question === true,
   };
+}
+
+/**
+ * Some third-party models (e.g. Step5, payton-coding, glm-5.4) stringify the JSON array passed
+ * to `send_to_user.content`. Unpack it when it parses cleanly as a
+ * non-empty array of non-blank strings; leave ordinary text and malformed/empty/non-string
+ * arrays untouched.
+ */
+function unpackStringifiedContentArray(raw: string): readonly string[] | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length === 0 ||
+    !parsed.every((item): item is string => typeof item === 'string' && item.trim().length > 0)
+  ) {
+    return undefined;
+  }
+  return parsed;
 }
 
 const DESKTOP_SETTINGS_GRANT =
@@ -500,8 +622,8 @@ function computerUseRefusal(
 }
 
 /**
- * The task model is the user's choice in Bunny settings, never Bunny's: the tool takes no
- * `model`. A stale call that still sends one is not forwarded.
+ * Bunny's assignment tools. Tasks default to the user's configured task model; `model` and
+ * `effort` on `assignment_create` are strictly opt-in for explicit user-directed overrides.
  */
 export function buildLocalAssignmentTools(deps: {
   sessionAdapter: LocalMavisSessionAdapter;
@@ -513,9 +635,23 @@ export function buildLocalAssignmentTools(deps: {
    * The product default is off and lives in `@mavis/config`.
    */
   verdictGate?: boolean;
+  /**
+   * True only when sshAssignmentEnabled(session) holds (Bunny session + Electron peer host +
+   * SSH project or open remote task). Absent or false keeps schemas byte-identical to baseline.
+   */
+  sshAssignmentEnabled?: boolean;
 }): LocalRuntimeTool[] {
   const adapter = deps.sessionAdapter;
+  const consecutiveSendToUserFailures = new Map<string, number>();
   const verdictGate = deps.verdictGate === true;
+  const sshEnabled = deps.sshAssignmentEnabled === true;
+  const activeCreateSchema = sshEnabled
+    ? verdictGate
+      ? createSchemaWithReviewTriggerSsh
+      : createSchemaSsh
+    : verdictGate
+      ? createSchemaWithReviewTrigger
+      : createSchema;
   /**
    * `computer_use: true` becomes a grant only when the Turn holds an active `computerUseGrant.source`
    * (from a direct local desktop message with Computer Use enabled, or a verified IM `@computer-use`
@@ -542,13 +678,11 @@ export function buildLocalAssignmentTools(deps: {
     return ctx.sessionId;
   }
   return [
-    defineRuntimeTool<typeof createSchemaWithReviewTrigger, LocalRuntimeToolContext>({
+    defineRuntimeTool<typeof createSchemaWithReviewTriggerSsh, LocalRuntimeToolContext>({
       name: 'assignment_create',
-      schema: (verdictGate
-        ? createSchemaWithReviewTrigger
-        : createSchema) as typeof createSchemaWithReviewTrigger,
+      schema: activeCreateSchema as typeof createSchemaWithReviewTriggerSsh,
       description:
-        'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. Bunny only.',
+        'Dispatch a task in a space at the selected location and send its first instructions. The runtime supplies the space context and execution agreements and reports completion or failure. The response includes the session ID, space, execution directory and queue status. Report a successful dispatch only after receiving a session ID. Up to 20 tasks per user can run across all spaces; additional tasks queue. Tasks awaiting approval, input or review, failed tasks and stopped tasks do not occupy slots. A task has the in-app Browser by default: browser work needs no parameter and no grant from the user. Bunny only.',
       execute: (ctx, input, signal) =>
         run('assignment_create', async () => {
           const callerSessionId = await requireBunny(ctx);
@@ -563,13 +697,30 @@ export function buildLocalAssignmentTools(deps: {
           const invalidCheck = input.done_when.map(checkProblem).find(Boolean);
           if (invalidCheck) throw new Error(invalidCheck);
           if (!adapter.createAssignment) throw new Error('Assignment creation is unavailable');
+          if (input.executor && (input.model !== undefined || input.effort !== undefined))
+            throw Object.assign(
+              new Error(
+                'executor 与顶层 model、effort 互斥。使用外部助手时请移除这两个参数，模型由助手自身配置决定。',
+              ),
+              { code: 'external_model_conflict' },
+            );
+          if (Boolean(input.executor) !== Boolean(input.external_prompt?.trim()))
+            throw new Error('executor and external_prompt must be provided together');
           const computerUse = requireComputerUseGrant(ctx, input.computer_use);
           if (!verdictGate && input.review_of !== undefined) {
             throw new Error(
-              'Dispatching a separate review assignment with review_of is disabled. Verify the result with a verifier or explore sub-agent via task, or send rework to the original task with assignment_send.',
+              'Dispatching a separate review assignment with review_of is disabled. Verify the result with a verifier sub-agent via task, or send rework to the original task with assignment_send.',
             );
           }
+          const model = input.model?.trim();
+          if (input.model !== undefined && !model) throw new Error('model must not be empty');
+          const effort = input.effort?.trim();
+          if (input.effort !== undefined && !effort) throw new Error('effort must not be empty');
           const takesOver = input.takes_over?.trim();
+          const closesQuestionIds = input.closes_question_ids?.map((id) => id.trim());
+          if (closesQuestionIds?.some((id) => !id)) {
+            throw new Error('closes_question_ids elements must not be empty');
+          }
           const reviewSessionId = input.review_of?.session_id.trim();
           const reviewReportKey = input.review_of?.report_key?.trim();
           const reviewOf = reviewSessionId
@@ -588,6 +739,20 @@ export function buildLocalAssignmentTools(deps: {
                 ...(ctx.turnId ? { callerTurnId: ctx.turnId } : {}),
                 title: input.title.trim(),
                 content: input.content.trim(),
+                ...(input.executor
+                  ? {
+                      executor: {
+                        pluginId: input.executor.plugin_id.trim(),
+                        ...(input.executor.harness_id
+                          ? { harnessId: input.executor.harness_id.trim() }
+                          : {}),
+                        ...(input.executor.target_ref
+                          ? { targetRef: input.executor.target_ref.trim() }
+                          : {}),
+                      },
+                      externalPrompt: input.external_prompt?.trim(),
+                    }
+                  : {}),
                 userWords: input.user_words.trim(),
                 doneWhen: input.done_when.map(storedCriterion),
                 // An empty list is passed on: it is how Bunny asks for no attachments at all.
@@ -596,15 +761,24 @@ export function buildLocalAssignmentTools(deps: {
                 // Unnamed: the runtime gives the user's primary Agent, which is `main`
                 // rather than `mavis` on installs upgraded from older versions.
                 agent: input.agent_name,
+                ...(model ? { model } : {}),
+                ...(effort ? { effort } : {}),
                 space: input.space,
                 worktree: input.worktree,
                 requestId: input.request_id,
+                ...(closesQuestionIds?.length ? { closesQuestionIds } : {}),
                 ...(reviewOf ? { reviewOf } : {}),
                 ...(originChannel ? { originChannel } : {}),
                 ...computerUse,
                 reportBack: true,
               }),
               ...(takesOver ? { takesOver } : {}),
+              ...(sshEnabled && input.skills?.length
+                ? { skills: input.skills.map((item) => item.trim()).filter(Boolean) }
+                : {}),
+              ...(sshEnabled && input.reuse_worktree_of?.trim()
+                ? { reuseWorktreeOf: input.reuse_worktree_of.trim() }
+                : {}),
             },
             signal,
           );
@@ -625,7 +799,7 @@ export function buildLocalAssignmentTools(deps: {
             : undefined,
       },
       description:
-        'Send follow-up work to an existing Bunny task. By default, a running task receives it in the current turn (mode=steered); an idle, stopped or completed task, including one closed after review or by the user, starts another turn and reports back (mode=activated). Set next_turn=true to queue it (mode=queued). Canceled and superseded tasks cannot resume. A follow-up does not grant permission; the user answers permission requests. Bunny only.',
+        'Send follow-up work to an existing Bunny task. For external tasks, the follow-up always queues separately for the assistant and never interrupts its current turn. Send only the user-requested follow-up, without internal notes. For per-request billing, ask the user to follow up in the task instead. For ordinary tasks, a running task receives it by default in the current turn (mode=steered); an idle, stopped or completed task, including one closed after review or by the user, starts another turn and reports back (mode=activated). Set next_turn=true to queue it (mode=queued). Canceled and superseded tasks cannot resume. A follow-up does not grant permission; the user answers permission requests. Bunny only.',
       execute: (ctx, input, signal) =>
         run('assignment_send', async () => {
           const callerSessionId = await requireBunny(ctx);
@@ -659,7 +833,7 @@ export function buildLocalAssignmentTools(deps: {
       name: 'assignment_summary',
       schema: summarySchema,
       description:
-        'Record a verified conclusion for each session_id after checking the task against its completion criteria. This write sends no chat message. For tasks under review it immediately and irreversibly marks them complete. The task panel, later status and conversation search use the conclusion. Premature closure hides unfinished work. Without a conclusion the task remains waiting for review, including after an interruption. If the task marked deliverable roles wrongly or not at all, list the checked deliverables on that item. If the user stopped the review, reopen it only at their explicit request; verify again and set user_asked_recheck=true on that item. Bunny only.',
+        'Record a verified conclusion for each session_id after checking the task against its completion criteria. This write sends no chat message. For tasks under review it immediately and irreversibly marks them complete. The task panel, later status and conversation search use the conclusion. Premature closure hides unfinished work. Without a conclusion the task remains waiting for review, including after an interruption. If the task marked deliverable roles wrongly or not at all, list the checked deliverables on that item. If the user stopped verification or an external delivery is unverified, wait for the user to explicitly request a new check and closure. Check again and set user_asked_recheck=true on that item only if it passes. Bunny only.',
       execute: (ctx, input) =>
         run('assignment_summary', async () => {
           const callerSessionId = await requireBunny(ctx);
@@ -731,13 +905,52 @@ export function buildLocalAssignmentTools(deps: {
       name: SEND_TO_USER_TOOL_NAME,
       schema: sendToUserSchema,
       description: SEND_TO_USER_DESCRIPTION,
-      execute: async (_ctx, input) => sendToUser(input),
+      prepareArguments: prepareSendToUserArguments,
+      execute: async (ctx, input) =>
+        sendToUser(input, consecutiveSendToUserFailures, sendToUserTurnKey(ctx)),
     }),
   ] as LocalRuntimeTool[];
 }
 
-function sendToUser(input: Static<typeof sendToUserSchema>): ToolResult {
+function prepareSendToUserArguments(args: unknown): Static<typeof sendToUserSchema> {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return args as Static<typeof sendToUserSchema>;
+  }
+  const record = args as Record<string, unknown>;
+  const raw = record.content;
+  if (typeof raw !== 'string') return args as Static<typeof sendToUserSchema>;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every((item) => typeof item === 'string' && item.trim().length > 0)
+      ) {
+        return { ...record, content: parsed } as Static<typeof sendToUserSchema>;
+      }
+    } catch {
+      // Fall through and treat as a single string bubble.
+    }
+  }
+  if (raw.length > 0) {
+    return { ...record, content: [raw] } as Static<typeof sendToUserSchema>;
+  }
+  return args as Static<typeof sendToUserSchema>;
+}
+
+function sendToUserTurnKey(ctx: LocalRuntimeToolContext): string {
+  return `${ctx.sessionId ?? ''}:${ctx.turnId ?? ''}`;
+}
+
+function sendToUser(
+  input: Static<typeof sendToUserSchema>,
+  consecutiveFailures: Map<string, number>,
+  turnKey: string,
+): ToolResult {
   if (input.content === undefined && input.end_turn === true) {
+    consecutiveFailures.delete(turnKey);
     const text = JSON.stringify({ delivered: false, ended: true });
     return {
       tool_name: SEND_TO_USER_TOOL_NAME,
@@ -749,6 +962,24 @@ function sendToUser(input: Static<typeof sendToUserSchema>): ToolResult {
   }
   const content = readSendToUserDelivery(input)?.content ?? '';
   if (!content.trim()) {
+    const failures = (consecutiveFailures.get(turnKey) ?? 0) + 1;
+    consecutiveFailures.set(turnKey, failures);
+    if (failures >= SEND_TO_USER_MAX_CONSECUTIVE_FAILURES) {
+      const text = JSON.stringify({
+        delivered: false,
+        ended: true,
+        circuit_broken: true,
+        error: `send_to_user failed ${failures} consecutive times with missing or empty content; ending turn to prevent an infinite retry loop.`,
+      });
+      return {
+        tool_name: SEND_TO_USER_TOOL_NAME,
+        text,
+        content: [{ type: 'text', text }],
+        details: { [TURN_TERMINATING_TOOL_RESULT_DETAIL]: true },
+        isError: true,
+        terminate: true,
+      };
+    }
     const text = JSON.stringify({
       delivered: false,
       error:
@@ -761,6 +992,7 @@ function sendToUser(input: Static<typeof sendToUserSchema>): ToolResult {
       isError: true,
     };
   }
+  consecutiveFailures.delete(turnKey);
   const text = JSON.stringify({ delivered: true });
   const result: ToolResult = {
     tool_name: SEND_TO_USER_TOOL_NAME,
@@ -809,6 +1041,11 @@ async function run(name: string, action: () => Promise<unknown>): Promise<ToolRe
         code,
         message: error instanceof Error ? error.message : String(error),
         ...(candidates ? { candidates } : {}),
+        ...(code === 'EXTERNAL_CONNECTION_REQUIRED' &&
+        error instanceof Error &&
+        'connection' in error
+          ? { connection: error.connection }
+          : {}),
       },
     });
     return withProgrammaticResult(

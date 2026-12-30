@@ -38,7 +38,10 @@ export interface PinServiceOptions {
   readonly agents: Pick<{ get(agentName: string): Promise<PinAgentRecord | undefined> }, 'get'>;
   readonly sessions: Pick<SessionRepository, 'get'>;
   readonly projects: Pick<ProjectService, 'canonicalizeReferences' | 'resolve' | 'resolveOrder'>;
-  readonly projectRepository: Pick<ProjectRepository, 'listPage' | 'setPinned' | 'putOrder'>;
+  readonly projectRepository: Pick<
+    ProjectRepository,
+    'listPage' | 'setPinned' | 'putOrder' | 'restoreSessionAfterRemoval'
+  >;
   /** Reads the old preview_train preference before v2 takes ownership. */
   readonly legacyOrder?: () => Promise<readonly PinRef[]>;
   /** Reads Agent pins that only survived in the migrated Agent columns. */

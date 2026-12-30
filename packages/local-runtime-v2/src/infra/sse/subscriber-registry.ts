@@ -181,6 +181,10 @@ export class SubscriberRegistry<T> {
     [...this.subscribers.values()].forEach((subscriber) => subscriber.close());
   }
 
+  get size(): number {
+    return this.subscribers.size;
+  }
+
   remove(id: string): void {
     this.subscribers.delete(id);
   }

@@ -14,191 +14,134 @@
     {
       "path": "autocomplete.ts",
       "currentSha256": "03044e5d0fa90bffd1963b3f200dd013a00be0de677d61539ec563f5abadff34",
-      "changeIds": [
-        "L016",
-        "L018",
-        "L030",
-        "L032"
-      ],
+      "changeIds": ["L016", "L018", "L030", "L032"],
       "upstreamCommit": "b37ebb7f22ec1a8fbf882366dc20ae6d6010a6e2",
       "reason": "Contain fd child stdout and stderr stream failures at the autocomplete owner and order nested matches after shallower same-score matches. 提供方通过上下文回调控制自动触发，并通过 applyOnEnter 控制 Enter 是否填入候选。 命令参数候选标记阶段与显式 submitOnEnter 属性，接受命令后续查参数，并隔离参数回调失败。",
       "behaviorImpact": "A failed background file-autocomplete scan returns no suggestions while the active MCode session remains usable, and direct paths remain visible when recursive results are abundant. Shell 补全只由 Tab 打开，菜单内输入继续过滤；Enter 执行当前输入，Tab 填入选中项。其他提供方沿用默认行为。 带参数候选的命令支持连续补全，显式声明 submitOnEnter 的命令在命令阶段 Enter 直接提交，其余命令 Enter 续查参数，参数阶段 Enter 仅填入，Esc 保留草稿；无参数命令保持原行为。"
     },
     {
       "path": "components/editor.ts",
-      "currentSha256": "ce432abad79ce72ccbbb15204caf4da8974094affd284ba2efbefa96d50360b3",
-      "changeIds": [
-        "L005",
-        "L009",
-        "L022",
-        "L030",
-        "L032",
-        "L044"
-      ],
-      "reason": "Preserve product mention bindings through a generic history text decoder and draft extension state. Keep strict TypeScript fixes and add the smallest generic snapshot, paste, telemetry, programmatic submission, undo-extension and empty-placeholder hooks needed by the MCode product wrapper. 提供方通过上下文回调控制自动触发，并通过 applyOnEnter 控制 Enter 是否填入候选。 强制补全上下文失效时立即取消请求并清空菜单。 支持单帧 placeholder 覆盖，由 Editor 统一保留 padding、可见光标和 IME 定位标记。 命令参数候选标记阶段，Tab 续查参数，Enter 仅对显式声明 submitOnEnter 的命令直接提交。",
-      "behaviorImpact": "MCode Draft, attachment, product-level submission-intent and empty-input guidance semantics use the canonical Pi Editor cursor, width, padding, history, undo, paste-marker and autocomplete behavior. Shell 补全只由 Tab 打开，菜单内输入继续过滤；Enter 执行当前输入，Tab 填入选中项。其他提供方沿用默认行为。 删除 Shell 标记或命令名前缀后立即关闭候选；已取消请求的延迟结果无法恢复旧菜单。 带参数候选的命令支持连续补全，显式声明 submitOnEnter 的命令在命令阶段 Enter 直接提交，其余命令 Enter 续查参数，参数阶段 Enter 仅填入，Esc 保留草稿；无参数命令保持原行为。"
+      "currentSha256": "f03ca80186a247de81a26e00b7b4d5603b3e1051d6b24fbc4bcf83cbe4f1bf46",
+      "changeIds": ["L005", "L009", "L022", "L030", "L032", "L044", "L051"],
+      "reason": "Preserve product mention bindings through a generic history text decoder and draft extension state. Keep strict TypeScript fixes and add the smallest generic snapshot, paste, telemetry, programmatic submission, undo-extension and empty-placeholder hooks needed by the MCode product wrapper. 提供方通过上下文回调控制自动触发，并通过 applyOnEnter 控制 Enter 是否填入候选。 强制补全上下文失效时立即取消请求并清空菜单。 支持单帧 placeholder 覆盖，由 Editor 统一保留 padding、可见光标和 IME 定位标记。 命令参数候选标记阶段，Tab 续查参数，Enter 仅对显式声明 submitOnEnter 的命令直接提交。 单字素超宽时跳过递归折行并在渲染输出层将超宽字素/光标行安全钳制到终端列宽，复用共享的 1 MiB 有界 bracketed paste 状态机，并暴露 pasteText 供已接收粘贴的内部回填绕过终端帧限长。",
+      "behaviorImpact": "MCode Draft, attachment, product-level submission-intent and empty-input guidance semantics use the canonical Pi Editor cursor, width, padding, history, undo, paste-marker and autocomplete behavior. Shell 补全只由 Tab 打开，菜单内输入继续过滤；Enter 执行当前输入，Tab 填入选中项。其他提供方沿用默认行为。 删除 Shell 标记或命令名前缀后立即关闭候选；已取消请求的延迟结果无法恢复旧菜单。 带参数候选的命令支持连续补全，显式声明 submitOnEnter 的命令在命令阶段 Enter 直接提交，其余命令 Enter 续查参数，参数阶段 Enter 仅填入，Esc 保留草稿；无参数命令保持原行为。 1 列宽终端输入宽字符/emoji 或末尾光标在常规模式差分重绘中不再超宽抛错或递归爆栈；超过 1 MiB 的分块粘贴持续排空直至结束标记，恰好达上限且结束标记跨块的合法粘贴完整保留。"
     },
     {
       "path": "components/input.ts",
-      "currentSha256": "1f316e66a18e1558767a1e1adb2b80672d2a57e34541aa2aafcb733bcc2490aa",
-      "changeIds": [
-        "L008"
-      ],
-      "reason": "Add the smallest reusable prompt, paste transform, mask and cursor hooks required by product inputs.",
-      "behaviorImpact": "Search and decision inputs can suppress the Pi prompt, preserve single-line paste behavior and mask secrets without a second Input implementation."
+      "currentSha256": "a14aae2a230ba216a616bcdf5fe8fb2b618a74bbe5b73ef1ea795a8bd69f297b",
+      "changeIds": ["L008", "L051"],
+      "reason": "Add the smallest reusable prompt, paste transform, mask and cursor hooks required by product inputs. 复用共享的 1 MiB 有界 bracketed paste 排空状态机。",
+      "behaviorImpact": "Search and decision inputs can suppress the Pi prompt, preserve single-line paste behavior and mask secrets without a second Input implementation. 超过 1 MiB 的分块粘贴持续排空而不把尾块当作按键插入，恰好达上限且结束标记跨块的合法粘贴完整保留。"
     },
     {
       "path": "components/loader.ts",
       "currentSha256": "2f3dd7bc3ea9e7627f68b74632c56bf75066c39e80e71b129d52ea6ee5a23387",
-      "changeIds": [
-        "L005"
-      ],
+      "changeIds": ["L005"],
       "reason": "Declare the inherited render override under the shared MCode strict TypeScript contract.",
       "behaviorImpact": "none_intended"
     },
     {
       "path": "components/markdown.ts",
-      "currentSha256": "1d32aa3553e99178db5a96130f9a18c1add235d5d70100a8cd2d47c4189ddd1b",
-      "changeIds": [
-        "L005",
-        "L007",
-        "L013",
-        "L029",
-        "L026",
-        "L045"
-      ],
-      "reason": "Keep strict TypeScript fixes and product Markdown hooks, plus Pi's post-baseline wrapped-table style restoration. 链接标签使用独立样式上下文，防止外层正文或标题颜色覆盖链接颜色。 稳定 Markdown 块缓存",
-      "behaviorImpact": "MCode keeps its compact code presentation without reimplementing Pi Markdown or leaking wrapped link styles into table borders and adjacent cells. 链接保留嵌套强调与行内代码，并在结束后恢复外层样式。 保留两个尾部块并对引用回退全文。"
+      "currentSha256": "c771716f4d02a0a7e5d383ac8ada751bbfcc6c3bdf7fe992a646f1828346c205",
+      "changeIds": ["L005", "L007", "L013", "L029", "L026", "L046", "L052"],
+      "reason": "Keep strict TypeScript fixes and product Markdown hooks, plus Pi's post-baseline wrapped-table style restoration. 链接标签使用独立样式上下文，防止外层正文或标题颜色覆盖链接颜色。 稳定 Markdown 块缓存 GFM 裸 URL 自动链接在遇到中文顿号、CJK 标点与全角标点分隔符时截断边界，同时保留全角字母数字、半角假名与叠字符。",
+      "behaviorImpact": "MCode keeps its compact code presentation without reimplementing Pi Markdown or leaking wrapped link styles into table borders and adjacent cells. 链接保留嵌套强调与行内代码，并在结束后恢复外层样式。 保留两个尾部块并对引用回退全文。 以中文顿号、全角逗号或句号分隔的多个裸 URL 会分别渲染为独立的 OSC 8 超链接，不再被合并成单条损坏链接。"
     },
     {
       "path": "components/scroll-view.ts",
       "currentSha256": "a2d9d5a19b40afd9d5a83f611890b592afc9764d916b24ec6090bbd5b95e21ea",
-      "changeIds": [
-        "L035",
-        "L043"
-      ],
+      "changeIds": ["L035", "L043"],
       "reason": "Allow hosts to reserve a wider always-visible scrollbar gutter while retaining at least one content column. Preserve follow state when layout changes clamp the scroll position.",
       "behaviorImpact": "The fullscreen transcript reserves three columns; other scroll views retain the default one-column gutter. A detached viewport stays detached across layout changes until scrolling or an explicit follow request restores following."
     },
     {
       "path": "components/settings-list.ts",
       "currentSha256": "959f7db23190e0e526ca84c3032443d7d15248d891809f28c837cfa958692b5c",
-      "changeIds": [
-        "L005"
-      ],
+      "changeIds": ["L005"],
       "reason": "Make modulo-bounded value access explicit under the shared MCode strict TypeScript contract.",
       "behaviorImpact": "none_intended"
     },
     {
       "path": "components/select-list.ts",
       "currentSha256": "9785ec8f02553795487e836cc2cebf7c59a5e173c422ed349725c59dc021561d",
-      "changeIds": [
-        "L008"
-      ],
+      "changeIds": ["L008"],
       "reason": "Add grouped Provider headings to replace the superseded MCode SelectList copy while retaining Pi filtering and single-line descriptions.",
       "behaviorImpact": "MCode decision and picker lists retain Provider grouping while using Pi selection and single-line description behavior."
     },
     {
       "path": "components/text.ts",
       "currentSha256": "c5b976ffa596e9db3fb160bc6ab735cdf0ebad6a01a04a7bbd373a78eafb940e",
-      "changeIds": [
-        "L013"
-      ],
+      "changeIds": ["L013"],
       "reason": "Adopt Pi's post-baseline adaptive horizontal padding for terminals narrower than the configured margins.",
       "behaviorImpact": "Text rows stay within the terminal width instead of wrapping or corrupting the cursor in narrow panes."
     },
     {
       "path": "index.ts",
       "currentSha256": "a82c68598f45fbc8b24978399f0599529ed2f238bb22d7dcb82ad68cdae9b6a1",
-      "changeIds": [
-        "L009",
-        "L021"
-      ],
+      "changeIds": ["L009", "L021"],
       "reason": "Export the generic Editor state snapshot type and the terminal capability override helper through the product-facing Engine barrel.",
       "behaviorImpact": "Product adapters can type serializable Pi Editor state and inject deterministic terminal capability behavior without importing Engine internals."
     },
     {
       "path": "keybindings.ts",
       "currentSha256": "19d60011a07509eaa1fe808a5856d7c29eb62c65f2001d7460b7ee79b202b976",
-      "changeIds": [
-        "L005"
-      ],
+      "changeIds": ["L005"],
       "reason": "Make the exhaustive keybinding definition lookup explicit under the shared MCode strict TypeScript contract.",
       "behaviorImpact": "none_intended"
     },
     {
       "path": "keys.ts",
       "currentSha256": "77f291399218bdc0fd849fb95c9c5dfc31ff9232516283e7f25781bef60a132f",
-      "changeIds": [
-        "L024"
-      ],
+      "changeIds": ["L024"],
       "reason": "登记 /btw 侧会话快捷键所需的最小兼容改动：传统终端将 Ctrl+/ 编码为与 Ctrl+_ 相同的 0x1F。",
       "behaviorImpact": "传统终端可匹配 Ctrl+/；kitty 和 modifyOtherKeys 终端继续使用可区分的键序列。"
     },
     {
       "path": "latex.ts",
-      "currentSha256": "b4b4982ad3a5f10d05cecd4966c35032f2b5efedb4dc8cf7f819ceb614606d4c",
-      "changeIds": [
-        "L005"
-      ],
-      "reason": "Make the parser-loop character invariant explicit under the shared MCode strict TypeScript contract.",
-      "behaviorImpact": "none_intended"
+      "currentSha256": "b833c24c8025263bb5f9accb155cce595d2d086cac1ff894d94c9847e8ab604e",
+      "changeIds": ["L005", "L051"],
+      "reason": "Make the parser-loop character invariant explicit under the shared MCode strict TypeScript contract. 为花括号分组、命令参数递归与嵌套环境解析统一施加 MAX_LATEX_PARSE_DEPTH（64）递归深度上限。",
+      "behaviorImpact": "超深或恶意嵌套的 LaTeX 表达式返回 undefined 回退原文展示，不再触发调用栈溢出。"
     },
     {
       "path": "layout.ts",
       "currentSha256": "e04ade3a681dcef926d877abf0505bdd2ebe92b6e4bff09f548675273dbbf3ce",
-      "changeIds": [
-        "L011"
-      ],
+      "changeIds": ["L011"],
       "reason": "Expose the smallest generic layout-local mouse dispatch contract required when Pi Alt owns selection but product interaction components own click actions.",
       "behaviorImpact": "The deepest visible layout component can consume press, drag and release events before Alt text selection starts."
     },
     {
       "path": "native-modifiers.ts",
       "currentSha256": "2629accc0254e1b2095aa0cfa9ed25bf057b8daf5383e6ff0bc40e21dac1cadb",
-      "changeIds": [
-        "L014"
-      ],
+      "changeIds": ["L014"],
       "reason": "Resolve modifier helpers through the installed MCode package root before standalone archive fallbacks.",
       "behaviorImpact": "Apple Terminal and Windows can load the packaged modifier helper even though Engine output is nested below dist/tui/engine."
     },
     {
       "path": "native-module-path.ts",
       "currentSha256": "3ccdf82cad479183dc88c8713aa027c2e4e0aa50bb041b6513209c60c50f468c",
-      "changeIds": [
-        "L014"
-      ],
+      "changeIds": ["L014"],
       "reason": "Adapt Pi's post-baseline native module candidate resolver to the @minimax/code package layout.",
       "behaviorImpact": "Installed npm packages and standalone archives share one deterministic native helper resolution path."
     },
     {
       "path": "stdin-buffer.ts",
-      "currentSha256": "5af2f323a3ff40e26255aa841815c987032ea2a7f27835ed5fff174e298c08c6",
-      "changeIds": [
-        "L005",
-        "L036",
-        "L050"
-      ],
-      "reason": "Keep strict TypeScript guards and preserve unframed multiline text chunks before key splitting. Arm the final 1ms of the sequence timeout from inside the timer so stdin already queued while the event loop was blocked is read before the timeout fires.",
-      "behaviorImpact": "Plain-text chunks with internal line endings use the existing paste path; standalone Enter and control sequences retain key semantics. While a render blocks the event loop, a split SGR mouse report no longer reaches the composer as text and no longer reads as Escape; the total timeout and genuinely late input are unchanged."
+      "currentSha256": "9c9f8a407631f4ca3d397eddf1c4c64b2c7f54dd21684c46db4fd276fa7fddf9",
+      "changeIds": ["L005", "L037", "L050", "L051"],
+      "reason": "Make the length-guarded final byte access explicit under the shared MCode strict TypeScript contract. 序列超时的最后 1ms 改由新计时器触发，让事件循环阻塞期间已排队的 stdin 先完成拼接。 提供共享的 1 MiB 有界 bracketed paste 缓冲与重同步排空状态机，为所有未闭合粘贴配置独立的两阶段空闲超时与显式取消/重启恢复。",
+      "behaviorImpact": "渲染阻塞事件循环时，被拆开的 SGR 鼠标回报不再作为文字进入输入框，也不会误触发 Escape；超时总时长和真正迟到输入的处理不变。 超长粘贴或空闲超时后的迟到尾块持续有界排空直至 ESC[201~，绝不把含回车的尾块误解析为按键提交；短帧与超长未闭合流均可在收到 ESC[201~、新 ESC[200~、Ctrl+C 或超时后 Esc 时安全恢复普通输入。"
     },
     {
       "path": "terminal-colors.ts",
       "currentSha256": "1214640bb22b2efb921d7639b9878ed571b6d50e29e412049b97a5ffada72684",
-      "changeIds": [
-        "L005",
-        "L023"
-      ],
+      "changeIds": ["L005", "L023"],
       "reason": "Make the matched OSC capture explicit under the shared MCode strict TypeScript contract, and add chunk-scanning extraction for OSC 11 replies and DEC 2031 color-scheme reports.",
       "behaviorImpact": "An asynchronous terminal color answer is still recognized when it arrives coalesced with unrelated input."
     },
     {
       "path": "terminal-image.ts",
       "currentSha256": "c54d9299906afd66bf03fadbd5f83b74a878f001ab67d60f4b2a074c584952dc",
-      "changeIds": [
-        "L005",
-        "L021"
-      ],
+      "changeIds": ["L005", "L021"],
       "upstreamCommit": "e86823096c5bad39e1ca282ec24bc5eb9bec745b",
       "reason": "Make validated binary offsets and regex captures explicit, and support Pi-compatible environment and host capability overrides.",
       "behaviorImpact": "Terminal image, true-color and hyperlink behavior can be forced by a host or marked test environment while preserving conservative auto-detection by default."
@@ -206,55 +149,45 @@
     {
       "path": "terminal.ts",
       "currentSha256": "11fca3d510dc827a2a91d05425aeb9ddf3a1829ce1f57415a3c000a8d9a9fd17",
-      "changeIds": [
-        "L014",
-        "L028",
-        "L044"
-      ],
-      "reason": "Use the package-aware native module resolver for Windows virtual-terminal input initialization. 终端焦点报告生命周期 Preserve ordered asynchronous terminal output under POSIX TTY backpressure.",
-      "behaviorImpact": "Packaged Windows builds retain modified-key escape sequences such as Shift+Tab instead of silently falling back to plain keys. 焦点报告转发给 Host，cmux 抑制策略仍归 Host。 Slow terminal output does not block input; pending frames coalesce and terminal handoffs drain ordered output."
+      "changeIds": ["L014", "L028", "L045"],
+      "reason": "Use the package-aware native module resolver for Windows virtual-terminal input initialization. 终端焦点报告生命周期 通过有序异步输出隔离 POSIX TTY 背压。",
+      "behaviorImpact": "Packaged Windows builds retain modified-key escape sequences such as Shift+Tab instead of silently falling back to plain keys. 焦点报告转发给 Host，cmux 抑制策略仍归 Host。 慢终端输出不阻塞输入；待渲染帧合并，终端交接前等待输出排空。"
     },
     {
       "path": "tui-alt-screen.ts",
       "currentSha256": "b1e6b332e976c5224f77ce82ee850d35c601ad18c3719d9c824b7c9db1245a78",
-      "changeIds": [
-        "L005",
-        "L011",
-        "L019",
-        "L020",
-        "L025",
-        "L031",
-        "L035"
-      ],
+      "changeIds": ["L005", "L011", "L019", "L020", "L025", "L031", "L035"],
       "upstreamCommit": "4e494929998d6bc4fccf75e0a233f727db4b70ee,1ac6128e66bd44668b58db773c2a76c29163ade5",
       "reason": "Keep strict TypeScript fixes and layout-first mouse dispatch, join path and kebab-case word segments, and expose configurable fullscreen selection copying helpers. 活动搜索索引与命中复用 独立面板声明键盘分页归属。 Reserve scrollbar hit targets for gutter columns and support track jumps and thumb dragging.",
       "behaviorImpact": "Fullscreen product interaction clicks and Pi-owned text selection coexist; double-click selects complete path-like tokens, and hosts can disable automatic copy or copy an active selection explicitly. 搜索交互复用索引。 handlesViewportKeys 为 true 时，fullscreen 分页交给焦点面板；默认仍由外层视口处理。 Fullscreen track presses jump and drag without consuming adjacent content; visible overlays cancel active scrollbar drags."
     },
     {
       "path": "tui-main-screen.ts",
-      "currentSha256": "548d8782f7e0ac49cfe1d98bb8693517a1054015538fdce5f5f2370cd6717832",
+      "currentSha256": "e08627d6f26620d70a36e1531eaac903d33d420d7b5e40879c8fa421d81c2954",
       "changeIds": [
         "L005",
         "L017",
         "L027",
         "L033",
         "L034",
-        "L037",
-        "L049",
+        "L036",
         "L038",
         "L039",
+        "L040",
         "L041",
-        "L044",
-        "L046",
-        "L047"
+        "L043",
+        "L045",
+        "L047",
+        "L048",
+        "L049"
       ],
-      "upstreamCommit": "6c4f360264397c59801f6da2bdac13e3b1fcbe91",
-      "reason": "Keep strict TypeScript fixes and stream full and differential renders through Pi's bounded terminal writer. 缩放期间仅重绘可见尾部 常规模式在差分比较前剥离行首 OSC 133 zone 标记。 内容收缩或历史内容变化触发回退重绘时仅更新可见区域。 Preserve ordered asynchronous terminal output under POSIX TTY backpressure. Defer history reconstruction without recent user input until the next key. Truncate an over-wide row at its rightmost column instead of wrapping it when the terminal draws a grapheme cluster wider than visibleWidth() reports (ZWJ emoji in VS Code), so differential redraws no longer drift down a row per frame.",
-      "behaviorImpact": "Regular viewport redraws erase rows in place so hosts that save an erased screen to scrollback do not retain stale transcript or footer rows. Visible text-only shrink with unchanged historical text temporarily pads the active screen to preserve host scrolling and the input position; later output reuses this space. Historical text replacement or removal reconstructs the session to avoid stale or duplicate history; without recent user input the screen is repainted in place first and the reconstruction waits for the next key. Rebuilding clears pre-launch shell scrollback. Genuine resize retains delayed history replay; redundant same-size notifications are ignored. Slow terminal output does not block input; pending frames coalesce and terminal handoffs drain ordered output. A scrolled-up reader stays in place when a transient layout shrinks, historical text changes or the document shrinks without user input; the reconstruction runs after the next key, a resize replay or at stop."
+      "upstreamCommit": "6c4f360264397c59801f6da2bdac13e3b1fcbe91,01c8aed69970293a8eece36267805c1ecb103b42",
+      "reason": "Keep strict TypeScript fixes and stream full and differential renders through Pi's bounded terminal writer. 缩放期间仅重绘可见尾部 常规模式在差分比较前剥离行首 OSC 133 zone 标记。 内容变化只重绘可见区域；文档收缩需要重新显示已进入原生历史的行时，清理并重建完整会话投影，确保视口完整且无重复。仅可见文本收缩、历史文本及临时布局标记未变时在当前屏幕顶部补空行保留宿主滚动；临时布局收缩时恢复聊天区域。同尺寸 resize 通知直接忽略。 完整清空原生滚动历史前通知挂载根组件重置 Transcript 的 retained-history 状态，清空后重新渲染完整保留投影，避免只重放已裁剪后缀。 通过有序异步输出隔离 POSIX TTY 背压。 最近无用户输入时推迟历史重建到下一次按键。 每帧在同步输出内临时关闭终端自动折行（DECAWM），帧末恢复。",
+      "behaviorImpact": "Large regular-mode renders preserve output order without constructing a single V8-limited terminal string. 150ms 后及退出前重放完整投影历史。 内部导航标记不再写入终端，避免 iTerm2 左侧箭头和命令条噪声。 Session 结束后的状态更新不再发送 ESC 3J 清除原生滚动历史，当前视口仍显示最新内容。 已上滚的长对话在仅可见行收缩时保留原生滚动历史和输入位置，后续输出先复用顶部空行；历史文本替换/删除、真实缩放、浮层和图片重排仍走结构重建路径。 完整 replay 清空原生滚动历史时先重置 Transcript 的裁剪锚点，再重放完整保留投影，因此已进入历史的前缀不会在 resize 或强制重建后消失。仅重绘可见区域时逐行原地擦除，避免 Apple Terminal 将旧 Composer、状态栏和重复正文追加到原生滚动历史。临时 UI 区域收缩后恢复释放行中的聊天内容。 慢终端输出不阻塞输入；待渲染帧合并，终端交接前等待输出排空。 已上滚的读者在无输入的临时布局收缩、历史文本改变或文档收缩后保持原位，屏幕先原地重绘，下一次按键、resize 重放或退出时再重建完整历史。 终端把字素簇画得比 visibleWidth() 更宽时（如 VS Code 中的 ZWJ emoji），整宽行只在最右列截断，不再折成两行，差分重绘不再逐帧下移。"
     },
     {
       "path": "tui.ts",
-      "currentSha256": "d5e21c53b782084104023744030926e9c0ad179b4422ebab47b7ab95366783c2",
+      "currentSha256": "8ce06d50a032dd0468f1e5516edffeaa026293e503bf33d38888634b7bf06a15",
       "changeIds": [
         "L005",
         "L015",
@@ -262,41 +195,32 @@
         "L027",
         "L028",
         "L031",
-        "L040",
-        "L041",
-        "L044",
-        "L046",
-        "L047"
+        "L042",
+        "L043",
+        "L045",
+        "L047",
+        "L048"
       ],
-      "reason": "Keep strict TypeScript fixes, expose Pi's existing immediate scheduler as a non-destructive product interaction contract, dispatch the input left over after terminal color sequences are removed, and coalesce synchronous submission renders. 提供 resize hook 及焦点输入过滤 独立面板声明键盘分页归属。 Preserve ordered asynchronous terminal output under POSIX TTY backpressure. Report user-originated input to the renderer.",
-      "behaviorImpact": "Urgent product interactions render immediately without resetting differential state or clearing native scrollback, and a coalesced color answer no longer discards the keystrokes sharing its chunk. A synchronous submission frame dismisses the previous interrupted footer without a second input render. 焦点先交给 viewport listener，不进入编辑器。 handlesViewportKeys 为 true 时，fullscreen 分页交给焦点面板；默认仍由外层视口处理。 Slow terminal output does not block input; pending frames coalesce and terminal handoffs drain ordered output. Key and paste input, parsed apart from terminal reports in the same chunk, lets the regular renderer run deferred history reconstruction."
+      "reason": "Keep strict TypeScript fixes, expose Pi's existing immediate scheduler as a non-destructive product interaction contract, and dispatch the input left over after terminal color sequences are removed. 提供 resize hook 及焦点输入过滤 独立面板声明键盘分页归属。同步提交帧合并重复渲染，并记录临时布局标记。 通过有序异步输出隔离 POSIX TTY 背压。 向渲染器报告用户发起的输入。",
+      "behaviorImpact": "Urgent product interactions render immediately without resetting differential state or clearing native scrollback, and a coalesced color answer no longer discards the keystrokes sharing its chunk. 焦点先交给 viewport listener，不进入编辑器。 handlesViewportKeys 为 true 时，fullscreen 分页交给焦点面板；默认仍由外层视口处理。下一条消息同步提交时单帧清除旧的中断时长。 慢终端输出不阻塞输入；待渲染帧合并，终端交接前等待输出排空。 与终端回报同块解析出的按键和粘贴会让常规渲染器执行延迟的历史重建。"
     },
     {
       "path": "utils.ts",
       "currentSha256": "319b4615bcae5ae81bec9c38760713bd7981f58894b568cf08c7c45899346103",
-      "changeIds": [
-        "L005"
-      ],
+      "changeIds": ["L005"],
       "reason": "Preserve Unicode Sets behavior through RegExp construction while compiling with the shared ES2022 target, and make bounded access explicit.",
       "behaviorImpact": "none_intended"
     },
     {
       "path": "public.ts",
       "currentSha256": "f50b434a663debae58163927f41c70fbb4d2a948761db1ffaed1706c9df19010",
-      "changeIds": [
-        "L003",
-        "L006",
-        "L008",
-        "L011"
-      ],
+      "changeIds": ["L003", "L006", "L008", "L011"],
       "reason": "Provide the only product-facing Engine boundary and expose current Pi key, text, layout-frame and mouse utilities plus the recorded product input hooks.",
       "behaviorImpact": "Product key, text, layout, mouse, Input and SelectList behavior, including regular feature viewport allocation, use the canonical Pi Engine implementation through one public barrel."
     },
     {
       "path": "alt-screen-search.ts",
-      "changeIds": [
-        "L025"
-      ],
+      "changeIds": ["L025"],
       "currentSha256": "5d4a8f5434bebe91e2fd01700bb331807ee9b9107ad96c33b730f663fae1e063",
       "reason": "活动搜索索引与命中复用",
       "behaviorImpact": "内容或宽度变化失效，避免重复 Unicode 映射。"

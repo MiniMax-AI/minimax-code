@@ -2,12 +2,11 @@ import type { PromptSuggestionTurnPort } from './runner/prompt-suggestion/prompt
 import type {
   AgentRuntime,
   AssemblyResult,
-  InternalTurnPromptReadRegistry,
   ModelContextAssemblyCtx,
-  PromptSnapshotSource as RuntimePromptSnapshotSource,
   TurnAssemblyCtx,
 } from '@mavis/agent-runtime';
 import type { PiTurnRunnerLogger } from '@mavis/agent-core/pi-turn-runner';
+import type { RuntimeTool } from '@mavis/agent-core/tools';
 
 import {
   parseBackgroundTaskOriginMetadata,
@@ -176,8 +175,6 @@ function isProtocolRecord(value: unknown): value is Readonly<Record<string, unkn
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-type PromptSnapshotSource = RuntimePromptSnapshotSource;
-
 export interface AgentHostRunInput {
   /** Accepted TurnSystem ownership/lease fence, not a Session snapshot. */
   readonly lease: AcceptedTurnLease;
@@ -185,6 +182,17 @@ export interface AgentHostRunInput {
   readonly request: AgentHostExecutionRequest;
   /** Synchronous validation after preparation/publication waits and immediately before capture. */
   readonly beforeCapabilityCapture?: () => void;
+}
+
+export interface RequestToolPreparationPolicy {
+  readonly cliProductPolicy?: boolean;
+  readonly nativeDelete?: () => boolean;
+  readonly prepareBashTools?: (
+    admittedTools: readonly RuntimeTool[],
+    canConsumeNativeTaskOutput: boolean,
+    nativeDelete: boolean,
+    agentShell?: SessionContext['agentShell'],
+  ) => readonly RuntimeTool[];
 }
 
 export interface AgentHostCompactionDependencies<
@@ -224,6 +232,8 @@ export interface AgentHostCompactionDependencies<
     NonNullable<import('@mavis/agent-core/pi-turn-runner').RunTurnInput['llmRetry']>,
     'observer' | 'networkRecovery'
   >;
+  /** Shared Turn tool-admission and Bash definition policy for cache-aligned manual compaction. */
+  readonly toolPreparation?: RequestToolPreparationPolicy;
 }
 
 /** Constructor seam for the accepted-work Host; it contains no product workflow. */
@@ -241,10 +251,6 @@ export interface AgentHostDependencies<
   };
   readonly agentRuntimes: AgentHostRuntimeProfiles;
   readonly agents: AgentExecutionSource<TAgent>;
-  /** Optional host-owned template source captured once before extension assembly. */
-  readonly promptSnapshots?: PromptSnapshotSource;
-  /** Ephemeral sidecar for templates rendered before an internal Turn is admitted. */
-  readonly internalTurnPromptReads?: Pick<InternalTurnPromptReadRegistry, 'take'>;
   /** Dynamic product facts captured once by TurnPreflight; omitted legacy/test bags use Agent defaults. */
   readonly turnRuntimeFacts?: TurnRuntimeFactSource;
   readonly preparation: Pick<CredentialedPreparationSource<TAgent>, 'prepare'>;
@@ -324,6 +330,11 @@ export interface AgentHostDependencies<
   readonly usage?: AgentHostUsageProjection;
   /** Product-owned policy; AgentHost core defaults to fail-closed when omitted. */
   readonly isRuntimeErrorRetryable?: (errorCode: number | undefined) => boolean;
+  /** Host-owned product error code for a terminal failure; absent writes no `payload.error`. */
+  readonly terminalProtocolError?: (
+    error: unknown,
+    message: string,
+  ) => import('@mavis/agent-core/protocol').RuntimeProtocolError | undefined;
   /**
    * Stores each assistant message under the aligned Display id it streamed
    * under, so a `pending-tool-calls` continuation can finish that same Display

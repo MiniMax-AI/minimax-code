@@ -206,15 +206,19 @@ function generateTitleAfterApprovedInputReview(input: {
   readonly reportFailure: ((sessionId: string, message: string) => void) | undefined;
 }): void {
   if (input.rejected) return;
-  detachedTitleResolutions.add(generateTitleFromCommittedUserMessage(input));
+  const finishResolution = input.sessions.titles.beginSourceResolution?.(input.sessionId);
+  detachedTitleResolutions.add(generateTitleFromCommittedUserMessage(input, finishResolution));
 }
 
-async function generateTitleFromCommittedUserMessage(input: {
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly sessions: SessionSystemOwner;
-  readonly reportFailure: ((sessionId: string, message: string) => void) | undefined;
-}): Promise<void> {
+async function generateTitleFromCommittedUserMessage(
+  input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly sessions: SessionSystemOwner;
+    readonly reportFailure: ((sessionId: string, message: string) => void) | undefined;
+  },
+  finishResolution?: () => void,
+): Promise<void> {
   try {
     const messages = await input.sessions.messages.repository.listTurn(
       input.sessionId,
@@ -234,6 +238,8 @@ async function generateTitleFromCommittedUserMessage(input: {
     } catch {
       // Detached title diagnostics cannot change the owning Turn.
     }
+  } finally {
+    finishResolution?.();
   }
 }
 

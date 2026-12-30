@@ -1,4 +1,7 @@
-import type { ConversationRootReplacement } from '@mavis/conversation-contract';
+import type {
+  ConversationRootReplacement,
+  ConversationTaskOccupancy,
+} from '@mavis/conversation-contract';
 
 import type {
   CommittedQueueCapability,
@@ -43,12 +46,18 @@ export interface V1ConversationCompatibilityOptions {
         sessionId: string,
       ): Promise<ConversationRootReplacement>;
     };
+    /** Active SideChat relation; absent means no Session reports one. */
+    readonly sideChats?: {
+      relation(sessionId: string): { readonly mainSessionId: string } | undefined;
+    };
   };
   readonly submission: V1CompatibleTurnSubmission;
   readonly attachmentMaterializer: V1ConversationAttachmentMaterializer;
   readonly turns: Pick<TurnService, 'requestCompaction' | 'abort' | 'dispatchQueue'>;
   readonly rootAgents: RootAgentPort;
   readonly resolveAgentWriteTarget: (requestRef: string) => Promise<string>;
+  /** Desktop composition only; absent means no per-Session Task-child limit. */
+  readonly taskOccupancy?: (parentSessionId: string) => ConversationTaskOccupancy;
   readonly onQueueWakeFailure?: (input: {
     readonly sessionId: string;
     readonly itemId?: string;

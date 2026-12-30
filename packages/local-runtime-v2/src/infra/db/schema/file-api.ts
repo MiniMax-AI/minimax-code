@@ -35,5 +35,10 @@ export const fileApiUploads = sqliteTable(
       table.sessionId,
       table.expiresAtMs,
     ),
+    index('idx_local_runtime_file_api_uploads_cache_key_expiry').on(
+      table.cacheKey,
+      table.expiresAtMs,
+    ),
+    index('idx_local_runtime_file_api_uploads_expires_at').on(table.expiresAtMs),
   ],
 );

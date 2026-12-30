@@ -17,6 +17,9 @@
 /** Stable prefix for Sessions Bunny created for a dispatched task. */
 export const BUNNY_ASSIGNMENT_PURPOSE_PREFIX = 'bunny-assignment:';
 
+/** Stable prefix for Sessions created on an SSH host for a remote Bunny assignment. */
+export const BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX = 'bunny_external_assignment:';
+
 /** Purpose marking `assignerSessionId` as the coordinator that dispatched the task. */
 export function createBunnyAssignmentPurpose(assignerSessionId: string): string {
   return `${BUNNY_ASSIGNMENT_PURPOSE_PREFIX}${assignerSessionId}`;
@@ -29,4 +32,30 @@ export function createBunnyAssignmentPurpose(assignerSessionId: string): string 
 export function parseBunnyAssignmentPurpose(purpose: string | undefined): string | undefined {
   if (!purpose?.startsWith(BUNNY_ASSIGNMENT_PURPOSE_PREFIX)) return undefined;
   return purpose.slice(BUNNY_ASSIGNMENT_PURPOSE_PREFIX.length).trim() || undefined;
+}
+
+/** Whether `purpose` marks a Session created on an SSH host for a remote Bunny assignment. */
+export function isBunnyExternalAssignmentPurpose(purpose: string | undefined): boolean {
+  if (!purpose?.startsWith(BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX)) return false;
+  return purpose.slice(BUNNY_EXTERNAL_ASSIGNMENT_PURPOSE_PREFIX.length).trim().length > 0;
+}
+
+/**
+ * Shared product attention rule for whether a Bunny assignment is interrupted and awaits human
+ * intervention (matching Bunny UI `assignmentDetailState === 'interrupted'`).
+ */
+export function isBunnyAssignmentInterrupted(input: {
+  readonly state?: string;
+  readonly reviewing?: boolean;
+  readonly completion?: { readonly state?: string; readonly reason?: string } | null;
+}): boolean {
+  const { completion } = input;
+  if (completion) {
+    if (completion.state === 'cancelled' || completion.reason === 'cancelled') return false;
+    if (completion.state === 'taken_over' || completion.reason === 'taken_over') return false;
+    return completion.reason === 'stalled';
+  }
+  return (
+    input.state === 'review_failed' || (input.state === 'failed' && input.reviewing === undefined)
+  );
 }

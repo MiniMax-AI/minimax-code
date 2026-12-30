@@ -1,3 +1,4 @@
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { getBucketDigit } from '@mavis/shared/rollout-bucket';
 
 import { currentBetaResolutionContext, getRuntimeBuildEnv, type MavisBuildEnv } from './config.js';
@@ -24,6 +25,9 @@ export interface BunnyRemoteModelPreset {
  * deletes Bunny data.
  */
 export interface BunnyRemotePolicy {
+  readonly externalAssistantIds?: readonly string[];
+  readonly recommendedExternalAssistantIds?: readonly string[];
+  readonly opening?: { greeting: string; prompts: string[] };
   readonly modelPresets?: BunnyRemoteModelPreset[];
   readonly defaultModelPresetId?: string;
   readonly defaultModelPresetPending?: boolean;
@@ -95,6 +99,47 @@ export type BunnyPolicyWarn = (message: string) => void;
 
 const defaultWarn: BunnyPolicyWarn = (message) => console.warn(`[bunny-policy] ${message}`);
 
+function readBunnyOpening(raw: unknown): BunnyRemotePolicy['opening'] {
+  if (!raw || typeof raw !== 'object' || !('document' in raw) || !('locale' in raw)) return;
+  const { locale } = raw;
+  if (locale !== 'zh' && locale !== 'en') return;
+  let document = raw.document;
+  if (typeof document === 'string') {
+    try {
+      document = JSON.parse(document);
+    } catch {
+      return;
+    }
+  }
+  if (!document || typeof document !== 'object') return;
+  const localized = (document as Record<string, unknown>)[locale];
+  if (!localized || typeof localized !== 'object') return;
+  const { messages, actions } = localized as Record<string, unknown>;
+  const valid = (text: unknown): text is string =>
+    typeof text === 'string' && text.trim().length > 0 && text.length <= 2000;
+  const greeting =
+    Array.isArray(messages) && messages.length <= 6 && messages.every(valid)
+      ? messages.join('\n\n')
+      : '';
+  // RC only carries directly sendable strings. Leave structured lists to the mobile
+  // config reader so a draft cannot become a send or lose its display label.
+  const prompts: string[] = [];
+  if (Array.isArray(actions) && actions.length <= 6) {
+    for (const action of actions) {
+      if (!action || action.action === 'connect') continue;
+      if (
+        action.action === 'fill' ||
+        (action.action === 'send' && action.label && action.label !== action.prompt)
+      ) {
+        prompts.length = 0;
+        break;
+      }
+      if (action.action === 'send' && valid(action.prompt)) prompts.push(action.prompt.trim());
+    }
+  }
+  return greeting || prompts.length ? { greeting, prompts } : undefined;
+}
+
 /**
  * Bunny's fallback when Apollo sets no valid default: only the production
  * build starts with Bunny off. Reuses the runtime build environment (dev builds
@@ -143,7 +188,7 @@ export function getBunnyMissingPolicy(
 
 /**
  * Accepts the Apollo object (`force_disabled`, `force_disabled_exempt_user_ids`, `default_enabled`,
- * `userIdHashEndNumbers`, `userIds`, `disabledUserIds`, `default_model`, `default_task_model`; the
+ * `userIdHashEndNumbers`, `userIds`, `disabledUserIds`, `external_assistants`, `default_model`, `default_task_model`; the
  * two model defaults take a `"<providerId>/<modelId>"` string or an object with `model`,
  * `effort` and `context_window`).
  * A field with the wrong type is dropped as if it were not
@@ -161,12 +206,15 @@ export function parseBunnyRemotePolicy(
   }
   const record = raw as Record<string, unknown>;
   const policy: {
+    opening?: BunnyRemotePolicy['opening'];
     forceDisabled?: boolean;
     defaultEnabled?: boolean;
     userIdHashEndNumbers?: readonly number[];
     userIds?: readonly string[];
     disabledUserIds?: readonly string[];
     forceDisabledExemptUserIds?: readonly string[];
+    externalAssistantIds?: readonly string[];
+    recommendedExternalAssistantIds?: readonly string[];
     modelPresets?: BunnyRemoteModelPreset[];
     defaultModelPresetId?: string;
     defaultModelPresetPending?: boolean;
@@ -174,7 +222,29 @@ export function parseBunnyRemotePolicy(
     defaultTaskModel?: BunnyRemoteModelDefault;
   } = {};
 
+  const opening = readBunnyOpening(record.onboarding);
+  if (opening) policy.opening = opening;
   if (record.defaultModelPresetPending === true) policy.defaultModelPresetPending = true;
+
+  if (record.external_assistants !== undefined) {
+    const ids = new Set<string>();
+    let recommended: string[] | undefined;
+    if (Array.isArray(record.external_assistants)) {
+      for (const item of record.external_assistants) {
+        const id = typeof item?.id === 'string' ? item.id.trim() : '';
+        if (!id || item.enabled !== true || ids.has(id)) continue;
+        ids.add(id);
+        if (typeof item.recommended === 'boolean') {
+          recommended ??= [];
+          if (item.recommended) recommended.push(id);
+        }
+      }
+    } else {
+      warn('external_assistants must be an array; disabling external assistants');
+    }
+    policy.externalAssistantIds = [...ids];
+    if (recommended) policy.recommendedExternalAssistantIds = recommended;
+  }
 
   const forceDisabled = record.force_disabled ?? record.forceDisabled;
   if (typeof forceDisabled === 'boolean') policy.forceDisabled = forceDisabled;
@@ -456,7 +526,7 @@ export function resolveBunnyEnabledState(
 }
 
 /**
- * Fills the effective switch into a config snapshot, so the runtime and the
+ * Fills the effective switch and assistant list into a config snapshot, so the runtime and the
  * config the UI reads see one value instead of each re-deriving it.
  */
 export function withEffectiveBunny<T extends { readonly bunny?: { readonly enabled?: boolean } }>(
@@ -465,7 +535,13 @@ export function withEffectiveBunny<T extends { readonly bunny?: { readonly enabl
   context: BunnyResolutionContext = {},
 ): T {
   const enabled = resolveBunnyEnabled(config.bunny?.enabled, remote, context);
-  return { ...config, bunny: { ...config.bunny, enabled } };
+  const assistants = remote
+    ? {
+        externalAssistantIds: remote.externalAssistantIds ?? [],
+        recommendedExternalAssistantIds: remote.recommendedExternalAssistantIds,
+      }
+    : {};
+  return { ...config, bunny: { ...config.bunny, enabled, ...assistants } };
 }
 
 /**
@@ -479,24 +555,24 @@ export function isBunnyEnabledInConfig(
 }
 
 /**
- * Whether Bunny's own memory runs: its idle timer, capture, daily lint, prompt block and
- * `remember` tool. Only an explicit `bunny.memory.enabled: true` turns it on, so a config written
- * before the switch existed, or one that never mentions it, reads as off — the same default first
- * install writes. Files already on disk stay; nothing is deleted when this is off.
+ * Bunny's standalone file memory pipeline (`bunny/memory`, `remember`, `<bunny-memory>`, idle/daily
+ * memory timers) is retired in favor of global Memory V2 (`memories/scopes/global/`). Always returns
+ * `false` even when legacy `config.yaml` still contains `bunny.memory.enabled: true`; existing files
+ * and `local_runtime_bunny_memory_cursors` rows stay untouched on disk.
  */
 export function isBunnyMemoryEnabledInConfig(
-  config:
+  _config:
     | { readonly bunny?: { readonly enabled?: boolean; readonly memory?: { enabled?: boolean } } }
     | undefined,
 ): boolean {
-  return isBunnyEnabledInConfig(config) && config?.bunny?.memory?.enabled === true;
+  return false;
 }
 
 /**
- * Whether Bunny's main conversation gets the read-only helper sub-agents (`explore` / `verifier`
+ * Whether Bunny's main conversation gets the read-only verification helper sub-agent (`verifier`
  * via foreground `task`).
  *
- * On unless config.yaml sets `bunny.helperAgents: false`, so Bunny verifies through a sub-agent by
+ * On unless config.yaml sets `bunny.helperAgents: false`, so Bunny verifies through `verifier` by
  * default instead of dispatching a separate review assignment.
  */
 export function isBunnyHelperAgentsEnabledInConfig(
@@ -524,11 +600,12 @@ export function isBunnyVerdictGateEnabledInConfig(
   return config?.bunny?.verdictGate === true;
 }
 
-/** The three config.yaml switches Bunny's own prompt is rendered under. */
+/** The switches Bunny's own prompt is rendered under (config.yaml + non-Chinese locale). */
 export interface BunnyPromptSwitches {
   readonly bunnyHelperAgents: boolean;
   readonly bunnyMemory: boolean;
   readonly bunnyVerdictGate: boolean;
+  readonly bunnyNonZhLocale: boolean;
 }
 
 /**
@@ -554,5 +631,6 @@ export function bunnyPromptSwitchesInConfig(
     bunnyHelperAgents: isBunnyHelperAgentsEnabledInConfig(config),
     bunnyMemory: isBunnyMemoryEnabledInConfig(config),
     bunnyVerdictGate: isBunnyVerdictGateEnabledInConfig(config),
+    bunnyNonZhLocale: isBunnyEnglishLocale(),
   };
 }

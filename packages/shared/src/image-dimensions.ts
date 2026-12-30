@@ -155,7 +155,147 @@ function parseJpeg(bytes: Uint8Array): ImageDimensions | undefined {
   return undefined;
 }
 
-/** Parse PNG, JPEG, GIF, or WebP dimensions from a bounded file prefix. */
+function parseBmp(bytes: Uint8Array): ImageDimensions | undefined {
+  if (readAscii(bytes, 0, 2) !== 'BM' || bytes.length < 26) return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dibSize = view.getUint32(14, true);
+  if (dibSize === 12)
+    return normalizeDimensions(view.getUint16(18, true), view.getUint16(20, true));
+  if (dibSize < 40) return undefined;
+  return normalizeDimensions(view.getInt32(18, true), Math.abs(view.getInt32(22, true)));
+}
+
+function parseIcon(bytes: Uint8Array): ImageDimensions | undefined {
+  if (bytes.length < 22 || readUint16(bytes, 0, true) !== 0 || readUint16(bytes, 2, true) !== 1)
+    return undefined;
+  const count = readUint16(bytes, 4, true)!;
+  if (count === 0 || count > 1024 || 6 + count * 16 > bytes.length) return undefined;
+  let largest: ImageDimensions | undefined;
+  for (let index = 0; index < count; index += 1) {
+    const offset = 6 + index * 16;
+    const width = bytes[offset] || 256;
+    const height = bytes[offset + 1] || 256;
+    if (!largest || width * height > largest.width * largest.height) largest = { width, height };
+  }
+  return largest;
+}
+
+function parseTiff(bytes: Uint8Array): ImageDimensions | undefined {
+  const signature = readAscii(bytes, 0, 4);
+  if (signature !== 'II*\u0000' && signature !== 'MM\u0000*') return undefined;
+  if (bytes.length < 8) return undefined;
+  const little = signature === 'II*\u0000';
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const offset = view.getUint32(4, little);
+  if (offset > bytes.length - 2) return undefined;
+  const count = view.getUint16(offset, little);
+  if (count > 4096 || offset + 2 + count * 12 > bytes.length) return undefined;
+  let width: number | undefined;
+  let height: number | undefined;
+  for (let index = 0; index < count; index += 1) {
+    const entry = offset + 2 + index * 12;
+    const tag = view.getUint16(entry, little);
+    if (tag !== 256 && tag !== 257) continue;
+    const type = view.getUint16(entry + 2, little);
+    if (view.getUint32(entry + 4, little) !== 1 || (type !== 3 && type !== 4)) return undefined;
+    const value =
+      type === 3 ? view.getUint16(entry + 8, little) : view.getUint32(entry + 8, little);
+    if (tag === 256) width = value;
+    else height = value;
+  }
+  return width !== undefined && height !== undefined
+    ? normalizeDimensions(width, height)
+    : undefined;
+}
+
+/** Resolve the primary HEIF/AVIF item, not a thumbnail or a grid tile's ispe. */
+function parseIsoImage(bytes: Uint8Array): ImageDimensions | undefined {
+  if (readAscii(bytes, 4, 4) !== 'ftyp') return undefined;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  type Box = { type: string; start: number; end: number };
+  let budget = 4096;
+  const boxes = (from: number, end: number): Box[] => {
+    let start = from;
+    const result: Box[] = [];
+    while (start + 8 <= end && budget-- > 0) {
+      let size = view.getUint32(start);
+      let header = 8;
+      if (size === 1) {
+        if (end - start < 16) return [];
+        const extended = view.getBigUint64(start + 8);
+        if (extended > BigInt(Number.MAX_SAFE_INTEGER)) return [];
+        size = Number(extended);
+        header = 16;
+      } else if (size === 0) size = end - start;
+      if (size < header || size > end - start) return [];
+      result.push({
+        type: readAscii(bytes, start + 4, 4)!,
+        start: start + header,
+        end: start + size,
+      });
+      start += size;
+    }
+    return result;
+  };
+  const meta = boxes(0, bytes.length).find((box) => box.type === 'meta');
+  if (!meta || meta.start + 4 > meta.end) return undefined;
+  const children = boxes(meta.start + 4, meta.end);
+  const primary = children.find((box) => box.type === 'pitm');
+  const properties = children.find((box) => box.type === 'iprp');
+  if (!primary || !properties || primary.end - primary.start < 6) return undefined;
+  const version = bytes[primary.start];
+  if (version !== 0 && (version !== 1 || primary.end - primary.start < 8)) return undefined;
+  const primaryId =
+    version === 0 ? view.getUint16(primary.start + 4) : view.getUint32(primary.start + 4);
+  const propertyBoxes = boxes(properties.start, properties.end);
+  const container = propertyBoxes.find((box) => box.type === 'ipco');
+  const associations = propertyBoxes.find((box) => box.type === 'ipma');
+  if (!container || !associations || associations.end - associations.start < 8) return undefined;
+  const values = boxes(container.start, container.end);
+  const at = associations.start;
+  const wideId = bytes[at] === 1;
+  if (bytes[at] !== 0 && !wideId) return undefined;
+  const wideIndex = (view.getUint32(at) & 1) !== 0;
+  const count = view.getUint32(at + 4);
+  if (count > 4096) return undefined;
+  let cursor = at + 8;
+  for (let index = 0; index < count; index += 1) {
+    const idSize = wideId ? 4 : 2;
+    if (cursor + idSize + 1 > associations.end) return undefined;
+    const id = wideId ? view.getUint32(cursor) : view.getUint16(cursor);
+    cursor += idSize;
+    const propertyCount = bytes[cursor++]!;
+    if (cursor + propertyCount * (wideIndex ? 2 : 1) > associations.end) return undefined;
+    let result: ImageDimensions | undefined;
+    let quarterTurns = 0;
+    for (let p = 0; p < propertyCount; p += 1) {
+      const propertyIndex = wideIndex ? view.getUint16(cursor) & 0x7fff : bytes[cursor]! & 0x7f;
+      cursor += wideIndex ? 2 : 1;
+      if (id !== primaryId) continue;
+      const value = values[propertyIndex - 1];
+      if (value?.type === 'ispe' && value.end - value.start >= 12)
+        result = normalizeDimensions(
+          view.getUint32(value.start + 4),
+          view.getUint32(value.start + 8),
+        );
+      if (value?.type === 'irot' && value.end > value.start) quarterTurns = bytes[value.start]! & 3;
+    }
+    if (id === primaryId)
+      return result && quarterTurns % 2 ? { width: result.height, height: result.width } : result;
+  }
+  return undefined;
+}
+
+/** Parse raster dimensions without decoding pixels; truncated/unsupported headers return undefined. */
 export function parseImageDimensionsFromBytes(bytes: Uint8Array): ImageDimensions | undefined {
-  return parsePng(bytes) ?? parseJpeg(bytes) ?? parseGif(bytes) ?? parseWebp(bytes);
+  return (
+    parsePng(bytes) ??
+    parseJpeg(bytes) ??
+    parseGif(bytes) ??
+    parseWebp(bytes) ??
+    parseBmp(bytes) ??
+    parseIcon(bytes) ??
+    parseTiff(bytes) ??
+    parseIsoImage(bytes)
+  );
 }

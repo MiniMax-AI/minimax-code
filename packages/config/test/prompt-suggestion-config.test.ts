@@ -128,3 +128,4 @@ describe('Next Step card opt-in', () => {
     expect(withEffectivePromptSuggestion({ nextStepBox: { enabled: true } }, { nextStepDefaultEnabled: false }).nextStepBox).toEqual({ enabled: true });
   });
 });
+

@@ -23,6 +23,31 @@ export function bunnyRootOwnsModelDefaults(session: {
   );
 }
 
+export async function readExistingCoordinatorRootId(
+  repository: {
+    list?(query: {
+      readonly agentName: string;
+      readonly runtime: 'pi-agent';
+      readonly sessionType: 'root';
+      readonly includeSessionKinds: readonly ['conversation'];
+      readonly archived: false;
+      readonly includeHidden: true;
+    }): Promise<readonly { readonly sessionId: string }[]>;
+  },
+  agentName: string,
+): Promise<string | undefined> {
+  if (!repository.list) return undefined;
+  const rows = await repository.list({
+    agentName,
+    runtime: 'pi-agent',
+    sessionType: 'root',
+    includeSessionKinds: ['conversation'],
+    archived: false,
+    includeHidden: true,
+  });
+  return rows[0]?.sessionId;
+}
+
 /** Refuses a caller that is not one of Bunny's live sessions. */
 export function bunnyCallerCheck(
   sessionSystem: Pick<SessionSystemOwner, 'repositories'>,

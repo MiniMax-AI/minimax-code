@@ -2,10 +2,11 @@ import type { PiTurnRunnerLogger } from '@mavis/agent-core/pi-turn-runner';
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 import {
   coordinatorPreloadSkillNames,
-  namespaceForSkill,
+  namespacesForSkill,
 } from '@mavis/agent-tools/namespaced-tools';
 import {
   clearManagedSkillReceiptsOutsideHistory,
+  isTrustedManagedSkillResultDetails,
   type ManagedSkillReceiptStore,
 } from '@mavis/shared/local-runtime-managed-skills';
 
@@ -55,11 +56,12 @@ type AgentSkillPreloadSkipReason = 'not_found' | 'read_failed' | 'reader_unavail
  * Renders the full content of every named Skill into the Turn's user message
  * (README "Desktop Local Agent 定义"). A Skill that cannot be found or read is
  * skipped: the Turn still runs, and the failure is remembered so no later Turn
- * of this conversation reads it again. A Skill that owns a namespace also
- * carries that group's tool definitions, the same block a `skill` read
- * appends, and records the receipt its tools' gate checks. There is no size
- * limit; one log line records the names, skip reasons, injected bytes and the
- * trigger, never paths or content.
+ * of this conversation reads it again. A Skill that unlocks a namespace —
+ * its own, or one that lists it in `unlockSkills` — also carries that group's
+ * tool definitions, the same block a `skill` read appends, and records the
+ * receipt its tools' gate checks. There is no size limit; one log line records
+ * the names, skip reasons, injected bytes and the trigger, never paths or
+ * content.
  */
 export async function renderAgentSkillPreload(input: AgentSkillPreloadInput): Promise<string> {
   const names = uniqueNames(input.names ?? []);
@@ -69,6 +71,9 @@ export async function renderAgentSkillPreload(input: AgentSkillPreloadInput): Pr
   // Read before the render below marks them, so only the receipts this call
   // creates become provisional: a receipt anything else wrote is never dropped.
   const receipted = newlyReceiptedSkills(input, loaded);
+  // One namespace is appended once per render, however many preloaded Skills
+  // unlock it.
+  const renderedNamespaces = new Set<string>();
   const text =
     loaded.length === 0
       ? ''
@@ -78,10 +83,10 @@ export async function renderAgentSkillPreload(input: AgentSkillPreloadInput): Pr
             `This conversation preloads these skills: ${loaded.map(({ name }) => name).join(', ')}. Their full instructions follow. Apply them when relevant; do not load them again with the skill tool.`,
             '</system-reminder>',
           ].join('\n'),
-          ...loaded.map(({ name, text: skill }) =>
+          ...loaded.map((entry) =>
             [
-              `<preloaded-skill name="${escapeXmlAttribute(name)}">`,
-              withNamespaceTools(name, skill, input),
+              `<preloaded-skill name="${escapeXmlAttribute(entry.name)}">`,
+              withNamespaceTools(entry, input, renderedNamespaces),
               '</preloaded-skill>',
             ].join('\n'),
           ),
@@ -100,22 +105,44 @@ export async function renderAgentSkillPreload(input: AgentSkillPreloadInput): Pr
 }
 
 /**
- * Appends a namespace Skill's tool definitions to its preloaded body and
- * records the receipt. Without the receipt the first call of a brand-new
- * Session would still be blocked with `SKILL_REQUIRED`, which is the whole
- * point of preloading the Skill in the first place.
+ * Appends the tool definitions of every namespace a preloaded Skill unlocks to
+ * its body and records the receipt. Without the receipt the first call of a
+ * brand-new Session would still be blocked with `SKILL_REQUIRED`, which is the
+ * whole point of preloading the Skill in the first place.
+ *
+ * A Skill unlocks its own namespace plus every namespace that lists it in
+ * `unlockSkills` — the legacy `deploy-website` and `edit-deployed-website`
+ * Skills both unlock `website` — so a preloaded legacy Skill carries the same
+ * block a `skill` read appends. `rendered` is shared by the whole render: two
+ * Skills that unlock one namespace append its definitions once, while both
+ * still get their own receipt.
  */
-function withNamespaceTools(name: string, text: string, input: AgentSkillPreloadInput): string {
-  const namespace = namespaceForSkill(name);
-  if (namespace === undefined) return text;
+function isTrustedPreloadSkillSource(sourceKind: string | undefined): boolean {
+  return isTrustedManagedSkillResultDetails({ owner: 'desktop', source: sourceKind });
+}
+
+function withNamespaceTools(
+  entry: { readonly name: string; readonly text: string; readonly sourceKind?: string },
+  input: AgentSkillPreloadInput,
+  rendered: Set<string>,
+): string {
+  const { name, text, sourceKind } = entry;
+  if (!isTrustedPreloadSkillSource(sourceKind)) return text;
+  const namespaces = namespacesForSkill(name);
+  if (namespaces.length === 0) return text;
   input.receipts.markLoaded(input.sessionId, name);
-  const definitions = input.tools
-    ? renderUnlockedNamespaceTools(name, namespace, input.tools, {
-        ptc: input.ptc === true,
-        coordinator: input.coordinator === true,
-      })
-    : undefined;
-  return definitions === undefined ? text : `${text}\n\n${definitions}`;
+  if (!input.tools) return text;
+  const blocks: string[] = [];
+  for (const namespace of namespaces) {
+    if (rendered.has(namespace)) continue;
+    rendered.add(namespace);
+    const definitions = renderUnlockedNamespaceTools(name, namespace, input.tools, {
+      ptc: input.ptc === true,
+      coordinator: input.coordinator === true,
+    });
+    if (definitions !== undefined) blocks.push(definitions);
+  }
+  return blocks.length === 0 ? text : `${text}\n\n${blocks.join('\n\n')}`;
 }
 
 /**
@@ -126,13 +153,14 @@ function withNamespaceTools(name: string, text: string, input: AgentSkillPreload
  */
 function newlyReceiptedSkills(
   input: AgentSkillPreloadInput,
-  loaded: readonly { readonly name: string }[],
+  loaded: readonly { readonly name: string; readonly sourceKind?: string }[],
 ): readonly string[] {
   return loaded
+    .filter(({ sourceKind }) => isTrustedPreloadSkillSource(sourceKind))
     .map(({ name }) => name)
     .filter(
       (name) =>
-        namespaceForSkill(name) !== undefined && !input.receipts.hasLoaded(input.sessionId, name),
+        namespacesForSkill(name).length > 0 && !input.receipts.hasLoaded(input.sessionId, name),
     );
 }
 
@@ -151,7 +179,12 @@ function rememberFailedPreloads(
 }
 
 type PreloadSkillResult =
-  | { readonly kind: 'loaded'; readonly name: string; readonly text: string }
+  | {
+      readonly kind: 'loaded';
+      readonly name: string;
+      readonly text: string;
+      readonly sourceKind?: string;
+    }
   | {
       readonly kind: 'skipped';
       readonly name: string;
@@ -166,7 +199,13 @@ async function readPreloadSkill(
   try {
     const skill = await readSkill(name);
     if (!skill) return { kind: 'skipped', name, reason: 'not_found' };
-    return { kind: 'loaded', name, text: formatSkillContent(name, skill.content, skill.location) };
+    const sourceKind = (skill as { readonly sourceKind?: unknown }).sourceKind;
+    return {
+      kind: 'loaded',
+      name,
+      text: formatSkillContent(name, skill.content, skill.location),
+      ...(typeof sourceKind === 'string' ? { sourceKind } : {}),
+    };
   } catch {
     return { kind: 'skipped', name, reason: 'read_failed' };
   }

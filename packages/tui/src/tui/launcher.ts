@@ -50,6 +50,7 @@ import {
   resolveMcodeAuthEnvironment,
 } from '../auth/environment.js';
 import { TuiMatrixAccountClient } from '../account/matrix-account-client.js';
+import { watchTuiAccountHold } from '../auth/account-hold-notice.js';
 import {
   createMcodeBusinessTelemetry,
   resolveMcodeBusinessTelemetryPolicy,
@@ -133,6 +134,7 @@ export interface LaunchTuiOptions {
 }
 
 type LaunchApp = Pick<TuiApp, 'ready' | 'firstFrame' | 'start' | 'stop' | 'stopped' | 'submit'> & {
+  readonly showAccountHoldNotice?: TuiApp['showAccountHoldNotice'];
   readonly editor?: Pick<TuiApp['editor'], 'disableSubmit'>;
   readonly setStartupStatus?: TuiApp['setStartupStatus'];
   readonly controller?: Pick<TuiApp['controller'], 'snapshot'> &
@@ -155,6 +157,7 @@ interface RuntimeLifecycleModule {
       ptcLaunchOverride?: boolean;
       observability: TuiObservability;
       diagnosticUploadsEnabled: boolean;
+      backgroundNetworkEnabled?: boolean;
       contextMode?: McodeContextMode;
       lane?: string;
       systemPromptOverrides?: SystemPromptOverrides;
@@ -236,16 +239,14 @@ export async function launchTui(
   const homeDirectory = options.homeDir ?? homedir();
   const workspaceDir = options.workspaceDir ?? process.cwd();
   const dataDir = options.dataDir ?? (await (dependencies.prepareDataDir ?? prepareTuiDataDir)());
-  const { diagnosticUploadsEnabled, usageEnabled } = resolveTuiTelemetryPolicy(
+  const { diagnosticUploadsEnabled, usageEnabled, backgroundNetworkEnabled } = resolveTuiTelemetryPolicy(
     path.join(dataDir, 'config.yaml'),
   );
   const baseTerminal = options.terminal ?? new ProcessTerminal();
   const tuiMode = options.tuiMode ?? (dependencies.readTuiMode ?? readTuiModeSetting)(dataDir);
   const theme = options.theme ?? (dependencies.readTuiTheme ?? readTuiThemeSetting)(dataDir);
   const terminalCapabilities = detectProcessTerminalCapabilities();
-  const authEnvironment = resolveMcodeAuthEnvironment({
-    runtimeRegion: process.env.MAVIS_REGION === 'en' ? 'en' : 'cn',
-  });
+  const authEnvironment = resolveMcodeAuthEnvironment();
   const bedrockLane = resolveTuiManagedBackendLane(options.lane, authEnvironment.buildEnv);
   const routingContext = bedrockLane ? { bedrockLane } : undefined;
   const sharedAuthCore: MCodeOAuthCore = (
@@ -285,7 +286,6 @@ export async function launchTui(
     ...authEnvironment,
     terminal: terminalCapabilities.terminalId,
     tuiMode,
-    readTelemetryEnabled: () => diagnosticUploadsEnabled,
     resolveAuthContext: async () => {
       const { accessToken } = await sharedAuthCore.getAccessToken({
         requiredScopes: [...MCODE_OAUTH_SCOPES],
@@ -374,6 +374,7 @@ export async function launchTui(
   const processStopFailure = new Promise<void>((resolve) => {
     resolveProcessStopFailure = resolve;
   });
+  let accountHoldNotice: ReturnType<typeof watchTuiAccountHold> | undefined;
   let removeProcessGuards: (() => void) | undefined;
   let lifecycle: RuntimeLifecycleModule | undefined;
   let runtimePromise: Promise<CreatedTuiRuntime> | undefined;
@@ -417,6 +418,7 @@ export async function launchTui(
           ...(options.ptc !== undefined ? { ptcLaunchOverride: options.ptc } : {}),
           observability,
           diagnosticUploadsEnabled,
+          backgroundNetworkEnabled,
           ...(options.contextMode ? { contextMode: options.contextMode } : {}),
           ...(bedrockLane ? { lane: bedrockLane } : {}),
           ...(options.systemPromptOverrides
@@ -467,6 +469,7 @@ export async function launchTui(
         dataDir,
         readConfigIssues: readProfileConfigNotice,
         version: options.version,
+        region: authEnvironment.region,
         workspaceDir,
         terminalCapabilities,
         ...(presentationConfig.terminalTitle !== undefined
@@ -514,6 +517,7 @@ export async function launchTui(
         notifyAuthContextChanged: async (authState: 'authenticated' | 'logged_out') => {
           const activeRuntime = await initializingRuntime;
           await activeRuntime.synchronizeAuthContext(authState);
+          accountHoldNotice?.sync();
           await activeRuntime.host.notifyAuthContextChanged?.(authState);
           incidentReporter.breadcrumb('cli.auth.context.changed', { authState });
           if (authState === 'authenticated') void incidentReporter.drain();
@@ -555,10 +559,14 @@ export async function launchTui(
           keybindings.manager.setUserBindings({ ...keybindings.hostOverrides, ...next.overrides });
         },
         ...(options.resumeDraftAfterLogin ? { resumeDraftAfterLogin: true } : {}),
-        checkForUpdate: async () =>
-          shouldCheckMcodeUpdateOnStartup()
-            ? resolveMcodeStartupUpdateNotice(await (await updateApplication()).inspect())
-            : undefined,
+        ...(backgroundNetworkEnabled
+          ? {
+              checkForUpdate: async () =>
+                shouldCheckMcodeUpdateOnStartup()
+                  ? resolveMcodeStartupUpdateNotice(await (await updateApplication()).inspect())
+                  : undefined,
+            }
+          : {}),
         inspectUpdate: async () => (await updateApplication()).inspect(),
         applyUpdate: async (plan, progress) => (await updateApplication()).apply(plan, progress),
       });
@@ -637,6 +645,14 @@ export async function launchTui(
         options,
         runtime.adapter,
       );
+      if ((runtime.host as { apiHost?: Parameters<typeof watchTuiAccountHold>[0] })?.apiHost) {
+        accountHoldNotice = watchTuiAccountHold(
+          (runtime.host as unknown as { apiHost: Parameters<typeof watchTuiAccountHold>[0] }).apiHost,
+          authEnvironment,
+          bedrockLane,
+          (message) => app?.showAccountHoldNotice?.(message),
+        );
+      }
       startupStatus.stop();
       startupStatus = undefined;
       if (app.editor) app.editor.disableSubmit = false;
@@ -689,6 +705,7 @@ export async function launchTui(
       incidentReporter.setPhase('shutdown');
       incidentReporter.breadcrumb('cli.shutdown.started');
       stopStartupStatus(startupStatus);
+      accountHoldNotice?.dispose();
       removeProcessGuards?.();
       if (app) {
         incidentReporter.setStep('ui');

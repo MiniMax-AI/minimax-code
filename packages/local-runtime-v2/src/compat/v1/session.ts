@@ -111,7 +111,7 @@ export interface V1SessionCompatibility {
   };
 }
 
-interface V1SessionAssetResolution {
+export interface V1SessionAssetResolution {
   readonly assetId: string;
   readonly fileName: string;
   readonly mimeType: string;

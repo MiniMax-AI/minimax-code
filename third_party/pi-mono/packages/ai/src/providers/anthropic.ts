@@ -28,7 +28,7 @@ import type {
 } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
+import { parseJsonWithRepair, parseStreamingJson, parseStreamingJsonChunk } from "../utils/json-parse.ts";
 import { notifyProviderError, withProviderEventObserver } from "../utils/provider-error.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
@@ -698,7 +698,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						const block = blocks[index];
 						if (block && block.type === "toolCall") {
 							block.partialJson += event.delta.partial_json;
-							block.arguments = parseStreamingJson(block.partialJson);
+							block.arguments = parseStreamingJsonChunk(block.partialJson, block.arguments);
 							stream.push({
 								type: "toolcall_delta",
 								contentIndex: index,

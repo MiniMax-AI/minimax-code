@@ -152,7 +152,7 @@ export const TEXT_BEFORE_SEND_TO_USER_RETRY = [
 export function plainTextEndingFollowUpAfterDelivery(delivered: number): string {
   return [
     '<system-reminder>',
-    `Your last reply was plain text. You can see it; the user cannot. The user has received ${delivered} message${delivered === 1 ? '' : 's'} through send_to_user this turn. Compare the plain-text reply with that delivered message. If it contains anything new for the user, pass the entire reply to send_to_user as written, including the task link, status, location and any question. There is no need to look up the same result again. Set end_turn=true on the last delivery. If you have already told the user everything and no work remains, call send_to_user with end_turn=true and omit content to end the turn silently (do not send “无”). Carry out any work you still owe.`,
+    `Your last reply was plain text. You can see it; the user cannot. The user has already received ${delivered} message${delivered === 1 ? '' : 's'} through send_to_user this turn. If those delivered messages already gave the user the final conclusion or task link and no work remains, you MUST end silently by calling send_to_user with end_turn=true and omitting content (do not send “无”) — NEVER restate, rephrase, or resend already-delivered conclusions, statuses, or task links. Only call send_to_user with content if the user has not yet received the final result or the plain text contains genuinely new information or an unasked question; send only what is missing, preserve any needed links, and set end_turn=true on the final delivery. There is no need to look up the same result again. Carry out any work you still owe.`,
     TURN_ONLY_REMINDER,
     '</system-reminder>',
   ].join('\n');

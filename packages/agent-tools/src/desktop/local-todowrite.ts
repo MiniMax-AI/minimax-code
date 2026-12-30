@@ -1,5 +1,4 @@
 import { bindTool, type ToolImpl, type ToolResult } from '@mavis/agent-core/tools';
-import { updateTodoState } from '@mavis/system-reminder';
 
 import { LocalTodoWriteToolDef, type LocalTodoWriteToolInput } from './builtin-defs.js';
 import type { LocalRuntimeToolContext, LocalTodoEventSink } from './types.js';
@@ -29,12 +28,6 @@ export class LocalTodoWriteTool implements ToolImpl<
       todosBySession.delete(ctx.sessionId);
     } else {
       todosBySession.set(ctx.sessionId, [...todos]);
-    }
-
-    try {
-      updateTodoState(ctx.sessionId, todos);
-    } catch {
-      // Reminder state is best-effort and should not block the tool result.
     }
 
     let eventEmitted = false;

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, lt, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { AppDb } from '../../../infra/db/client.js';
 import { sessions } from '../../../infra/db/schema/sessions.js';
 import { messageRows } from '../../../infra/db/schema/messages.js';
@@ -13,6 +13,7 @@ import {
   assignedByBunnyCondition,
   readAssignerBySession,
   readBunnyAssignedSessionIds,
+  readDeletedSpaceTaskSessionIds,
 } from '../../session-system/index.js';
 import { redactMemorySecrets } from '../../memory-system/secret-redactor.js';
 import { conversationToolEvent } from '../../coordinator-text/index.js';
@@ -50,11 +51,17 @@ export class BunnyMemorySessionSource {
     private readonly nowMs = Date.now,
   ) {}
   candidates(): SessionRow[] {
-    const assigned = readBunnyAssignedSessionIds(this.bunnyDb);
+    const deleted = readDeletedSpaceTaskSessionIds(this.bunnyDb);
+    const assigned = readBunnyAssignedSessionIds(this.bunnyDb).filter((id) => !deleted.has(id));
     return this.sourceRows(
       or(eq(sessions.agentName, BUNNY_AGENT_NAME), assignedByBunnyCondition(assigned)),
     )
-      .filter((row) => this.afterInitialization(row.session) && bunnyMemorySourceKind(row))
+      .filter(
+        (row) =>
+          !deleted.has(row.session.sessionId) &&
+          this.afterInitialization(row.session) &&
+          bunnyMemorySourceKind(row),
+      )
       .map((row) => row.session);
   }
   /**
@@ -136,35 +143,23 @@ export class BunnyMemorySessionSource {
     if (!source || !this.afterInitialization(source.session)) return undefined;
     const kind = bunnyMemorySourceKind(source);
     if (!kind) return undefined;
-    const rows = this.db
-      .select()
-      .from(messageRows)
-      .where(eq(messageRows.sessionId, sessionId))
-      .orderBy(asc(messageRows.id))
-      .all();
-    const filtered = kind === 'main' ? rows.filter(isMainMessage) : taskMessages(rows);
-    const pending = filtered.filter((row) => row.id > cursor);
-    const { selected, throughRowId: pendingThroughRowId } = selectPendingRows(
-      pending,
+    const { selected, throughRowId } = selectPendingBatchFromDb({
+      db: this.db,
+      sessionId,
+      kind,
       cursor,
       maxBytes,
-    );
-    // Even ignored system/assignment messages are accounted for in the cursor.
-    const throughRowId =
-      !pending.length || pendingThroughRowId === pending.at(-1)!.id
-        ? lastRowId(rows, cursor)
-        : pendingThroughRowId;
+    });
     if (throughRowId <= cursor) return undefined;
-    const context = filtered
-      .filter((row) => row.id <= cursor && Buffer.byteLength(projectText(row)) <= maxBytes)
-      .slice(-6);
+    const context =
+      cursor > 0 ? selectContextRowsFromDb({ db: this.db, sessionId, kind, cursor, maxBytes }) : [];
     const forgottenSources = new Set(sourcesIn(forgotten));
     return {
       sessionId,
       throughRowId,
-      messages: [...context, ...selected]
-        .filter((row) => !forgottenSources.has(`${sessionId}/${row.messageId}`))
-        .map((row) => project(row, cursor)),
+      messages: [...context, ...selected].filter(
+        (msg) => !forgottenSources.has(`${sessionId}/${msg.messageId}`),
+      ),
     };
   }
   latestUser(sessionId: string): MemoryMessage | undefined {
@@ -197,58 +192,267 @@ export class BunnyMemorySessionSource {
   readMessage(sessionId: string, messageId: string): string {
     if (!this.candidates().some((row) => row.sessionId === sessionId))
       throw new Error('Not a Bunny memory source');
-    const rows = this.db
+    const target = this.db
       .select()
       .from(messageRows)
-      .where(eq(messageRows.sessionId, sessionId))
+      .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, messageId)))
+      .limit(1)
+      .get();
+    if (!target) throw new Error('Message not found');
+    const prev = this.db
+      .select()
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, sessionId), lt(messageRows.id, target.id)))
+      .orderBy(desc(messageRows.id))
+      .limit(1)
+      .get();
+    const next = this.db
+      .select()
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, sessionId), gt(messageRows.id, target.id)))
       .orderBy(asc(messageRows.id))
-      .all();
-    const index = rows.findIndex((row) => row.messageId === messageId);
-    if (index < 0) throw new Error('Message not found');
-    const allowed =
-      bunnyMemorySourceKind(this.sourceRow(sessionId)!) === 'task'
-        ? taskMessages(rows)
-        : rows.filter(isMainMessage);
-    return rows
-      .slice(Math.max(0, index - 1), index + 2)
-      .filter((row) => allowed.includes(row))
+      .limit(1)
+      .get();
+    const source = this.sourceRow(sessionId);
+    const kind = source ? bunnyMemorySourceKind(source) : undefined;
+    const windowRows = [prev, target, next].filter((row): row is MessageRow => Boolean(row));
+    return windowRows
+      .filter((row) => isAllowedMemoryRow(this.db, sessionId, kind, row))
       .map((row) => JSON.stringify(project(row, 0)))
       .join('\n');
   }
 }
-function selectPendingRows(pending: MessageRow[], cursor: number, maxBytes: number) {
-  const selected: MessageRow[] = [];
-  let bytes = 0;
-  let throughRowId = cursor;
-  for (const row of pending) {
-    const size = Buffer.byteLength(projectText(row));
-    if (selected.length && bytes + size > maxBytes) break;
-    throughRowId = row.id;
-    // Accept an oversized first message alone; the next row starts another batch.
-    selected.push(row);
-    bytes += size;
+
+const MEMORY_SCAN_BATCH_SIZE = 200;
+const MEMORY_CONTEXT_LIMIT = 6;
+const MEMORY_CONTEXT_SCAN_LIMIT = 400;
+const MIN_EMPTY_MESSAGE_BYTES = 256;
+const MAX_MEMORY_BATCH_MESSAGES = 400;
+
+interface PendingScanState {
+  readonly selected: MemoryMessage[];
+  bytes: number;
+  throughRowId: number;
+  truncated: boolean;
+  lastScannedRowId: number;
+  lastPendingAssistantId: number | undefined;
+}
+
+function appendPendingCandidate(
+  state: PendingScanState,
+  projected: MemoryMessage,
+  maxBytes: number,
+): boolean {
+  const rawBytes = Buffer.byteLength(projected.text);
+  const size = rawBytes > 0 ? rawBytes : Math.max(1, Math.min(MIN_EMPTY_MESSAGE_BYTES, maxBytes));
+  if (
+    state.selected.length > 0 &&
+    (state.bytes + size > maxBytes || state.selected.length >= MAX_MEMORY_BATCH_MESSAGES)
+  ) {
+    state.truncated = true;
+    return false;
   }
-  return { selected, throughRowId };
+  state.throughRowId = projected.rowId;
+  state.selected.push(projected);
+  state.bytes += size;
+  return true;
 }
-function lastRowId(rows: MessageRow[], fallback: number): number {
-  return rows.at(-1)?.id ?? fallback;
+
+function consumePendingRow(
+  state: PendingScanState,
+  row: MessageRow,
+  opts: {
+    readonly db: AppDb;
+    readonly kind: 'main' | 'task';
+    readonly cursor: number;
+    readonly maxBytes: number;
+  },
+): boolean {
+  state.lastScannedRowId = row.id;
+  if (opts.kind === 'main') {
+    return isMainMessage(row)
+      ? appendPendingCandidate(state, project(row, opts.cursor), opts.maxBytes)
+      : true;
+  }
+  if (row.role === 'assistant') {
+    // Defer JSON parsing until a subsequent user(api) actually selects this assistant row (F-ad6b1a).
+    state.lastPendingAssistantId = row.id;
+    return true;
+  }
+  if (row.role !== 'user' || row.source !== 'api') return true;
+  if (state.lastPendingAssistantId !== undefined) {
+    const assistantId = state.lastPendingAssistantId;
+    state.lastPendingAssistantId = undefined;
+    const assistantRow = opts.db
+      .select()
+      .from(messageRows)
+      .where(eq(messageRows.id, assistantId))
+      .limit(1)
+      .get();
+    if (
+      assistantRow &&
+      !appendPendingCandidate(state, project(assistantRow, opts.cursor), opts.maxBytes)
+    ) {
+      return false;
+    }
+  }
+  return appendPendingCandidate(state, project(row, opts.cursor), opts.maxBytes);
 }
+
+function selectPendingBatchFromDb(input: {
+  readonly db: AppDb;
+  readonly sessionId: string;
+  readonly kind: 'main' | 'task';
+  readonly cursor: number;
+  readonly maxBytes: number;
+}): { readonly selected: MemoryMessage[]; readonly throughRowId: number } {
+  const state: PendingScanState = {
+    selected: [],
+    bytes: 0,
+    throughRowId: input.cursor,
+    truncated: false,
+    lastScannedRowId: input.cursor,
+    lastPendingAssistantId: undefined,
+  };
+  let scanCursor = input.cursor;
+  for (;;) {
+    const batch = input.db
+      .select()
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, input.sessionId), gt(messageRows.id, scanCursor)))
+      .orderBy(asc(messageRows.id))
+      .limit(MEMORY_SCAN_BATCH_SIZE)
+      .all();
+    if (batch.length === 0) break;
+    for (const row of batch) {
+      if (!consumePendingRow(state, row, input)) break;
+    }
+    if (state.truncated) break;
+    const last = batch[batch.length - 1];
+    if (!last || batch.length < MEMORY_SCAN_BATCH_SIZE) break;
+    scanCursor = last.id;
+  }
+  // Even ignored system/assignment messages advance the cursor once we reach the end.
+  const throughRowId = state.truncated
+    ? state.throughRowId
+    : Math.max(state.throughRowId, state.lastScannedRowId);
+  return { selected: state.selected, throughRowId };
+}
+
+interface ContextScanState {
+  readonly collected: MemoryMessage[];
+  scanned: number;
+  needPriorAssistant: boolean;
+}
+
+function appendContextBatchRows(
+  batch: readonly MessageRow[],
+  opts: { readonly kind: 'main' | 'task'; readonly cursor: number; readonly maxBytes: number },
+  state: ContextScanState,
+): void {
+  for (const row of batch) {
+    state.scanned += 1;
+    const keep = opts.kind === 'main' ? isMainMessage(row) : matchTaskContextRowReverse(row, state);
+    if (!keep) continue;
+    const projected = project(row, opts.cursor);
+    if (Buffer.byteLength(projected.text) > opts.maxBytes) continue;
+    state.collected.push(projected);
+    if (state.collected.length >= MEMORY_CONTEXT_LIMIT) break;
+  }
+}
+
+function selectContextRowsFromDb(input: {
+  readonly db: AppDb;
+  readonly sessionId: string;
+  readonly kind: 'main' | 'task';
+  readonly cursor: number;
+  readonly maxBytes: number;
+}): MemoryMessage[] {
+  const state: ContextScanState = {
+    collected: [],
+    scanned: 0,
+    needPriorAssistant:
+      input.kind === 'task'
+        ? hasFollowingUserApiBeforeAssistant(input.db, input.sessionId, input.cursor)
+        : false,
+  };
+  let upperId = input.cursor;
+  while (
+    upperId > 0 &&
+    state.collected.length < MEMORY_CONTEXT_LIMIT &&
+    state.scanned < MEMORY_CONTEXT_SCAN_LIMIT
+  ) {
+    const batch = input.db
+      .select()
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, input.sessionId), lte(messageRows.id, upperId)))
+      .orderBy(desc(messageRows.id))
+      .limit(50)
+      .all();
+    if (batch.length === 0) break;
+    appendContextBatchRows(batch, input, state);
+    const oldest = batch[batch.length - 1];
+    if (!oldest || batch.length < 50) break;
+    upperId = oldest.id - 1;
+  }
+  state.collected.reverse();
+  return state.collected;
+}
+
+function matchTaskContextRowReverse(
+  row: MessageRow,
+  state: { needPriorAssistant: boolean },
+): boolean {
+  if (row.role === 'user' && row.source === 'api') {
+    state.needPriorAssistant = true;
+    return true;
+  }
+  if (row.role === 'assistant' && state.needPriorAssistant) {
+    state.needPriorAssistant = false;
+    return true;
+  }
+  return false;
+}
+
+function hasFollowingUserApiBeforeAssistant(
+  db: AppDb,
+  sessionId: string,
+  afterRowId: number,
+): boolean {
+  const nextTrigger = db
+    .select({ role: messageRows.role, source: messageRows.source })
+    .from(messageRows)
+    .where(
+      and(
+        eq(messageRows.sessionId, sessionId),
+        gt(messageRows.id, afterRowId),
+        or(
+          eq(messageRows.role, 'assistant'),
+          and(eq(messageRows.role, 'user'), eq(messageRows.source, 'api')),
+        ),
+      ),
+    )
+    .orderBy(asc(messageRows.id))
+    .limit(1)
+    .get();
+  return nextTrigger?.role === 'user' && nextTrigger.source === 'api';
+}
+
+function isAllowedMemoryRow(
+  db: AppDb,
+  sessionId: string,
+  kind: 'main' | 'task' | undefined,
+  row: MessageRow,
+): boolean {
+  if (kind !== 'task') return isMainMessage(row);
+  if (row.role === 'user' && row.source === 'api') return true;
+  if (row.role !== 'assistant') return false;
+  return hasFollowingUserApiBeforeAssistant(db, sessionId, row.id);
+}
+
 function isMainMessage(row: MessageRow): boolean {
   if (row.role === 'user') return row.source === 'api' || row.source === 'questionnaire';
   return row.role === 'assistant' || row.role === 'tool' || row.role === 'toolResult';
-}
-function taskMessages(rows: MessageRow[]): MessageRow[] {
-  const allowed = new Set<MessageRow>();
-  rows.forEach((row, index) => {
-    if (row.role !== 'user' || row.source !== 'api') return;
-    allowed.add(row);
-    const previous = rows
-      .slice(0, index)
-      .reverse()
-      .find((value) => value.role === 'assistant');
-    if (previous) allowed.add(previous);
-  });
-  return rows.filter((row) => allowed.has(row));
 }
 function project(row: MessageRow, cursor: number): MemoryMessage {
   return {

@@ -18,6 +18,8 @@ const WAKE_REASON_ORDER: readonly TurnWakeReason[] = [
   'user',
   'user_answer',
   'task_report',
+  'attention',
+  'brief',
   'cron',
   'self_reminder',
   'background_task',
@@ -27,6 +29,8 @@ const WAKE_REASON_ORDER: readonly TurnWakeReason[] = [
 /** System events a Turn may end on without saying anything. */
 const SILENCEABLE_WAKE_REASONS: ReadonlySet<TurnWakeReason> = new Set([
   'task_report',
+  'attention',
+  'brief',
   'cron',
   'self_reminder',
   'background_task',
@@ -238,6 +242,16 @@ const ORIGIN_WAKE_RULES: readonly {
     matches: (origin) => 'assignmentReport' in origin,
   },
   {
+    reason: 'attention',
+    sources: new Set(['communication']),
+    matches: (origin) => 'assignmentAttention' in origin,
+  },
+  {
+    reason: 'brief',
+    sources: new Set(['communication']),
+    matches: (origin) => 'proactiveBrief' in origin,
+  },
+  {
     reason: 'peer',
     sources: new Set(['communication']),
     matches: (origin) => parsePeerSessionOrigin(origin) !== undefined,
@@ -267,6 +281,26 @@ function isUserSource(source: string): boolean {
     source === 'channel' ||
     source.startsWith('channel:')
   );
+}
+
+/**
+ * Whether a Turn provenance was directly initiated by a person or client UI
+ * (composer, TUI, ACP, IM, attended questionnaire answer or continuation, Mini
+ * App action, `/review`, conversation mutation, or Goal first-turn kickoff),
+ * excluding any unattended background wake (`sourceContext.unattended === true`).
+ */
+export function isClientForegroundProvenance(
+  provenance: AgentHostExecutionRequest['provenance'],
+): boolean {
+  const { source, sourceContext } = provenance;
+  if (sourceContext?.['unattended'] === true) return false;
+  if (source === 'turn-continuation' || source === 'questionnaire') return true;
+  if (isUserSource(source) || CLIENT_STARTED_SOURCES.has(source)) return true;
+  if (source === 'thread-goal') {
+    const origin = sourceContext?.['origin'];
+    return isRecord(origin) && origin['type'] === 'thread-goal-kickoff';
+  }
+  return false;
 }
 
 function readString(value: unknown): string | undefined {

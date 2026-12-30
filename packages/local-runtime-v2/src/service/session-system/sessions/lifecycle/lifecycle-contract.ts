@@ -51,6 +51,7 @@ export interface SessionMutationFields {
   readonly titleReviewTurnId?: string;
   readonly titleReviewAttempts?: number;
   readonly visibility?: 'visible' | 'hidden';
+  readonly staleEmptyHidden?: true;
   readonly purpose?: string;
   readonly workspaceDir?: string;
   readonly isDefaultWorkspace?: boolean;
@@ -76,7 +77,10 @@ export interface SessionToolLifecycleCapability {
   deleteSessionById(sessionId: string): Promise<void>;
 }
 
-export type SessionMetadataUpdateFields = Omit<SessionMutationFields, 'memoryPolicy' | 'preserveBunnyModelPlan'> & {
+export type SessionMetadataUpdateFields = Omit<
+  SessionMutationFields,
+  'memoryPolicy' | 'preserveBunnyModelPlan'
+> & {
   readonly memoryPolicy?: SessionRecord['memoryPolicy'];
 };
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { BUNNY_AGENT_NAME, FIRST_REPORT_SECTIONS, type OnboardingSection } from '../bunny/index.js';
 import { appendMcodeStateLines, wrapSystemReminder } from '../coordinator-text/index.js';
 import { isUserMessageId } from '../session-system/shared/user-message-id.js';
@@ -10,7 +11,10 @@ import {
 } from '../turn-system/index.js';
 import type { AssignmentSnapshotContext } from './contracts.js';
 import type { AssignmentSnapshotRender } from './orchestration/snapshot.service.js';
-import type { DeliveryBaselineUpdates } from './state/delivery-baseline.repository.js';
+import {
+  ASSISTANTS_KEY,
+  type DeliveryBaselineUpdates,
+} from './state/delivery-baseline.repository.js';
 import {
   OptionalReads,
   settleOwed,
@@ -45,6 +49,7 @@ export interface AssignmentStateTrace {
 }
 
 export interface AssignmentStateDeliveryOptions {
+  readonly externalAssistants?: () => Promise<string>;
   readonly snapshots: {
     render(context: AssignmentSnapshotContext): Promise<AssignmentSnapshotRender>;
   };
@@ -105,6 +110,7 @@ interface PendingDelivery {
   readonly updates: DeliveryBaselineUpdates;
   readonly full: boolean;
   readonly preparedAtMs: number;
+  readonly continuation?: boolean;
   deltaWritten: boolean;
 }
 
@@ -137,6 +143,9 @@ export function createAssignmentStateDelivery(options: AssignmentStateDeliveryOp
   };
   const port: TurnStateLayerPort = {
     prefixes: options.prefixes,
+    isMainConversation: (sessionId) => options.isMainConversation(sessionId),
+    isMemoryUnreadable: (sessionId) =>
+      options.skipUnreadable?.() === true && options.memoryUnreadable?.(sessionId) === true,
     prepare: async (input) => {
       if (input.agentName !== BUNNY_AGENT_NAME) return undefined;
       if (!(await options.isMainConversation(input.sessionId))) return undefined;
@@ -159,6 +168,7 @@ export function createAssignmentStateDelivery(options: AssignmentStateDeliveryOp
         updates: new Map([...rendered.updates, ...reminders.updates]),
         full: rendered.mode === 'full',
         preparedAtMs,
+        ...(input.executionMode === 'continuation' ? { continuation: true } : {}),
         deltaWritten: false,
       });
       traces.set(input.sessionId, { input, rendered, firstMeeting: isFirstUserTurn(input) });
@@ -167,7 +177,7 @@ export function createAssignmentStateDelivery(options: AssignmentStateDeliveryOp
       const block = (lines: readonly string[]) =>
         [
           appendMcodeStateLines(rendered.content, [...reads.lines('reminders'), ...lines]),
-          ...reminders.texts.map((text) => wrapSystemReminder(text)),
+          ...(reminders.texts.length ? [wrapSystemReminder(reminders.texts)] : []),
         ].join('\n\n');
       // Whether the frozen prompt leaves memory out is known once the prefix is applied.
       const memoryUnreadable = skip && options.memoryUnreadable?.(input.sessionId) === true;
@@ -294,7 +304,7 @@ function resolveOnboardingDue(
 }
 
 async function readReminders(
-  options: Pick<AssignmentStateDeliveryOptions, 'onError' | 'onboarding'>,
+  options: Pick<AssignmentStateDeliveryOptions, 'onError' | 'onboarding' | 'externalAssistants'>,
   input: TurnStateLayerInput,
   rendered: AssignmentSnapshotRender,
   reads: OptionalReads,
@@ -319,7 +329,32 @@ async function readReminders(
     skip: reads.skip,
   });
   const text = delivered ? reminder.value : undefined;
-  return { texts: text ? [text] : [], updates };
+  const texts = text ? [text] : [];
+  const assistants = await assistantReminder(
+    options,
+    reads,
+    rendered.deliveredAssistantsHash,
+    updates,
+  );
+  if (assistants) texts.push(assistants);
+  return { texts, updates };
+}
+
+async function assistantReminder(
+  options: Pick<AssignmentStateDeliveryOptions, 'externalAssistants' | 'onError'>,
+  reads: OptionalReads,
+  previous: string | undefined,
+  updates: Map<string, string | null>,
+) {
+  if (!options.externalAssistants && !previous) return;
+  const result = await readReminder(options, reads, async () => options.externalAssistants?.());
+  if (!result.ok) return;
+  const list = result.value;
+  const hash = list ? createHash('sha256').update(list).digest('hex') : undefined;
+  if (hash === previous) return;
+  // 最后一个助手移除时也要覆盖历史名单。只有本轮写入历史后才更新摘要。
+  updates.set(ASSISTANTS_KEY, hash ?? null);
+  return list ?? '<external-assistants></external-assistants>';
 }
 
 async function renderDueOnboarding(
@@ -362,11 +397,12 @@ function isSegmentRebuild(change: { readonly operation?: { readonly kind: string
   return change.operation?.kind === 'compaction';
 }
 
-/** True once the delta block and then a user message are both in history. */
+/** True once the delta block and (except on a userless continuation) a user message are in history. */
 function advancesOn(delivery: PendingDelivery, messages: readonly unknown[]): boolean {
   for (const message of messages) {
     if (isStateDeltaMessage(message)) {
       delivery.deltaWritten = true;
+      if (delivery.continuation) return true;
       continue;
     }
     if (

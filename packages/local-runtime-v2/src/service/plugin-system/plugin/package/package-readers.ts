@@ -1,6 +1,8 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
+import { mcpServerLaunchConfig } from '../../mcp/config.js';
+import { APPEARANCE_PACKAGE_SIZE_LIMITS } from '../appearance/size-limits.js';
 import { readAgentPluginPackage } from './agent-plugin-reader.js';
 import { readCompatiblePluginPackage } from './compatibility-reader.js';
 import { canonicalizePluginRoot, pluginPathExists } from './filesystem.js';
@@ -9,9 +11,11 @@ import {
   computeMiniAppPackageDigests,
   computePluginDirectoryDigest,
   PluginPackageContractError,
+  type PluginPackageSizeLimits,
 } from './package-contract.js';
 import { PluginReaderError } from './reader-errors.js';
 import type {
+  ExtensionCandidateRead,
   LocalPluginScanDiagnostic,
   LocalPluginScanResult,
   ReadPluginPackage,
@@ -26,11 +30,76 @@ interface LocalPluginCandidate {
   readonly rootPath: string;
 }
 
+/**
+ * Whether a package declares a capability the Desktop loads. Installing, importing, and listing
+ * all use this one check, so a package that one path accepts is never rejected by another.
+ */
+export function hasSupportedCapability(plugin: ReadPluginPackage): boolean {
+  return (
+    plugin.apps.length > 0 ||
+    plugin.skills.length > 0 ||
+    plugin.mcpServers.length > 0 ||
+    (plugin.hooks?.length ?? 0) > 0 ||
+    (plugin.agents?.length ?? 0) > 0 ||
+    Boolean(plugin.miniapp) ||
+    Boolean(plugin.extension) ||
+    Boolean(plugin.appearance)
+  );
+}
+
+/**
+ * Size limits for reading and digesting a package. A package whose appearance declaration is
+ * valid as a whole gets `APPEARANCE_PACKAGE_SIZE_LIMITS`, also when every item of it was dropped:
+ * the items are judged one by one (spec 1.6), not by the package scan. An invalid declaration
+ * never widens the limits. `undefined` keeps the contract defaults. The official archive path
+ * decides by the same condition (`parsePluginArchive`).
+ */
+export function pluginPackageSizeLimits(
+  plugin: Pick<ReadPluginPackage, 'appearanceDeclarationValid'>,
+): PluginPackageSizeLimits | undefined {
+  return plugin.appearanceDeclarationValid ? APPEARANCE_PACKAGE_SIZE_LIMITS : undefined;
+}
+
 export function readMiniMaxPlugin(
   packageRoot: string,
   options: { source: 'OFFICIAL' | 'LOCAL_MINIMAX' },
 ): Promise<ReadPluginPackage> {
   return readMiniMaxPluginPackage(packageRoot, options);
+}
+
+/**
+ * Reads an extension preview candidate once, with the reader install and the session overlay
+ * use: manifest, declared `*.mcp.json`, Skills, agents and `hooks.json#modules`.
+ */
+export async function readExtensionCandidatePackage(
+  candidateRoot: string,
+): Promise<ExtensionCandidateRead> {
+  let read: ReadPluginPackage;
+  try {
+    read = await readMiniMaxPluginPackage(candidateRoot, {
+      source: 'LOCAL_MINIMAX',
+      extensionCandidate: true,
+    });
+  } catch (error) {
+    if (error instanceof PluginReaderError || error instanceof PluginPackageContractError) {
+      return { ok: false, code: error.code, detail: error.detail };
+    }
+    throw error;
+  }
+  const plugin = withoutMiniAppContribution(read);
+  return {
+    ok: true,
+    package: {
+      name: read.name,
+      ...(read.extension ? { extension: read.extension } : {}),
+      mcpServers: read.mcpServers.map((server) => ({
+        name: server.name,
+        launch: mcpServerLaunchConfig(server),
+      })),
+      diagnostics: read.diagnostics,
+      plugin: { ...plugin, source: 'LOCAL_PREVIEW' },
+    },
+  };
 }
 
 export async function readImportedPluginPackage(
@@ -77,7 +146,33 @@ export async function readLocalMiniMaxPluginPackage(
   return digestScannedPackage(plugin, options);
 }
 
-export async function scanLocalPluginPackages(pluginsRoot: string): Promise<LocalPluginScanResult> {
+/**
+ * Reads a linked root in place. A manifest file in the directory wins; the
+ * declared manifest applies only when the directory has none. Plugin data stays
+ * under `dataDir`, never beside the linked directory.
+ */
+export async function readLinkedPluginPackage(
+  rootPath: string,
+  options: {
+    readonly dataDir: string;
+    readonly declaredManifest?: Readonly<Record<string, unknown>>;
+  },
+): Promise<ScannedLocalPluginPackage> {
+  const root = await canonicalizePluginRoot(rootPath, { rejectSymlink: true });
+  const detected = await detectLocalPluginPackage(root.path, root, options.dataDir);
+  if (detected) return digestScannedPackage(detected);
+  if (!options.declaredManifest) {
+    throw new PluginReaderError('PLUGIN_MANIFEST_MISSING', 'Plugin manifest is missing');
+  }
+  return digestScannedPackage(
+    await readCompatiblePluginPackage(root.path, { declaredManifest: options.declaredManifest }),
+  );
+}
+
+export async function scanLocalPluginPackages(
+  pluginsRoot: string,
+  onSkippedDirectory?: () => void,
+): Promise<LocalPluginScanResult> {
   try {
     await lstat(pluginsRoot);
   } catch (error) {
@@ -85,7 +180,7 @@ export async function scanLocalPluginPackages(pluginsRoot: string): Promise<Loca
     throw error;
   }
   const root = await canonicalizePluginRoot(pluginsRoot, { rejectSymlink: true });
-  const candidates = await listLocalPluginCandidates(root.path);
+  const candidates = await listLocalPluginCandidates(root.path, onSkippedDirectory);
 
   const plugins: ScannedLocalPluginPackage[] = [];
   const diagnostics: LocalPluginScanDiagnostic[] = [];
@@ -97,21 +192,28 @@ export async function scanLocalPluginPackages(pluginsRoot: string): Promise<Loca
   for (const result of results) {
     if (result.plugin) plugins.push(result.plugin);
     if (result.diagnostic) diagnostics.push(result.diagnostic);
+    if (!result.plugin && !result.diagnostic) onSkippedDirectory?.();
   }
   return { plugins, diagnostics };
 }
 
-async function listLocalPluginCandidates(rootPath: string): Promise<LocalPluginCandidate[]> {
+async function listLocalPluginCandidates(
+  rootPath: string,
+  onSkippedDirectory?: () => void,
+): Promise<LocalPluginCandidate[]> {
   const candidates: LocalPluginCandidate[] = [];
   for (const child of await readdir(rootPath, { withFileTypes: true })) {
     if (!child.isDirectory()) continue;
     const childPath = path.join(rootPath, child.name);
     try {
       const childStat = await lstat(childPath);
-      if (childStat.isSymbolicLink() || !childStat.isDirectory()) continue;
+      if (childStat.isSymbolicLink() || !childStat.isDirectory()) {
+        onSkippedDirectory?.();
+        continue;
+      }
       candidates.push({ directoryName: child.name, rootPath: await realpath(childPath) });
     } catch {
-      continue;
+      onSkippedDirectory?.();
     }
   }
   candidates.sort(
@@ -146,9 +248,10 @@ async function readLocalPluginCandidate(candidate: LocalPluginCandidate): Promis
 async function detectLocalPluginPackage(
   rootPath: string,
   root: Awaited<ReturnType<typeof canonicalizePluginRoot>>,
+  dataDir = path.dirname(path.dirname(rootPath)),
 ): Promise<ReadPluginPackage | undefined> {
   if (await pluginPathExists(root, 'plugin.json', 'file')) {
-    const agentPlugin = await tryReadAgentPluginPackage(rootPath);
+    const agentPlugin = await tryReadAgentPluginPackage(rootPath, dataDir);
     if (agentPlugin) return agentPlugin;
   }
   const compatibleManifestPath = '.\u0063\u006c\u0061\u0075\u0064\u0065-plugin/plugin.json';
@@ -166,12 +269,14 @@ async function digestScannedPackage(
   options: { readonly rejectHardlinks?: boolean } = {},
 ): Promise<ScannedLocalPluginPackage> {
   const miniapp = pluginPackage.miniapp;
+  const sizeLimits = pluginPackageSizeLimits(pluginPackage);
   if (miniapp) {
     const hasStdioMcp = pluginPackage.mcpServers.some(
       (server) => server.resolvedServer.transport.type === 'stdio',
     );
     const digests = await computeMiniAppPackageDigests(pluginPackage.rootPath, miniapp.artifacts, {
       ...options,
+      ...(sizeLimits ? { sizeLimits } : {}),
       includeOrdinaryContentDigest: hasStdioMcp,
     });
     return {
@@ -189,6 +294,7 @@ async function digestScannedPackage(
   }
   const { contentDigest } = await computePluginDirectoryDigest(pluginPackage.rootPath, {
     pathPolicy: pluginPackage.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
+    ...(sizeLimits ? { sizeLimits } : {}),
     ...options,
   });
   return { plugin: withoutMiniAppContribution(pluginPackage), contentDigest };
@@ -224,13 +330,16 @@ async function readCandidatePackage(
   throw new PluginReaderError('PLUGIN_MANIFEST_MISSING', 'Plugin manifest is missing');
 }
 
-async function tryReadAgentPluginPackage(rootPath: string): Promise<ReadPluginPackage | undefined> {
+async function tryReadAgentPluginPackage(
+  rootPath: string,
+  dataDir: string,
+): Promise<ReadPluginPackage | undefined> {
   try {
     // A root plugin.json wins only after the Agent Plugins reader accepts the
     // complete portable manifest. An ordinary or malformed root plugin.json
     // therefore cannot shadow a valid MiniMax or compatible vendor manifest.
     return await readAgentPluginPackage(rootPath, {
-      dataDir: path.dirname(path.dirname(rootPath)),
+      dataDir,
       createPluginData: true,
     });
   } catch {

@@ -19,7 +19,11 @@
 
 import { ALL_DANGEROUS_COMMAND_PATTERNS } from '../classifier/dangerous-patterns.js';
 import { findHeredocBodies, splitCommand, type HeredocBodyRange } from './bash-split.js';
-import { shellTokenize } from './shell-tokenize.js';
+import {
+  detectDangerousGitExecutionOption,
+  inspectSedScriptSideEffects,
+} from './bash-write-target.js';
+import { shellTokenize, shellTokenizeWithMetadata } from './shell-tokenize.js';
 
 // ---------------------------------------------------------------------------
 // Permission-check surface (heredoc bodies + echo/printf + option-value masking)
@@ -319,63 +323,12 @@ function stripNonExecutedOptionValues(command: string): string {
 }
 
 function shellTokenizeWithSpans(input: string): ShellTokenSpan[] {
-  const tokens: ShellTokenSpan[] = [];
-  let raw = '';
-  let value = '';
-  let start = -1;
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-  let escaped = false;
-
-  const pushToken = (end: number) => {
-    if (start === -1) return;
-    tokens.push({ raw, value, start, end });
-    raw = '';
-    value = '';
-    start = -1;
-  };
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!;
-
-    if (start === -1 && !/\s/.test(ch)) start = i;
-
-    if (escaped) {
-      raw += ch;
-      value += ch;
-      escaped = false;
-      continue;
-    }
-
-    if (ch === '\\' && !inSingleQuote) {
-      raw += ch;
-      escaped = true;
-      continue;
-    }
-
-    if (ch === "'" && !inDoubleQuote) {
-      raw += ch;
-      inSingleQuote = !inSingleQuote;
-      continue;
-    }
-
-    if (ch === '"' && !inSingleQuote) {
-      raw += ch;
-      inDoubleQuote = !inDoubleQuote;
-      continue;
-    }
-
-    if (/\s/.test(ch) && !inSingleQuote && !inDoubleQuote) {
-      pushToken(i);
-      continue;
-    }
-
-    raw += ch;
-    value += ch;
-  }
-
-  pushToken(input.length);
-  return tokens;
+  return shellTokenizeWithMetadata(input).map((token) => ({
+    raw: input.slice(token.start, token.end),
+    value: token.value,
+    start: token.start,
+    end: token.end,
+  }));
 }
 
 function getLongOptionEqualsValue(raw: string): {
@@ -484,6 +437,7 @@ function hasUnquotedPipe(input: string): boolean {
  */
 function hasUnquotedRmAtCommandStart(input: string): boolean {
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
   let atBoundary = true; // start of string is a boundary
@@ -496,9 +450,21 @@ function hasUnquotedRmAtCommandStart(input: string): boolean {
       atBoundary = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      atBoundary = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
       atBoundary = false;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && input[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      atBoundary = false;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -545,6 +511,7 @@ function hasUnquotedRmAtCommandStart(input: string): boolean {
 
 function findUnquotedPipe(input: string): number {
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -554,8 +521,18 @@ function findUnquotedPipe(input: string): number {
       escaped = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && input[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -678,6 +655,10 @@ export function checkDangerousPatterns(
       return category;
     }
   }
+  for (const subcommand of splitCommand(permissionSurface)) {
+    const gitExecDanger = detectDangerousGitExecutionOption(subcommand);
+    if (gitExecDanger) return gitExecDanger;
+  }
   return null;
 }
 
@@ -699,5 +680,18 @@ function commandStartsWithReadOnlyDataTool(command: string): boolean {
   if (!first) return false;
   // Strip any directory prefix (`/usr/bin/grep` → `grep`).
   const exe = first.split('/').pop();
-  return READ_ONLY_DATA_TOOLS.has(exe ?? '');
+  if (!READ_ONLY_DATA_TOOLS.has(exe ?? '')) return false;
+  if (exe === 'sed') {
+    const rest = tokens.slice(i + 1);
+    const hasInPlace = rest.some(
+      (t) =>
+        t === '--in-place' ||
+        t.startsWith('--in-place=') ||
+        (t.startsWith('-') && t[1] !== '-' && t.slice(1).includes('i')),
+    );
+    if (hasInPlace) return false;
+    const sideEffects = inspectSedScriptSideEffects(rest);
+    if (sideEffects.hasWrite || sideEffects.hasExec) return false;
+  }
+  return true;
 }

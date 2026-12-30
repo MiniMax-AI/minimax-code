@@ -258,7 +258,10 @@ async function normalizeFetchArgs(
   };
 }
 
-function synthesizeErrorResponse(frame: RuntimeTransportStreamErrorFrame): Response {
+function synthesizeErrorResponse(
+  frame: RuntimeTransportStreamErrorFrame,
+  options?: { readonly transportSent?: boolean },
+): Response {
   if (frame.code === ABORTED_ERROR_CODE) {
     return new Response(null, { status: 499 });
   }
@@ -267,6 +270,7 @@ function synthesizeErrorResponse(frame: RuntimeTransportStreamErrorFrame): Respo
       error: frame.code ?? DEFAULT_ERROR_CODE,
       message: frame.message,
       transportError: true,
+      ...(options?.transportSent === false ? { transportSent: false } : {}),
     }),
     { status: 502, headers: { 'Content-Type': 'application/json' } },
   );
@@ -847,10 +851,11 @@ export function createRuntimeTransportFetch(
           ...(body !== undefined ? { body } : {}),
         });
       } catch (error) {
-        // The transport is down (e.g. the preload bridge throws while no
-        // port is attached). Fail like a lost runtime — an HTTP-shaped 502
-        // response, with the route/listeners fully released — instead of
-        // leaking the route and surfacing a bare exception.
+        // The transport is down before posting (e.g. the preload bridge throws
+        // while no port is attached): 0 bytes were sent. Return an HTTP-shaped
+        // 502 response with `request_post_failed` (`transportSent: false`) and
+        // the route/listeners fully released so callers treat it as definitely
+        // unsent rather than an outcome-unknown mid-flight `runtime_lost`.
         responseSettled = true;
         responseStatus = 502;
         finish({ type: 'error', reasonCode: 'request_post_failed' });
@@ -865,13 +870,16 @@ export function createRuntimeTransportFetch(
           message,
         );
         resolve(
-          synthesizeErrorResponse({
-            type: 'stream-error',
-            id,
-            seq: 0,
-            message,
-            code: 'runtime_lost',
-          }),
+          synthesizeErrorResponse(
+            {
+              type: 'stream-error',
+              id,
+              seq: 0,
+              message,
+              code: 'request_post_failed',
+            },
+            { transportSent: false },
+          ),
         );
       }
     });

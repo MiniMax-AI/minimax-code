@@ -160,7 +160,13 @@ function admitTarget(
   }
   if (!ptc) return { reference: true };
   return {
-    exposed: withHostCapabilityTarget(onDemandHostTool(target), reference),
+    exposed: withHostCapabilityTarget(
+      onDemandHostTool(
+        target,
+        adapter.discoverViaSkill ? reference.requiredSkillRuntimeNames : undefined,
+      ),
+      reference,
+    ),
     disclosed: true,
   };
 }
@@ -171,8 +177,18 @@ function admitTarget(
  * the Tool Search index the model reaches it through — the same shape the
  * exposed Browser already has on such a Turn.
  */
-function onDemandHostTool(target: RuntimeTool): RuntimeTool {
-  return { ...target, def: { ...target.def, loading: 'on_demand' } };
+function onDemandHostTool(
+  target: RuntimeTool,
+  discoverySkills: readonly string[] | undefined,
+): RuntimeTool {
+  return {
+    ...target,
+    def: {
+      ...target.def,
+      loading: 'on_demand',
+      ...(discoverySkills && { discoverySkills }),
+    },
+  };
 }
 
 function resolveBindingSurface(

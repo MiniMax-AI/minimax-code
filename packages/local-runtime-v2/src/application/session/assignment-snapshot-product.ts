@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
 import { settleInBackground } from '../../service/plugin-system/index.js';
 import { preForkConclusions, shadowShownTime } from '../../service/bunny-shadow/index.js';
-import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
+import { resolveBuiltinPromptAssetsDir } from '../../service/agent/index.js';
 import {
   BUNNY_AGENT_NAME,
   BunnyTraceStore,
@@ -17,7 +17,10 @@ import {
   type BunnyConversationSearch,
   type BunnyService,
 } from '../../service/bunny/index.js';
-import type { SessionSystemOwner } from '../../service/session-system/index.js';
+import {
+  readSpaceContextActivityMap,
+  type SessionSystemOwner,
+} from '../../service/session-system/index.js';
 import {
   readGlobalConstraintExcerpt,
   type WorkingStateService,
@@ -27,6 +30,7 @@ import {
   createEmergencyArtifacts,
   emergencyRebuildInEffect,
   FrozenTurnPrefixes,
+  hasPriorityUserQueueItem,
   traceEmergency,
   type AgentEventBestEffortObserver,
   type EmergencyStore,
@@ -48,6 +52,7 @@ import {
   type OptionalInjectionSkip,
 } from '../../service/assignment/index.js';
 import type { BunnyTurnEndFacts } from './bunny-turn-silence.js';
+import { readSegmentHandoff } from './bunny-compaction-features.js';
 
 /** Bunny's current main conversation: its unarchived root conversation that the root points to. */
 export async function isBunnyMainConversation(
@@ -67,29 +72,51 @@ export async function isBunnyMainConversation(
 }
 
 /** The execution reminder of Bunny-dispatched task sessions (spec 13.8). */
-export function createRuntimeAssignmentExecutionExtension(input: {
-  readonly sessionSystem: SessionSystemOwner;
-  readonly options: {
-    /** Bunny's own database: spaces and the working-state ledger. */
-    readonly bunnyDb: Parameters<typeof readBunnyWorklines>[0] &
-      Parameters<typeof readGlobalConstraintExcerpt>[0];
-    readonly dataDir: string;
-  };
-  readonly nowMs: () => number;
-}) {
+export function createRuntimeAssignmentExecutionExtension(
+  input: {
+    readonly sessionSystem: SessionSystemOwner;
+    readonly options: {
+      /** Bunny's own database: spaces and the working-state ledger. */
+      readonly bunnyDb: Parameters<typeof readBunnyWorklines>[0] &
+        Parameters<typeof readGlobalConstraintExcerpt>[0];
+      readonly dataDir: string;
+    };
+    readonly externalAssignmentTasks?: import('../../service/assignment/index.js').ExternalAssignmentTasksReader;
+    readonly nowMs: () => number;
+  },
+  turnInspection?: () => { hasPendingUserSteering?(sessionId: string): boolean } | undefined,
+) {
   return createAssignmentExecutionReminderExtension({
     sessions: input.sessionSystem.repositories.sessions,
     tasks: input.sessionSystem.repositories.assignmentTasks,
+    ...(input.externalAssignmentTasks ? { externalTasks: input.externalAssignmentTasks } : {}),
     worklines: {
       list: () => readBunnyWorklines(input.options.bunnyDb),
       sessionSpace: (id) => input.sessionSystem.artifactCatalog.library.sessionSpace(id),
       directory: (id) => input.sessionSystem.artifactCatalog.library.directory(id),
     },
-    globalConstraints: () => readGlobalConstraintExcerpt(input.options.bunnyDb, input.nowMs()),
+    globalConstraints: (spaceId) =>
+      readGlobalConstraintExcerpt(input.options.bunnyDb, input.nowMs(), spaceId),
+    hasPendingUserInput: async (sessionId) =>
+      (turnInspection?.()?.hasPendingUserSteering?.(sessionId) ?? false) ||
+      hasPriorityUserQueueItem(await input.sessionSystem.queue.committed.list(sessionId)),
   });
 }
 
 type StateDelivery = ReturnType<typeof createAssignmentStateDelivery>;
+
+/**
+ * The spaces as the state block reads them. A brief edit records its time beside the space row
+ * instead of on it, so it is folded into `updatedAt`, as the proactive brief does.
+ * @internal Exported only for focused tests.
+ */
+export async function readSnapshotWorklines(db: Parameters<typeof readBunnyWorklines>[0]) {
+  const briefEditedAt = readSpaceContextActivityMap(db);
+  return (await readBunnyWorklines(db)).map((space) => ({
+    ...space,
+    updatedAt: Math.max(space.updatedAt, briefEditedAt[space.id] ?? 0),
+  }));
+}
 
 /** Bunny's onboarding reminders, shipped with the application. */
 async function readOnboardingSource(): Promise<string> {
@@ -116,6 +143,9 @@ export function bindLateBunnyState(
   let delivery: StateDelivery | undefined;
   const port: TurnStateLayerPort = {
     prefixes,
+    isMainConversation: (sessionId) =>
+      delivery?.port.isMainConversation?.(sessionId) ?? Promise.resolve(false),
+    isMemoryUnreadable: (sessionId) => delivery?.port.isMemoryUnreadable?.(sessionId) === true,
     prepare: (input) => delivery?.port.prepare(input) ?? Promise.resolve(undefined),
     prefixApplied: (facts) => delivery?.port.prefixApplied?.(facts),
     steeredRecallPointers: (input) => delivery?.port.steeredRecallPointers?.(input) ?? '',
@@ -156,6 +186,7 @@ export type LateBunnyState = ReturnType<typeof bindLateBunnyState>;
  * delta block renderer, the persisted delivery baseline and the trace.
  */
 export function composeBunnyStateDelivery(input: {
+  readonly externalAssistants?: () => Promise<string>;
   /** Bunny's own database: spaces and the delivery baseline. */
   readonly bunnyDb: Parameters<typeof readBunnyWorklines>[0] &
     ConstructorParameters<typeof DeliveryBaselineRepository>[0] &
@@ -179,6 +210,12 @@ export function composeBunnyStateDelivery(input: {
   readonly memoryUnreadable?: (sessionId: string) => boolean;
   /** Where a part a Turn left out is traced, as the emergency rebuild's handlings are (12.1). */
   readonly emergencyTrace?: SegmentTraceSink;
+  /** Resolves `<mcode-state mode="full">` ledger token budget from the main session's model. */
+  readonly resolveFullLedgerBudgetTokens?: (
+    sessionId: string,
+  ) => Promise<number | undefined> | number | undefined;
+  /** Screens raw background_only task summaries before writing them into <mcode-state>. */
+  readonly reviewBackgroundSummary?: import('../../service/assignment/index.js').AssignmentSnapshotOptions['reviewBackgroundSummary'];
 }) {
   const baseline = new DeliveryBaselineRepository(input.bunnyDb);
   const sessions = input.sessionSystem.repositories.sessions;
@@ -194,10 +231,18 @@ export function composeBunnyStateDelivery(input: {
     view: withShadowConclusions(input.stateView),
     baseline,
     worklines: {
-      list: () => readBunnyWorklines(input.bunnyDb),
+      list: () => readSnapshotWorklines(input.bunnyDb),
       sessionSpace: (id) => input.sessionSystem.artifactCatalog.library.sessionSpace(id),
       directory: (id) => input.sessionSystem.artifactCatalog.library.directory(id),
       readContext: (id) => input.sessionSystem.artifactCatalog.library.readContext(id),
+      deletedSpaceIds: () => input.sessionSystem.artifactCatalog.library.deletedSpaceIds(),
+      deletedSpaceTaskIds: (deletedSpaces) =>
+        new Set(
+          input.sessionSystem.artifactCatalog.library.deletedAssignedSessionIds(deletedSpaces),
+        ),
+      isDeletedSpace: (id) => input.sessionSystem.artifactCatalog.library.deletedSpaceIds().has(id),
+      isDeletedSpaceTask: (id) =>
+        input.sessionSystem.artifactCatalog.library.isDeletedAssignedSession(id),
     },
     previousTurnStartedAt: (sessionId, turnId) => {
       const read = input.inspection?.previousTurnStartedAt;
@@ -210,13 +255,24 @@ export function composeBunnyStateDelivery(input: {
     viewState: input.viewState,
     bunnyDir: resolveBunnyHomeDir(input.dataDir),
     ...(input.workingState
-      ? { ledger: (delivered) => input.workingState!.renderDelta(delivered) }
+      ? {
+          ledger: (delivered, options) => input.workingState!.renderDelta(delivered, options),
+        }
       : {}),
+    ...(input.resolveFullLedgerBudgetTokens
+      ? { resolveFullLedgerBudgetTokens: input.resolveFullLedgerBudgetTokens }
+      : {}),
+    ...(input.reviewBackgroundSummary
+      ? { reviewBackgroundSummary: input.reviewBackgroundSummary }
+      : {}),
+    handoffHeader: (sessionId) =>
+      readSegmentHandoff(input.sessionSystem.canonicalHistory, sessionId),
     ...(precheck ? { precheck } : {}),
   });
   const mainConversation = async (sessionId: string): Promise<string | undefined> =>
     (await isBunnyMainConversation(input.sessionSystem, sessionId)) ? sessionId : undefined;
   const delivery = createAssignmentStateDelivery({
+    externalAssistants: input.externalAssistants,
     snapshots,
     baseline,
     isMainConversation: async (sessionId) => (await mainConversation(sessionId)) !== undefined,
@@ -253,7 +309,7 @@ export function composeBunnyStateDelivery(input: {
       })(),
     );
   };
-  return { delivery, absorb };
+  return { delivery, absorb, cachedBackgroundDetails: (tasks: Parameters<AssignmentSnapshotService['cachedBackgroundDetails']>[0]) => snapshots.cachedBackgroundDetails(tasks) };
 }
 
 function shownTimeOption(nowMs: () => number): { shownTime?: (ms: number) => number } {

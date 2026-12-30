@@ -1,5 +1,6 @@
 export interface PlanLifecycleReconciler {
-  recoverStartup(): Promise<number>;
+  /** An aborted `signal` (runtime close) starts no further Queue wake. */
+  recoverStartup(signal?: AbortSignal): Promise<number>;
   schedule(requestId: string): void;
   scheduleQueueWake(sessionId: string): void;
   /** @internal Exposed for deterministic shutdown and tests. */
@@ -8,7 +9,7 @@ export interface PlanLifecycleReconciler {
 }
 
 export function createPlanLifecycleReconciler(options: {
-  readonly recover: (dispatch: boolean) => Promise<number>;
+  readonly recover: (dispatch: boolean, signal?: AbortSignal) => Promise<number>;
   readonly dispatchQueue: (sessionId: string) => Promise<void>;
   readonly reportFailure: (error: unknown) => void;
   readonly retryDelay?: (delayMs: number) => Promise<void>;
@@ -76,9 +77,9 @@ export function createPlanLifecycleReconciler(options: {
   };
 
   return {
-    recoverStartup: async () => {
+    recoverStartup: async (signal) => {
       try {
-        return await options.recover(true);
+        return await (signal ? options.recover(true, signal) : options.recover(true));
       } catch (error) {
         options.reportFailure(error);
         throw error;

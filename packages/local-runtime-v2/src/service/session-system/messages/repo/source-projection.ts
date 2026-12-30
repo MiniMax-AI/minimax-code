@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, notInArray, or, sql } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
 import {
@@ -6,21 +6,16 @@ import {
   sessionTurnResources,
 } from '../../../../infra/db/schema/session-resources.js';
 import type { NormalizedDisplayMessage } from './contract.js';
+import {
+  extractNestedGatewayToolName,
+  isWebSourceToolName,
+  normalizeCanonicalToolName,
+} from './blob-store/codec.js';
 
 const MAX_JSON_TEXT_LENGTH = 2_000_000;
 const MAX_PARSE_DEPTH = 8;
 const MAX_WEB_SOURCES = 100;
 const CITATION_REFERENCES_KEY = 'citation_references';
-const WEB_SOURCE_TOOL_NAMES = new Set([
-  'web_search',
-  'matrix_web_search',
-  'mcp__matrix__web_search',
-  'mcp:matrix:web_search',
-  'connector__matrix__web_search',
-  'web',
-  'webfetch',
-  'web_fetch',
-]);
 const PATH_FIELD_KEYS = new Set([
   'path',
   'file_path',
@@ -56,19 +51,47 @@ export function syncMessageSourceProjection(
   db: AppDb,
   sessionId: string,
   message: NormalizedDisplayMessage,
-  nowMs: number,
+  nowMsOrOptions:
+    | number
+    | { readonly nowMs: number; readonly preservedToolCallIds?: ReadonlySet<string> },
 ): void {
+  const nowMs = typeof nowMsOrOptions === 'number' ? nowMsOrOptions : nowMsOrOptions.nowMs;
+  const preservedToolCallIds =
+    typeof nowMsOrOptions === 'number' ? undefined : nowMsOrOptions.preservedToolCallIds;
+  const keepIds =
+    preservedToolCallIds && preservedToolCallIds.size > 0 ? [...preservedToolCallIds] : undefined;
   db.delete(sessionTurnResources)
     .where(
       and(
         eq(sessionTurnResources.sessionId, sessionId),
         eq(sessionTurnResources.messageId, message.msgId),
+        keepIds
+          ? or(
+              isNull(sessionTurnResources.toolCallId),
+              notInArray(sessionTurnResources.toolCallId, keepIds),
+            )
+          : undefined,
       ),
     )
     .run();
 
-  const projections = collectMessageSourceProjections(message.dataJson);
+  const projections = collectMessageSourceProjections(message.dataJson).filter(
+    (projection) => !projection.toolCallId || !preservedToolCallIds?.has(projection.toolCallId),
+  );
   if (projections.length === 0) return;
+
+  const ordinalOffset = keepIds
+    ? (db
+        .select({ value: sql<number>`coalesce(max(${sessionTurnResources.resourceOrdinal}), -1)` })
+        .from(sessionTurnResources)
+        .where(
+          and(
+            eq(sessionTurnResources.sessionId, sessionId),
+            eq(sessionTurnResources.messageId, message.msgId),
+          ),
+        )
+        .get()?.value ?? -1) + 1
+    : 0;
 
   let nextResourceIndex =
     (db
@@ -77,7 +100,8 @@ export function syncMessageSourceProjection(
       .where(eq(sessionResources.sessionId, sessionId))
       .get()?.value ?? 0) + 1;
 
-  projections.forEach((projection, resourceOrdinal) => {
+  projections.forEach((projection, idx) => {
+    const resourceOrdinal = ordinalOffset + idx;
     const existing = db
       .select({
         resourceIndex: sessionResources.resourceIndex,
@@ -383,31 +407,14 @@ function isFailedToolCall(toolCall: Record<string, unknown>): boolean {
 }
 
 function isWebSourceTool(toolName: string, inputValue: unknown): boolean {
-  if (isWebSourceToolName(normalizeToolName(toolName))) return true;
-  const input = readRecord(parseJsonValue(inputValue));
-  const nestedName =
-    readString(input?.tool) ?? readString(input?.tool_name) ?? readString(input?.toolName);
-  return nestedName ? isWebSourceToolName(normalizeToolName(nestedName)) : false;
-}
-
-function isWebSourceToolName(value: string): boolean {
-  return (
-    WEB_SOURCE_TOOL_NAMES.has(value) ||
-    value.endsWith('__web_search') ||
-    value.endsWith('__web_fetch')
-  );
+  if (isWebSourceToolName(normalizeCanonicalToolName(toolName))) return true;
+  const nestedName = extractNestedGatewayToolName(inputValue);
+  return nestedName ? isWebSourceToolName(normalizeCanonicalToolName(nestedName)) : false;
 }
 
 function isFileSourceTool(toolName: string): boolean {
-  const normalized = normalizeToolName(toolName);
+  const normalized = normalizeCanonicalToolName(toolName);
   return normalized === 'read' || normalized === 'read_file';
-}
-
-function normalizeToolName(value: string): string {
-  return value
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/gu, '_');
 }
 
 function collectWebSources(value: unknown): Array<{ title: string; url: string }> {

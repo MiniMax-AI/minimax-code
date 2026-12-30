@@ -96,6 +96,11 @@ export interface BrowserScreenshotCaptureContext {
   readonly signal: AbortSignal;
   /** Provider work must complete within the current command budget. */
   readonly timeoutMs: number;
+  /**
+   * Browser Core's own CDP capture of `input` (with its full-page height cap and deadline), for
+   * the scopes a provider does not capture itself.
+   */
+  readonly capture: (input: Readonly<Record<string, unknown>>) => Promise<unknown>;
 }
 
 /** Optional provider capture seam for presentation-aware screenshots. */
@@ -127,6 +132,11 @@ export interface BrowserSessionState {
   mainFrameLoad?: BrowserMainFrameLoad;
   /** Provider capture seam; absent providers use Browser Core's CDP implementation. */
   captureScreenshot?: BrowserScreenshotCapture;
+  /**
+   * A viewport PNG of this page exceeded the screenshot byte budget: later viewport captures go
+   * straight to JPEG instead of capturing twice.
+   */
+  viewportPngOverBudget?: boolean;
   /**
    * `beta.browserReadV2`: DOM reads and inspect records carry live form-control
    * state. Absent or false keeps the serialized-attribute output unchanged.

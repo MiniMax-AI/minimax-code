@@ -4,11 +4,23 @@ import {
   RuntimeEventType,
   RuntimeStopReasonType,
   type RuntimeEvent,
+  type RuntimeProtocolError,
 } from '@mavis/agent-core/protocol';
 
 import type { AgentEventContext } from './contracts.js';
 
-export function buildHostFailedEvent(context: AgentEventContext, error: unknown): RuntimeEvent {
+/**
+ * `protocolError` 由宿主注入：解析阶段的错默认没有错误码，会话投影读不到，
+ * 账号封控是例外（本地判定和服务端拒绝要落在同一个 40321 上）。
+ * AgentHost 不认识产品错误码，识别放在宿主侧。
+ */
+export function buildHostFailedEvent(
+  context: AgentEventContext,
+  error: unknown,
+  protocolErrorBuilder?: (error: unknown, message: string) => RuntimeProtocolError | undefined,
+): RuntimeEvent {
+  const message = formatUnknownError(error);
+  const protocolError = protocolErrorBuilder?.(error, message);
   return {
     schema: RUNTIME_EVENT_SCHEMA,
     event_id: `agent-host-failed:${context.turnId}`,
@@ -19,14 +31,34 @@ export function buildHostFailedEvent(context: AgentEventContext, error: unknown)
       status: RuntimeEventStatus.FAILED,
       stop_reason: {
         type: RuntimeStopReasonType.ERROR,
-        message: formatUnknownError(error),
+        message,
       },
+      ...(protocolError ? { error: protocolError } : {}),
     },
   };
 }
 
+const CANONICAL_HISTORY_MISSING_MARKER = 'CANONICAL_HISTORY_MISSING';
+
+function isCanonicalHistoryMissingError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    if (
+      current.name === 'CanonicalHistoryTargetMissingError' ||
+      Reflect.get(current, 'code') === CANONICAL_HISTORY_MISSING_MARKER
+    ) {
+      return true;
+    }
+    current = Reflect.get(current, 'cause');
+  }
+  return false;
+}
+
 function formatUnknownError(error: unknown): string {
   try {
+    if (isCanonicalHistoryMissingError(error)) {
+      return CANONICAL_HISTORY_MISSING_MARKER;
+    }
     const message =
       error instanceof Error
         ? nonEmptyFailureMessage(error.message)

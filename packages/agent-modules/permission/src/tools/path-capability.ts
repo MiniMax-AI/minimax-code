@@ -11,11 +11,26 @@ import type {
 import { getContentRulesForTool, hasWholeToolRule } from '../context.js';
 import { matchHardBlockedFsRead } from '../classifier/dangerous-patterns.js';
 import { matchesMcpServerRuntimeName } from '../mcp-runtime-name.js';
-import { shellTokenize, shellTokenizeWithMetadata, type ShellToken } from './shell-tokenize.js';
+import {
+  consumeAnsiCEscape,
+  shellTokenize,
+  shellTokenizeWithMetadata,
+  UNRESOLVABLE_ANSI_C_ESCAPE_SENTINEL,
+  type ShellToken,
+} from './shell-tokenize.js';
+import {
+  consumeBashExecutionPrefix,
+  locatePosixShellScriptOperand,
+} from './bash-wrapper-unwrap.js';
 import { readBashCommand, gitBashCommandName } from './bash-command.js';
-import { splitCommand, findHeredocBodyRanges } from './bash-split.js';
+import { splitCommand, maskHeredocBodies } from './bash-split.js';
 import { extractSourceTarget } from './bash-permission.js';
-import { isDiscardSinkTarget } from './bash-write-target.js';
+import {
+  extractArchiveAndTransformWriteTargets,
+  inspectSedScriptSideEffects,
+  isDiscardSinkTarget,
+  parseSedCommandArgs,
+} from './bash-write-target.js';
 import {
   FS_UMBRELLA_TOOL_NAME,
   READ_ONLY_TOOLS,
@@ -34,6 +49,13 @@ export type PathCapabilityOptions = {
   toolName?: string;
   allowTempWrite?: boolean;
   /**
+   * When true for a `read` intent (e.g. `tar -c/-t` `-C` source directory),
+   * user deny rules and sensitive/protected-runtime safety checks still apply,
+   * while an ordinary non-sensitive external directory read does not raise a
+   * workspace-boundary prompt (preserving `tar` fast-allow parity).
+   */
+  allowExternalNonSensitiveRead?: boolean;
+  /**
    * The tool that actually triggered this path check (e.g. `bash`,
    * `apply_patch`, an unknown path-bearing tool). When a path-capability ASK
    * is approved, permission-flow persists the resulting rule under this tool's
@@ -51,6 +73,7 @@ export type PathCapabilityIntent = {
   action: PathCapabilityAction;
   relativeBase?: 'home';
   pathSyntax?: ShellToken['pathSyntax'];
+  allowExternalNonSensitiveRead?: boolean;
 };
 
 export function pathActionToToolName(action: PathCapabilityAction): string {
@@ -344,6 +367,9 @@ export function evaluatePathCapability(
         reason: result.reason,
         ...buildPathRuleSuggestion(filePath, action, context),
       };
+    }
+    if (action === 'read' && options.allowExternalNonSensitiveRead) {
+      return { behavior: 'allow', reason: result.reason };
     }
   }
 
@@ -678,16 +704,20 @@ export function extractUnknownToolPathIntents(
   }
 
   if (toolName === 'apply_patch') {
-    const patchText = extractApplyPatchText(input);
-    if (typeof patchText === 'string') {
-      intents.push(...extractApplyPatchPaths(patchText));
-    }
+    intents.push(...extractApplyPatchIntents(input));
   }
 
   intents.push(...extractMatrixToolPathIntents(toolName, input));
   intents.push(...extractSpaceToolPathIntents(toolName, input));
 
   return dedupePathIntents(intents);
+}
+
+export function extractApplyPatchIntents(
+  input: Readonly<Record<string, unknown>>,
+): PathCapabilityIntent[] {
+  const patchText = extractApplyPatchText(input);
+  return typeof patchText === 'string' ? extractApplyPatchPaths(patchText) : [];
 }
 
 /**
@@ -886,7 +916,7 @@ function dedupePathIntents(intents: PathCapabilityIntent[]): PathCapabilityInten
  * Probe them in priority order and return the first string body so the V4A
  * patch parser sees the actual `*** Add/Update/Delete File:` headers.
  */
-function extractApplyPatchText(input: Record<string, unknown>): string | undefined {
+function extractApplyPatchText(input: Readonly<Record<string, unknown>>): string | undefined {
   for (const field of ['patchText', 'patch', 'input', '_raw']) {
     const value = input[field];
     if (typeof value === 'string' && value.length > 0) return value;
@@ -899,7 +929,7 @@ function extractApplyPatchText(input: Record<string, unknown>): string | undefin
 // surfaces as a path ASK. Exported so the bash redirect fast-allow can restrict
 // its allow-upgrade to commands whose read surface is fully resolved here.
 export const READ_PATH_COMMANDS = new Set(['cat', 'head', 'tail', 'less', 'more', 'nl', 'wc']);
-export const SEARCH_PATH_COMMANDS = new Set(['grep', 'rg']);
+export const SEARCH_PATH_COMMANDS = new Set(['grep', 'rg', 'egrep', 'fgrep']);
 const EXECUTE_SHELLS = new Set(['bash', 'sh', 'zsh', 'dash']);
 
 const DIRECTORY_CHANGE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
@@ -955,9 +985,10 @@ export function extractBashPathIntents(
       continue;
     }
 
-    const tokens = shellTokenize(subcommand.trim());
+    const shellTokens = shellTokenizeWithMetadata(subcommand.trim(), true);
+    const tokens = shellTokens.map((t) => t.value);
     if (tokens.length === 0) continue;
-    const commandIndex = skipEnvPrefixes(tokens);
+    const commandIndex = consumeBashExecutionPrefix(tokens);
     const parsed = windowsPosix ? readBashCommand(subcommand, retainDynamic) : undefined;
     const head = parsed
       ? gitBashCommandName(parsed.executable)
@@ -965,6 +996,8 @@ export function extractBashPathIntents(
     if (!head) continue;
     const args = parsed?.args ?? tokens.slice(commandIndex + 1);
     const operands: Array<string | ShellToken> = parsed?.argTokens ?? args;
+    const scriptOperands: Array<string | ShellToken> =
+      parsed?.argTokens ?? shellTokens.slice(commandIndex + 1);
     const pushOperand = (operand: string | ShellToken, action: PathCapabilityAction) => {
       intents.push(
         typeof operand === 'string'
@@ -1049,99 +1082,89 @@ export function extractBashPathIntents(
     }
 
     if (head === 'sed') {
-      // `-f FILE`/`--file=FILE` is a script FILE sed READS; `-e`/`--expression`
-      // is an inline script (data). When either supplies the script, no positional
-      // is the inline script, so the first positional must NOT be dropped below.
-      // Without this, `sed -i -f ~/.ssh/id_rsa /tmp/out` dropped the key read and
-      // only modeled the /tmp write -> the sed-i fast-allow upgraded it to allow.
-      const positional: Array<string | ShellToken> = [];
-      let scriptFromFlag = false;
-      let inPlace = false;
-      for (let index = 0; index < args.length; index++) {
-        const token = args[index] ?? '';
-        if (isRedirectOperatorToken(token)) {
-          index++;
-          continue;
-        }
-        if (token.startsWith('-') && token !== '-') {
-          if (token === '--in-place' || token.startsWith('--in-place=')) {
-            inPlace = true;
-            continue;
-          }
-          if (token === '-f' || token === '--file') {
-            const value = args[++index];
-            if (value && isStaticPathToken(value)) intents.push({ path: value, action: 'read' });
-            scriptFromFlag = true;
-            continue;
-          }
-          if (token.startsWith('--file=')) {
-            const value = token.slice('--file='.length);
-            if (isStaticPathToken(value)) intents.push({ path: value, action: 'read' });
-            scriptFromFlag = true;
-            continue;
-          }
-          if (token === '-e' || token === '--expression') {
-            index++;
-            scriptFromFlag = true;
-            continue;
-          }
-          if (token.startsWith('--expression=')) {
-            scriptFromFlag = true;
-            continue;
-          }
-          // Short-option cluster: walk left-to-right with getopt semantics so a
-          // mid-cluster `-f` script FILE is read-modeled (`sed -nf/home/.../id_rsa`
-          // = `-n -f <file>`), while `-i[SUFFIX]` (optional ATTACHED backup suffix)
-          // and `-e[SCRIPT]` (inline data) never mis-read their value. Stop at the
-          // first arg-consuming option. The earlier `-[A-Za-z]*f$` / `-f[^-]`
-          // regexes missed the mid-cluster attached form (`-nf/path`), and the old
-          // `args.some(startsWith('-i'))` in-place probe missed the combined forms
-          // (`-Ei` / `-ni` / `-ri`) where `i` is not the cluster's first option —
-          // leaking an external in-place write past sed's SAFE first-word allow.
-          if (token[1] !== '-') {
-            for (let cursor = 1; cursor < token.length; cursor++) {
-              const opt = token[cursor];
-              if (opt === 'i') {
-                // -i[SUFFIX]: in-place edit; the rest of the token is the optional
-                // backup suffix (data, not an option), so stop scanning.
-                inPlace = true;
-                break;
-              }
-              if (opt === 'e') {
-                // -e[SCRIPT]: inline script is data, never a file. Consume the
-                // separate SCRIPT token when `e` is the cluster's last char.
-                scriptFromFlag = true;
-                if (cursor === token.length - 1) index++;
-                break;
-              }
-              if (opt === 'f') {
-                // -f[SCRIPTFILE]: sed READS the script file (attached rest, or the
-                // next token when `f` is the cluster's last char).
-                scriptFromFlag = true;
-                const value = cursor === token.length - 1 ? args[++index] : token.slice(cursor + 1);
-                if (value && isStaticPathToken(value))
-                  intents.push({ path: value, action: 'read' });
-                break;
-              }
-              // no-arg flags (n / r / E / s / z / u / …): keep scanning the cluster.
-            }
-            continue;
-          }
-          continue;
-        }
-        if (isStaticPathToken(token, retainDynamic)) positional.push(operands[index] ?? token);
+      const parsedSed = parseSedCommandArgs(args, isRedirectOperatorToken);
+      for (const sf of parsedSed.scriptFiles) {
+        if (isStaticPathToken(sf)) intents.push({ path: sf, action: 'read' });
       }
-      if (inPlace) {
-        const targets = scriptFromFlag ? positional : positional.slice(1);
-        for (const target of targets) {
-          pushOperand(target, 'write');
+      if (parsedSed.inPlace) {
+        for (const { value, argIndex } of parsedSed.inputPositionals) {
+          if (isStaticPathToken(value, retainDynamic)) {
+            pushOperand(operands[argIndex] ?? value, 'write');
+          }
+        }
+      }
+      const sedSideEffects = inspectSedScriptSideEffects(args);
+      for (const wp of sedSideEffects.writePaths) {
+        if (isStaticPathToken(wp, retainDynamic)) {
+          intents.push({ path: wp, action: 'write' });
         }
       }
       continue;
     }
 
+    if (head === 'find') {
+      const FIND_WRITE_FLAGS = new Set(['-fprint', '-fprint0', '-fprintf', '-fls']);
+      let sawPredicate = false;
+      for (let idx = 0; idx < args.length; idx++) {
+        const tok = args[idx] ?? '';
+        if (isRedirectOperatorToken(tok)) {
+          idx++;
+          continue;
+        }
+        if (FIND_WRITE_FLAGS.has(tok)) {
+          sawPredicate = true;
+          const out = args[++idx];
+          if (out && isStaticPathToken(out, retainDynamic)) {
+            intents.push({ path: out, action: 'write' });
+          }
+          continue;
+        }
+        if (
+          !sawPredicate &&
+          (tok === '-H' ||
+            tok === '-L' ||
+            tok === '-P' ||
+            tok === '-E' ||
+            tok === '-X' ||
+            tok === '-s' ||
+            tok === '-x')
+        ) {
+          continue;
+        }
+        if (!sawPredicate && tok === '-f' && args[idx + 1]) {
+          const startPath = args[++idx]!;
+          if (isStaticPathToken(startPath, retainDynamic)) {
+            intents.push({ path: startPath, action: 'read' });
+          }
+          continue;
+        }
+        if (tok.startsWith('-') || tok === '(' || tok === '!') {
+          sawPredicate = true;
+          continue;
+        }
+        if (!sawPredicate && isStaticPathToken(tok, retainDynamic)) {
+          intents.push({ path: tok, action: 'read' });
+        }
+      }
+      continue;
+    }
+
+    const archiveOrTransform = extractArchiveAndTransformWriteTargets(head, args);
+    if (archiveOrTransform && !archiveOrTransform.dangerousExec) {
+      for (const rp of archiveOrTransform.readTargets ?? []) {
+        if (isStaticPathToken(rp, retainDynamic)) {
+          intents.push({ path: rp, action: 'read', allowExternalNonSensitiveRead: true });
+        }
+      }
+      for (const wp of archiveOrTransform.targets) {
+        if (isStaticPathToken(wp, retainDynamic)) {
+          intents.push({ path: wp, action: 'write' });
+        }
+      }
+    }
+
     if (EXECUTE_SHELLS.has(head)) {
-      const script = extractShellScriptPath(args);
+      const script = extractShellScriptPath(scriptOperands);
       if (script) intents.push({ path: script, action: 'execute' });
     }
   }
@@ -1198,9 +1221,15 @@ export function decideUnknownToolPathCapabilities(
     if (decision.behavior === 'deny') return decision;
     if (decision.behavior === 'ask') {
       if (decision.bypassImmune) {
-        if (!pendingImmuneAsk) pendingImmuneAsk = decision;
+        if (!pendingImmuneAsk) {
+          pendingImmuneAsk = decision;
+        } else if (decision.skipAutoClassifier && !pendingImmuneAsk.skipAutoClassifier) {
+          pendingImmuneAsk = { ...pendingImmuneAsk, skipAutoClassifier: true };
+        }
       } else if (!pendingAsk) {
         pendingAsk = decision;
+      } else if (decision.skipAutoClassifier && !pendingAsk.skipAutoClassifier) {
+        pendingAsk = { ...pendingAsk, skipAutoClassifier: true };
       }
       continue;
     }
@@ -1494,50 +1523,16 @@ function isStaticPathToken(token: string, retainDynamic = false): boolean {
   return true;
 }
 
-/**
- * Replace heredoc / here-doc body ranges (body content + terminator line) with
- * spaces so downstream tokenization sees only the command header. Length is
- * preserved; here-strings (`<<<…`) have no body range and are filtered by
- * {@link isStaticPathToken}.
- */
-function maskHeredocBodies(subcommand: string): string {
-  const ranges = findHeredocBodyRanges(subcommand);
-  if (ranges.length === 0) return subcommand;
-  const chars = subcommand.split('');
-  for (const range of ranges) {
-    for (let index = range.start; index < range.end && index < chars.length; index++) {
-      if (chars[index] !== '\n' && chars[index] !== '\r') chars[index] = ' ';
-    }
-  }
-  return chars.join('');
-}
-
-function extractShellScriptPath(tokens: readonly string[]): string | undefined {
-  let index = 0;
-  while (index < tokens.length) {
-    const token = tokens[index] ?? '';
-    if (!token) {
-      index++;
-      continue;
-    }
-    if (token === '--') {
-      index++;
-      continue;
-    }
-    if (token === '-c' || token === '--command') return undefined;
-    if (token.startsWith('-')) {
-      index++;
-      continue;
-    }
-    if (!isLikelyLocalPath(token)) return undefined;
-    return token;
-  }
-  return undefined;
+function extractShellScriptPath(tokens: readonly (string | ShellToken)[]): string | undefined {
+  const candidate = locatePosixShellScriptOperand(tokens);
+  if (!candidate || !isLikelyLocalPath(candidate)) return undefined;
+  return candidate;
 }
 
 function extractRedirectIntents(command: string, retainDynamic = false): PathCapabilityIntent[] {
   const intents: PathCapabilityIntent[] = [];
   let inSingle = false;
+  let inAnsiSingle = false;
   let inDouble = false;
   let escaped = false;
 
@@ -1547,8 +1542,18 @@ function extractRedirectIntents(command: string, retainDynamic = false): PathCap
       escaped = false;
       continue;
     }
+    if (inAnsiSingle) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingle = false;
+      continue;
+    }
     if (ch === '\\' && !inSingle) {
       escaped = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '$' && command[index + 1] === "'") {
+      inAnsiSingle = true;
+      index++;
       continue;
     }
     if (ch === "'" && !inDouble) {
@@ -1648,6 +1653,7 @@ function readRedirectTarget(
   let index = start;
   let out = '';
   let inSingle = false;
+  let inAnsiSingle = false;
   let inDouble = false;
   let escaped = false;
   if (command[index] === '&') return '';
@@ -1660,9 +1666,27 @@ function readRedirectTarget(
       index++;
       continue;
     }
+    if (inAnsiSingle) {
+      if (ch === '\\') {
+        const decoded = consumeAnsiCEscape(command, index);
+        if (!decoded) return UNRESOLVABLE_ANSI_C_ESCAPE_SENTINEL;
+        out += decoded.value;
+        index = decoded.nextIndex;
+        continue;
+      }
+      if (ch === "'") inAnsiSingle = false;
+      else out += ch;
+      index++;
+      continue;
+    }
     if (ch === '\\' && !inSingle) {
       escaped = true;
       index++;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '$' && command[index + 1] === "'") {
+      inAnsiSingle = true;
+      index += 2;
       continue;
     }
     if (ch === "'" && !inDouble) {

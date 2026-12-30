@@ -20,12 +20,15 @@ import type {
   QueueTurnSubmission,
   RequestCompactionInput,
   RequestCompactionResult,
-  RuntimeIdleDrainAttempt,
-  RuntimeProcessDrain,
 } from '../contracts.js';
 import type { TurnBusyReason } from '../persistence/contracts.js';
+import type { TurnProcessLifecycle } from './turn-controller/contracts.js';
 
-export type AcceptedAgentTurn = AcceptedTurnLease & { foreground?: true };
+export type AcceptedAgentTurn = AcceptedTurnLease & {
+  foreground?: true;
+  /** Timestamp when the first stop was accepted for this Turn, if any. */
+  readonly abortedAtMs?: number;
+};
 export type AcceptedCompactionTurn = AcceptedCompactionLease;
 export type AcceptedTurn = AcceptedAgentTurn | AcceptedCompactionTurn;
 
@@ -73,7 +76,7 @@ export interface LocalScopedTurnControl extends AgentHostScopedTurnControl {
  * In-process accepted-Turn owner. Its shape satisfies the narrow AgentHost
  * controls at composition without inheriting AgentHost-owned interfaces.
  */
-export interface TurnController {
+export interface TurnController extends TurnProcessLifecycle {
   backgroundTaskWait(sessionId: string): SessionBackgroundTaskWait | undefined;
   register(input: RegisterAcceptedTurnInput & { readonly busyReason: 'turn' }): AcceptedAgentTurn;
   register(
@@ -112,6 +115,8 @@ export interface TurnController {
   /** Whether `forceRelease` took the Session away from this Turn. */
   isForceReleased?(sessionId: string, turnId: string): boolean;
   activeTurnId(sessionId: string): string | undefined;
+  /** Runs `listener` once the Session's in-process Turn owner releases, or now when there is none. */
+  whenReleased?(sessionId: string, listener: () => void): void;
   /**
    * The provenance the Session's active Turn was admitted with; undefined when the
    * Session is idle or the Turn carried none. Read-only, and gone as soon as the Turn
@@ -120,10 +125,6 @@ export interface TurnController {
   activeTurnProvenance(sessionId: string): ActiveTurnProvenance | undefined;
   /** Reserves one admission that began before process draining. */
   tryEnterAdmission(): { readonly release: () => void } | undefined;
-  /** Prevents new admissions and resolves after admitted/running work becomes idle. */
-  beginDrain(): RuntimeProcessDrain;
-  /** Atomically begins draining only when no admission or Turn is active. */
-  tryBeginDrainIfIdle(): RuntimeIdleDrainAttempt;
   close(): Promise<void>;
 }
 

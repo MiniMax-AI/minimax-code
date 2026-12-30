@@ -20,7 +20,8 @@ import type { AssignmentTaskHistoryWrite } from '../../session-system/index.js';
  *   stop and `reason` (a send's rework | supplement | decision, `none` otherwise).
  * - `bunny_task_abnormal_total`: Bunny's tasks that went wrong, one count per history event.
  * - `bunny_task_closed_total` and `bunny_task_tokens_total`: each closed Bunny task, and the
- *   input + output tokens of those that recorded them, by close state.
+ *   incremental four-category tokens (`tokenDelta`, falling back to `totalTokens` on legacy events)
+ *   recorded on that close, by close state.
  */
 
 export type BunnyAssignmentAction = RegisteredMetricLabels<'bunny_assignment_total'>['action'];
@@ -107,16 +108,18 @@ function historyAbnormalKind(event: AssignmentTaskHistoryWrite): BunnyTaskAbnorm
   return undefined;
 }
 
-/** A closed task's state and the tokens it recorded, if any; undefined for other events. */
+/** A closed task's state and the incremental tokens it recorded, if any; undefined for other events. */
 function historyClosedTask(
   event: AssignmentTaskHistoryWrite,
 ): { readonly state: TaskCloseState; readonly tokens?: number } | undefined {
   if (event.type !== 'task.closed') return undefined;
   const state = known(TASK_CLOSE_STATES, event.payload.state) ?? 'other';
-  const tokens = event.payload.totalTokens;
+  const rawTokens =
+    event.payload.tokenDelta !== undefined ? event.payload.tokenDelta : event.payload.totalTokens;
   // Tasks closed before the history recorded tokens close without them.
-  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens < 0) return { state };
-  return { state, tokens };
+  if (typeof rawTokens !== 'number' || !Number.isFinite(rawTokens) || rawTokens < 0)
+    return { state };
+  return { state, tokens: rawTokens };
 }
 
 /** Counts what one history write recorded for Bunny's tasks. A metric never fails the write. */

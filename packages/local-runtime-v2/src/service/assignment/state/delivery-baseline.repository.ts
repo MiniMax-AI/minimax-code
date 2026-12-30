@@ -5,6 +5,7 @@ import { bunnyDeliveryBaseline } from '../../../infra/db/schema/bunny-store.js';
 
 /** The reserved row that says a Session has a baseline at all; without it the next block is full. */
 const DELIVERY_BASELINE_MARKER = 'baseline';
+export const ASSISTANTS_KEY = 'external-assistants';
 
 /** The Bunny store or one of its transactions: the baseline lives in `bunny/data/bunny.sqlite`. */
 type BaselineDb = BunnyDb | BunnyTx;

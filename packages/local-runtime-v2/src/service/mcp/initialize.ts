@@ -51,7 +51,7 @@ export interface InitializeMcpServiceOptions {
   /** OAuth for remote user, project and plugin servers; the MCP owner closes it last. */
   readonly oauth?: McpOAuthService;
   readonly publishGlobalEvent?: (
-    event: GlobalEventInput<'mcp.auth_updated' | 'mcp.auth_required'>,
+    event: GlobalEventInput<'mcp.auth_updated' | 'mcp.auth_required' | 'mcp.project_updated'>,
   ) => void;
   /** Internal old-consumer binding; not a public host factory override. */
   readonly bindRuntime?: (capability: McpRuntimeCapability) => () => void;

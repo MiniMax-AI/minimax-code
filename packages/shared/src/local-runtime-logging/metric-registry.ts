@@ -1,6 +1,10 @@
 import { STORAGE_RETENTION_POLICY_NAMES, STORAGE_RETENTION_OUTCOMES } from '../storage-cleanup.js';
 import { LLM_ERROR_REASONS } from '../llm-error-classifier.js';
 import { LOCAL_RESOURCE_ERROR_KINDS } from '../local-resource-errors.js';
+import {
+  ACCOUNT_HOLD_REVIEW_RESULTS,
+  ACCOUNT_HOLD_REVIEW_SCENES,
+} from '../local-runtime-safety.js';
 import { METRICS_DROP_REASONS, type MetricLabels, type MetricsClient } from '../metrics-proxy.js';
 import { LEGACY_METRIC_NAMES } from './legacy-metric-names.js';
 
@@ -303,23 +307,131 @@ const PLUGIN_SNAPSHOT_COMPONENTS = [
 const PTC_SURFACES = ['desktop', 'tui', 'other'] as const;
 /** Who reads the PTC session-store metrics. */
 const PTC_STORE_CONSUMER = 'PTC owners, for run_code store adoption watch and store investigations';
+const PTC_INPUTS_CONSUMER = 'PTC owners, for run_code inputs adoption watch and syntax-error watch';
+/** Who reads the preflight lint, compile syntax-error and slow-call metrics. */
+const PTC_PREFLIGHT_CONSUMER =
+  'PTC owners, for run_code preflight lint refusals, compile syntax-error hints and slow-call notice watch';
 /** Who reads the yield and interruption metrics of cloud-harness-server runs. */
 const CHS_CONSUMER =
   'Grafana dashboard CHS / Harness v2 (uid chs-harness-core), for yields and interrupted tool calls across releases';
 /** Who reads every Bunny metric. */
 const BUNNY_CONSUMER =
   'Grafana dashboard MiniMax Code · Bunny (uid minimax-code-bunny); Bunny owners for rollout watch and investigations';
-/** Copies `BunnySteerOutcome` in local-runtime-v2 application/session/bunny-steer-timing.ts. */
-const BUNNY_STEER_OUTCOMES = [
-  'preempted',
-  'merged',
-  'waited',
-  'preempt_failed',
-  'handed_back',
-  'turn_ended',
+// Bunny's main conversation, including optional and on-demand tools. Never label a
+// metric with an arbitrary MCP server, plugin or user-defined tool name.
+const BUNNY_STEER_TOOLS = [
+  'read',
+  'write',
+  'edit',
+  'bash',
+  'grep',
+  'glob',
+  'skill',
+  'bunny_task_space_list',
+  'bunny_task_space_get',
+  'bunny_task_space_create',
+  'bunny_task_space_update',
+  'bunny_task_space_delete',
+  'bunny_task_space_merge',
+  'bunny_task_space_split',
+  'bunny_task_space_move_task',
+  'bunny_task_space_link_session',
+  'bunny_task_space_unlink_session',
+  'bunny_task_space_ledger_read',
+  'bunny_task_space_context_read',
+  'bunny_task_space_context_write',
+  'bunny_task_model_list',
+  'bunny_task_model_set',
+  'assignment_create',
+  'assignment_send',
+  'assignment_summary',
+  'assignment_cancel',
+  'assignment_stop',
+  'send_to_user',
+  'cron_create',
+  'cron_read',
+  'cron_update',
+  'cron_delete',
+  'self_reminder',
+  'ask_user',
+  'request_feature_enable',
+  'web_fetch',
+  'web_search',
+  'task',
+  'task_query',
+  'task_output',
+  'task_stop',
+  'tool_search',
+  'mcp_invoke',
+  'conversation_search',
+  'conversation_read',
+  'working_state',
+  'run_code',
+  'assignment_claim_verdict',
+  'remember',
+  'memories_search',
+  'memories_read',
+  'memories_add_ad_hoc_note',
+  'project_list',
+  'session_list',
+  'session_get',
+  'session_messages',
+  'search_plugins',
+  'request_plugin',
+  'mcp',
+  'other_tool',
 ] as const;
+
+type BunnySteerTool = (typeof BUNNY_STEER_TOOLS)[number];
+const bunnyToolNames: ReadonlySet<string> = new Set(BUNNY_STEER_TOOLS);
+
+export function bunnySteerToolLabel(name: unknown): BunnySteerTool {
+  if (typeof name !== 'string') return 'other_tool';
+  if (name.startsWith('mcp__')) return 'mcp';
+  return bunnyToolNames.has(name) ? (name as BunnySteerTool) : 'other_tool';
+}
+
+const BUNNY_STEER_ACTIVITY = [
+  ...BUNNY_STEER_TOOLS,
+  'retry',
+  'parallel',
+  'none',
+  'unknown',
+] as const;
+const BUNNY_PICKUP_LABELS = {
+  outcome: ['preempted', 'merged', 'waited', 'preempt_failed', 'handed_back'],
+  activity: BUNNY_STEER_ACTIVITY,
+} as const;
 /** Copies `ContextCompactionPhase` in harness compaction/host-contracts.ts. */
 const CONTEXT_COMPACTION_PHASES = ['initial', 'iteration', 'manual'] as const;
+/**
+ * Label values of `compact_failure_total.error_code`: the lower snake_case form of
+ * `CompactionFailureCode` in harness agent-host/compaction/contracts.ts.
+ */
+export const COMPACTION_FAILURE_ERROR_CODES = [
+  'invalid_history',
+  'invalid_checkpoint',
+  'checkpoint_provider_failed',
+  'compaction_input_too_large',
+  'compaction_model_unavailable',
+  'post_admission_failed',
+  'compaction_aborted',
+  'unknown_error',
+] as const;
+export type CompactionFailureErrorCodeLabel = (typeof COMPACTION_FAILURE_ERROR_CODES)[number];
+/**
+ * `result` of `compaction_default_model_apply_total`: how a device's single chance to write the
+ * Apollo-configured default compaction model ended. See the metric's help for each value.
+ */
+export const COMPACTION_DEFAULT_MODEL_APPLY_RESULTS = [
+  'written',
+  'skipped_existing',
+  'skipped_user_configured',
+  'skipped_absent',
+  'skipped_disabled',
+] as const;
+export type CompactionDefaultModelApplyResult =
+  (typeof COMPACTION_DEFAULT_MODEL_APPLY_RESULTS)[number];
 /** Copies `SegmentCompactionTrigger` in local-runtime-v2 compaction/segment/trace.ts. */
 const BUNNY_COMPACTION_TRIGGERS = [
   'soft_line',
@@ -376,6 +488,11 @@ export const BUNNY_FAILURE_CODES = [
   'bunny_memory_format_error',
   'bunny_memory_state_error',
   'conversation_search_scope_error',
+  'bunny_inbox_gave_up',
+  'bunny_inbox_test_fault',
+  'bunny_outbox_outlet_failed',
+  'bunny_outbox_test_fault',
+  'bunny_user_input_bypassed',
   'other',
 ] as const;
 export type BunnyFailureCode = (typeof BUNNY_FAILURE_CODES)[number];
@@ -394,9 +511,32 @@ export const BUNNY_TRACE_EVENTS = [
   'context_reset',
   'context_config',
   'round_budget_turn_summary',
+  'inbox_event',
   'other',
 ] as const;
 export type BunnyTraceEventLabel = (typeof BUNNY_TRACE_EVENTS)[number];
+/** Copies `BUNNY_INBOX_EVENT_TYPES` in local-runtime-v2 service/bunny-inbox/contracts.ts. */
+export const BUNNY_INBOX_EVENT_TYPES = [
+  'user_message',
+  'questionnaire_answer',
+  'approval_result',
+  'schedule_fired',
+  'reminder_fired',
+  'peer_message',
+  'background_task_ended',
+  'turn_ended',
+  'verdict_recorded',
+  'main_turn_ended',
+  'context_settled',
+] as const;
+/** The terminal states of an inbox event (event-driven spec 2.3). */
+const BUNNY_INBOX_OUTCOMES = ['done', 'skipped', 'abandoned', 'expired', 'bypassed'] as const;
+/** The user's own input the inbox takes first (event-driven spec 5). */
+const BUNNY_USER_INPUT_KINDS = ['user_message', 'questionnaire_answer', 'approval_result'] as const;
+/** How an entry's wait for the inbox's Worker ended (event-driven spec 5.3, 8.2). */
+const BUNNY_USER_INPUT_TAKES = ['once', 'retried', 'bypassed', 'stopped'] as const;
+/** Copies `BUNNY_OUTBOX_KINDS` in local-runtime-v2 infra/db/schema/bunny-store.ts. */
+export const BUNNY_OUTBOX_RECORD_KINDS = ['message', 'main_turn_ended'] as const;
 /** Copies `EmergencyFailureCategory` in local-runtime-v2 compaction/segment/ports.ts. */
 const BUNNY_EMERGENCY_CATEGORIES = [
   'context_overflow',
@@ -438,6 +578,7 @@ export const NAMESPACE_METRIC_LABELS = [
   'cron',
   'memory',
   'bunny_task',
+  'website',
   'other',
 ] as const;
 export type NamespaceMetricLabel = (typeof NAMESPACE_METRIC_LABELS)[number];
@@ -486,6 +627,8 @@ export const MANAGED_TOOL_LABELS = [
   'plugin_list',
   'plugin_set_enabled',
   'plugin_uninstall',
+  'skill_list',
+  'skill_set_enabled',
   'agent_list',
   'agent_get',
   'agent_create',
@@ -500,7 +643,11 @@ export const MANAGED_TOOL_LABELS = [
   'cron_read',
   'cron_update',
   'cron_delete',
-  'self_reminder',
+  'website_deploy',
+  'website_read',
+  'website_domain',
+  'website_traffic',
+  'website_lifecycle',
   'other',
 ] as const;
 export type ManagedToolLabel = (typeof MANAGED_TOOL_LABELS)[number];
@@ -574,6 +721,8 @@ const UI_REQUEST_OPERATIONS = [
   'app_update_check',
   'panel_open_file',
   'panel_open_review',
+  'notification_show',
+  'canvas_edit',
 ] as const;
 const UI_REQUEST_STATUSES = ['ok', 'timeout', 'failed'] as const;
 
@@ -600,6 +749,7 @@ const PERMISSION_DECISION_SOURCES = [
   'rule_ask',
   'rule_deny',
   'local_policy',
+  'local_policy_public_allow',
   'engine_allow',
   'engine_ask',
   'engine_deny',
@@ -840,6 +990,50 @@ export const METRIC_DEFINITIONS = {
     labels: { reason: RUNTIME_RECOVERY_REASONS },
   },
 
+  // Electron main process: Remote Control encrypted tunnel (client side).
+  rc_tunnel_handshake_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Remote Control WebSocket handshakes that settled on the desktop bridge; a ctrl.hello this client never answered (the socket closed first) and a connection the owner stopped count nothing. tunnel_mode: encrypted once the gateway confirmed the AEAD tunnel, plaintext when this connection runs without one — the gateway sent no tunnel challenge, or the legacy protocol ignores the challenge it sent — and failed when tunnel verification rejected the peer, this client could not deliver its handshake / get it confirmed, or the gateway closed the socket before sending the frame that confirms an encrypted handshake. One attempt counts at most one handshake.',
+    consumer:
+      'Remote Control owners, for encrypted tunnel rollout adoption and MITM verification failures',
+    labels: { tunnel_mode: ['encrypted', 'plaintext', 'failed'], os: SUPERVISOR_OS },
+  },
+  rc_tunnel_error_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Remote Control encrypted tunnel verification and frame integrity errors on the client side, plus client-side handshake failures (auth_send_failed, acceptance_probe_send_failed, gateway_accept_timeout), by stable reason. A gateway that rejects or drops the socket before confirming an encrypted handshake has no client-side reason: rc_tunnel_handshake_total{tunnel_mode="failed"} counts it alone.',
+    consumer:
+      'Remote Control owners, for client-side MITM detection, signature failures and frame tampering alerts',
+    labels: {
+      reason: [
+        'unknown_kid',
+        'bad_server_sig',
+        'invalid_hello_tunnel',
+        'downgrade_rejected',
+        'invalid_frame_header',
+        'seq_mismatch',
+        'aead_open_failed',
+        'unexpected_plaintext_frame',
+        'device_key_error',
+        'auth_send_failed',
+        'acceptance_probe_send_failed',
+        'gateway_accept_timeout',
+      ],
+      os: SUPERVISOR_OS,
+    },
+  },
+  rc_tunnel_device_key_init_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Device Ed25519 identity key initializations for Remote Control, by outcome: loaded (existing key on disk), generated (first start), rebuilt_corrupt (corrupt JSON replaced) or io_error.',
+    consumer: 'Remote Control owners, for device key persistence health across restarts',
+    labels: {
+      outcome: ['loaded', 'generated', 'rebuilt_corrupt', 'io_error'],
+      os: SUPERVISOR_OS,
+    },
+  },
+
   // Local runtime turns.
   pi_turn_failure_total: {
     type: 'counter',
@@ -895,7 +1089,7 @@ export const METRIC_DEFINITIONS = {
   metrics_client_dropped_points_total: {
     type: 'counter',
     unit: 'count',
-    help: 'Points the Desktop metrics client dropped: non_retryable_status for a batch the endpoint answered with a status other than 429, 502, 503 or 504; series_limit for new series a failed batch could not put back (maxCarryOverSeries or maxSeries). Sent in a request of its own; like every counter of this client, a request that timed out after the server processed it is sent again and counted twice.',
+    help: 'Points the Desktop metrics client dropped: non_retryable_status for a batch the endpoint answered with a status other than 429, 502, 503 or 504; series_limit for new series a failed batch could not put back (maxCarryOverSeries or maxSeries); expired for counter or histogram time-slice points older than maxAgeMs (default 5 minutes, matching gateway-app). Sent in a request of its own; like every counter of this client, a request that timed out after the server processed it is sent again and counted twice.',
     consumer: 'Telemetry completeness checks',
     labels: { reason: METRICS_DROP_REASONS },
   },
@@ -1084,6 +1278,55 @@ export const METRIC_DEFINITIONS = {
     consumer: 'Login health panels',
     labels: {},
   },
+  ui_ssh_directory_list_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Remote directory reads the SSH directory picker made for a user action, one per finished read. A hover prefetch and a listing served from the fresh cache are not counted. source: host for a configured host browse, session for a session file tree. outcome: the closed classification of the read, connection_error for any transport or credential failure, unknown for anything else.',
+    consumer: 'SSH directory picker owners, for remote directory read failures',
+    labels: {
+      source: ['host', 'session'],
+      outcome: [
+        'ready',
+        'not_found',
+        'access_denied',
+        'not_a_directory',
+        'invalid_path',
+        'timeout',
+        'too_large',
+        'stale_listing',
+        'connection_disabled',
+        'connection_error',
+        'unknown',
+      ],
+    },
+  },
+  ui_ssh_directory_create_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Create-folder submissions of the SSH directory picker, one per finished submission. invalid_path is a path the renderer refused before any request; bridge_unavailable is an older preload bundle without the channel.',
+    consumer: 'SSH directory picker owners, for remote folder creation failures',
+    labels: {
+      outcome: [
+        'created',
+        'exists',
+        'invalid_path',
+        'not_a_directory',
+        'access_denied',
+        'connection_disabled',
+        'connection_error',
+        'bridge_unavailable',
+        'failed',
+      ],
+    },
+  },
+  ui_ssh_directory_create_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TOOL_CALL',
+    help: 'Duration of one create-folder request that reached the main process; a name the renderer refused records nothing.',
+    consumer: 'SSH directory picker owners, for remote folder creation cost',
+    labels: { outcome: ['created', 'failed'] },
+  },
 
   // Plugin snapshot gauge replaced (R4).
   plugin_snapshot_component_items: {
@@ -1152,17 +1395,19 @@ export const METRIC_DEFINITIONS = {
   bunny_turn_total: {
     type: 'counter',
     unit: 'count',
-    help: "Turns of Bunny's main conversation at their end. primary_wake: the first of user, user_answer, task_report, cron, self_reminder, background_task, peer among the Turn's wake reasons, none without one. silent: the Turn ended silent. model: the model ID it ran on, unknown when it resolved none.",
+    help: "Turns of Bunny's main conversation at their end. primary_wake: the first of user, user_answer, task_report, attention, cron, self_reminder, background_task, peer, brief among the Turn's wake reasons, none without one. silent: the Turn ended silent. model: the model ID it ran on, unknown when it resolved none.",
     consumer: BUNNY_CONSUMER,
     labels: {
       primary_wake: [
         'user',
         'user_answer',
         'task_report',
+        'attention',
         'cron',
         'self_reminder',
         'background_task',
         'peer',
+        'brief',
         'none',
       ],
       silent: BOOLEAN_VALUES,
@@ -1233,7 +1478,18 @@ export const METRIC_DEFINITIONS = {
     help: "Failures of Bunny's modules by scope and code, from a closed list (BUNNY_FAILURE_CODES); anything else is other and the raw code is in the bunny.failure warn line.",
     consumer: BUNNY_CONSUMER,
     labels: {
-      scope: ['memory', 'ledger', 'search', 'delivery_baseline', 'first_use'],
+      scope: [
+        'memory',
+        'upkeep',
+        'ledger',
+        'search',
+        'delivery_baseline',
+        'first_use',
+        'inbox',
+        'outbox',
+        'dispatch',
+        'user_input',
+      ],
       code: BUNNY_FAILURE_CODES,
     },
   },
@@ -1275,7 +1531,7 @@ export const METRIC_DEFINITIONS = {
   bunny_task_tokens_total: {
     type: 'counter',
     unit: 'count',
-    help: 'Input plus output tokens of each closed Bunny task that recorded them, by close state. Divided by bunny_task_closed_total: the average tokens per task.',
+    help: 'Incremental four-category tokens (input, cacheRead, cacheWrite, output across the task and direct child sessions) recorded on each Bunny task.closed event, by close state. Divided by bunny_task_closed_total: the average incremental tokens per close.',
     consumer: BUNNY_CONSUMER,
     labels: { state: BUNNY_TASK_CLOSE_STATES },
   },
@@ -1291,7 +1547,10 @@ export const METRIC_DEFINITIONS = {
     unit: 'count',
     help: "User messages typed from a client composer into a running Turn of Bunny's main conversation, one each: when the Turn takes it, or when the Turn ends without taking it (handed_back, turn_ended).",
     consumer: BUNNY_CONSUMER,
-    labels: { outcome: BUNNY_STEER_OUTCOMES },
+    labels: {
+      outcome: [...BUNNY_PICKUP_LABELS.outcome, 'turn_ended'],
+      activity: BUNNY_STEER_ACTIVITY,
+    },
   },
   bunny_steer_pickup_ms: {
     type: 'histogram',
@@ -1299,9 +1558,38 @@ export const METRIC_DEFINITIONS = {
     buckets: 'TTFT',
     help: "From a running Bunny Turn admitting a typed message to processing it starting: the Turn's next model request taking it, or for handed_back the follow-up Turn starting. turn_ended messages have none. Replaces bunny_steer_wait_ms.",
     consumer: BUNNY_CONSUMER,
-    labels: {
-      outcome: ['preempted', 'merged', 'waited', 'preempt_failed', 'handed_back'],
-    },
+    labels: BUNNY_PICKUP_LABELS,
+  },
+  bunny_steer_tool_wait_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TOOL_CALL',
+    help: 'Overlap of a steering wait with top-level calls active at admission. Once per message per tool label, through the last matching call or earlier pickup/discard.',
+    consumer: BUNNY_CONSUMER,
+    labels: { tool: BUNNY_STEER_TOOLS, end: ['completed', 'cut_short'] },
+  },
+  bunny_steer_first_visible_text_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'VISIBLE',
+    help: 'From Bunny admitting a steering message to the first visible assistant text after pickup, by activity at admission.',
+    consumer: BUNNY_CONSUMER,
+    labels: BUNNY_PICKUP_LABELS,
+  },
+  bunny_steer_pickup_to_text_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'VISIBLE',
+    help: 'From Bunny picking up a steering message to the same first visible assistant text, including intervening tools and retries.',
+    consumer: BUNNY_CONSUMER,
+    labels: BUNNY_PICKUP_LABELS,
+  },
+  bunny_steer_no_text_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Steering messages picked up by Bunny whose processing Turn ended without subsequent visible assistant text.',
+    consumer: BUNNY_CONSUMER,
+    labels: BUNNY_PICKUP_LABELS,
   },
   bunny_emergency_rebuild_total: {
     type: 'counter',
@@ -1335,6 +1623,72 @@ export const METRIC_DEFINITIONS = {
     help: 'Bunny task telemetry facts the outbox dropped, by why: outbox_full for rows deleted past the outbox row limit, write_failed for a telemetry write that threw and was contained so the task mutation still succeeded.',
     consumer: BUNNY_CONSUMER,
     labels: { reason: ['outbox_full', 'write_failed'] },
+  },
+  bunny_inbox_event_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Bunny inbox events that reached a terminal state, one each, by event type and outcome (event-driven spec 2.3): done, skipped, abandoned (tries ran out, or a user input whose writer is gone), expired, bypassed (a user input the Worker did not start in time).',
+    consumer: BUNNY_CONSUMER,
+    labels: { type: BUNNY_INBOX_EVENT_TYPES, outcome: BUNNY_INBOX_OUTCOMES },
+  },
+  bunny_inbox_event_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TOTAL',
+    help: 'From a Bunny inbox event being written to its terminal state, by event type and outcome; counted with bunny_inbox_event_total.',
+    consumer: BUNNY_CONSUMER,
+    labels: { type: BUNNY_INBOX_EVENT_TYPES, outcome: BUNNY_INBOX_OUTCOMES },
+  },
+  bunny_inbox_retry_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Deliveries of a Bunny inbox event that failed and were scheduled again, by event type. An event that ran out of tries is abandoned in bunny_inbox_event_total.',
+    consumer: BUNNY_CONSUMER,
+    labels: { type: BUNNY_INBOX_EVENT_TYPES },
+  },
+  bunny_user_input_take_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "The user's own input to Bunny's main conversation, one per submission, by how the wait for the inbox's Worker ended: once (it started the input at the first attempt), retried (at a later attempt), bypassed (it started none in time; the entry ran the input itself), stopped (the Session was stopped while waiting; the input never ran).",
+    consumer: BUNNY_CONSUMER,
+    labels: { kind: BUNNY_USER_INPUT_KINDS, take: BUNNY_USER_INPUT_TAKES },
+  },
+  bunny_user_input_wait_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'TTFT',
+    help: "How long an entry waited for the Worker to start the user's input, or until it ran the input itself or the Session was stopped, by kind and take; counted with bunny_user_input_take_total.",
+    consumer: BUNNY_CONSUMER,
+    labels: { kind: BUNNY_USER_INPUT_KINDS, take: BUNNY_USER_INPUT_TAKES },
+  },
+  bunny_user_input_first_word_ms: {
+    type: 'histogram',
+    unit: 'ms',
+    buckets: 'VISIBLE',
+    help: "From an entry receiving a message or questionnaire answer for Bunny's main conversation to the first word of the Turn it started, or was queued to run as, being taken by the desktop's writer, one sample per such input (one joining a running Turn, or whose queued Turn never ran, is not sampled), timed in process memory: the end-to-end first-word wait, the wait for the Worker included.",
+    consumer: BUNNY_CONSUMER,
+    labels: {},
+  },
+  bunny_outbox_record_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Records written to Bunny's outbox, by kind: message (one send_to_user call), main_turn_ended.",
+    consumer: BUNNY_CONSUMER,
+    labels: { kind: BUNNY_OUTBOX_RECORD_KINDS },
+  },
+  bunny_outbox_fallback_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Writes of Bunny's outbox that failed after their retries in place, by operation and record kind (unknown when the record could not be read): the frame or event went on without its record (event-driven spec 6.9).",
+    consumer: BUNNY_CONSUMER,
+    labels: { op: ['append', 'update'], kind: [...BUNNY_OUTBOX_RECORD_KINDS, 'unknown'] },
+  },
+  bunny_dispatch_failure_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "Records or frames an outlet of Bunny's outbox failed to hand over, by outlet: the IM final reply (not handed over again) or the desktop Session stream (its writer's error is thrown on).",
+    consumer: BUNNY_CONSUMER,
+    labels: { outlet: ['im_final_reply', 'desktop_stream', 'other'] },
   },
 
   // Skill catalog: system prompt prefix stability, the per-window catalog freeze and skill loads.
@@ -1468,11 +1822,25 @@ export const METRIC_DEFINITIONS = {
     labels: { phase: CONTEXT_COMPACTION_PHASES },
   },
 
+  // Failed and aborted context compactions by stable failure code.
+  compact_failure_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Failed and aborted context compactions by stable failure code, one per attempt, counted beside compact_outcome_total{outcome="failed"|"aborted"}. trigger matches compact_outcome_total (unknown when the attempt never reported a start). error_code is the lower snake_case form of the error_code of the context_compaction_failed log line: invalid_history, invalid_checkpoint, checkpoint_provider_failed, compaction_input_too_large, compaction_model_unavailable, post_admission_failed, compaction_aborted for an aborted attempt, or unknown_error for any other error without a stable code.',
+    consumer:
+      'Context compaction owners, for the failure-type mix behind the compaction failure rate',
+    labels: {
+      trigger: ['auto', 'manual', 'unknown'] as const,
+      outcome: ['aborted', 'failed'] as const,
+      error_code: COMPACTION_FAILURE_ERROR_CODES,
+    },
+  },
+
   // Context compaction model selection: which model ran one compaction, and why.
   compact_model_selection_total: {
     type: 'counter',
     unit: 'count',
-    help: 'Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction\'s own failure and is recorded by the compaction failure log.',
+    help: "Context compactions by the model the decision picked and why, one per compaction, counted when the decision is made. use: turn for the conversation model, dedicated for a configured compaction model. reason: mode_off and no_model and same_model keep the conversation model; always, isolated_request, cache_expired and model_changed pick the dedicated one; cache_warm keeps the conversation model so the shared prefix still reads its prompt cache. A dedicated model that cannot be resolved, or whose request fails, is that compaction's own failure and is recorded by the compaction failure log.",
     consumer: 'Context compaction owners, for the dedicated compaction model rollout watch',
     labels: {
       use: ['turn', 'dedicated'],
@@ -1487,6 +1855,15 @@ export const METRIC_DEFINITIONS = {
         'cache_warm',
       ],
     },
+  },
+
+  // The Apollo-driven first write of a default compaction model on a fresh install.
+  compaction_default_model_apply_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Devices whose single chance to write the Apollo-configured default compaction model ended, one per device. result: written (the model reached config.yaml), skipped_existing (the device was already used, so it never got a write), skipped_user_configured (the user saved a compaction model or Auto first), skipped_absent (Apollo configures no default) or skipped_disabled (Apollo turned it off). A device whose write failed keeps its chance and is counted when it settles.',
+    consumer: 'Context compaction owners, for the default compaction model rollout watch',
+    labels: { result: COMPACTION_DEFAULT_MODEL_APPLY_RESULTS },
   },
 
   // PTC (run_code) session store. The other ptc_* metrics predate the registry
@@ -1506,7 +1883,57 @@ export const METRIC_DEFINITIONS = {
     labels: { surface: PTC_SURFACES },
   },
 
-  // Merge request panel (beta.reviewStatus): the glab / gh requests behind it.
+  // PTC (run_code) top-level inputs: how often a program carried a non-empty
+  // inputs object, and how those calls went.
+  ptc_inputs_call_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'run_code calls that carried a non-empty top-level inputs object, one per call, whether the program finished or the payload was refused before it ran. surface: the product surface of the Turn. status: ok for a finished program, error for a failed one and for a refused payload.',
+    consumer: PTC_INPUTS_CONSUMER,
+    labels: { surface: PTC_SURFACES, status: ['ok', 'error'] as const },
+    optionalLabels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED },
+  },
+
+  // PTC (run_code) preflight: what the read-only lint refused before a Worker
+  // started, which hint a compile-time SyntaxError carried, and how often a
+  // finished program was slow enough to be worth telling the model.
+  ptc_lint_reject_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "run_code calls the read-only pre-execution lint refused before any Worker started and before any child could run, one per refused call. rule: markdown_code_fence (a Markdown code fence around the program), unsupported_global (a global the guest does not bind), unsupported_node_import (a node: built-in module import) or direct_only_tool (a call of this Turn's direct-only tool on tools). Refusals that are not lint refusals (PTC_UNAVAILABLE, invalid_inputs and the other admission refusals) are never counted here. surface: the product surface of the Turn.",
+    consumer: PTC_PREFLIGHT_CONSUMER,
+    labels: {
+      surface: PTC_SURFACES,
+      rule: [
+        'markdown_code_fence',
+        'unsupported_global',
+        'unsupported_node_import',
+        'direct_only_tool',
+      ] as const,
+    },
+    optionalLabels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED },
+  },
+  ptc_slow_notice_total: {
+    type: 'counter',
+    unit: 'count',
+    help: "run_code programs that finished normally and whose outer result carried the slow-program elapsed-time line, one per program. The line appears only when the program's own time (the call minus child admission waits) reached the notice threshold, so this counts the notices the model actually saw, not every slow call. surface: the product surface of the Turn.",
+    consumer: PTC_PREFLIGHT_CONSUMER,
+    labels: { surface: PTC_SURFACES },
+    optionalLabels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED },
+  },
+  ptc_syntax_error_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'run_code programs QuickJS could not compile (a compile-time SyntaxError, with no child call), one per program. hint: which directed hint the outer error carried, triple_quote (Python triple-quoted strings), quote_backtick (a string or template literal that cannot span lines), typescript (TypeScript syntax) or none. A SyntaxError the program threw while it ran (JSON.parse and the like) is never counted here. surface: the product surface of the Turn.',
+    consumer: PTC_PREFLIGHT_CONSUMER,
+    labels: {
+      surface: PTC_SURFACES,
+      hint: ['none', 'triple_quote', 'quote_backtick', 'typescript'] as const,
+    },
+    optionalLabels: { provider: INGEST_NORMALIZED, model: INGEST_NORMALIZED },
+  },
+
+  // Merge request panel: the glab / gh requests behind it.
   merge_request_cli_request_total: {
     type: 'counter',
     unit: 'count',
@@ -1685,6 +2112,13 @@ export const METRIC_DEFINITIONS = {
     help: 'Stages that failed closed because the review service stayed unavailable through every retry, by stage and Host; the subset of safety_check_total{verdict="unavailable"} whose retries ran out.',
     consumer: 'Content-safety owners, for review-service availability alerts',
     labels: { stage: SAFETY_METRIC_STAGES, host: SAFETY_METRIC_HOSTS },
+  },
+  account_hold_content_review_total: {
+    type: 'counter',
+    unit: 'count',
+    help: 'Content reviews an account with a confirmed hold settled in the local runtime, one per review; an account without a hold is never counted. scene: what was sent for review. result: pass, block (the reviewer rejected it), unavailable (no verdict came back) or skipped (the remote switch turned reviews off for held accounts).',
+    consumer: 'Content-safety owners, for how much a held account still sends for review',
+    labels: { scene: ACCOUNT_HOLD_REVIEW_SCENES, result: ACCOUNT_HOLD_REVIEW_RESULTS },
   },
   ptc_child_review_skipped_total: {
     type: 'counter',

@@ -52,6 +52,7 @@ import {
   SendToUserDisplayProjectionWriter,
 } from './output/send-to-user-display-projection.js';
 import { appendSafetyReplacement } from './output/safety-replacement.js';
+import { classifyTurnSafetyWithdrawal } from './gateway/safety-withdrawal.js';
 import { TurnVisibleTextWatch } from './observability/turn-visible-text.js';
 import { DEFAULT_OUTPUT_REVISION_INSTRUCTION } from '../preparation/config/prompt-templates.js';
 import { readPtcChildTools } from '../execution/ptc/catalog.js';
@@ -74,6 +75,7 @@ import {
   type LocalPiTurnRunner,
 } from './turn-runner-support.js';
 import { GatewayTurnRunner } from './gateway/gateway-turn.js';
+import { withHostSkillContractContext } from '../assembly/host-capability/skill-disclosure.js';
 
 export type { LocalAgentTurnRunnerResult, LocalPiTurnRunner } from './turn-runner-support.js';
 
@@ -189,20 +191,41 @@ export class LocalAgentTurnRunner implements LocalRuntimeTurnRunnerPort {
           });
   }
 
-  async runTurn(input: LocalRuntimeTurnRunnerInput): Promise<LocalAgentTurnRunnerResult> {
+  runTurn(rawInput: LocalRuntimeTurnRunnerInput): Promise<LocalAgentTurnRunnerResult> {
+    const useGateway = Boolean(this.gateway && this.reviewsInGateway());
+    const historyHasComputerUse = useGateway && hasComputerUseHistory(rawInput.history);
+    const historyHolder: { history?: LocalRuntimeTurnRunnerInput['history'] } | undefined =
+      useGateway && rawInput.history ? { history: rawInput.history } : undefined;
+    const input =
+      useGateway && rawInput.history !== undefined ? { ...rawInput, history: undefined } : rawInput;
+    return this.executeRunTurn(input, useGateway, historyHasComputerUse, historyHolder);
+  }
+
+  private async executeRunTurn(
+    input: LocalRuntimeTurnRunnerInput,
+    useGateway: boolean,
+    historyHasComputerUse: boolean,
+    historyHolder?: { history?: LocalRuntimeTurnRunnerInput['history'] },
+  ): Promise<LocalAgentTurnRunnerResult> {
     const isUserTurn =
       input.reviewUserInput !== undefined &&
       (input.caller === undefined || input.caller === 'chat' || input.caller === 'channel_feishu');
     const observation = { regenerations: 0 };
     try {
-      const capture = this.beginComputerUseCapture(input);
+      const capture = this.beginComputerUseCapture(input, historyHasComputerUse);
+      const observedInput = withHostSkillContractContext(input);
       return await runWithLocalEvalReporter(
         this.options.evalReporterFactory,
-        { ...input, computerUseCapture: capture ? await capture : undefined },
-        (reportedInput) => this.runTurnCore(reportedInput, observation),
+        {
+          ...observedInput,
+          computerUseCapture: capture ? await capture : undefined,
+          historyHasComputerUse,
+        },
+        (reportedInput) => this.runTurnCore(reportedInput, observation, useGateway, historyHolder),
         this.options.logger,
       );
     } finally {
+      if (historyHolder) delete historyHolder.history;
       if (isUserTurn) this.recordRegenerations(input, observation.regenerations);
       // A PTC Turn ends with one `ptc turn summary` line; no-op on other Turns.
       input.toolContext?.ptcObserver?.finishTurn();
@@ -212,11 +235,13 @@ export class LocalAgentTurnRunner implements LocalRuntimeTurnRunnerPort {
 
   private beginComputerUseCapture(
     input: LocalRuntimeTurnRunnerInput,
+    historyHasComputerUse = false,
   ): ReturnType<NonNullable<LocalAgentTurnRunnerOptions['beginComputerUseCapture']>> {
     const toolNames = callableTurnToolNames(input.tools);
     if (
       input.signal?.aborted ||
       (!toolNames.some((name) => name.startsWith('computer_')) &&
+        !historyHasComputerUse &&
         !hasComputerUseHistory(input.history))
     ) {
       return undefined;
@@ -246,9 +271,11 @@ export class LocalAgentTurnRunner implements LocalRuntimeTurnRunnerPort {
   private async runTurnCore(
     input: LocalRuntimeTurnRunnerInput,
     observation: { regenerations: number },
+    useGateway: boolean,
+    historyHolder?: { history?: LocalRuntimeTurnRunnerInput['history'] },
   ): Promise<LocalAgentTurnRunnerResult> {
-    if (this.gateway && this.reviewsInGateway()) {
-      return this.gateway.runTurnCore(input, observation);
+    if (useGateway && this.gateway) {
+      return this.gateway.runTurnCore(input, observation, historyHolder);
     }
     const baseToolContext = requireToolContext(input);
     const observedLlm = withLlmResponseIdentifierLogging(input.llm, {
@@ -534,7 +561,8 @@ export class LocalAgentTurnRunner implements LocalRuntimeTurnRunnerPort {
         ...direct.toolConfig,
         ...deferred,
         resolveMissingTool,
-        missingToolMessage: (toolName) => missingTurnToolMessage(toolName, ptcTools),
+        missingToolMessage: (toolName) =>
+          missingTurnToolMessage(toolName, ptcTools, toolContext.coordination),
         disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
         context: toolContext,
       },
@@ -975,6 +1003,7 @@ function buildRunnerResult(
   const events = input.eventWriter.events;
   const outcome = deriveLocalTurnRuntimeOutcome(events);
   const reconcile = deriveReconcile(state, outcome.status);
+  const safetyWithdrawal = classifyTurnSafetyWithdrawal(state);
   const hasRetractionVariant = (state.retracted || state.networkStopped) && state.retractionVariant;
   return {
     events,
@@ -982,6 +1011,7 @@ function buildRunnerResult(
     networkStopped: state.networkStopped,
     outcome,
     ...(reconcile ? { reconcile } : {}),
+    ...(safetyWithdrawal ? { safetyWithdrawal } : {}),
     ...(hasRetractionVariant ? { retractionVariant: state.retractionVariant } : {}),
     ...(state.approvedPartial ? { approvedPartial: state.approvedPartial } : {}),
     ...(state.finalAttemptEventStart > 0

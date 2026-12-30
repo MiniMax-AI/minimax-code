@@ -12,7 +12,9 @@ export interface LocalMessageAttachment {
    * attachment as a text-only marker instead of fetching bytes from
    * disk. Per-platform sentinel values:
    *   - 'iLink_api_pending'  — WeChat iLink protocol not yet confirmed (P1-D)
-   *   - 'download_failed'    — platform SDK rejected the download (P1-B / P1-C)
+   *   - 'download_failed'    — fetching or saving the attachment failed
+   *   - 'asset_too_large'    — QQ attachment exceeds the download size limit
+   *   - 'asset_remote_url_invalid' — QQ attachment URL or redirect failed HTTPS safety checks
    */
   error?: string;
 }

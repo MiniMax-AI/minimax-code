@@ -2,12 +2,10 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   MiniAppCandidate,
-  MiniAppGenerationLease,
+  MiniAppLaunchCredential,
   MiniAppNodeRuntime,
   MiniAppPreparationOptions,
   MiniAppPublishedView,
-  MiniAppRuntimeLogEvent,
-  MiniAppRuntimeLogEntry,
   MiniAppStopOptions,
   MiniAppStatus,
   MiniAppSupervisor,
@@ -16,21 +14,22 @@ import type {
   PreparedMiniAppStopTransition,
   PreparedMiniAppTransition,
 } from '../contracts.js';
+import type { MiniAppMemoryHostEventCode } from '../memory/contracts.js';
 import * as cleanup from './cleanup-settlement.js';
 import * as errors from '../errors.js';
 import { MiniAppError } from '../errors.js';
-import { sanitizeMiniAppRuntimeLogEvent } from '../runtime-log.js';
 import {
-  activeStatusPhase,
   assertGenerationRunCurrent,
   assertReusableRuntimeCurrent,
   isReusableGeneration,
   type MiniAppGeneration as Generation,
   persistedState,
   publishedView,
-  scheduleTimeout,
+  requireActiveGeneration,
+  runtimeLoopbackToken,
 } from './supervisor-generation.js';
 import {
+  assertColdStartupAvailable,
   capturePublicationMemory,
   createSupervisorPreparation,
   disablePreparationCancellation,
@@ -47,13 +46,25 @@ import {
   type SupervisorPreparation as Preparation,
 } from './supervisor-transition.js';
 import { SupervisorCutoverCoordinator } from './supervisor-cutover.js';
+import { MiniAppSupervisorDiagnostics } from './supervisor-diagnostics.js';
+import { type RunStartAttempt, SupervisorRunTracker } from './supervisor-runs.js';
+import { statusFor, type StatusProjectionState } from './supervisor-status.js';
 
 interface ReusableRuntime {
   readonly generation: Generation;
   readonly runtime: MiniAppNodeRuntime;
 }
 
-type LeaseRequest = Parameters<MiniAppSupervisor['acquire']>[0];
+/** `attempt` holds the run for a start (`forceStart` or `startIfCold`) and is absent otherwise. */
+type OwnedPreparationOptions = MiniAppPreparationOptions & {
+  readonly attempt: RunStartAttempt | undefined;
+};
+
+/** Every step before the start call checks for cancellation, so a cancelled attempt never starts. */
+function abandonOnAbort(attempt: RunStartAttempt, signal: AbortSignal): void {
+  if (signal.aborted) attempt.abandon();
+  else signal.addEventListener('abort', attempt.abandon, { once: true });
+}
 
 export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
   private readonly active = new Map<string, Generation>();
@@ -65,6 +76,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
   private readonly quarantined = new Set<string>();
   private readonly explicitlyStopped = new Set<string>();
   private readonly quiescing = new Map<string, Preparation>();
+  private readonly pendingRuntimeOperations = new Map<string, number>();
   private readonly publicationMemory: PublicationMemoryCollections = {
     disabled: this.disabled,
     cold: this.cold,
@@ -72,14 +84,21 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     failures: this.failures,
     explicitlyStopped: this.explicitlyStopped,
   };
-  private readonly logs = new Map<string, MiniAppRuntimeLogEntry[]>();
+  private readonly diagnostics: MiniAppSupervisorDiagnostics;
   private readonly observations = new Set<Promise<void>>();
+  private readonly runtimeExitListeners = new Set<(event: { readonly pluginId: string }) => void>();
   private readonly cutover: SupervisorCutoverCoordinator;
-  private logSequence = 0;
+  private readonly runs: SupervisorRunTracker;
   private closed = false;
   private closePromise: Promise<void> | undefined;
+  readonly capacity = () => this.options.nodeRuntime.capacity();
 
   constructor(private readonly options: MiniAppSupervisorOptions) {
+    this.diagnostics = new MiniAppSupervisorDiagnostics({
+      nowMs: () => this.nowMs(),
+      ...(options.logger ? { logger: options.logger } : {}),
+      ...(options.logCapacity !== undefined ? { logCapacity: options.logCapacity } : {}),
+    });
     this.cutover = new SupervisorCutoverCoordinator({
       active: this.active,
       retiring: this.retiring,
@@ -88,10 +107,13 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       stateStore: options.stateStore,
       nowMs: () => this.nowMs(),
       isClosed: () => this.closed,
-      isQuarantined: (pluginId) => this.quarantined.has(pluginId),
       assertCurrentPreparation: (pluginId, preparation) =>
         this.assertCurrentPreparation(pluginId, preparation),
       quarantineCleanupFailure: (pluginId, error) => this.quarantineCleanupFailure(pluginId, error),
+    });
+    this.runs = new SupervisorRunTracker({
+      onListenerFailure: (pluginId, error) =>
+        options.logger?.error({ pluginId, error }, 'Mini App run-end listener failed'),
     });
   }
 
@@ -112,16 +134,33 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     options: MiniAppPreparationOptions = {},
   ): Promise<PreparedMiniAppTransition> {
     this.assertOpen();
+    if (options.forceStart && options.startIfCold) {
+      throw new TypeError('MiniApp preparation cannot combine forceStart and startIfCold');
+    }
     const existing = this.preparations.get(candidate.pluginId);
+    if (options.startIfCold && existing) {
+      throw new MiniAppError('BUSY', 'MiniApp start cannot supersede an owned preparation', {
+        busyReason: 'operation_busy',
+      });
+    }
     const preparation = createSupervisorPreparation(options.signal);
     this.preparations.set(candidate.pluginId, preparation);
-    preparation.promise = this.prepareAfterSuperseding(candidate, options, preparation, existing);
+    const prepare = (attempt?: RunStartAttempt) =>
+      this.prepareAfterSuperseding(candidate, { ...options, attempt }, preparation, existing);
+    // A start holds the run from here, before it supersedes or stops the backend it replaces.
+    preparation.promise =
+      options.forceStart || options.startIfCold
+        ? this.runs.attempt(candidate.pluginId, (attempt) => {
+            abandonOnAbort(attempt, preparation.controller.signal);
+            return prepare(attempt);
+          })
+        : prepare();
     return preparation.promise as Promise<PreparedMiniAppTransition>;
   }
 
   private async prepareAfterSuperseding(
     candidate: MiniAppCandidate,
-    options: MiniAppPreparationOptions,
+    options: OwnedPreparationOptions,
     preparation: Preparation,
     existing: Preparation | undefined,
   ): Promise<PreparedMiniAppTransition> {
@@ -134,6 +173,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
         await transition.rollback();
       } catch (error) {
         if (!(error instanceof MiniAppError) || error.code !== 'SUPERSEDED') {
+          options.attempt?.abandon();
           this.clearPreparation(candidate.pluginId, preparation);
           throw error;
         }
@@ -146,15 +186,16 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
 
   private async prepareOwned(
     candidate: MiniAppCandidate,
-    options: MiniAppPreparationOptions,
+    options: OwnedPreparationOptions,
     preparation: Preparation,
   ): Promise<PreparedMiniAppTransition> {
-    const miniAppGeneration = this.makeMiniAppGeneration();
+    let miniAppGeneration: string;
     let reusable: ReusableRuntime | undefined;
     let runtime: MiniAppNodeRuntime | undefined;
     let ownsRuntime = false;
     let crossedPonr = options.forceStart === true && this.explicitlyStopped.has(candidate.pluginId);
     try {
+      miniAppGeneration = this.makeMiniAppGeneration();
       this.assertCurrentPreparation(candidate.pluginId, preparation);
       if (this.quarantined.has(candidate.pluginId)) {
         throw new MiniAppError('QUARANTINED', 'Mini App cleanup ownership is unproven');
@@ -165,7 +206,8 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       runtime = await this.prepareCandidateRuntime(candidate, preparation, {
         miniAppGeneration,
         reusable,
-        forceStart: options.forceStart === true,
+        attempt: options.attempt,
+        startIfCold: options.startIfCold === true,
         deadlineMs: this.resolveDrainDeadline(options.deadlineMs),
         onPonr: () => {
           crossedPonr = true;
@@ -176,12 +218,20 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       await this.verifyCandidate(candidate, 'Mini App candidate changed during readiness');
       this.assertCurrentPreparation(candidate.pluginId, preparation);
     } catch (error) {
-      this.clearPreparation(candidate.pluginId, preparation);
-      const reason = preparation.controller.signal.reason;
-      const cleanupFailed = this.quarantineCleanupFailure(candidate.pluginId, error);
-      const primary = cleanupFailed || !(reason instanceof Error) ? error : reason;
-      const failure = await cleanup.selectFailureAfterCleanup(primary, () =>
-        this.cleanupOrQuarantine(candidate.pluginId, ownsRuntime ? runtime : undefined),
+      // Before its start, the attempt ends here; after it, its hold already ended as start settled.
+      options.attempt?.abandon();
+      const failure = await cleanup.withPendingRuntimeOperation(
+        this.pendingRuntimeOperations,
+        candidate.pluginId,
+        async () => {
+          this.clearPreparation(candidate.pluginId, preparation);
+          const reason = preparation.controller.signal.reason;
+          const cleanupFailed = this.quarantineCleanupFailure(candidate.pluginId, error);
+          const primary = cleanupFailed || !(reason instanceof Error) ? error : reason;
+          return cleanup.selectFailureAfterCleanup(primary, () =>
+            this.cleanupOrQuarantine(candidate.pluginId, ownsRuntime ? runtime : undefined),
+          );
+        },
       );
       if (crossedPonr && !errors.isMiniAppExpectedCancellation(errors.miniAppErrorCode(failure))) {
         this.recordFailure(candidate.pluginId, errors.miniAppErrorCode(failure));
@@ -201,6 +251,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     return {
       candidate,
       target,
+      ...runtimeLoopbackToken(runtime),
       willPublishCold: !runtime,
       commit: async () => {
         this.assertOpen();
@@ -244,48 +295,55 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
           return target;
         });
       },
-      rollback: async () => {
-        if (commitOwner.promise) await commitOwner.promise;
-        if (state === 'prepared') {
-          state = 'rolled-back';
-          this.clearPreparation(candidate.pluginId, preparation);
-          await this.cleanupOrQuarantine(candidate.pluginId, ownsRuntime ? runtime : undefined);
-          return;
-        }
-        if (
-          state !== 'committed' ||
-          finalized ||
-          !committedGeneration ||
-          !memorySnapshot ||
-          !persistenceCompensation
-        ) {
-          return;
-        }
-        const rollbackSnapshot = memorySnapshot;
-        try {
-          await rollbackCommittedGeneration({
-            pluginId: candidate.pluginId,
-            active: this.active,
-            retiring: this.retiring,
-            committedGeneration,
-            previousGeneration,
-            previousAccepting,
-            persistenceCompensation,
-            restoreMemory: () =>
-              restorePublicationMemory(
-                this.publicationMemory,
-                candidate.pluginId,
-                rollbackSnapshot,
-              ),
-            reusableGeneration: reusable?.generation,
-            runtimeWasReused: Boolean(reusable),
-            cleanupRuntime: (ownedRuntime) =>
-              this.cleanupOrQuarantine(candidate.pluginId, ownedRuntime),
-          });
-        } finally {
-          state = 'rolled-back';
-        }
-      },
+      rollback: () =>
+        cleanup.withPendingRuntimeOperation(
+          this.pendingRuntimeOperations,
+          candidate.pluginId,
+          async () => {
+            if (commitOwner.promise) await commitOwner.promise;
+            if (state === 'prepared') {
+              state = 'rolled-back';
+              this.clearPreparation(candidate.pluginId, preparation);
+              await this.cleanupOrQuarantine(candidate.pluginId, ownsRuntime ? runtime : undefined);
+              return;
+            }
+            if (
+              state !== 'committed' ||
+              finalized ||
+              !committedGeneration ||
+              !memorySnapshot ||
+              !persistenceCompensation
+            ) {
+              return;
+            }
+            const rollbackSnapshot = memorySnapshot;
+            try {
+              await rollbackCommittedGeneration({
+                pluginId: candidate.pluginId,
+                active: this.active,
+                retiring: this.retiring,
+                committedGeneration,
+                previousGeneration,
+                previousAccepting,
+                persistenceCompensation,
+                restoreMemory: () => {
+                  this.cutover.ownershipChanged(candidate.pluginId);
+                  restorePublicationMemory(
+                    this.publicationMemory,
+                    candidate.pluginId,
+                    rollbackSnapshot,
+                  );
+                },
+                reusableGeneration: reusable?.generation,
+                runtimeWasReused: Boolean(reusable),
+                cleanupRuntime: (ownedRuntime) =>
+                  this.cleanupOrQuarantine(candidate.pluginId, ownedRuntime),
+              });
+            } finally {
+              state = 'rolled-back';
+            }
+          },
+        ),
       finalize: async () => {
         if (state !== 'committed' || finalized) return;
         finalized = true;
@@ -302,16 +360,21 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     options: {
       readonly miniAppGeneration: string;
       readonly reusable: ReusableRuntime | undefined;
-      readonly forceStart: boolean;
+      readonly attempt: RunStartAttempt | undefined;
+      readonly startIfCold: boolean;
       readonly deadlineMs: number;
       readonly onPonr: () => void;
     },
   ): Promise<MiniAppNodeRuntime | undefined> {
-    if (options.reusable) return options.reusable.runtime;
-    if (!options.forceStart) return undefined;
-    const current = this.active.get(candidate.pluginId);
-    if (current) {
-      await this.cutover.settleStarting(candidate.pluginId, current, preparation, options.onPonr);
+    if (options.reusable) {
+      // The reused backend is live and holds the run; this attempt starts nothing.
+      options.attempt?.abandon();
+      return options.reusable.runtime;
+    }
+    const { attempt } = options;
+    if (!attempt) return undefined;
+    if (options.startIfCold) {
+      assertColdStartupAvailable(this.cutover.runtimeOwners(candidate.pluginId));
     }
     for (const generation of this.cutover.runtimeOwners(candidate.pluginId)) {
       await this.cutover.prepare({
@@ -325,14 +388,21 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
           this.assertCurrentPreparation(candidate.pluginId, preparation);
         },
         onPonr: options.onPonr,
+        abandonStart: attempt.abandon,
       });
     }
-    return this.options.nodeRuntime.prepare({
-      candidate,
-      processGeneration: this.makeProcessGeneration(),
-      signal: preparation.controller.signal,
-      onLog: (event) => this.appendLog(candidate.pluginId, options.miniAppGeneration, event),
-    });
+    // A cancelled attempt has already abandoned its start, so it must not reach it.
+    this.assertCurrentPreparation(candidate.pluginId, preparation);
+    return this.diagnostics.prepare(
+      {
+        candidate,
+        processGeneration: this.makeProcessGeneration(),
+        signal: preparation.controller.signal,
+      },
+      options.miniAppGeneration,
+      // Innermost, so the tracker holds the runtime before diagnostics does.
+      (input) => attempt.start(() => this.options.nodeRuntime.prepare(input)),
+    );
   }
 
   private async acceptPreparedRuntime(
@@ -395,7 +465,6 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     this.active.set(candidate.pluginId, {
       candidate,
       view: target,
-      leases: new Set(),
       accepting: Boolean(runtime),
       ...(runtime ? { runtime } : {}),
     });
@@ -416,29 +485,8 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     return { generation, runtime: generation.runtime };
   }
 
-  async acquire(input: LeaseRequest): Promise<MiniAppGenerationLease> {
-    this.assertOpen();
-    let generation = this.admitLease(input);
-    generation.idleTimer?.cancel();
-    generation.idleTimer = undefined;
-    const runtime =
-      generation.accepting && generation.runtime
-        ? generation.runtime
-        : await this.ensureOnDemandRuntime(input.pluginId, generation);
-    generation = this.admitRunningLease(input, runtime);
-    const leaseId = this.options.makeLeaseId?.() ?? randomUUID();
-    generation.leases.add(leaseId);
-    let released = false;
-    return {
-      release: async () => {
-        if (released) return false;
-        released = true;
-        generation.leases.delete(leaseId);
-        await this.removeRetiredIfDrained(input.pluginId, generation);
-        this.scheduleIdleDrain(input.pluginId, generation);
-        return true;
-      },
-    };
+  recordMemoryEvent(pluginId: string, code: MiniAppMemoryHostEventCode): void {
+    this.diagnostics.recordMemoryEvent(pluginId, code);
   }
 
   assertCurrentRun(input: { readonly pluginId: string; readonly runId: string }): undefined {
@@ -449,6 +497,40 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       unavailable:
         this.closed || this.disabled.has(input.pluginId) || this.quarantined.has(input.pluginId),
     });
+  }
+
+  launchCredential(pluginId: string): MiniAppLaunchCredential | undefined {
+    if (this.closed || this.disabled.has(pluginId) || this.quarantined.has(pluginId)) {
+      return undefined;
+    }
+    const generation = this.active.get(pluginId);
+    const runtime = generation?.accepting ? generation.runtime : undefined;
+    if (!runtime || generation?.view.processGeneration !== runtime.processGeneration) {
+      return undefined;
+    }
+    return {
+      processGeneration: runtime.processGeneration,
+      origin: runtime.origin,
+      loopbackToken: runtime.loopbackToken,
+    };
+  }
+
+  servingToolGrant(
+    pluginId: string,
+  ): { readonly declared: boolean; readonly processGeneration: string } | undefined {
+    if (this.closed || this.disabled.has(pluginId) || this.quarantined.has(pluginId)) {
+      return undefined;
+    }
+    const generation = this.active.get(pluginId);
+    const runtime = generation?.accepting ? generation.runtime : undefined;
+    const processGeneration = generation?.view.processGeneration;
+    if (!runtime || !processGeneration || processGeneration !== runtime.processGeneration) {
+      return undefined;
+    }
+    return {
+      declared: generation.candidate.toolPolicy?.kind === 'allowlist',
+      processGeneration,
+    };
   }
 
   prepareStop(
@@ -505,10 +587,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       if (this.quarantined.has(pluginId)) {
         throw new MiniAppError('QUARANTINED', 'Mini App cleanup ownership is unproven');
       }
-      generation = this.requireActiveGeneration(pluginId);
-      await this.cutover.settleStarting(pluginId, generation, preparation, () => {
-        crossedPonr = true;
-      });
+      generation = requireActiveGeneration(this.active, pluginId);
       if (generation.runtime) {
         await this.cutover.prepare({
           pluginId,
@@ -519,6 +598,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
           onPonr: () => {
             crossedPonr = true;
           },
+          abandonStart: () => undefined,
         });
       } else {
         persistExplicitStartFence(this.options.stateStore, pluginId, this.nowMs());
@@ -621,6 +701,7 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
           removeRetiringGeneration(this.retiring, pluginId, previousGeneration);
           previousGeneration.accepting = previousAccepting;
           this.active.set(pluginId, previousGeneration);
+          this.cutover.ownershipChanged(pluginId);
         }
         restorePublicationMemory(this.publicationMemory, pluginId, memorySnapshot);
         this.restorePersistedState(pluginId, previousState);
@@ -641,10 +722,8 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     const disableReason = new MiniAppError('DISABLED', 'Mini App was disabled');
     const generation = this.active.get(pluginId);
     if (generation) generation.accepting = false;
-    generation?.startController?.abort(disableReason);
     const settlement = await cleanup.settleDisableCleanup({
       preparation: this.cancelPreparation(pluginId, disableReason),
-      startup: generation?.startPromise,
       cleanupGeneration: async () => {
         const current = this.active.get(pluginId) ?? generation;
         if (!current) return;
@@ -684,6 +763,18 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     );
   }
 
+  hasRuntimeCustody(pluginId: string): boolean {
+    return (
+      this.closed ||
+      this.active.has(pluginId) ||
+      this.preparations.has(pluginId) ||
+      this.quiescing.has(pluginId) ||
+      (this.retiring.get(pluginId)?.length ?? 0) > 0 ||
+      this.quarantined.has(pluginId) ||
+      this.pendingRuntimeOperations.has(pluginId)
+    );
+  }
+
   inspect(pluginId?: string): readonly MiniAppStatus[] {
     const ids = pluginId
       ? [pluginId]
@@ -696,10 +787,30 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
             ...this.preparations.keys(),
             ...this.failures.keys(),
             ...this.quarantined,
-            ...this.logs.keys(),
+            ...this.diagnostics.pluginIds(),
           ]),
         ];
-    return ids.map((id) => this.statusFor(id));
+    const statusState: StatusProjectionState = {
+      active: this.active,
+      retiring: this.retiring,
+      failures: this.failures,
+      quarantined: this.quarantined,
+      disabled: this.disabled,
+      preparations: this.preparations,
+      cold: this.cold,
+    };
+    return ids.map((id) => statusFor(statusState, this.diagnostics, id));
+  }
+
+  onRuntimeExit(listener: (event: { readonly pluginId: string }) => void): () => void {
+    this.runtimeExitListeners.add(listener);
+    return () => {
+      this.runtimeExitListeners.delete(listener);
+    };
+  }
+
+  onRunEnded(listener: (event: { readonly pluginId: string }) => void): () => void {
+    return this.runs.onEnded(listener);
   }
 
   close(): Promise<void> {
@@ -718,10 +829,6 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       ...this.active.values(),
       ...[...this.retiring.values()].flatMap((entries) => entries),
     ]);
-    for (const generation of knownGenerations) {
-      generation.idleTimer?.cancel();
-      generation.startController?.abort(closeReason);
-    }
     const settlement = await cleanup.settleSupervisorClose({
       preparations: pendingPreparations.map(([pluginId, preparation]) => ({
         pluginId,
@@ -751,97 +858,15 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     cleanup.throwUnexpectedCleanupFailure(settlement.results);
   }
 
-  private admitLease(input: LeaseRequest): Generation {
-    if (this.disabled.has(input.pluginId)) {
-      throw new MiniAppError('DISABLED', 'Mini App is disabled');
-    }
-    if (this.quarantined.has(input.pluginId)) {
-      throw new MiniAppError('QUARANTINED', 'Mini App cleanup ownership is unproven');
-    }
-    if (this.quiescing.has(input.pluginId) || this.explicitlyStopped.has(input.pluginId)) {
-      throw new MiniAppError('BUSY', 'Mini App requires an explicit start', {
-        busyReason: 'operation_busy',
-      });
-    }
-    const generation = this.requireActiveGeneration(input.pluginId);
-    if (
-      input.expectedMiniAppGeneration &&
-      input.expectedMiniAppGeneration !== generation.view.miniAppGeneration
-    ) {
-      throw new MiniAppError('RETIRED_GENERATION', 'Mini App generation is retired');
-    }
-    if (
-      input.expectedProcessGeneration &&
-      input.expectedProcessGeneration !== generation.view.processGeneration
-    ) {
-      throw new MiniAppError('RETIRED_GENERATION', 'Mini App process generation is retired');
-    }
-    return generation;
-  }
-
-  private admitRunningLease(input: LeaseRequest, runtime: MiniAppNodeRuntime): Generation {
-    const generation = this.admitLease(input);
-    if (
-      generation.accepting &&
-      generation.runtime === runtime &&
-      generation.view.processGeneration === runtime.processGeneration &&
-      generation.candidate.nodeDigest === runtime.nodeDigest
-    ) {
-      return generation;
-    }
-    throw new MiniAppError(
-      'SERVICE_RESTARTED',
-      'Mini App runtime changed before the generation lease could be admitted',
-    );
-  }
-
-  private requireActiveGeneration(pluginId: string): Generation {
-    const generation = this.active.get(pluginId);
-    if (!generation) {
-      throw new MiniAppError('NO_ACTIVE_GENERATION', 'Mini App has no active generation');
-    }
-    return generation;
-  }
-
-  private statusFor(pluginId: string): MiniAppStatus {
-    const active = this.active.get(pluginId);
-    const retiring = this.retiring.get(pluginId) ?? [];
-    const failureCode = this.failures.get(pluginId);
-    return {
-      pluginId,
-      phase: this.statusPhase(pluginId, active),
-      ...(active ? { active: active.view } : {}),
-      retiringGenerationIds: retiring.map((generation) => generation.view.miniAppGeneration),
-      leaseCount:
-        (active?.leases.size ?? 0) +
-        retiring.reduce((count, generation) => count + generation.leases.size, 0),
-      ...(failureCode ? { failureCode } : {}),
-      logs: [...(this.logs.get(pluginId) ?? [])],
-    };
-  }
-
-  private statusPhase(pluginId: string, active: Generation | undefined): MiniAppStatus['phase'] {
-    if (this.quarantined.has(pluginId)) return 'quarantined';
-    if (this.disabled.has(pluginId)) return 'disabled';
-    if (active) return activeStatusPhase(active, this.failures.has(pluginId));
-    if (this.preparations.has(pluginId)) return 'preparing';
-    if (this.failures.has(pluginId)) return 'failed';
-    if (this.cold.has(pluginId)) return 'cold';
-    return 'inactive';
-  }
-
   private addRetiring(generation: Generation, pendingFinalization = false): void {
     generation.accepting = false;
     generation.retirementPendingFinalization ||= pendingFinalization;
-    generation.idleTimer?.cancel();
-    generation.idleTimer = undefined;
     const entries = this.retiring.get(generation.candidate.pluginId) ?? [];
     entries.push(generation);
     this.retiring.set(generation.candidate.pluginId, entries);
   }
 
   private removeRetiredIfDrained(pluginId: string, generation: Generation): Promise<void> {
-    if (generation.leases.size !== 0) return Promise.resolve();
     if (generation.retirementPendingFinalization) return Promise.resolve();
     if (!(this.retiring.get(pluginId) ?? []).includes(generation)) return Promise.resolve();
     generation.retirementPromise ??= this.cleanupRetiredGeneration(pluginId, generation);
@@ -850,8 +875,8 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
 
   private async cleanupRetiredGeneration(pluginId: string, generation: Generation): Promise<void> {
     try {
-      await generation.idleStopPromise;
       await cleanup.cleanupRuntime(generation.runtime);
+      removeRetiringGeneration(this.retiring, pluginId, generation);
     } catch (error) {
       if (!errors.isMiniAppCleanupUnproven(error) && errors.isMiniAppRootTerminationProven(error)) {
         generation.runtime = undefined;
@@ -866,163 +891,13 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
         this.recordFailure(pluginId, errors.miniAppErrorCode(error));
       }
       throw error;
-    }
-    removeRetiringGeneration(this.retiring, pluginId, generation);
-  }
-
-  private async ensureOnDemandRuntime(
-    pluginId: string,
-    generation: Generation,
-  ): Promise<MiniAppNodeRuntime> {
-    if (generation.idleStopPromise) await generation.idleStopPromise;
-    if (this.quarantined.has(pluginId)) {
-      throw new MiniAppError('QUARANTINED', 'Mini App cleanup ownership is unproven');
-    }
-    if (generation.runtime) return generation.runtime;
-    if (generation.startPromise) return generation.startPromise;
-    const candidate = generation.candidate;
-    const controller = new AbortController();
-    generation.startController = controller;
-    const operation = this.startOnDemandRuntime(pluginId, generation, candidate, controller);
-    generation.startPromise = operation;
-    const clear = () => {
-      if (generation.startPromise === operation) {
-        generation.startPromise = undefined;
-        generation.startController = undefined;
-      }
-    };
-    this.trackSettlement(operation, clear);
-    return operation;
-  }
-
-  private async startOnDemandRuntime(
-    pluginId: string,
-    generation: Generation,
-    candidate: MiniAppCandidate,
-    controller: AbortController,
-  ): Promise<MiniAppNodeRuntime> {
-    let runtime: MiniAppNodeRuntime | undefined;
-    let acceptanceAttempted = false;
-    try {
-      if (!(await this.options.verifyCandidate(candidate))) {
-        throw new MiniAppError('CANDIDATE_CHANGED', 'Mini App candidate changed before start');
-      }
-      runtime = await this.options.nodeRuntime.prepare({
-        candidate,
-        processGeneration: this.makeProcessGeneration(),
-        preferredPort: this.options.stateStore.read(pluginId)?.preferredPort,
-        signal: controller.signal,
-        onLog: (event) => this.appendLog(pluginId, generation.view.miniAppGeneration, event),
-      });
-      this.assertGenerationCurrent(pluginId, generation, controller);
-      if (!(await this.options.verifyCandidate(candidate))) {
-        throw new MiniAppError('CANDIDATE_CHANGED', 'Mini App candidate changed during start');
-      }
-      this.assertGenerationCurrent(pluginId, generation, controller);
-      acceptanceAttempted = true;
-      await cleanup.acceptAndAdmitRuntime({
-        accept: () => this.acceptPreparedRuntime(candidate, runtime, true),
-        retirementOwners: () => this.retiring.get(pluginId) ?? [],
-        isQuarantined: () => this.quarantined.has(pluginId),
-        assertCurrent: () => this.assertGenerationCurrent(pluginId, generation, controller),
-        admit: () => {
-          generation.runtime = runtime;
-          generation.view = publishedView(candidate, generation.view.miniAppGeneration, runtime);
-          generation.accepting = true;
-        },
-        shouldCompensate: () => this.active.get(pluginId) === generation,
-        cleanup: () => this.cleanupOrQuarantine(pluginId, runtime),
-      });
-      this.failures.delete(pluginId);
-      this.observeRuntime(pluginId, runtime);
-      return runtime;
-    } catch (error) {
-      const failure = acceptanceAttempted
-        ? error
-        : await cleanup.selectFailureAfterCleanup(error, () =>
-            this.cleanupOrQuarantine(pluginId, runtime),
-          );
-      const quarantined = this.quarantineCleanupFailure(pluginId, failure);
-      const code = errors.miniAppErrorCode(failure);
-      if (!quarantined && !errors.isMiniAppExpectedCancellation(code)) {
-        this.recordFailure(pluginId, code, !acceptanceAttempted);
-      }
-      throw errors.normalizeMiniAppRuntimeError(failure, 'Mini App startup failed');
+    } finally {
+      this.cutover.ownershipChanged(pluginId);
     }
   }
 
-  private scheduleIdleDrain(pluginId: string, generation: Generation): void {
-    if (
-      this.active.get(pluginId) !== generation ||
-      generation.leases.size !== 0 ||
-      !generation.runtime ||
-      generation.idleTimer ||
-      generation.idleStopPromise
-    ) {
-      return;
-    }
-    const schedule = this.options.scheduleIdle ?? scheduleTimeout;
-    generation.idleTimer = schedule(this.options.idleTimeoutMs ?? 30_000, () => {
-      generation.idleTimer = undefined;
-      const operation = this.drainIdleRuntime(pluginId, generation);
-      generation.idleStopPromise = operation;
-      const clear = () => {
-        if (generation.idleStopPromise === operation) generation.idleStopPromise = undefined;
-      };
-      this.trackSettlement(operation, clear);
-    });
-  }
-
-  private async drainIdleRuntime(pluginId: string, generation: Generation): Promise<void> {
-    const runtime = generation.runtime;
-    if (!runtime || this.active.get(pluginId) !== generation || generation.leases.size !== 0) {
-      return;
-    }
-    const clearProvenRuntime = () => {
-      if (generation.runtime !== runtime) return;
-      generation.runtime = undefined;
-      generation.view = publishedView(
-        generation.candidate,
-        generation.view.miniAppGeneration,
-        undefined,
-      );
-    };
-    generation.accepting = false;
-    try {
-      await cleanup.cleanupRuntime(runtime);
-      clearProvenRuntime();
-    } catch (error) {
-      if (!errors.isMiniAppCleanupUnproven(error) && errors.isMiniAppRootTerminationProven(error)) {
-        clearProvenRuntime();
-      }
-      if (!this.quarantineCleanupFailure(pluginId, error)) {
-        this.recordFailure(pluginId, errors.miniAppErrorCode(error));
-      }
-      throw error;
-    }
-  }
-
-  private appendLog(
-    pluginId: string,
-    miniAppGeneration: string,
-    event: MiniAppRuntimeLogEvent,
-  ): void {
-    const sanitized = sanitizeMiniAppRuntimeLogEvent(event);
-    const entries = this.logs.get(pluginId) ?? [];
-    entries.push({
-      ...sanitized,
-      sequence: (this.logSequence += 1),
-      atMs: this.nowMs(),
-      miniAppGeneration,
-    });
-    const capacity = Math.max(1, this.options.logCapacity ?? 200);
-    if (entries.length > capacity) entries.splice(0, entries.length - capacity);
-    this.logs.set(pluginId, entries);
-  }
-
-  private recordFailure(pluginId: string, code: string, persist = true): void {
+  private recordFailure(pluginId: string, code: string): void {
     this.failures.set(pluginId, code);
-    if (!persist) return;
     try {
       const state = this.options.stateStore.read(pluginId);
       if (!state) return;
@@ -1079,25 +954,10 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
     }
   }
 
-  private assertGenerationCurrent(
-    pluginId: string,
-    generation: Generation,
-    controller: AbortController,
-  ): void {
-    if (!controller.signal.aborted && !this.closed && this.active.get(pluginId) === generation) {
-      return;
-    }
-    throw errors.cancellationOrSupersededError(
-      controller.signal,
-      'Mini App runtime operation was superseded',
+  private observeRuntime(pluginId: string, runtime: MiniAppNodeRuntime): void {
+    const observed = cleanup.clearAfterSettlement(this.handleRuntimeExit(pluginId, runtime), () =>
+      this.observations.delete(observed),
     );
-  }
-
-  private trackSettlement(operation: Promise<unknown>, clear: () => void): void {
-    const observed = cleanup.clearAfterSettlement(operation, () => {
-      clear();
-      this.observations.delete(observed);
-    });
     this.observations.add(observed);
   }
 
@@ -1117,10 +977,6 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
 
   private makeProcessGeneration(): string {
     return this.options.makeProcessGeneration?.() ?? randomUUID();
-  }
-
-  private observeRuntime(pluginId: string, runtime: MiniAppNodeRuntime): void {
-    this.trackSettlement(this.handleRuntimeExit(pluginId, runtime), () => undefined);
   }
 
   private async handleRuntimeExit(pluginId: string, runtime: MiniAppNodeRuntime): Promise<void> {
@@ -1144,19 +1000,33 @@ export class DefaultMiniAppSupervisor implements MiniAppSupervisor {
       generation.view.miniAppGeneration,
       undefined,
     );
+    this.cutover.ownershipChanged(pluginId);
+    for (const listener of this.runtimeExitListeners) {
+      try {
+        listener({ pluginId });
+      } catch (error) {
+        this.options.logger?.error({ pluginId, error }, 'Mini App runtime exit listener failed');
+      }
+    }
     await this.cleanupExitedRuntime(pluginId, runtime);
   }
 
-  private async cleanupExitedRuntime(
+  private cleanupExitedRuntime(
     pluginId: string,
     runtime: MiniAppNodeRuntime,
     terminalFailure?: unknown,
   ): Promise<void> {
-    for (const error of await cleanup.collectRuntimeCleanupFailures(runtime, terminalFailure)) {
-      if (!this.quarantineCleanupFailure(pluginId, error)) {
-        this.recordFailure(pluginId, errors.miniAppErrorCode(error));
-      }
-    }
+    return cleanup.withPendingRuntimeOperation(
+      this.pendingRuntimeOperations,
+      pluginId,
+      async () => {
+        for (const error of await cleanup.collectRuntimeCleanupFailures(runtime, terminalFailure)) {
+          if (!this.quarantineCleanupFailure(pluginId, error)) {
+            this.recordFailure(pluginId, errors.miniAppErrorCode(error));
+          }
+        }
+      },
+    );
   }
 
   private assertCurrentPreparation(pluginId: string, preparation: Preparation): void {

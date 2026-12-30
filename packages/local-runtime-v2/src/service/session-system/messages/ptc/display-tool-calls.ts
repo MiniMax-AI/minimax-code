@@ -15,24 +15,18 @@ import type { MessageRepository } from '../repo/contract.js';
  * only PTC ToolCall chunks as a compact, same-message-id snapshot so startup
  * recovery can close an interrupted outer tool round without replaying it.
  */
-export function ptcToolCallDisplayMessage(raw: string | undefined): AgentMessage | undefined {
-  if (!raw) return undefined;
-  try {
-    const response: unknown = JSON.parse(raw);
-    if (!isRecord(response) || response.type !== RespDataType.AgentMessageChunk) return undefined;
-    const chunk = response.agent_message_chunk;
-    if (!isAgentMessageChunk(chunk) || !Array.isArray(chunk.tool_calls)) return undefined;
-    const toolCalls = chunk.tool_calls.filter(isPtcToolCall);
-    if (toolCalls.length === 0) return undefined;
-    return {
-      msg_id: String(chunk.msg_id),
-      role: Role.Assistant,
-      ...(chunk.timestamp === undefined ? {} : { timestamp: chunk.timestamp }),
-      tool_calls: toolCalls,
-    };
-  } catch {
-    return undefined;
-  }
+export function ptcToolCallDisplayMessage(response: unknown): AgentMessage | undefined {
+  if (!isRecord(response) || response.type !== RespDataType.AgentMessageChunk) return undefined;
+  const chunk = response.agent_message_chunk;
+  if (!isAgentMessageChunk(chunk) || !Array.isArray(chunk.tool_calls)) return undefined;
+  const toolCalls = chunk.tool_calls.filter(isPtcToolCall);
+  if (toolCalls.length === 0) return undefined;
+  return {
+    msg_id: String(chunk.msg_id),
+    role: Role.Assistant,
+    ...(chunk.timestamp === undefined ? {} : { timestamp: chunk.timestamp }),
+    tool_calls: toolCalls,
+  };
 }
 
 export async function mergePtcDisplayToolCalls(

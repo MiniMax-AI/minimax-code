@@ -68,6 +68,8 @@ import { MatrixWebSearchTool } from './tools/web-search.js';
 export {
   callMatrixTool,
   callMatrixToolRaw,
+  MATRIX_TOOL_BUSINESS_FAILED,
+  MATRIX_TOOL_BUSINESS_FAILED_TEXT,
   type CallMatrixToolOptions,
   type CallMatrixToolRawResult,
 } from './client.js';

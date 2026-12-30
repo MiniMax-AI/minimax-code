@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createEditTool } from "../src/core/tools/edit.ts";
-import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts";
+import { withFileMutationQueue, type RealpathFn } from "../src/core/tools/file-mutation-queue.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
 
 function delay(ms: number): Promise<void> {
@@ -280,5 +280,83 @@ describe("built-in edit and write tools", () => {
 
 		const content = await readFile(filePath, "utf8");
 		expect(content).toBe("ALPHA\nBETA\n");
+	});
+});
+
+describe("withFileMutationQueue — host realpath seam", () => {
+	function hostTool(
+		kind: "write" | "edit",
+		dir: string,
+		realpath: RealpathFn,
+		write = async (path: string, content: string) => {
+			await writeFile(path, content, "utf8");
+		},
+	) {
+		const operations = { access, readFile, mkdir: async () => {}, writeFile: write, realpath };
+		const writeTool = createWriteTool(dir, { operations });
+		const editTool = createEditTool(dir, { operations });
+		return (path: string, content: string) =>
+			kind === "write"
+				? writeTool.execute("write", { path, content })
+				: editTool.execute("edit", { path, edits: [{ oldText: "original\n", newText: content }] });
+	}
+
+	it.each(["write", "edit"] as const)("%s serializes host aliases and preserves the resolver receiver", async (kind) => {
+		const dir = await createTempDir();
+		const paths = [join(dir, "a.txt"), join(dir, "b.txt")] as const;
+		await Promise.all(paths.map((path) => writeFile(path, "original\n")));
+		const calls: string[] = [];
+		const realpath: RealpathFn = async function (this: unknown, candidate) {
+			expect(this).toHaveProperty(kind === "write" ? "mkdir" : "access");
+			calls.push(candidate);
+			return join(dir, "canonical.txt");
+		};
+		const order: string[] = [];
+		const execute = hostTool(kind, dir, realpath, async (path, content) => {
+			order.push(`${content}:start`);
+			await delay(30);
+			await writeFile(path, content);
+			order.push(`${content}:end`);
+		});
+		await Promise.all([execute(paths[0], "first"), execute(paths[1], "second")]);
+		expect(calls).toEqual(paths);
+		expect(order).toEqual(["first:start", "first:end", "second:start", "second:end"]);
+		expect(await Promise.all(paths.map((path) => readFile(path, "utf8")))).toEqual(["first", "second"]);
+	});
+
+	it.each(["ENOENT", "ENOTDIR"])("falls back to distinct absolute-path queues on %s", async (code) => {
+		const dir = await createTempDir();
+		const paths = [join(dir, "a.txt"), join(dir, "b.txt")] as const;
+		const started = [createDeferred(), createDeferred()] as const;
+		const finish = createDeferred();
+		const realpath: RealpathFn = async () => {
+			throw Object.assign(new Error(code), { code });
+		};
+		const execute = hostTool("write", dir, realpath, async (path, content) => {
+			(path === paths[0] ? started[0] : started[1]).resolve();
+			await finish.promise;
+			await writeFile(path, content);
+		});
+		const pending = Promise.all([execute(paths[0], "first"), execute(paths[1], "second")]);
+		try {
+			expect(await resolvesWithin(Promise.all(started.map((item) => item.promise)), 1000)).toBe(true);
+		} finally {
+			finish.resolve();
+		}
+		await pending;
+		expect(await Promise.all(paths.map((path) => readFile(path, "utf8")))).toEqual(["first", "second"]);
+	});
+
+	it.each(["write", "edit"] as const)("blocks %s without modifying data on other resolver errors", async (kind) => {
+		const dir = await createTempDir();
+		const path = join(dir, "blocked.txt");
+		if (kind === "edit") await writeFile(path, "original\n");
+		const error = Object.assign(new Error("denied"), { code: kind === "write" ? "EACCES" : "EIO" });
+		const execute = hostTool(kind, dir, async () => {
+			throw error;
+		});
+		await expect(execute(path, "changed")).rejects.toBe(error);
+		if (kind === "edit") expect(await readFile(path, "utf8")).toBe("original\n");
+		else await expect(readFile(path, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
 	});
 });

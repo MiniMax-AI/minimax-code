@@ -39,6 +39,10 @@ export interface StorageSpaceReclaimResult {
 export interface StorageSpaceReclaimLimits {
   /** True once the reclaim deadline passed or the Runtime is stopping. */
   shouldStop(): boolean;
+  /** True only when the Runtime/caller signal aborted (excludes the synchronous write-lock step deadline). */
+  isAborted?(): boolean;
+  /** Registers detached off-thread background work (e.g. read-only VACUUM INTO) so `drain()` awaits it without blocking the serial `storage` lane. */
+  registerBackgroundWork?(work: Promise<unknown>): void;
   /** Same pause as {@link StorageRetentionRunControls.yieldToOtherWriters}. */
   yieldToOtherWriters(): Promise<void>;
 }
@@ -84,6 +88,19 @@ export function createStorageRetentionRunner(
   const policies: StorageRetentionPolicy[] = [];
   let started = false;
   let pending: Promise<void> = Promise.resolve();
+  const detachedWork = new Set<Promise<void>>();
+  const registerBackgroundWork = (work: Promise<unknown>): void => {
+    let tracked: Promise<void> | undefined;
+    const task = (async () => {
+      try {
+        await settledPass(work);
+      } finally {
+        if (tracked) detachedWork.delete(tracked);
+      }
+    })();
+    tracked = task;
+    detachedWork.add(task);
+  };
   const lane = new KeyedOperationLane<'storage'>();
   return {
     register(policy) {
@@ -129,14 +146,19 @@ export function createStorageRetentionRunner(
             }),
           );
         }
-        if (!signal?.aborted) await reclaimSpace(options, signal);
+        if (!signal?.aborted) await reclaimSpace(options, signal, registerBackgroundWork);
         await completeHostCleanup(options, cleanupId, reports, signal?.aborted);
         return reports;
       });
       pending = settledPass(pass);
       return pass;
     },
-    drain: () => pending,
+    drain: async () => {
+      await pending;
+      while (detachedWork.size > 0) {
+        await Promise.all([...detachedWork]);
+      }
+    },
   };
 }
 
@@ -292,6 +314,7 @@ function finish(
 async function reclaimSpace(
   options: StorageRetentionRunnerOptions,
   signal: AbortSignal | undefined,
+  registerBackgroundWork: (work: Promise<unknown>) => void,
 ): Promise<void> {
   if (!options.reclaimSpace) return;
   const clock = options.nowMs ?? Date.now;
@@ -301,6 +324,8 @@ async function reclaimSpace(
   try {
     const result = await options.reclaimSpace({
       shouldStop: () => signal?.aborted === true || !isBefore(clock, deadlineAtMs),
+      isAborted: () => signal?.aborted === true,
+      registerBackgroundWork,
       yieldToOtherWriters: createWriterPause(clock, signal),
     });
     incrementMetric(options.metrics, 'storage_space_reclaim_total', 1, {

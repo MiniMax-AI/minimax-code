@@ -33,6 +33,9 @@ const CHECKPOINT_HEADINGS = parseCheckpointHeadings(CHECKPOINT_SYSTEM_PROMPT);
 const RECENT_QUERY_PRECEDENCE_NOTE =
   'Host note: `Recent user queries` below are the latest typed user messages the host could verify, copied verbatim, oldest first. Questionnaire answers and automated messages are not listed, so a later user decision may appear only in the sections above, and any such decision takes precedence over this list. Before acting, check `Completed Work`, `Current State`, `Key Decisions`, and `Pending User Asks`; treat the last query as the current request only if none of them shows it done, withdrawn, superseded, or already pending.';
 
+const VISUALIZE_SKILL_RELOAD_NOTE =
+  'Host note: Earlier turns used `show_widget` and the `visualize` skill body was compacted out. Reload the `visualize` skill (and needed references) before calling `show_widget` again.';
+
 export interface CheckpointGeneration extends CheckpointGenerationMetadata {
   readonly text: string;
 }
@@ -130,9 +133,13 @@ export function buildCheckpointMessage(
     previous?.recentUserQueries ?? [],
     options.subagents,
   );
+  const needsVisualizeReloadNote =
+    hasUsedVisualizeInHistory(h0, previous?.summary) &&
+    !summary.includes(VISUALIZE_SKILL_RELOAD_NOTE);
   const body = [
     summary,
     ...(options.earlierFiles ? [earlierFilesText(options.earlierFiles)] : []),
+    ...(needsVisualizeReloadNote ? [VISUALIZE_SKILL_RELOAD_NOTE] : []),
     ...(state.recentUserQueries.length > 0 ? [RECENT_QUERY_PRECEDENCE_NOTE] : []),
   ].join('\n\n');
   const checkpoint: CheckpointSummaryMessage = {
@@ -206,6 +213,30 @@ function collectRecentUserQueries(
 function readFiniteNumber(value: object, key: string): number | undefined {
   const field = Reflect.get(value, key);
   return typeof field === 'number' && Number.isFinite(field) ? field : undefined;
+}
+
+function hasUsedVisualizeInHistory(
+  messages: readonly AgentMessage[],
+  previousSummary: string | undefined,
+): boolean {
+  if (previousSummary?.includes(VISUALIZE_SKILL_RELOAD_NOTE)) return true;
+  return messages.some(
+    (message) =>
+      message.role === 'assistant' &&
+      Array.isArray(message.content) &&
+      message.content.some(isVisualizeCall),
+  );
+}
+
+function isVisualizeCall(block: unknown): boolean {
+  if (!block || typeof block !== 'object' || Reflect.get(block, 'type') !== 'toolCall') return false;
+  const name = Reflect.get(block, 'name');
+  if (name === 'show_widget') return true;
+  if (name !== 'skill') return false;
+  const args = Reflect.get(block, 'arguments');
+  if (!args || typeof args !== 'object') return false;
+  const skillName = Reflect.get(args, 'name') ?? Reflect.get(args, 'skill');
+  return typeof skillName === 'string' && skillName.trim() === 'visualize';
 }
 
 function invalidCheckpoint(message: string): ContextCompactionError {

@@ -48,6 +48,119 @@ describe('TuiRunCoordinator', () => {
     expect(onQueuePaused).not.toHaveBeenCalled();
   });
 
+  it('forwards MCODE_EXECUTION_DEADLINE_AT_MS only on policy-governed automation Turns without blocking paused-queue recovery', async () => {
+    const prevDeadline = process.env.MCODE_EXECUTION_DEADLINE_AT_MS;
+    try {
+      let attempt = 0;
+      const runtime = createRuntime(async function* (_submission, _signal, options) {
+        attempt += 1;
+        if (attempt === 2 && !options?.pausedQueueAction) {
+          throw new TuiFailure('runtime', 'Queue paused', { code: 'local_session_queue_paused' });
+        }
+        yield {
+          type: 'message',
+          message: { id: `ans-${attempt}`, role: 'assistant', content: 'ok' },
+        } as const;
+        yield { type: 'done' } as const;
+      });
+      process.env.MCODE_EXECUTION_DEADLINE_AT_MS = '901000';
+
+      // 1. Ordinary human interactive Turn (no `policy`): ignores shell env var completely.
+      await new TuiRunCoordinator(runtime, { nowMs: () => 1_000 }).execute(
+        request('turn-human-interactive'),
+      );
+      expect(runtime.sendMessage.mock.calls[0]?.[0]?.executionDeadlineAtMs).toBeUndefined();
+
+      // 2. Policy-governed automation Turn (`policy: { requireAnswer: true }`): forwards fixed deadline
+      // AND still recovers a paused queue via `onQueuePaused` because there is no hard `policy.timeoutMs`.
+      const onQueuePaused = vi.fn(async () => 'paused-queue-keep' as const);
+      const recovered = await new TuiRunCoordinator(runtime, { nowMs: () => 1_000 }).execute({
+        ...request('turn-automation-deadline'),
+        policy: { requireAnswer: true },
+        onQueuePaused,
+      });
+      expect(recovered.status).toBe('succeeded');
+      expect(onQueuePaused).toHaveBeenCalledOnce();
+      expect(runtime.sendMessage.mock.calls[1]?.[0]).toMatchObject({
+        executionDeadlineAtMs: 901_000,
+      });
+      expect(runtime.sendMessage.mock.calls[2]?.[0]).toMatchObject({
+        executionDeadlineAtMs: 901_000,
+      });
+      expect(runtime.sendMessage.mock.calls[2]?.[2]).toEqual({ pausedQueueAction: 'keep' });
+
+      // 3. An already-expired ambient deadline is omitted instead of sending a past timestamp,
+      // and records a diagnostic line distinguishing invalid vs expired/relative-duration inputs.
+      const prevDiagPath = process.env.MCODE_TUI_DIAGNOSTIC_PATH;
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const pathMod = await import('node:path');
+      const diagDir = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'tui-deadline-diag-'));
+      const diagFile = pathMod.join(diagDir, 'diagnostics.log');
+      try {
+        process.env.MCODE_TUI_DIAGNOSTIC_PATH = diagFile;
+        const diagCoordinator = new TuiRunCoordinator(runtime, {
+          nowMs: () => 1_797_826_000_000,
+        });
+
+        const readDeadlineDiagnostics = () =>
+          fs.existsSync(diagFile)
+            ? fs
+                .readFileSync(diagFile, 'utf8')
+                .split('\n')
+                .filter((line) => line.includes('[mcode-tui] automation deadline:'))
+            : [];
+
+        // 3a. Unset env var writes no deadline diagnostic.
+        delete process.env.MCODE_EXECUTION_DEADLINE_AT_MS;
+        await diagCoordinator.execute({
+          ...request('turn-env-unset'),
+          policy: { requireAnswer: true },
+        });
+        expect(readDeadlineDiagnostics()).toEqual([]);
+
+        // 3b. Invalid value logs once per value on the same coordinator.
+        process.env.MCODE_EXECUTION_DEADLINE_AT_MS = '15m';
+        await diagCoordinator.execute({
+          ...request('turn-env-invalid-1'),
+          policy: { requireAnswer: true },
+        });
+        await diagCoordinator.execute({
+          ...request('turn-env-invalid-2'),
+          policy: { requireAnswer: true },
+        });
+        expect(runtime.sendMessage.mock.calls[4]?.[0]?.executionDeadlineAtMs).toBeUndefined();
+
+        // 3c. Relative duration in ms (e.g. 900000) passed to absolute deadline var logs expired + relative-duration hint once.
+        process.env.MCODE_EXECUTION_DEADLINE_AT_MS = '900000';
+        await diagCoordinator.execute({
+          ...request('turn-env-relative-1'),
+          allowAmbientExecutionDeadline: true,
+        });
+        await diagCoordinator.execute({
+          ...request('turn-env-relative-2'),
+          allowAmbientExecutionDeadline: true,
+        });
+        expect(runtime.sendMessage.mock.calls[6]?.[0]?.executionDeadlineAtMs).toBeUndefined();
+
+        const diagLines = readDeadlineDiagnostics();
+        expect(diagLines).toHaveLength(2);
+        expect(diagLines[0]).toContain('ignored invalid MCODE_EXECUTION_DEADLINE_AT_MS="15m"');
+        expect(diagLines[1]).toContain('ignored expired MCODE_EXECUTION_DEADLINE_AT_MS=900000');
+        expect(diagLines[1]).toContain(
+          'value looks like a relative duration in ms rather than an absolute Unix epoch ms timestamp',
+        );
+      } finally {
+        if (prevDiagPath === undefined) delete process.env.MCODE_TUI_DIAGNOSTIC_PATH;
+        else process.env.MCODE_TUI_DIAGNOSTIC_PATH = prevDiagPath;
+        fs.rmSync(diagDir, { recursive: true, force: true });
+      }
+    } finally {
+      if (prevDeadline === undefined) delete process.env.MCODE_EXECUTION_DEADLINE_AT_MS;
+      else process.env.MCODE_EXECUTION_DEADLINE_AT_MS = prevDeadline;
+    }
+  });
+
   it('keeps a cancelled paused submission unaccepted and does not resend it', async () => {
     const runtime = createRuntime(async function* () {
       yield await Promise.reject<never>(new TuiFailure('runtime', 'Queue paused', { code: 'local_session_queue_paused' }));

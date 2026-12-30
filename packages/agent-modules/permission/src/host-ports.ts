@@ -32,6 +32,36 @@ export interface PermissionPromptProvider {
  */
 export type ManagedAuthTokenGetter = () => string | undefined;
 
+// ── Managed backend routing headers port (swimlane) ──
+
+/**
+ * Returns the managed-backend routing headers (e.g. the bedrock swimlane) the host
+ * attaches to every managed request. Returns an empty object when the build has no
+ * lane — production builds never carry one.
+ */
+export type ManagedBackendRoutingHeadersGetter = () => Record<string, string>;
+
+// ── Account-hold passive report port ──
+
+/**
+ * Hands a platform response body to the host's account-hold state so a
+ * server-side hold refusal (40321) is learned passively: the host records the
+ * hold window locally, so the next minute of equivalent requests is decided
+ * locally instead of paying another refused round-trip.
+ *
+ * The host owns the hold state and the wire shape. Permission passes the parsed
+ * body through untouched and never interprets it, so this module stays free of
+ * any account-hold types. Bodies that carry no hold are a cheap no-op host-side.
+ *
+ * The optional second argument is the credential this request actually carried,
+ * so a host that switched accounts mid-flight can drop a late refusal instead of
+ * recording it against whoever is signed in now.
+ */
+export type AccountHoldReporter = (
+  body: unknown,
+  sender?: { readonly realUserID?: string; readonly accessToken?: string },
+) => void;
+
 export type { PermissionRequestStore } from './permission-request-store.js';
 export type { PermissionRequestRecord } from './permission-request-store.js';
 

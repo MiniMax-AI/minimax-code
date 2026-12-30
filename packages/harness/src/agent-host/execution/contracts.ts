@@ -8,6 +8,8 @@ import type {
   PiAfterToolCallHook,
   PiAfterLlmCallHook,
   PiBeforeLlmCallHook,
+  PiOnHistoryChangedHook,
+  PiOnLlmCallPreparedHook,
   PiBeforeLlmCallHookInput,
   PiBeforeToolCallHook,
   PiEventWriter,
@@ -27,6 +29,7 @@ import type {
 } from '@mavis/agent-core/tools';
 
 import type { InputSafetyDecision } from '../runner/input-safety.js';
+import type { TurnSafetyWithdrawal } from '../runner/gateway/safety-withdrawal.js';
 import type { LocalPluginHooks } from '../assembly/local-turn-plugin-hooks.js';
 import type { PtcPrefixBaselines } from '../runner/observability/ptc-prefix-fingerprint.js';
 import type { PluginHookCoordinator } from '@mavis/plugin-hooks';
@@ -156,7 +159,7 @@ export type LocalRuntimeTurnRunnerInput<
   /** BYOK snapshots require terminal Provider input usage and context-window anchors. */
   readonly contextUsageRequiresProviderAnchor?: boolean;
   /**
-   * Frozen during preparation with the same Prompt snapshot as the System Prompt.
+   * Prepared alongside the Turn's System Prompt.
    * 网关模式下，网关要求重新生成但没给引导词时用它作为这次重发的修正指令。
    */
   readonly outputRevisionInstruction?: string;
@@ -165,10 +168,16 @@ export type LocalRuntimeTurnRunnerInput<
 export type { LocalTurnEventWriter } from '../events/runtime-event-writer.js';
 
 export interface LocalRuntimeTurnToolContext extends ToolExecutionContext {
+  /** Host-bound schemas retained in the latest prepared model request. */
+  readonly hostToolContracts?: ReadonlySet<string>;
   /** Project folders besides the Session cwd, fixed for this Turn by preparation. */
   readonly workspaceRoots?: readonly string[];
   readonly agentName: string;
   readonly parentAgentConfig: Readonly<Record<string, unknown>>;
+  /** Resolved request-level image count ceiling from the Turn's active model. */
+  readonly maxImagesPerRequest?: number;
+  /** True when the Turn's active transport externalizes inline media into short file references. */
+  readonly externalizesRequestMedia?: boolean;
   /**
    * Frozen from the final catalog. Explicit background Bash may start only
    * when its owner can consume output through trusted native `task_output`.
@@ -256,6 +265,7 @@ export type LocalRuntimeTurnReconcileSignal =
 
 export interface LocalRuntimeTurnRunnerResult {
   readonly reconcile?: LocalRuntimeTurnReconcileSignal;
+  readonly safetyWithdrawal?: TurnSafetyWithdrawal;
   readonly events?: readonly RuntimeEvent[];
   readonly retracted?: boolean;
   readonly networkStopped?: boolean;
@@ -330,6 +340,7 @@ export interface LocalTurnHookMergeOptions<
   TContext extends ToolExecutionContext,
 > {
   readonly input: LocalTurnExecutionInput<TAgent>;
+  readonly effectiveTurnTools?: readonly RuntimeTool[];
   readonly pluginHookCoordinator: PluginHookCoordinator;
   readonly toolResolution: LocalTurnPermissionResolution<TContext>;
   readonly pendingToolResultTailClaims: Set<string>;
@@ -337,11 +348,15 @@ export interface LocalTurnHookMergeOptions<
   readonly hostAfterLlmCallHooks: readonly PiAfterLlmCallHook[];
   /** Product response hooks; they run after every other after-LLM hook. */
   readonly productAfterLlmCallHooks: readonly PiAfterLlmCallHook[];
+  /** Product history-change observers; errors are isolated so history commits stay intact. */
+  readonly productOnHistoryChangedHooks?: readonly PiOnHistoryChangedHook[];
+  /** Product prepared-request observers; run after every beforeLlmCall hook finished. */
+  readonly productOnLlmCallPreparedHooks?: readonly PiOnLlmCallPreparedHook[];
   readonly readTaskOutputTaskIds: Set<string>;
+  readonly contextTaskReads?: import('./task-output-read.js').ContextTaskReads;
   readonly savedPtcScripts: SavedPtcScriptSink;
   /** Present only on PTC Turns; save metrics are reported through it. */
   readonly ptcObserver?: PtcTurnObserver;
-  readonly terminalTaskOutputReadIds?: Set<string>;
   readonly toolsDisabled: boolean;
   readonly toolSafetyGuard?: LocalTurnToolSafetyGuard;
   readonly toolPolicyGuard?: LocalTurnToolPolicyGuard;
@@ -354,6 +369,7 @@ export interface LocalTurnHookMergeOptions<
   readonly toolContentReview?: ToolContentReview;
   /** `LocalPluginHookConfig.deferredExecutionReason`. */
   readonly deferredExecutionReason?: string;
+  readonly logger?: LocalRuntimeTurnExecutorOptions<TAgent, TContext>['logger'];
 }
 
 export interface LocalTurnExecutionPreparation<TContext extends ToolExecutionContext> {
@@ -367,6 +383,7 @@ export interface LocalTurnExecutionPreparation<TContext extends ToolExecutionCon
   readonly agentKind?: RunTurnAgentKind;
   /** What woke the Turn, for the turn-level first-output metrics. */
   readonly wake?: RunTurnWake;
+  readonly staticReminderBlocks?: readonly string[];
   readonly reminderBlocks: readonly string[];
   /** Rounds the resumed-task block announced this Turn; confirmed only after commit. */
   readonly resumedTaskReminderIds?: readonly string[];
@@ -497,6 +514,8 @@ export interface MemorySummaryReminder {
 export interface ProductRequestTurn {
   readonly sessionId: string;
   readonly turnId: string;
+  /** The Turn's abort signal, so background product work ends with the Turn. */
+  readonly signal?: AbortSignal;
   /** The Turn's advisor binding (`LocalTurnPreparation.advisor`). */
   readonly advisor?: ResolvedAdvisorModel;
   /** The Turn's user steering, for work that should give way to a message the user sent. */
@@ -514,18 +533,19 @@ export interface ProductRequestTurn {
 }
 
 /**
- * Product hooks of one Turn (the proactive advisor review), built once per Turn so the two kinds
+ * Product hooks of one Turn (the proactive advisor review), built once per Turn so the hooks
  * share the Turn: `beforeLlmCall` hooks may append one durable hidden message to a main request,
- * `afterLlmCall` hooks may keep the Turn going after a final response. The executor runs the
- * request hooks after compaction and the generic reminders, so no later replacement has to rebase
- * what they appended; only a tail `appendMessage` that passes `canAppend` is kept. Of a response
- * hook only a `followUp` on a final response (no tool calls, no error) is kept. Any other decision,
- * an append that does not fit and a hook that throws all leave the Turn as it was
- * (`model-hooks/product-request-hooks.ts`).
+ * `afterLlmCall` hooks may keep the Turn going after a final response, `onHistoryChanged` observes
+ * committed progress within the Turn, and `close` releases any Turn-scoped timers when the Turn
+ * ends. Any other decision, an append that does not fit and a hook that throws all leave the Turn
+ * as it was (`model-hooks/product-request-hooks.ts`).
  */
 export type ProductRequestHooks = (turn: ProductRequestTurn) => {
   readonly beforeLlmCall?: readonly PiBeforeLlmCallHook[];
   readonly afterLlmCall?: readonly PiAfterLlmCallHook[];
+  readonly onHistoryChanged?: readonly PiOnHistoryChangedHook[];
+  readonly onLlmCallPrepared?: readonly PiOnLlmCallPreparedHook[];
+  readonly close?: () => void;
 };
 
 export type ExecutionBudgetReminderAdmission = (
@@ -706,6 +726,17 @@ export interface LocalRuntimeTurnExecutorOptions<
     readonly turnId: string;
     readonly message: AgentHostSteeringMessage;
   }) => void | Promise<void>;
+  /**
+   * Filters or trims drained background steering messages against task IDs whose
+   * terminal results already entered this Turn's committed history (`delivered ∪ notified`).
+   * Returning `undefined` acknowledges and drops a superseded notice without feeding it to the model.
+   */
+  readonly reconcileSteering?: (input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly message: AgentHostSteeringMessage;
+    readonly seenTaskIds: ReadonlySet<string>;
+  }) => AgentHostSteeringMessage | undefined | Promise<AgentHostSteeringMessage | undefined>;
   readonly onInputReviewResolved?: InputReviewResolvedObserver;
   /**
    * Canonical history has committed the Turn's user message, and everything the

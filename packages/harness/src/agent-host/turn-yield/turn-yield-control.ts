@@ -144,27 +144,26 @@ export class TurnYieldControl {
    */
   bindKernel(kernel: TurnYieldKernel): TurnYieldKernel {
     if (!this.active) return kernel;
-    this.leaseSignal = kernel.lease.signal;
-    this.resumable = kernel.resumable;
-    const fence = new TurnYieldHistoryFence(
-      kernel.initialMessages,
-      () => this.stopReason?.resumeFrom,
-    );
+    const { initialMessages, onHistoryChanged, contextCompactionHook, ...restKernel } = kernel;
+    this.leaseSignal = restKernel.lease.signal;
+    this.resumable = restKernel.resumable;
+    const fence = new TurnYieldHistoryFence(initialMessages, () => this.stopReason?.resumeFrom);
     // Not `AbortSignal.any`: listeners nobody removes would keep that composite, and
     // with it this run's input, in Node's process-wide set while this control
     // (which `isYieldStopped` reaches from the run) keeps both sources alive.
-    const bound = forwardAbortSignals([kernel.lease.signal, this.stopController.signal]);
+    const bound = forwardAbortSignals([restKernel.lease.signal, this.stopController.signal]);
     this.releaseBoundSignals.push(bound.release);
-    const lease = Object.freeze({ ...kernel.lease, signal: bound.signal });
+    const lease = Object.freeze({ ...restKernel.lease, signal: bound.signal });
     this.advance();
     return {
-      ...kernel,
+      ...restKernel,
+      initialMessages: [],
       lease,
       onHistoryChanged: (change) => {
         const admitted = fence.admit(change);
-        return admitted ? kernel.onHistoryChanged(admitted) : Promise.resolve();
+        return admitted ? onHistoryChanged(admitted) : Promise.resolve();
       },
-      contextCompactionHook: this.boundaryHook(kernel.contextCompactionHook),
+      contextCompactionHook: this.boundaryHook(contextCompactionHook),
     };
   }
 

@@ -1,5 +1,5 @@
 export type * from './contracts.js';
-export { initializeMcpService, type InitializedMcpService, type InitializeMcpServiceOptions } from './initialize.js';
+export type { InitializedMcpService, InitializeMcpServiceOptions } from './initialize.js';
 export {
   initializeMcpServiceWithOAuth,
   mcpDeliveryServices,
@@ -7,6 +7,7 @@ export {
 } from './composition.js';
 export { LocalMcpService } from './runtime/local-mcp.service.js';
 export { LocalMcpPublicFacade } from './tools/public-facade.js';
+export { createMiniAppLocalMcpTools } from './tools/miniapp-tools.js';
 export * from './oauth/index.js';
 export type {
   McpAuthFacade,

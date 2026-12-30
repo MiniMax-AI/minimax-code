@@ -631,6 +631,58 @@ describe('BYOK Think Effort selection', () => {
   });
 });
 
+describe('BYOK provider-default effort protocol mapping', () => {
+  it.each(['default', 'Default'] as const)(
+    'maps the provider-default sentinel %s to omit wire effort while keeping thinking enabled',
+    (effort) => {
+      expect(resolveByokThinkingProtocol('anthropic-messages', effort, 'MiniMax-M4')).toMatchObject(
+        {
+          effort,
+          enabled: true,
+          forceAdaptiveThinking: true,
+          thinkingLevelMap: {},
+          requestPatch: { thinking: { type: 'adaptive' }, output_config: undefined },
+        },
+      );
+      expect(
+        resolveByokThinkingProtocol('anthropic-messages', effort, DEFAULT_THINKING_MODEL_IDS[0])
+          ?.requestPatch,
+      ).toEqual({ thinking: undefined, output_config: undefined });
+      expect(resolveByokThinkingProtocol('openai-completions', effort, 'MiniMax-M4')).toMatchObject(
+        {
+          effort,
+          enabled: true,
+          completionsThinkingFormat: 'openai',
+          thinkingLevelMap: {},
+          requestPatch: { reasoning_effort: undefined },
+        },
+      );
+      expect(resolveByokThinkingProtocol('openai-responses', effort, 'MiniMax-M4')).toMatchObject({
+        effort,
+        enabled: true,
+        thinkingLevelMap: {},
+        requestPatch: { reasoning: undefined },
+      });
+      expect(
+        resolveByokThinkingProtocol('google-generative-ai', effort, 'gemini-4-carbon'),
+      ).toMatchObject({
+        effort,
+        enabled: true,
+        thinkingLevelMap: {},
+        requestPatch: {
+          config: {
+            thinkingConfig: {
+              includeThoughts: true,
+              thinkingLevel: undefined,
+              thinkingBudget: undefined,
+            },
+          },
+        },
+      });
+    },
+  );
+});
+
 describe('modelRefForModel think-effort vs variant', () => {
   it('separates an explicit effort from a variant that merely spells one', () => {
     const config: LocalModelConfig = {
@@ -801,7 +853,7 @@ describe('model capability helpers', () => {
       max_video_bytes_inline: 52_428_800,
       max_request_body_bytes: 67_108_864,
       default_request_body_bytes: true,
-      max_attachments_count: 4,
+      max_attachments_count: 20,
       thinking_mode: ThinkingMode.FORCED_ON,
     });
   });
@@ -851,7 +903,7 @@ describe('model capability helpers', () => {
       max_image_bytes_inline: 10_485_760,
       max_video_bytes_inline: 52_428_800,
       max_request_body_bytes: 67_108_864,
-      max_attachments_count: 4,
+      max_attachments_count: 20,
     });
     expect(
       modelRefForModel('custom_provider:legacy', 'video-model', {
@@ -880,7 +932,7 @@ describe('model capability helpers', () => {
         max_image_bytes_inline: 10_485_760,
         max_video_bytes_inline: 52_428_800,
         max_request_body_bytes: 67_108_864,
-        max_attachments_count: 4,
+        max_attachments_count: 20,
       });
     },
   );
@@ -979,7 +1031,7 @@ describe('model capability helpers', () => {
       max_image_bytes_inline: 10_485_760,
       max_video_bytes_inline: 52_428_800,
       max_request_body_bytes: 67_108_864,
-      max_attachments_count: 4,
+      max_attachments_count: 20,
     });
   });
 });

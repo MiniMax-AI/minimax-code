@@ -130,6 +130,7 @@ export async function executeTuiAcpSideQuestion(
       content: question,
       workspace: sideSession.workspaceDir ?? parentSession.workspaceDir ?? process.cwd(),
       version: options.version,
+      allowAmbientExecutionDeadline: true,
       policy: { requireAnswer: true },
     });
     if (signal?.aborted || result.status === 'cancelled') {

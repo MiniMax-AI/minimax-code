@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { constants as fsConstants, type Stats } from 'node:fs';
-import { lstat, open, readFile } from 'node:fs/promises';
+import { lstat, open, readFile, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { decodeCanonicalHistoryEnvelope } from '../../../../../infra/file/canonical-history.js';
-import { publishFileIfAbsent } from '../../../../../infra/file/jsonl.js';
+import { publishFileIfAbsent, replaceFileAtomically } from '../../../../../infra/file/jsonl.js';
 import {
   canonicalHistoryRevision,
   type CanonicalHistoryEnvelope,
@@ -81,6 +81,8 @@ export interface CanonicalHistoryRepairDependencies {
   readonly read: () => Promise<unknown>;
   /** Called once the repaired history is written. */
   readonly notify: () => void;
+  /** Optional post-commit hook to synchronize migration checkpoints after a repair. */
+  readonly onRepaired?: (records: readonly CanonicalHistoryEnvelope[]) => Promise<void>;
 }
 
 interface RepairPlan {
@@ -138,8 +140,11 @@ async function repair(
   reason: string,
   options: SessionCanonicalHistoryRepairOptions,
 ): Promise<SessionCanonicalHistoryRepair> {
+  const raw = await readRegularFileBytesOrMissing(paths.messages);
+  if (raw === undefined) {
+    return repairMissingFile(dependencies, paths, reason, options);
+  }
   const { files } = dependencies;
-  const raw = await readRegularFileBytes(paths.messages);
   const backupFile = `messages.corrupted.${createHash('sha256').update(raw).digest('hex')}.raw`;
   await publishVerifiedBackup(join(dirname(paths.messages), backupFile), raw);
   const corrupted = decodeLongestPrefix(raw);
@@ -148,8 +153,10 @@ async function repair(
   if (!(await readRegularFileBytes(paths.messages)).equals(raw)) {
     throw new Error('Canonical history changed while it was being repaired.');
   }
-  await files.replace(paths.messages, [...plan.records, ...recalled]);
+  const nextRecords = [...plan.records, ...recalled];
+  await files.replace(paths.messages, nextRecords);
   files.forget?.(paths.messages);
+  await commitRepairedCheckpoint(dependencies, paths.messages, nextRecords, raw);
   dependencies.notify();
   await dependencies.read();
   return {
@@ -164,9 +171,79 @@ async function repair(
   };
 }
 
-/** The strict read's corruption error without the local path, or undefined for other errors. */
+/**
+ * Recovers a missing (ENOENT) active history file solely from a readable local
+ * snapshot; if no readable snapshot exists, fails closed instead of silently
+ * creating an empty history so the caller can surface CANONICAL_HISTORY_MISSING.
+ */
+async function repairMissingFile(
+  dependencies: CanonicalHistoryRepairDependencies,
+  paths: SessionHistoryPaths,
+  reason: string,
+  options: SessionCanonicalHistoryRepairOptions,
+): Promise<SessionCanonicalHistoryRepair> {
+  const { files } = dependencies;
+  const plan = await planReplacement(files, paths.snapshots, []);
+  if (plan.kind !== 'snapshot') {
+    throw new Error('No readable snapshot available to recover missing canonical history.');
+  }
+  const recalled = await recallUserMessages(plan.records, options.recall);
+  if ((await readRegularFileBytesOrMissing(paths.messages)) !== undefined) {
+    throw new Error('Canonical history changed while it was being repaired.');
+  }
+  const nextRecords = [...plan.records, ...recalled];
+  await files.replace(paths.messages, nextRecords);
+  files.forget?.(paths.messages);
+  await commitRepairedCheckpoint(dependencies, paths.messages, nextRecords, undefined);
+  dependencies.notify();
+  await dependencies.read();
+  return {
+    backupFile: '',
+    kind: 'snapshot',
+    keptCount: plan.records.length,
+    removedCount: 0,
+    recalledCount: recalled.length,
+    ...(plan.snapshot ? { snapshot: plan.snapshot } : {}),
+    reason,
+  };
+}
+
+async function commitRepairedCheckpoint(
+  dependencies: CanonicalHistoryRepairDependencies,
+  messagesPath: string,
+  nextRecords: readonly CanonicalHistoryEnvelope[],
+  previousRaw: Buffer | undefined,
+): Promise<void> {
+  if (!dependencies.onRepaired) return;
+  try {
+    await dependencies.onRepaired(nextRecords);
+  } catch (error) {
+    try {
+      if (previousRaw !== undefined) {
+        await replaceFileAtomically(messagesPath, previousRaw);
+      } else {
+        await rm(messagesPath, { force: true });
+      }
+      dependencies.files.forget?.(messagesPath);
+    } catch {
+      // Preserve the original checkpoint failure when rollback also fails.
+    }
+    throw error;
+  }
+}
+
+/** The strict read's corruption or missing-file error without the local path, or undefined for other errors. */
 function corruptionReason(error: unknown, path: string): string | undefined {
   if (!(error instanceof Error)) return undefined;
+  if (
+    error.name === 'CanonicalHistoryTargetMissingError' ||
+    Reflect.get(error, 'code') === 'CANONICAL_HISTORY_MISSING'
+  ) {
+    return 'Canonical history file is missing (ENOENT)';
+  }
+  if (Reflect.get(error, 'code') === 'ENOENT' && Reflect.get(error, 'path') === path) {
+    return 'Canonical history file is missing (ENOENT)';
+  }
   if (SEQUENCE_ERROR.test(error.message)) return error.message;
   const malformed = MALFORMED_LINE.exec(error.message);
   return malformed?.[1] === path ? `Malformed JSONL at line ${malformed[2]}` : undefined;
@@ -179,6 +256,16 @@ function corruptionReason(error: unknown, path: string): string | undefined {
  */
 export function readableCanonicalPrefix(raw: Buffer): CanonicalHistoryEnvelope[] {
   return settledPrefix(decodeLongestPrefix(raw).prefix);
+}
+
+/** Reads raw bytes, returning undefined only when the file is absent (ENOENT). */
+export async function readRegularFileBytesOrMissing(filePath: string): Promise<Buffer | undefined> {
+  try {
+    return await readRegularFileBytes(filePath);
+  } catch (error) {
+    if (error instanceof Error && Reflect.get(error, 'code') === 'ENOENT') return undefined;
+    throw error;
+  }
 }
 
 /** Reads raw bytes without following a link out of the Session directory. */
@@ -331,14 +418,15 @@ async function newestReadableSnapshot(
   );
   for (const candidate of candidates) {
     const records = await readSnapshotRecords(files, candidate.path);
-    if (records && records.length > 0) {
-      return {
-        generation: candidate.generation,
-        compactionId: candidate.compactionId,
-        fileName: candidate.fileName,
-        records,
-      };
-    }
+    if (records === undefined) continue;
+    // A readable empty snapshot is a lineage reset boundary: never roll back across it.
+    if (records.length === 0) return undefined;
+    return {
+      generation: candidate.generation,
+      compactionId: candidate.compactionId,
+      fileName: candidate.fileName,
+      records,
+    };
   }
   return undefined;
 }

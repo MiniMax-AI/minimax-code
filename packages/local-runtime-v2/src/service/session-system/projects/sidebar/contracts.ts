@@ -13,6 +13,11 @@ export interface SidebarScope {
   excludedSessionIds?: string[];
   excludedProjectIds?: number[];
 }
+/**
+ * How the sidebar lists unpinned projects: `manual` where the user left them (dragging moves one),
+ * `activity` by their latest activity, newest first.
+ */
+export type SidebarProjectOrder = 'manual' | 'activity';
 export interface SidebarQuery {
   activeSessionId?: string;
   allProjects?: boolean;
@@ -24,6 +29,8 @@ export interface SidebarQuery {
   cursor?: string;
   limit?: number;
   sessionLimit?: number;
+  /** Order of the project list; `manual` when absent. Session pages ignore it. */
+  projectOrder?: string;
 }
 export interface SidebarEntry {
   session: SessionRecord;

@@ -315,13 +315,21 @@
       "packages/tui/test/unit/tui-bunny-library.test.ts",
       "packages/tui/test/unit/tui-bunny-space.test.ts",
       "packages/tui/test/unit/tui/controller/product/bunny-context-reset.test.ts",
-      "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts"
+      "packages/local-runtime-v2/test/integration/session-system-project-list-query.integration.test.ts",
+      "packages/config/test/account-hold-config.test.ts",
+      "packages/config/test/code-host-login.test.ts",
+      "packages/shared/test/unit/bunny-item-brief.test.ts",
+      "packages/shared/test/unit/bunny-task-report.test.ts",
+      "packages/shared/test/unit/byok-model-policy.test.ts",
+      "packages/tui/test/unit/account-hold-notice.test.ts",
+      "packages/tui/test/unit/headless-account-hold.test.ts"
     ],
     "status-contract": [
       "packages/tui/test/unit/tui-build-mode-contract.test.ts"
     ],
     "policy": [
-      "packages/local-runtime/test/unit/local-permission-facade.test.ts"
+      "packages/local-runtime/test/unit/local-permission-facade.test.ts",
+      "packages/agent-tools/test/desktop/local-private-runtime-excludes.test.ts"
     ],
     "sandbox": [
       "packages/local-runtime-v2/src/service/sandbox/backend/srt-macos.test.ts",

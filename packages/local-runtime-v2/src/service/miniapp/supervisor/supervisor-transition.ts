@@ -11,6 +11,15 @@ import type { MiniAppGeneration } from './supervisor-generation.js';
 
 const EXPLICIT_START_REQUIRED_FIELD = 'requiresExplicitStart';
 
+/** Cold startup cannot take custody from a running or retiring generation. */
+export function assertColdStartupAvailable(runtimeOwners: readonly MiniAppGeneration[]): void {
+  if (runtimeOwners.length > 0) {
+    throw new MiniAppError('BUSY', 'MiniApp start cannot replace an owned runtime', {
+      busyReason: 'operation_busy',
+    });
+  }
+}
+
 export interface PublicationMemorySnapshot {
   readonly disabled: boolean;
   readonly cold: boolean;
@@ -167,15 +176,7 @@ export async function rollbackCommittedGeneration(input: {
   if (input.active.get(input.pluginId) !== input.committedGeneration) {
     throw new MiniAppError('SUPERSEDED', 'Mini App generation changed before publication rollback');
   }
-  if (input.committedGeneration.leases.size !== 0) {
-    throw new MiniAppError(
-      'SUPERSEDED',
-      'Mini App generation leases must be released before publication rollback',
-    );
-  }
   input.committedGeneration.accepting = false;
-  input.committedGeneration.idleTimer?.cancel();
-  input.committedGeneration.idleTimer = undefined;
   if (input.previousGeneration) {
     removeRetiringGeneration(input.retiring, input.pluginId, input.previousGeneration);
     input.previousGeneration.accepting = input.previousAccepting;

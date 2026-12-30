@@ -1,3 +1,4 @@
+import { isOrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
 import { digestSafetyInput } from '../../content-safety/index.js';
 import type {
   AgentCompactionInput,
@@ -7,7 +8,11 @@ import type {
 import type { DirectTurnSubmission, QueueTurnSubmission } from '../contracts.js';
 import type { AdmitTurnInput } from '../persistence/contracts.js';
 import type { TurnExecutionService, TurnExecutionSubmission } from './contracts.js';
-import { isUserAuthoredSource, isUserAuthoredTurnSource } from './message-query-authorship.js';
+import {
+  isUserAuthoredSource,
+  isUserAuthoredTurnSource,
+  resolveGenuineUserQueryText,
+} from './message-query-authorship.js';
 
 export function digestTurnInput(input: unknown, clientIntent?: string): string {
   const identity = clientIntent === undefined ? input : { input, clientIntent };
@@ -56,6 +61,8 @@ function admissionBase(
   },
 ) {
   const foreground = isForegroundTurn(input);
+  const provenance = isQueueSubmission(input) ? input.ingress.provenance : input.provenance;
+  const continuedFromTurnId = continuationOriginOf(provenance);
   return {
     sessionId: input.sessionId,
     turnId: values.turnId,
@@ -63,7 +70,8 @@ function admissionBase(
     inputDigest: digestTurnInput(input.input, input.clientIntent),
     inputMetadata: {
       ...metadata(input.input),
-      source: isQueueSubmission(input) ? input.ingress.provenance.source : input.provenance.source,
+      source: provenance.source,
+      ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
     },
     candidateCreatedAtMs: values.candidateCreatedAtMs,
     ...genuineUserAdmission(input),
@@ -73,6 +81,33 @@ function admissionBase(
     ...(values.bypassPriorityFence ? { bypassPriorityFence: true as const } : {}),
     ...(values.bypassSessionMutation ? { bypassSessionMutation: true as const } : {}),
   };
+}
+
+const CONTINUATION_CHAIN_SOURCES = new Set([
+  'turn-continuation',
+  'background-task',
+  'questionnaire',
+]);
+
+function readContinuedFromTurnId(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const origin = (value as Readonly<Record<string, unknown>>)['continuedFromTurnId'];
+  return typeof origin === 'string' && origin.length > 0 ? origin : undefined;
+}
+
+function continuationOriginOf(provenance: {
+  readonly source: string;
+  readonly sourceContext?: Readonly<Record<string, unknown>>;
+}): string | undefined {
+  const nested = provenance.sourceContext?.['origin'];
+  const isRequeuedQuestionnaire =
+    provenance.source === 'api' && isOrdinaryQuestionnaireResponseOrigin(nested);
+  if (!CONTINUATION_CHAIN_SOURCES.has(provenance.source) && !isRequeuedQuestionnaire) {
+    return undefined;
+  }
+  const direct = provenance.sourceContext?.['continuedFromTurnId'];
+  if (typeof direct === 'string' && direct.length > 0) return direct;
+  return readContinuedFromTurnId(nested);
 }
 
 function queueAdmissionPriority(
@@ -94,13 +129,27 @@ function queueAdmissionPriority(
   return { kind: 'fifo', candidateCreatedAtMs, queueClaimId: input.ingress.claimId, ...yielded };
 }
 
+/** @internal Exported for focused queue priority-fence tests. */
+export function resolveDirectSourceAdmissionPriority(
+  source: string | undefined,
+  candidateCreatedAtMs: number,
+): AdmitTurnInput['priority'] {
+  if (source === 'background-task') {
+    return { kind: 'background-task-delivery', candidateCreatedAtMs };
+  }
+  return { kind: 'fifo', candidateCreatedAtMs };
+}
+
 function directAdmissionPriority(
   input: DirectTurnSubmission,
   candidateCreatedAtMs: number,
 ): AdmitTurnInput['priority'] {
   if (input.admissionPriority) return input.admissionPriority;
   if (isPausedQueueSend(input.clientIntent)) return { kind: 'paused-queue-send' };
-  return { kind: 'fifo', candidateCreatedAtMs };
+  return resolveDirectSourceAdmissionPriority(
+    submissionProvenance(input).source,
+    candidateCreatedAtMs,
+  );
 }
 
 function consumesQueuePause(input: TurnExecutionSubmission, foreground: boolean): boolean {
@@ -170,8 +219,19 @@ export function compactionInput(
   };
 }
 
+// 自动出队和手动“立即发送”都会产生新回执，原请求号是该队列项的唯一别名。
+function originalQueueRequest(input: TurnExecutionSubmission): string | undefined {
+  if (isQueueSubmission(input)) return input.ingress.receiptAliases?.[0];
+  if (input.admissionPriority?.kind === 'selected-queue-item') return input.receiptAliases?.[0];
+  return undefined;
+}
+
 export function hostRequest(input: TurnExecutionSubmission): AgentHostExecutionRequest {
-  const common = commonHostRequest(input);
+  const queuedClientRequestId = originalQueueRequest(input);
+  const common = {
+    ...commonHostRequest(input),
+    ...(queuedClientRequestId ? { queuedClientRequestId } : {}),
+  };
   if (isQueueSubmission(input)) {
     const userMessageId = queueUserMessageId(input);
     return {
@@ -205,15 +265,25 @@ function commonHostRequest(input: TurnExecutionSubmission) {
       ? {
           immediateSendBatch: {
             id: input.immediateSendBatch.id,
-            members: input.immediateSendBatch.members.map((member) => ({
+            members: input.immediateSendBatch.members.map((member, index, all) => ({
               input: {
                 text: member.message.content,
                 attachments: member.message.attachments,
                 ...(member.message.quotedMessage
                   ? { quotedMessage: member.message.quotedMessage }
                   : {}),
+                ...(index === all.length - 1 && input.input.genUi
+                  ? { genUi: input.input.genUi }
+                  : {}),
               },
-              genuineUserQueryText: member.message.displayContent ?? member.message.content,
+              genuineUserQueryText: resolveGenuineUserQueryText({
+                input: { text: member.message.content },
+                provenance: member.provenance,
+                delivery: {
+                  hideUserMessage: member.message.hideUserMessage,
+                  displayContent: member.message.displayContent,
+                },
+              }),
               userMessageId: member.userMessageId,
               messageKey: member.messageKey,
               createdAt: member.createdAt,

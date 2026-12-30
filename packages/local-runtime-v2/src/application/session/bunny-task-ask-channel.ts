@@ -24,6 +24,7 @@ interface AskingTask {
 interface AskingSession {
   readonly agentName: string;
   readonly archived?: boolean;
+  readonly parentSessionId?: string | null;
 }
 
 export interface BunnyTaskAskChannelPorts {
@@ -64,11 +65,37 @@ export type BunnyTaskAskChannel = NonNullable<ReturnType<typeof readReplyAddress
  * channel system's one reply-address rule, the same one report-back and wake replies
  * are checked by; an incomplete address stays on the desktop.
  */
+const MAX_ANCESTOR_DEPTH = 8;
+
+async function findOwningBunnyTask(
+  ports: BunnyTaskAskChannelPorts,
+  sessionId: string,
+): Promise<{ taskSessionId: string; task: AskingTask } | undefined> {
+  const seen = new Set<string>();
+  let currentId: string | undefined = sessionId;
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && currentId && !seen.has(currentId); depth++) {
+    seen.add(currentId);
+    const task = await ports.tasks.get(currentId);
+    if (isAssignedByBunny(task) && !task.completion) {
+      return { taskSessionId: currentId, task };
+    }
+    if (!ports.sessions) break;
+    const session = await ports.sessions.get(currentId);
+    currentId = session?.parentSessionId ?? undefined;
+  }
+  return undefined;
+}
+
 export function createBunnyTaskAskChannel(ports: BunnyTaskAskChannelPorts) {
   return async (sessionId: string, runId?: string): Promise<BunnyTaskAskChannel | undefined> => {
-    const task = await ports.tasks.get(sessionId);
-    if (isAssignedByBunny(task) && !task.completion) {
-      return completeAddress(ports, sessionId, task.originChannel, 'origin_channel_incomplete');
+    const owning = await findOwningBunnyTask(ports, sessionId);
+    if (owning) {
+      return completeAddress(
+        ports,
+        owning.taskSessionId,
+        owning.task.originChannel,
+        'origin_channel_incomplete',
+      );
     }
     if (!runId) return undefined;
     return mainSessionAddress(ports, sessionId, runId);

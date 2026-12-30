@@ -44,6 +44,8 @@ export const ENTITLEMENT_LIMIT_EXCEEDED_ERROR_CODE = 'ENTITLEMENT_LIMIT_EXCEEDED
 export const ENTITLEMENT_DENIED_PROTOCOL_KEY = 'ENTITLEMENT_DENIED';
 /** WebsiteManagementCode.ENTITLEMENT_LIMIT_EXCEEDED = 19（envelope `code`，IDL §三-3）。 */
 export const WEBSITE_ENTITLEMENT_LIMIT_EXCEEDED_CODE = 19;
+/** WebsiteManagementCode.DOMAIN_LIMIT_EXCEEDED = 20：单站点关联域名数已达上限。 */
+export const WEBSITE_DOMAIN_LIMIT_EXCEEDED_CODE = 20;
 /** §四-E 事件类型；archon-server 对 `entitlement.` 前缀跳过持久化，SSE 透传。 */
 export const ENTITLEMENT_LIMIT_REACHED_EVENT_TYPE = 'entitlement.limit_reached';
 

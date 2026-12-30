@@ -3,7 +3,7 @@ import type { ConversationModelThinkingSelection } from '@mavis/conversation-con
 import { lookupLocalModelLimits } from '../../../infra/config/model-catalog.js';
 import type { LocalConversationRuntimeConfig } from '../contracts.js';
 import { MANAGED_MINIMAX_PROVIDER_ID, MINIMAX_API_PROVIDER_ID } from '../identity.js';
-import { parseProviderId } from '../resolution/model-key.js';
+import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
 import {
   BYOK_FALLBACK_CONTEXT_WINDOW,
   CODEX_OAUTH_FALLBACK_CONTEXT_WINDOW,
@@ -14,6 +14,7 @@ import {
   resolveEffectiveAgentModelSelection,
   type ResolvedAgentModelSelection,
 } from './agent-model-selection.js';
+import { modelConfigForRef } from './list-models.js';
 
 /** A stored advisor selection, e.g. a Session's; structurally the same shape. */
 export interface AdvisorModelSelectionInput {
@@ -32,8 +33,12 @@ export interface ResolvedAdvisorModel {
   readonly effort?: string;
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
-  /** Proactive mode only: assistant steps between two reviews; the Turn then offers no tool. */
+  /** Proactive mode (by steps): assistant steps between two reviews; the Turn then offers no tool. */
   readonly reviewEverySteps?: number;
+  /** Proactive mode (by time): wall-clock ms between two reviews; the Turn then offers no tool. */
+  readonly reviewIntervalMs?: number;
+  /** Per-consultation timeout in ms (`advisor.timeoutMs`). */
+  readonly timeoutMs?: number;
 }
 
 /** A stored parameter an execution read set aside because the model no longer accepts it. */
@@ -93,9 +98,13 @@ export function readStoredAdvisorSelection(
   config: LocalConversationRuntimeConfig,
   stored: AdvisorModelSelectionInput,
 ): AdvisorSelectionRead {
-  let selection = stored;
   const dropped: AdvisorDroppedParameter[] = [];
-  const model = stored.model;
+  let selection = stored;
+  if (hasParameter(selection, 'contextWindow')) {
+    selection = withoutParameter(selection, 'contextWindow');
+    dropped.push('contextWindow');
+  }
+  const model = selection.model;
   if (!model) return { selection, dropped };
   for (;;) {
     try {
@@ -144,11 +153,31 @@ function selectionFailure(error: unknown): { readonly code: string; readonly mes
  * The strict form of {@link readAdvisorSelection} for selection writes: the same resolution, but
  * an unusable model, effort or window throws the catalog's `AgentModelSelectionError`.
  */
+/**
+ * An advisor never triggers compaction; its input size is bounded by the main conversation, so
+ * capping a multi-window model at its smaller compaction default only forces truncation and busts
+ * the prompt cache. Resolve to the largest declared `contextWindowOptions` entry when valid.
+ */
+function maxDeclaredAdvisorContextWindow(
+  config: LocalConversationRuntimeConfig,
+  modelKey: string,
+): number | undefined {
+  const parsed = parseSourceQualifiedModelKey(modelKey);
+  if (!parsed) return undefined;
+  const modelConfig = modelConfigForRef(config, parsed.providerId, parsed.modelId);
+  if (!modelConfig || modelConfig.parameterErrors?.contextOptions) return undefined;
+  const options = modelConfig.contextWindowOptions?.filter(
+    (value): value is number => Number.isSafeInteger(value) && value > 0,
+  );
+  return options && options.length > 0 ? Math.max(...options) : undefined;
+}
+
 export function validateAdvisorModel(
   config: LocalConversationRuntimeConfig,
   selection: Omit<AdvisorModelSelectionInput, 'enabled'> & { readonly model: string },
 ): ResolvedAdvisorModel {
   const effort = selection.thinking?.effort;
+  const maxContextWindow = maxDeclaredAdvisorContextWindow(config, selection.model);
   const resolved: ResolvedAgentModelSelection | undefined = resolveEffectiveAgentModelSelection({
     config,
     sources: [
@@ -157,9 +186,7 @@ export function validateAdvisorModel(
         selection: {
           model: selection.model,
           ...(effort === undefined ? {} : { effort }),
-          ...(selection.contextWindow === undefined
-            ? {}
-            : { contextWindow: selection.contextWindow }),
+          ...(maxContextWindow === undefined ? {} : { contextWindow: maxContextWindow }),
         },
         requireCatalog: true,
       },

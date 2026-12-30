@@ -9,7 +9,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { TRASH_SCRIPT_CONTENT } from '../../../../../../local-runtime/src/infra/trash-script.js';
+import { TRASH_SCRIPT_CONTENT } from '../../../../../../local-runtime-v2/src/infra/process/trash-script.js';
 import { createToolPermissionContext } from '../../../../src/context.js';
 import { createPermissionExecutionPlan } from '../../../../src/execution-plan.js';
 import { BashToolPermissionChecker } from '../../../../src/tools/bash-checker.js';
@@ -58,6 +58,8 @@ function execute(command: string, rewrite: boolean) {
       timeout: 60000,
       env: {
         ...process.env,
+        // The reference must use system utilities, not an agent's rm shim.
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
         HOME: home,
         XDG_DATA_HOME: join(home, '.local/share'),
         MAVIS_TRASH_FORCE_MV: '1',

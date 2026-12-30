@@ -1,4 +1,13 @@
+import {
+  CHANNEL_QUEUE_PREFIX,
+  LEGACY_QQ_QUEUE_PREFIX,
+  queueSessionIdFromStorage,
+  queueStorageSessionId,
+  queueStorageStatus,
+  type QueueIsolationPrefix,
+} from '../../../../infra/db/queue-storage.js';
 import type { queueItems } from '../../../../infra/db/schema/queue.js';
+import { logger } from '../../../../infra/logging/logger.js';
 import { isInputSafetyDecision } from '../../../content-safety/index.js';
 import { QueueDataCorruptionError } from './contract.js';
 import { isUserMessageId } from '../../shared/user-message-id.js';
@@ -12,28 +21,220 @@ import type {
   QueueModelOverride,
 } from './contract.js';
 
+import { queueRoutingFingerprint } from '../routing.js';
+
 export type QueueStorageRow = typeof queueItems.$inferSelect;
 
-export function encodeQueueItem(item: QueueItem): string {
-  return JSON.stringify(item);
+export interface SafeQueueDecodeOptions {
+  readonly log?: boolean;
 }
+
+// Accept queue rows from development builds that represented QQ as Telegram.
+const LEGACY_QQ_SOURCE = 'channel:telegram';
+
+const CHANNEL_QUEUE_ISOLATED_SOURCES = new Set<QueueMessageSource>([
+  'channel:wecom',
+  'channel:dingtalk',
+  'channel:slack',
+  'channel:discord',
+]);
+
+const CHANNEL_QUEUE_ISOLATED_PLATFORMS = new Set<string>([
+  'wecom',
+  'dingtalk',
+  'slack',
+  'discord',
+]);
+
+interface StoredQueueSource {
+  source: QueueMessageSource;
+  queuedViaQQ?: true;
+}
+
+export function encodeQueueRow(item: QueueItem): Omit<QueueStorageRow, 'id'> {
+  const prefix = queueItemIsolationPrefix(item);
+  return {
+    sessionId: queueStorageSessionId(item.sessionId, prefix),
+    itemId: item.itemId,
+    status: queueStorageStatus(item.status, prefix),
+    createdAtMs: item.createdAt,
+    dataJson: JSON.stringify(item),
+    source: item.source,
+    clientRequestId: item.clientRequestId ?? null,
+    dedupeKey: item.dedupeKey ?? null,
+    expiresAtMs: item.expiresAt ?? null,
+    claimId: item.claimId ?? null,
+    claimLeaseExpiresAtMs: item.claimLeaseExpiresAt ?? null,
+    routingFingerprint: queueRoutingFingerprint(item),
+  };
+}
+
+function queueItemIsolationPrefix(item: QueueItem): QueueIsolationPrefix | undefined {
+  if (queueItemContainsMultiImChannel(item)) return CHANNEL_QUEUE_PREFIX;
+  if (queueItemContainsQQ(item)) return LEGACY_QQ_QUEUE_PREFIX;
+  return undefined;
+}
+
+function queueItemContainsMultiImChannel(item: QueueItem): boolean {
+  return (
+    CHANNEL_QUEUE_ISOLATED_SOURCES.has(item.source) ||
+    hasIsolatedChannelContext(item.message.channelContext) ||
+    hasIsolatedChannelContext(item.channelContext) ||
+    (item.immediateSendBatch?.members.some(
+      ({ message, provenance }) =>
+        CHANNEL_QUEUE_ISOLATED_SOURCES.has(provenance.source) ||
+        hasIsolatedChannelContext(message.channelContext) ||
+        hasIsolatedChannelContext(provenance.sourceContext),
+    ) ??
+      false)
+  );
+}
+
+function hasIsolatedChannelContext(value: unknown): boolean {
+  if (!record(value)) return false;
+  if (typeof value.platform === 'string' && CHANNEL_QUEUE_ISOLATED_PLATFORMS.has(value.platform)) {
+    return true;
+  }
+  return (
+    record(value.channelContext) &&
+    typeof value.channelContext.platform === 'string' &&
+    CHANNEL_QUEUE_ISOLATED_PLATFORMS.has(value.channelContext.platform)
+  );
+}
+
+function queueItemContainsQQ(item: QueueItem): boolean {
+  return (
+    item.source === 'channel:qq' ||
+    hasQQContext(item.message.channelContext) ||
+    hasQQContext(item.channelContext) ||
+    (item.immediateSendBatch?.members.some(
+      ({ message, provenance }) =>
+        provenance.source === 'channel:qq' ||
+        hasQQContext(message.channelContext) ||
+        hasQQContext(provenance.sourceContext),
+    ) ??
+      false)
+  );
+}
+
+function hasQQContext(value: unknown): boolean {
+  if (!record(value)) return false;
+  if (value.platform === 'qq') return true;
+  return record(value.channelContext) && value.channelContext.platform === 'qq';
+}
+
+function decodeQQSource<T extends StoredQueueSource>(entry: T): T {
+  if (entry.source !== LEGACY_QQ_SOURCE || entry.queuedViaQQ !== true) return entry;
+  const restored = { ...entry, source: 'channel:qq' as const };
+  delete restored.queuedViaQQ;
+  return restored;
+}
+
+function restoreLegacyQQSources(item: QueueItem): QueueItem {
+  const mapped = decodeQQSource(item);
+  const batch = mapped.immediateSendBatch;
+  if (!batch) return mapped;
+  return {
+    ...mapped,
+    immediateSendBatch: {
+      ...batch,
+      members: batch.members.map((member) => ({
+        ...member,
+        provenance: decodeQQSource(member.provenance),
+      })),
+    },
+  };
+}
+/** @internal Exported only for focused tests. */
 export function decodeQueueRow(row: QueueStorageRow): QueueItem {
   const item = parseQueueItem(row.dataJson);
   if (
     !item ||
-    item.sessionId !== row.sessionId ||
+    !matchesStoredScope(item, row) ||
     item.itemId !== row.itemId ||
-    item.status !== row.status ||
     item.createdAt !== row.createdAtMs
   ) {
     throw new QueueDataCorruptionError(row.sessionId, row.itemId);
   }
   return item;
 }
+
+export function decodeQueueRowSafely(
+  row: QueueStorageRow,
+  options: SafeQueueDecodeOptions = {},
+): QueueItem | undefined {
+  try {
+    return decodeQueueRow(row);
+  } catch (error) {
+    if (!(error instanceof QueueDataCorruptionError)) throw error;
+    if (options.log !== false) {
+      const source = resolveRowSourceForLog(row);
+      logger.warn(
+        {
+          sessionId: queueSessionIdFromStorage(row.sessionId),
+          storedSessionId: row.sessionId,
+          itemId: row.itemId,
+          source,
+          reason: isUnknownChannelSource(source) ? 'unknown-channel-source' : 'corrupt-queue-row',
+          err: error,
+        },
+        'Skipping unreadable queue row',
+      );
+    }
+    return undefined;
+  }
+}
+
+export function decodeQueueRowsSafely(
+  rows: readonly QueueStorageRow[],
+  options: SafeQueueDecodeOptions = {},
+): QueueItem[] {
+  const items: QueueItem[] = [];
+  for (const row of rows) {
+    const decoded = decodeQueueRowSafely(row, options);
+    if (decoded) items.push(decoded);
+  }
+  return items;
+}
+
+function resolveRowSourceForLog(row: QueueStorageRow): string {
+  if (typeof row.source === 'string' && row.source.length > 0) return row.source;
+  try {
+    const parsed: unknown = JSON.parse(row.dataJson);
+    if (record(parsed) && typeof parsed.source === 'string' && parsed.source.length > 0) {
+      return parsed.source;
+    }
+  } catch {
+    // Malformed JSON: fall back to 'unknown'.
+  }
+  return 'unknown';
+}
+
+function isUnknownChannelSource(source: string): boolean {
+  return source.startsWith('channel:') && !isQueueMessageSource(source);
+}
+
+function matchesStoredScope(item: QueueItem, row: QueueStorageRow): boolean {
+  if (item.sessionId === row.sessionId && item.status === row.status) return true;
+  const prefix = queueItemIsolationPrefix(item);
+  if (!prefix) return false;
+  if (
+    queueStorageSessionId(item.sessionId, prefix) === row.sessionId &&
+    queueStorageStatus(item.status, prefix) === row.status
+  ) {
+    return true;
+  }
+  return (
+    queueItemContainsQQ(item) &&
+    queueStorageSessionId(item.sessionId, LEGACY_QQ_QUEUE_PREFIX) === row.sessionId &&
+    queueStorageStatus(item.status, LEGACY_QQ_QUEUE_PREFIX) === row.status
+  );
+}
+
 function parseQueueItem(raw: string): QueueItem | undefined {
   try {
     const value: unknown = JSON.parse(raw);
-    return isQueueItem(value) ? withoutRetiredFields(value) : undefined;
+    return isQueueItem(value) ? restoreLegacyQQSources(withoutRetiredFields(value)) : undefined;
   } catch {
     return undefined;
   }
@@ -186,7 +387,9 @@ function isQuoted(value: unknown) {
 function validMessageOptionals(value: Record<string, unknown>) {
   return (
     optionalBoolean(value.hideUserMessage) &&
+    (value.genUi === undefined || record(value.genUi)) &&
     optionalBoolean(value.remoteControl) &&
+    optionalBoolean(value.unattended) &&
     [value.displayContent, value.queueItemId, value.source, value.clientIntent].every(
       optionalString,
     )
@@ -262,6 +465,11 @@ const SOURCES = new Set<QueueMessageSource>([
   'channel:wechat',
   'channel:feishu',
   'channel:telegram',
+  'channel:qq',
+  'channel:wecom',
+  'channel:dingtalk',
+  'channel:slack',
+  'channel:discord',
   'miniapp',
 ]);
 function record(value: unknown): value is Record<string, unknown> {

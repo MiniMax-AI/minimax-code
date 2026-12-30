@@ -18,6 +18,12 @@ export interface TurnStateLayerInput {
   readonly userText: string;
   /** The starting input's origin; an event that describes a task already tells its change. */
   readonly origin?: unknown;
+  /** The Turn's request provenance source (e.g. `api`, `channel:feishu`, `questionnaire`). */
+  readonly source?: string;
+  /** The Turn's request provenance sourceContext (carries external channel routing fields). */
+  readonly sourceContext?: Readonly<Record<string, unknown>>;
+  /** Present when re-entering an unfinished Turn without a new user message. */
+  readonly executionMode?: 'continuation';
   /** Canonical message IDs already in the request (the front context). */
   readonly frontContextMessageIds: readonly string[];
   /** IDs of the user message(s) this Turn starts with; never an "earlier" recall match. */
@@ -68,6 +74,10 @@ export interface TurnStateLayerPrepared {
  * and the user message are in canonical history.
  */
 export interface TurnStateLayerPort {
+  /** Whether the Session is currently the coordinator's active main conversation. */
+  isMainConversation?(sessionId: string): Promise<boolean>;
+  /** Whether memory was unreadable under skipUnreadable emergency handling for this Session. */
+  isMemoryUnreadable?(sessionId: string): boolean;
   prepare(input: TurnStateLayerInput): Promise<TurnStateLayerPrepared | undefined>;
   /** The frozen system prompts and tool sets, refreshed at the points of spec 8.3 and 8.4. */
   readonly prefixes: FrozenTurnPrefixes;

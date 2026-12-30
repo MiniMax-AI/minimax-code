@@ -7,7 +7,7 @@ import {
   minimaxApiModels,
   type ModelCacheStatusView,
 } from '../catalog/list-models.js';
-import { modelCacheStatusFor, type ModelCacheStatusEntry } from '../catalog/model-cache.js';
+import type { ModelCacheStatusEntry } from '../catalog/model-cache.js';
 import { buildMinimaxProviderView, type ModelProviderView } from '../catalog/provider-views.js';
 import { ModelProviderServiceContext } from './service-context.js';
 import { LocalModelProviderError } from '../contracts.js';
@@ -47,16 +47,12 @@ export function getMinimaxApiKeyStatus(context: ModelProviderServiceContext): {
   if (!apiKey) return { hasApiKey: false };
   const cache = context.deps.cache.load();
   const target = context.resolveTestTarget(MINIMAX_API_PROVIDER_ID, undefined);
+  const providerStatus = cache.provider_status[MINIMAX_API_PROVIDER_ID];
   return {
     hasApiKey: true,
     maskedApiKey: maskSecret(apiKey),
     cachedStatus: cacheStatusView(
-      modelCacheStatusFor(
-        cache,
-        MINIMAX_API_PROVIDER_ID,
-        target.target.modelId,
-        target.fingerprint,
-      ),
+      providerStatus?.config_fingerprint === target.fingerprint ? providerStatus : undefined,
     ),
   };
 }

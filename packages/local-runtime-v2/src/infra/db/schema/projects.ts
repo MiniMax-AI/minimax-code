@@ -48,6 +48,13 @@ export const projects = sqliteTable(
       desc(table.latestActivityAtMs),
       asc(table.projectId),
     ),
+    index('idx_local_runtime_projects_listed_position_v1').on(
+      table.hidden,
+      table.pinned,
+      asc(table.orderIndex),
+      desc(sql`COALESCE(${table.listedAtMs}, ${table.createdAtMs})`),
+      asc(table.projectId),
+    ),
     index('idx_local_runtime_projects_recent_v1')
       .on(desc(table.recentAtMs), asc(table.projectId))
       .where(sql`${table.recentAtMs} IS NOT NULL`),

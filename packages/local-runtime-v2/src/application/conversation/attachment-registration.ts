@@ -1,15 +1,16 @@
-import { basename } from "node:path";
+import { basename, posix } from 'node:path';
 
-import type { AttachmentInput } from "@mavis/protocol/local";
+import { isLegacyAssetNodeId } from '@mavis/shared/drive-assets';
+import type { AttachmentInput } from '@mavis/protocol/local';
 
 import {
   isInlineDisplayDataUrl,
   type UserMessageAttachment,
-} from "../../service/session-system/index.js";
-import type { AgentHostInputAttachment } from "../../service/turn-system/index.js";
+} from '../../service/session-system/index.js';
+import type { AgentHostInputAttachment } from '../../service/turn-system/index.js';
 
 interface LocalAttachmentRegistrationInput {
-  readonly type: "file" | "image";
+  readonly type: 'file' | 'image';
   readonly filePath: string;
   readonly fileName: string;
   readonly mimeType: string;
@@ -40,13 +41,13 @@ export interface LocalAttachmentRegistrationPort {
 }
 
 export class AttachmentRegistrationError extends Error {
-  override readonly name = "AttachmentRegistrationError";
+  override readonly name = 'AttachmentRegistrationError';
 
-  constructor(readonly reason: "too-large" | "unreadable") {
+  constructor(readonly reason: 'too-large' | 'unreadable') {
     super(
-      reason === "too-large"
-        ? "Local attachment is too large to persist"
-        : "Local attachment source is unreadable or invalid",
+      reason === 'too-large'
+        ? 'Local attachment is too large to persist'
+        : 'Local attachment source is unreadable or invalid',
     );
   }
 }
@@ -67,16 +68,53 @@ export async function materializeLocalAttachmentInputs(
   },
 ): Promise<MaterializedLocalAttachments> {
   const sources = (input.attachments ?? []).flatMap((attachment, index) => {
-    const source = toRegistrationSource(attachment, index);
+    const source = toAttachmentSource(attachment, index);
     return source ? [source] : [];
   });
   if (sources.length === 0) return emptyMaterializedAttachments();
+  // A native Drive asset is reference-only: the agent downloads it with the
+  // space skill when it needs the contents. Everything else, legacy `cs_`
+  // items included, keeps the single all-or-nothing batch registration.
+  const plainSources = sources.filter(
+    (
+      source,
+    ): source is AttachmentSource & { readonly registration: LocalAttachmentRegistrationInput } =>
+      source.registration !== undefined,
+  );
+  const registered =
+    plainSources.length > 0
+      ? await registerPlainAttachments(registration, input, plainSources)
+      : [];
+  let plainIndex = 0;
+  const materialized = sources.map(
+    (source): MaterializedAttachment =>
+      withSize(
+        {
+          ...(source.registration ? { registered: registered[plainIndex++]! } : {}),
+          ...(source.drive ? { drive: source.drive } : {}),
+        },
+        source.sizeBytes,
+      ),
+  );
+  return {
+    executionAttachments: materialized.map(toExecutionAttachment),
+    displayAttachments: materialized.map(toDisplayAttachment),
+    wireAttachments: materialized.map(toWireAttachment),
+    discardCreated: createDiscardCreated(registration, input.sessionId, registered),
+  };
+}
+
+async function registerPlainAttachments(
+  registration: LocalAttachmentRegistrationPort,
+  input: { readonly sessionId: string; readonly turnId?: string },
+  sources: readonly { readonly registration: LocalAttachmentRegistrationInput }[],
+): Promise<RegisteredLocalAttachment[]> {
   let registered: readonly RegisteredLocalAttachment[];
   try {
     registered = await registration.register({
       sessionId: input.sessionId,
       ...(input.turnId ? { turnId: input.turnId } : {}),
-      attachments: sources.map(({ attachment }) => attachment),
+      attachments: sources.map((source) => source.registration),
     });
   } catch (error) {
     const reason = registrationFailureReason(error);
@@ -84,53 +122,112 @@ export async function materializeLocalAttachmentInputs(
     throw error;
   }
   if (registered.length !== sources.length) {
-    throw new TypeError(
-      "Attachment registration returned an invalid result count.",
-    );
+    throw new TypeError('Attachment registration returned an invalid result count.');
   }
-  const materialized = registered.map((attachment, index) =>
-    validateRegisteredAttachment(attachment, index),
-  );
-  return {
-    executionAttachments: materialized.map(toExecutionAttachment),
-    displayAttachments: materialized.map((attachment, index) =>
-      toDisplayAttachment(attachment, sources[index]?.sizeBytes),
-    ),
-    wireAttachments: materialized.map((attachment, index) =>
-      toWireAttachment(attachment, sources[index]?.sizeBytes),
-    ),
-    discardCreated: createDiscardCreated(
-      registration,
-      input.sessionId,
-      registered,
-    ),
-  };
+  return registered.map((attachment, index) => validateRegisteredAttachment(attachment, index));
 }
 
-export function attachmentRegistrationResponse(
-  error: AttachmentRegistrationError,
-): {
+export function attachmentRegistrationResponse(error: AttachmentRegistrationError): {
   readonly status: number;
   readonly key: string;
   readonly message: string;
 } {
-  return error.reason === "too-large"
-    ? { status: 413, key: "local_attachment_too_large", message: error.message }
-    : {
-        status: 415,
-        key: "local_attachment_unreadable",
-        message: error.message,
-      };
+  return error.reason === 'too-large'
+    ? { status: 413, key: 'local_attachment_too_large', message: error.message }
+    : { status: 415, key: 'local_attachment_unreadable', message: error.message };
+}
+
+/** Drive asset carried by a desktop attachment; the runtime never reads files through it. */
+interface DriveAssetAttachment {
+  readonly type: 'file' | 'image' | 'folder';
+  readonly fileName: string;
+  readonly mimeType?: string;
+  readonly driveNodeId: string;
+  readonly drivePath?: string;
+}
+
+interface AttachmentSource {
+  /** Local bytes to register; absent for a native Drive asset, which is reference-only. */
+  readonly registration?: LocalAttachmentRegistrationInput;
+  readonly sizeBytes?: number;
+  readonly drive?: DriveAssetAttachment;
+}
+
+/**
+ * At least one of `registered` and `drive` is present. Both are present only
+ * for a legacy `cs_` item, whose Drive facts stay display metadata.
+ */
+interface MaterializedAttachment {
+  readonly registered?: RegisteredLocalAttachment;
+  readonly sizeBytes?: number;
+  readonly drive?: DriveAssetAttachment;
+}
+
+function toAttachmentSource(input: AttachmentInput, index: number): AttachmentSource | undefined {
+  const drive = driveAssetAttachment(input, index);
+  // Any local source a caller still sends for a native asset is ignored.
+  if (drive && !isLegacyAssetNodeId(drive.driveNodeId)) {
+    return withSize({ drive }, drive.type === 'folder' ? undefined : input.meta?.sizeBytes);
+  }
+  const registration = toRegistrationSource(input, index);
+  if (!registration) return undefined;
+  return withSize(
+    { registration: registration.attachment, ...(drive ? { drive } : {}) },
+    registration.sizeBytes,
+  );
+}
+
+function driveAssetAttachment(
+  input: AttachmentInput,
+  index: number,
+): DriveAssetAttachment | undefined {
+  const driveNodeId = nonEmpty(input.local?.driveNodeId);
+  if (!driveNodeId) return undefined;
+  const drivePath = nonEmpty(input.local?.drivePath);
+  const meta: NonNullable<AttachmentInput['meta']> = input.meta ?? {};
+  const mimeType = nonEmpty(meta.mimeType);
+  const type = driveAssetType(meta.attachmentType, mimeType);
+  return {
+    type,
+    fileName: driveAssetFileName(meta.fileName, drivePath, index),
+    ...(mimeType && type !== 'folder' ? { mimeType } : {}),
+    driveNodeId,
+    ...(drivePath ? { drivePath } : {}),
+  };
+}
+
+function driveAssetType(
+  attachmentType: string | undefined,
+  mimeType: string | undefined,
+): DriveAssetAttachment['type'] {
+  if (attachmentType === 'folder') return 'folder';
+  return attachmentType === 'image' || mimeType?.startsWith('image/') ? 'image' : 'file';
+}
+
+function driveAssetFileName(
+  fileName: string | undefined,
+  drivePath: string | undefined,
+  index: number,
+): string {
+  return (
+    nonEmpty(fileName) ??
+    nonEmpty(drivePath ? posix.basename(drivePath) : undefined) ??
+    `attachment-${String(index)}`
+  );
+}
+
+function withSize<T extends object>(
+  value: T,
+  sizeBytes: number | undefined,
+): T & { readonly sizeBytes?: number } {
+  return sizeBytes !== undefined ? { ...value, sizeBytes } : value;
 }
 
 function toRegistrationSource(
   input: AttachmentInput,
   index: number,
 ):
-  | {
-      readonly attachment: LocalAttachmentRegistrationInput;
-      readonly sizeBytes?: number;
-    }
+  | { readonly attachment: LocalAttachmentRegistrationInput; readonly sizeBytes?: number }
   | undefined {
   const local = localAttachmentSource(input);
   if (!local) return undefined;
@@ -138,7 +235,7 @@ function toRegistrationSource(
   const attachment: LocalAttachmentRegistrationInput = {
     ...local,
     ...metadata,
-    filePath: local.filePath ?? "",
+    filePath: local.filePath ?? '',
   };
   return registrationSourceWithSize(attachment, input.meta?.sizeBytes);
 }
@@ -147,17 +244,13 @@ function registrationMetadata(
   input: AttachmentInput,
   index: number,
   filePath: string | undefined,
-): Pick<LocalAttachmentRegistrationInput, "type" | "fileName" | "mimeType"> {
-  const meta: NonNullable<AttachmentInput["meta"]> = input.meta ?? {};
-  const mimeType = nonEmpty(meta.mimeType) ?? "application/octet-stream";
+): Pick<LocalAttachmentRegistrationInput, 'type' | 'fileName' | 'mimeType'> {
+  const meta: NonNullable<AttachmentInput['meta']> = input.meta ?? {};
+  const mimeType = nonEmpty(meta.mimeType) ?? 'application/octet-stream';
   const fileName =
-    nonEmpty(meta.fileName) ??
-    (filePath ? basename(filePath) : `attachment-${String(index)}`);
+    nonEmpty(meta.fileName) ?? (filePath ? basename(filePath) : `attachment-${String(index)}`);
   return {
-    type:
-      meta.attachmentType === "image" || mimeType.startsWith("image/")
-        ? "image"
-        : "file",
+    type: meta.attachmentType === 'image' || mimeType.startsWith('image/') ? 'image' : 'file',
     fileName,
     mimeType,
   };
@@ -166,10 +259,7 @@ function registrationMetadata(
 function registrationSourceWithSize(
   attachment: LocalAttachmentRegistrationInput,
   sizeBytes: number | undefined,
-): {
-  readonly attachment: LocalAttachmentRegistrationInput;
-  readonly sizeBytes?: number;
-} {
+): { readonly attachment: LocalAttachmentRegistrationInput; readonly sizeBytes?: number } {
   return { attachment, ...(sizeBytes !== undefined ? { sizeBytes } : {}) };
 }
 
@@ -204,7 +294,7 @@ function validateRegisteredAttachment(
   const filePath = nonEmpty(registered.filePath);
   const dataUrl = nonEmpty(registered.dataUrl);
   if (
-    (registered.type !== "file" && registered.type !== "image") ||
+    (registered.type !== 'file' && registered.type !== 'image') ||
     (!filePath && !dataUrl) ||
     !nonEmpty(registered.fileName) ||
     !nonEmpty(registered.mimeType)
@@ -223,7 +313,21 @@ function withoutRedundantInlinePreview(
   return { ...input, dataUrl: undefined };
 }
 
-function toExecutionAttachment(
+function toExecutionAttachment(input: MaterializedAttachment): AgentHostInputAttachment {
+  // A legacy `cs_` item runs as its registered copy, without asset facts.
+  if (input.registered) return toRegisteredExecutionAttachment(input.registered);
+  const drive = input.drive!;
+  return {
+    type: drive.type,
+    fileName: drive.fileName,
+    ...(drive.mimeType ? { mimeType: drive.mimeType } : {}),
+    driveNodeId: drive.driveNodeId,
+    ...(drive.drivePath ? { drivePath: drive.drivePath } : {}),
+    ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
+  };
+}
+
+function toRegisteredExecutionAttachment(
   input: RegisteredLocalAttachment,
 ): AgentHostInputAttachment {
   return {
@@ -237,33 +341,49 @@ function toExecutionAttachment(
   };
 }
 
-function toDisplayAttachment(
-  input: RegisteredLocalAttachment,
-  sizeBytes: number | undefined,
-): UserMessageAttachment {
+function toDisplayAttachment(input: MaterializedAttachment): UserMessageAttachment {
+  const { registered, drive, sizeBytes } = input;
+  // A registered copy (validated non-empty mimeType) wins over the Drive reference.
+  const identity = registered ?? drive!;
   return {
     meta: {
-      attachmentType: input.type,
-      fileName: input.fileName,
-      mimeType: input.mimeType,
+      attachmentType: identity.type,
+      fileName: identity.fileName,
+      ...(identity.mimeType ? { mimeType: identity.mimeType } : {}),
       ...(sizeBytes !== undefined ? { sizeBytes } : {}),
     },
-    local: {
-      ...(nonEmpty(input.assetId) ? { assetId: input.assetId } : {}),
-      ...(nonEmpty(input.filePath) ? { filePath: input.filePath } : {}),
-      ...(nonEmpty(input.desktopPath)
-        ? { desktopPath: input.desktopPath }
-        : {}),
-      ...(nonEmpty(input.dataUrl) ? { dataUrl: input.dataUrl } : {}),
-    },
+    local: { ...registeredLocalRef(registered), ...driveLocalRef(drive) },
   };
 }
 
-function toWireAttachment(
-  input: RegisteredLocalAttachment,
-  sizeBytes: number | undefined,
-): AttachmentInput {
-  const display = toDisplayAttachment(input, sizeBytes);
+function registeredLocalRef(registered: RegisteredLocalAttachment | undefined): {
+  readonly assetId?: string;
+  readonly filePath?: string;
+  readonly desktopPath?: string;
+  readonly dataUrl?: string;
+} {
+  if (!registered) return {};
+  return {
+    ...(nonEmpty(registered.assetId) ? { assetId: registered.assetId } : {}),
+    ...(nonEmpty(registered.filePath) ? { filePath: registered.filePath } : {}),
+    ...(nonEmpty(registered.desktopPath) ? { desktopPath: registered.desktopPath } : {}),
+    ...(nonEmpty(registered.dataUrl) ? { dataUrl: registered.dataUrl } : {}),
+  };
+}
+
+function driveLocalRef(drive: DriveAssetAttachment | undefined): {
+  readonly driveNodeId?: string;
+  readonly drivePath?: string;
+} {
+  if (!drive) return {};
+  return {
+    driveNodeId: drive.driveNodeId,
+    ...(drive.drivePath ? { drivePath: drive.drivePath } : {}),
+  };
+}
+
+function toWireAttachment(input: MaterializedAttachment): AttachmentInput {
+  const display = toDisplayAttachment(input);
   return { meta: display.meta, local: display.local };
 }
 
@@ -294,33 +414,32 @@ function createDiscardCreated(
   };
 }
 
-function registrationFailureReason(
-  error: unknown,
-): "too-large" | "unreadable" | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const message = Reflect.get(error, "message");
-  const code = Reflect.get(error, "code");
-  if (message === "asset_too_large") return "too-large";
+/** Classifies a registration failure caused by the source itself, not by the asset store. */
+function registrationFailureReason(error: unknown): 'too-large' | 'unreadable' | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const message = Reflect.get(error, 'message');
+  const code = Reflect.get(error, 'code');
+  if (message === 'asset_too_large') return 'too-large';
   if (
-    typeof message === "string" &&
+    typeof message === 'string' &&
     [
-      "invalid_asset_data_url",
-      "asset_source_required",
-      "asset_source_not_file",
-      "asset_remote_url_invalid",
-      "asset_remote_unreadable",
+      'invalid_asset_data_url',
+      'asset_source_required',
+      'asset_source_not_file',
+      'asset_remote_url_invalid',
+      'asset_remote_unreadable',
     ].includes(message)
   ) {
-    return "unreadable";
+    return 'unreadable';
   }
-  return typeof code === "string" &&
-    ["ENOENT", "EACCES", "EPERM", "ENOTDIR", "EISDIR"].includes(code)
-    ? "unreadable"
+  return typeof code === 'string' &&
+    ['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR'].includes(code)
+    ? 'unreadable'
     : undefined;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }

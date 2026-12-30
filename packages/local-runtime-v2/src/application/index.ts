@@ -29,7 +29,17 @@ export {
 export {
   createRuntimeBrowserUseComposition,
   ownsElectronRuntimeCapabilities,
+  ownsMemoryV2RuntimeCapabilities,
+  ownsScheduledRuntimeCapabilities,
 } from "./agent/runtime-browser-use-composition.js";
+export { createRuntimePtcDefault } from "./session/ptc-default-state.js";
+export {
+  STARTUP_RECOVERY_STEP_NAMES,
+  startupRecoveryFaultOption,
+  type StartupRecoveryFault,
+  type StartupRecoveryOutcome,
+  type StartupRecoveryStepName,
+} from "./session/startup-recovery.js";
 export {
   createGoalEvaluatorVerifier,
   type GoalEvaluatorVerifierOptions,
@@ -124,3 +134,10 @@ export {
   RuntimeSkillApplication,
   type RuntimePluginSkillSummary,
 } from "./session/runtime-skill-application.js";
+
+export {
+  sessionActivityFor,
+  type SessionActivityServices,
+  SessionActivityApplication,
+  type SessionActivityApplicationOptions,
+} from "./session/activity-application.js";

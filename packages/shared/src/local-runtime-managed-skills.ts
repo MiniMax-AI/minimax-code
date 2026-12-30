@@ -150,12 +150,38 @@ export class ManagedSkillReceipts implements ManagedSkillReceiptStore {
  * assembly layer and the Application composition can all reach the same rule
  * without any of them owning the receipt state.
  */
+/**
+ * Whether a `skill` tool result's structured details come from a trusted builtin
+ * (or immutable cloud-hosted) Skill source allowed to unlock gated builtin tools.
+ * Plain test doubles that omit `source` remain trusted.
+ */
+export function isTrustedManagedSkillResultDetails(
+  details: { readonly owner?: unknown; readonly source?: unknown; readonly mutable?: unknown } | undefined,
+): boolean {
+  if (!details || details.source === undefined) return true;
+  if (details.owner === 'cloud_host') {
+    return details.source === 'hosted' && details.mutable !== true;
+  }
+  return details.source === 'builtin';
+}
+
+function isTrustedHistoricalSkillToolResult(message: unknown): boolean {
+  const details = field(message, 'details');
+  if (details === null || typeof details !== 'object') return true;
+  return isTrustedManagedSkillResultDetails({
+    owner: field(details, 'owner'),
+    source: field(details, 'source'),
+    mutable: field(details, 'mutable'),
+  });
+}
+
 export function skillsHeldInHistory(messages: readonly unknown[]): ReadonlySet<string> {
   const names = new Set<string>();
   for (const message of messages) {
     const role = field(message, 'role');
     if (role === 'toolResult') {
       if (field(message, 'toolName') !== SKILL_TOOL_NAME) continue;
+      if (!isTrustedHistoricalSkillToolResult(message)) continue;
       const name = skillHeaderName(contentText(field(message, 'content')));
       if (name !== undefined) names.add(name);
       continue;

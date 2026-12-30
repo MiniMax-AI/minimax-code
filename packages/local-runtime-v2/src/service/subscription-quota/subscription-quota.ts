@@ -95,9 +95,18 @@ export class SubscriptionQuotaClient implements SubscriptionQuotaReader, Subscri
       region: getRuntimeRegion(),
       buildEnv: getRuntimeBuildEnv(),
     };
+    const realUserID = auth?.realUserID?.trim();
+    const loginEpoch = auth?.loginEpoch?.trim();
+    const normalizedAuth = {
+      accessToken,
+      ...(realUserID ? { realUserID } : {}),
+      ...(loginEpoch ? { loginEpoch } : {}),
+      ...(auth?.authState ? { authState: auth.authState } : {}),
+    };
     const context: SubscriptionQuotaContext = {
-      ...environment,
-      auth: { ...auth, accessToken },
+      region: environment.region,
+      buildEnv: environment.buildEnv,
+      auth: normalizedAuth,
       routingHeaders: { ...this.options.routingHeadersGetter() },
     };
     const key = createHash('sha256')

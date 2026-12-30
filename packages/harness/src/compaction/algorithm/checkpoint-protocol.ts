@@ -23,8 +23,6 @@ Return only these eight Markdown sections, exactly once, in this order, with non
 ## Pending User Asks
 ## Critical Context & Relevant Files`;
 
-export const CHECKPOINT_SYSTEM_PROMPT_KEY = 'desktop-task/checkpoint/system.md';
-
 /**
  * Derives the ordered section names from the prompt's trailing heading list.
  * The last contiguous block of `## ` lines is the protocol; prose references

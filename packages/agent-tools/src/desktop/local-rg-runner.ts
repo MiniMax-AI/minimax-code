@@ -126,6 +126,8 @@ export interface RunRgOptions {
   maxStdoutLines?: number;
   /** Delimiter used to count complete stdout records without buffering unbounded output. */
   stdoutRecordSeparator?: '\n' | '\0';
+  /** Keep only complete stdout records accepted by this predicate before record/byte accounting. */
+  stdoutRecordFilter?: (record: string) => boolean;
   /** Stop the child after collecting this many complete stdout records. */
   maxStdoutRecords?: number;
 }
@@ -149,6 +151,7 @@ export function runRg(args: string[], cwd: string, opts: RunRgOptions = {}): Pro
     stdoutLineRegex,
     maxStdoutLines,
     stdoutRecordSeparator,
+    stdoutRecordFilter,
     maxStdoutRecords,
   } = opts;
   const stdoutCap = maxStdoutBytes ?? MAX_RG_STDOUT_BYTES;
@@ -223,9 +226,10 @@ export function runRg(args: string[], cwd: string, opts: RunRgOptions = {}): Pro
       if (stdoutRecordSeparator) {
         const complete = `${stdoutRecordRemainder}${text}`.split(stdoutRecordSeparator);
         stdoutRecordRemainder = complete.pop() ?? '';
+        const matched = stdoutRecordFilter ? complete.filter(stdoutRecordFilter) : complete;
         const remainingRecords =
-          maxStdoutRecords === undefined ? complete.length : maxStdoutRecords - stdoutRecords;
-        const selected = complete.slice(0, Math.max(0, remainingRecords));
+          maxStdoutRecords === undefined ? matched.length : maxStdoutRecords - stdoutRecords;
+        const selected = matched.slice(0, Math.max(0, remainingRecords));
         if (selected.length > 0) {
           appendStdout(`${selected.join(stdoutRecordSeparator)}${stdoutRecordSeparator}`);
           stdoutRecords += selected.length;
@@ -295,7 +299,21 @@ export function runRg(args: string[], cwd: string, opts: RunRgOptions = {}): Pro
       settled = true;
       if (!stdoutTruncated) handleStdoutText(stdoutDecoder.end());
       if (!stdoutTruncated && stdoutRecordSeparator && stdoutRecordRemainder.length > 0) {
-        appendStdout(stdoutRecordRemainder, false);
+        if (!stdoutRecordFilter || stdoutRecordFilter(stdoutRecordRemainder)) {
+          if (maxStdoutRecords !== undefined && stdoutRecords + 1 >= maxStdoutRecords) {
+            if (stdoutRecords < maxStdoutRecords) {
+              appendStdout(stdoutRecordRemainder, false);
+              stdoutRecords += 1;
+            }
+            if (stdoutRecords >= maxStdoutRecords) {
+              stdoutLimitReached = true;
+              stdoutTruncated = true;
+            }
+          } else {
+            appendStdout(stdoutRecordRemainder, false);
+            stdoutRecords += 1;
+          }
+        }
       } else if (!stdoutTruncated && stdoutLineRegex && stdoutRemainder.length > 0) {
         if (stdoutLineRegex.test(normalizePathLine(stdoutRemainder))) {
           appendStdout(stdoutRemainder, false);

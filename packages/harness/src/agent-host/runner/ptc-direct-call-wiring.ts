@@ -1,8 +1,8 @@
 /**
- * PTC direct-call wiring for a Turn's tool config: the run_code children the
- * model called by their real name. Split out of `local-agent-turn-runner.ts`
- * for the layout budget; the runner still owns attempt ordering and the safety
- * writer.
+ * PTC direct-call wiring for a Turn's tool config: the names a PTC Turn's
+ * catalog keeps out of the top level are answered, never run. Split out of
+ * `local-agent-turn-runner.ts` for the layout budget; the runner still owns
+ * attempt ordering and the safety writer.
  *
  * The non-PTC Tool Search `directCall` wiring lives in
  * `policy/deferred-tool-direct-call-policy.ts`, which also chains the two
@@ -16,22 +16,18 @@ import type {
   LocalRuntimeTurnToolContext,
 } from '../execution/executor.js';
 import { legacyMavisToolRefusal } from './policy/mavis-moved-refusal.js';
-import { ptcMcpInvokeRefusalTool } from '../assembly/local-turn-tool-ptc/ptc-unavailable-tools.js';
 import {
-  prepareDirectCallArguments,
-  withDirectCallArguments,
-} from './ptc/direct-call-arguments.js';
-import {
-  createDirectCallReminder,
-  type DirectCallReminder,
-} from './ptc/direct-call-reminder.js';
+  ptcHiddenToolRefusalTool,
+  ptcMcpInvokeRefusalTool,
+} from '../assembly/local-turn-tool-ptc/ptc-unavailable-tools.js';
 
 type PiRunTurnInput = RunTurnInput<LocalRuntimeTurnToolContext>;
 
 /**
- * PTC-Turn wiring for direct calls of run_code children: the resolver, and the reminder
- * hook placed after every other after-tool hook so it ends the final result. Empty when
- * the Turn has no PTC.
+ * PTC-Turn wiring for direct calls of run_code children: every name the
+ * catalog keeps inside run_code is answered with a refusal that names the
+ * program call form and runs nothing. Empty hooks: a refused call needs no
+ * after-tool reminder, because the result already says the call did not run.
  */
 export function directPtcChildCallWiring(
   input: LocalRuntimeTurnRunnerInput,
@@ -50,42 +46,30 @@ export function directPtcChildCallWiring(
           legacyMavisToolRefusal(toolCall.name, metrics, context.coordination),
       },
     };
-  const reminder = createDirectCallReminder((fields) => {
-    writePtcDirectCallEvent(context, 'ptc hidden tool reminder', fields);
-    context.ptcObserver?.directCallSettled(fields.tool, fields.tool_call_id, fields.appended);
-  });
   return {
-    input: {
-      hooks: {
-        ...input.hooks,
-        afterToolCallHook: [...(input.hooks?.afterToolCallHook ?? []), reminder.afterToolCall],
-      },
-    },
+    input: {},
     toolConfig: {
       ptcTools,
       resolveMissingTool: (toolCall) =>
-        resolveDirectPtcChildTool(toolCall, ptcTools, context, { reminder, metrics }),
+        resolveDirectPtcChildTool(toolCall, ptcTools, context, metrics),
     },
   };
 }
 
 /**
- * A run_code child the model called directly although the top-level catalog omits it runs
- * as that native tool, as it would with PTC off, after the argument repair in
- * `ptc/direct-call-arguments.ts`; the last such call of a reply gets the reminder of
- * `ptc/direct-call-reminder.ts`. The events name the tool, the call, whether the repair
- * changed the arguments and whether the reminder was appended, never argument values or content.
+ * The top-level catalog is the only place that says which names this Turn
+ * offers, so a child it omits is not a tool here: the call gets an error result
+ * naming the run_code form and nothing runs. Running it as the native tool
+ * instead made an invalid call succeed, and the successes it left in the
+ * context outweighed any reminder to use run_code afterwards. Events name the
+ * tool and the call only, never arguments or content.
  */
 function resolveDirectPtcChildTool(
   toolCall: { readonly id: string; readonly name: string; readonly arguments: unknown },
   childTools: readonly RuntimeTool[],
   context: LocalRuntimeTurnToolContext,
-  deps: {
-    readonly reminder: DirectCallReminder;
-    readonly metrics: PiTurnRunnerOptions['metricsClient'];
-  },
+  metrics: PiTurnRunnerOptions['metricsClient'],
 ): RuntimeTool | undefined {
-  const { reminder, metrics } = deps;
   const tool = childTools.find((candidate) => candidate.def.name === toolCall.name);
   if (!tool) {
     // The composite `mavis` is in no Desktop catalog, so a top-level legacy
@@ -110,24 +94,12 @@ function resolveDirectPtcChildTool(
     });
     return ptcMcpInvokeRefusalTool();
   }
-  const call = { tool: toolCall.name, tool_call_id: toolCall.id };
-  writePtcDirectCallEvent(context, 'ptc hidden tool called directly', call);
-  let prepared: { readonly repaired: boolean; readonly valid: boolean };
-  try {
-    prepared = prepareDirectCallArguments(tool, toolCall.arguments);
-  } catch {
-    // The tool's own preparation threw; Pi reports that error when it prepares the call.
-    prepared = { repaired: false, valid: false };
-  }
-  writePtcDirectCallEvent(context, 'ptc hidden tool arguments prepared', {
-    ...call,
-    repaired: prepared.repaired,
-    valid: prepared.valid,
+  writePtcDirectCallEvent(context, 'ptc hidden tool called directly', {
+    tool: toolCall.name,
+    tool_call_id: toolCall.id,
   });
-  // Before noteResolved: an invalid call is settled (and logged) inside it.
-  context.ptcObserver?.directCallResolved(toolCall.id, prepared.valid);
-  reminder.noteResolved(toolCall, prepared.valid);
-  return withDirectCallArguments(tool);
+  context.ptcObserver?.directCallRefused(toolCall.name);
+  return ptcHiddenToolRefusalTool(toolCall.name);
 }
 
 function writePtcDirectCallEvent(

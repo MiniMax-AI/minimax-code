@@ -1,5 +1,13 @@
+import { resolveAssignmentTaskSession } from './boundary/index.js';
 import { randomUUID } from 'node:crypto';
 import { backgroundTaskNotificationReceiptId } from '@mavis/agent-tools/desktop';
+import { backgroundTaskNotificationReceiptAliases } from '../background-task/index.js';
+import {
+  CLOSED_TASK_BACKGROUND_CLOSE,
+  CLOSED_TASK_BACKGROUND_OPEN,
+  CLOSED_TASK_BACKGROUND_TURN_PREFIX,
+} from '@mavis/shared/bunny-task-report';
+import { ConversationTurnRejectedError } from '@mavis/conversation-contract';
 
 import { settleInBackground } from '../../infra/async/settle.js';
 import {
@@ -12,8 +20,8 @@ import {
   sameReplyChannel,
   type TurnReplyChannel,
 } from '../channel-system/index.js';
-import type { AssignmentOptions } from './contracts.js';
-import { isTerminalEvent } from './state/origin-routing.js';
+import type { AssignmentOptions, FinishedBackgroundTask } from './contracts.js';
+import { isTerminalEvent } from './report-inbox/report-events.js';
 
 /** Task history event: a background task the task started finished after the task closed. */
 const TASK_BACKGROUND_FINISHED = 'task.background_finished' as const;
@@ -22,20 +30,17 @@ const MAX_WAKE_RETRY_MS = 60_000;
 const MAX_PENDING_OWNERS = 128;
 const MAX_PENDING_RESULTS_PER_OWNER = 64;
 
-/** The fields of a finished background task this route reads. */
-export interface FinishedBackgroundTask {
-  readonly taskId: string;
-  readonly kind: string;
-  readonly status: string;
-  readonly description?: string;
-  readonly endedAt?: number;
-  readonly outputRef?: { readonly uri?: string };
-  readonly metadata?: Record<string, unknown>;
-}
-
 type Options = Pick<
   AssignmentOptions,
-  'sessions' | 'tasks' | 'agents' | 'conversation' | 'logger' | 'events' | 'closedTaskWakeReceipts'
+  | 'sessions'
+  | 'tasks'
+  | 'agents'
+  | 'conversation'
+  | 'logger'
+  | 'remote'
+  | 'events'
+  | 'closedTaskWakeReceipts'
+  | 'inboxHand'
 > & {
   /**
    * The source a Turn of Bunny's main conversation was recorded with, so a wake
@@ -57,6 +62,23 @@ interface PendingWake {
 }
 
 export type ClosedTaskBackgroundDeliverOutcome = 'delivered' | 'deferred' | 'busy' | 'unhandled';
+
+function partitionClosedTaskResults(
+  finished: readonly FinishedBackgroundTask[],
+  closedAt: number | undefined,
+): {
+  readonly stale: readonly FinishedBackgroundTask[];
+  readonly late: readonly FinishedBackgroundTask[];
+} {
+  if (closedAt === undefined) return { stale: [], late: finished };
+  const stale: FinishedBackgroundTask[] = [];
+  const late: FinishedBackgroundTask[] = [];
+  for (const task of finished) {
+    if (task.endedAt !== undefined && task.endedAt <= closedAt) stale.push(task);
+    else late.push(task);
+  }
+  return { stale, late };
+}
 
 /** Raised from `preDelivery` when delivery needs to be checked again. */
 class ClosedTaskWakeDeferredError extends Error {
@@ -146,7 +168,10 @@ export class ClosedTaskBackgroundService {
     if (finished.length === 0) return 'unhandled';
     const assignment = await this.closedAssignment(ownerSessionId);
     if (!assignment) return 'unhandled';
-    for (const task of finished) {
+    const { stale, late } = partitionClosedTaskResults(finished, assignment.completion?.at);
+    if (stale.length > 0) await pending.onDelivered?.(stale.map((task) => task.taskId));
+    if (late.length === 0) return 'delivered';
+    for (const task of late) {
       await this.options.tasks.appendEvent(ownerSessionId, {
         type: TASK_BACKGROUND_FINISHED,
         payload: backgroundPayload(task),
@@ -154,7 +179,7 @@ export class ClosedTaskBackgroundService {
       });
     }
     const target = await this.options.agents.currentRoot(assignment.assignerAgentName);
-    const wake = { ...pending, assignment };
+    const wake = { ...pending, assignment, finished: late };
     if (await this.wake(target, wake)) return 'delivered';
     if (!this.queue(wake)) return 'busy';
     this.retryPending();
@@ -166,9 +191,10 @@ export class ClosedTaskBackgroundService {
   }
 
   private async closedAssignment(sessionId: string): Promise<SessionAssignment | undefined> {
-    if (!(await this.options.sessions.get(sessionId))) return undefined;
     const assignment = await this.options.tasks.get(sessionId);
     if (!assignment?.completion || !isAssignedByBunny(assignment)) return undefined;
+    if (!(await resolveAssignmentTaskSession(this.options, sessionId, assignment)))
+      return undefined;
     return reopensOnBackgroundResult(assignment.completion) ? undefined : assignment;
   }
 
@@ -242,14 +268,21 @@ export class ClosedTaskBackgroundService {
           await this.flushWake(target, ownerSessionId, wake);
       } catch (error) {
         this.options.logger.warn(
-          { sessionId: ownerSessionId, error: error instanceof Error ? error.message : String(error) },
+          {
+            sessionId: ownerSessionId,
+            error: error instanceof Error ? error.message : String(error),
+          },
           'Closed-task background wake failed and will be retried',
         );
       }
     }
   }
 
-  private async flushWake(target: string, ownerSessionId: string, wake: PendingWake): Promise<void> {
+  private async flushWake(
+    target: string,
+    ownerSessionId: string,
+    wake: PendingWake,
+  ): Promise<void> {
     const assignment = await this.closedAssignment(ownerSessionId);
     if (!assignment) {
       this.pending.delete(ownerSessionId);
@@ -281,35 +314,80 @@ export class ClosedTaskBackgroundService {
   }
 
   /**
+   * Filters out tasks that already have a main-conversation wake receipt or a
+   * completed delivery receipt (including retry aliases) on the child session.
+   */
+  private async filterUnreceivedFinishedTasks(
+    target: string,
+    ownerSessionId: string,
+    finished: readonly FinishedBackgroundTask[],
+  ): Promise<readonly FinishedBackgroundTask[]> {
+    const receipts = this.options.closedTaskWakeReceipts;
+    if (!receipts) return finished;
+    const legacyPrefix = `closed-task-background:${ownerSessionId}:`;
+    const clientRequestIds = finished.map((task) =>
+      backgroundTaskNotificationReceiptId(task.taskId),
+    );
+    const ownerAliasToTaskId = new Map<string, string>();
+    for (const task of finished) {
+      for (const alias of backgroundTaskNotificationReceiptAliases(task.taskId)) {
+        ownerAliasToTaskId.set(alias, task.taskId);
+      }
+    }
+    // Admission survives failed or aborted turns. Only a completed child turn suppresses a wake.
+    const [confirmed, ownerReceipts] = await Promise.all([
+      receipts.findClientRequestBindings({
+        sessionId: target,
+        clientRequestIds,
+        clientRequestIdPrefix: legacyPrefix,
+      }),
+      receipts.findClientRequestBindings({
+        sessionId: ownerSessionId,
+        clientRequestIds: [...ownerAliasToTaskId.keys()],
+        completedOnly: true,
+      }),
+    ]);
+    const received = new Set(confirmed.map(({ clientRequestId }) => clientRequestId));
+    const ownerCompletedTaskIds = new Set<string>();
+    for (const receipt of ownerReceipts) {
+      const taskId = ownerAliasToTaskId.get(receipt.clientRequestId);
+      if (taskId) ownerCompletedTaskIds.add(taskId);
+    }
+    // Older releases stored all task IDs in the primary receipt, with no per-task aliases.
+    const legacyTaskIds = new Set(
+      confirmed.flatMap(({ clientRequestId }) =>
+        clientRequestId.startsWith(legacyPrefix)
+          ? clientRequestId.slice(legacyPrefix.length).split(',')
+          : [],
+      ),
+    );
+    return finished.filter(
+      (task) =>
+        !legacyTaskIds.has(task.taskId) &&
+        !ownerCompletedTaskIds.has(task.taskId) &&
+        !received.has(backgroundTaskNotificationReceiptId(task.taskId)),
+    );
+  }
+
+  /**
    * Wakes Bunny's main conversation, unless its running Turn belongs to another
    * chat. Returns false when the wake was withheld and has to wait.
    */
   private async wake(target: string, pending: PendingWake): Promise<boolean> {
     const { ownerSessionId, assignment, readEligible } = pending;
     if (pending.finished.length === 0) return true;
-    const legacyPrefix = `closed-task-background:${ownerSessionId}:`;
-    const confirmed = await this.options.closedTaskWakeReceipts?.findClientRequestBindings({
-      sessionId: target,
-      clientRequestIds: pending.finished.map((task) => backgroundTaskNotificationReceiptId(task.taskId)),
-      clientRequestIdPrefix: legacyPrefix,
-    });
-    const received = new Set(confirmed?.map(({ clientRequestId }) => clientRequestId));
-    // Older releases stored all task IDs in the primary receipt, with no per-task aliases.
-    const legacyTaskIds = new Set(confirmed?.flatMap(({ clientRequestId }) =>
-      clientRequestId.startsWith(legacyPrefix) ? clientRequestId.slice(legacyPrefix.length).split(',') : [],
-    ));
-    const finished = pending.finished.filter((task) =>
-      !legacyTaskIds.has(task.taskId) && !received.has(backgroundTaskNotificationReceiptId(task.taskId)),
+    const finished = await this.filterUnreceivedFinishedTasks(
+      target,
+      ownerSessionId,
+      pending.finished,
     );
     if (finished.length === 0) return true;
-    const session = await this.options.sessions.get(ownerSessionId);
+    const session = await resolveAssignmentTaskSession(this.options, ownerSessionId, assignment);
     const title = session?.title?.trim() || ownerSessionId;
     const taskIds = finished.map((task) => task.taskId);
-    const names = finished.map((task) => task.description?.trim() || task.taskId);
     const replyChannel = assignment.originChannel;
-    let steered: Awaited<ReturnType<Options['conversation']['ingress']['steer']>>;
-    try {
-      steered = await this.options.conversation.ingress.steer({
+    const steer = () =>
+      this.options.conversation.ingress.steer({
         sessionId: target,
         source: 'background-task',
         // The trusted background producer keeps the origin, which marks the input as a
@@ -317,13 +395,7 @@ export class ClosedTaskBackgroundService {
         producerId: 'background-task-delivery',
         idempotencyKey: `closed-task-background:${ownerSessionId}:${[...taskIds].sort().join(',')}`,
         receiptAliases: taskIds.map(backgroundTaskNotificationReceiptId),
-        requestedTurnId: `turn_closed_task_background_${randomUUID()}`,
-        activationDisplayContent: finished
-          .map(
-            (task, index) =>
-              `Background task “${names[index]}” of closed task “${title}”: ${task.status}.`,
-          )
-          .join('\n'),
+        requestedTurnId: `${CLOSED_TASK_BACKGROUND_TURN_PREFIX}${randomUUID()}`,
         message: {
           content: renderClosedTaskBackground({
             title,
@@ -336,13 +408,6 @@ export class ClosedTaskBackgroundService {
           origin: {
             kind: 'background-task-terminal',
             taskIds,
-            // `tasks` is the display snapshot the conversation shows as a background-task
-            // notice row; without it the wake reads as a message the user typed.
-            tasks: finished.map((task, index) => ({
-              taskId: task.taskId,
-              name: names[index]!,
-              status: task.status,
-            })),
             // A task dispatched from an IM chat: this wake's final reply is also sent there.
             ...(replyChannel ? { replyChannel } : {}),
           },
@@ -364,6 +429,27 @@ export class ClosedTaskBackgroundService {
           },
         },
       });
+    let steered: Awaited<ReturnType<typeof steer>>;
+    try {
+      // The wake is the main conversation's input: written to its inbox, delivered there as before.
+      steered = this.options.inboxHand
+        ? await this.options.inboxHand.hand(
+            {
+              type: 'background_task_ended',
+              producer: 'runtime',
+              targetSessionId: target,
+              dedupeKey: `background_task_ended:${ownerSessionId}:${[...taskIds].sort().join(',')}:${randomUUID()}`,
+              payload: { taskSessionId: ownerSessionId, taskIds },
+            },
+            steer,
+            () => ({ kind: 'done' }),
+            // The conversation's refusal, and a wake withheld for now (another chat's Turn, or
+            // results not yet readable), are answers, as before; any other error is tried again.
+            (error) =>
+              error instanceof ConversationTurnRejectedError ||
+              error instanceof ClosedTaskWakeDeferredError,
+          )
+        : await steer();
     } catch (error) {
       if (error instanceof ClosedTaskWakeDeferredError) return false;
       throw error;
@@ -461,13 +547,13 @@ export function renderClosedTaskBackground(input: {
     ? [input.completion.state, input.completion.reason].filter(Boolean).join(', ')
     : 'closed';
   return [
-    '<closed-task-background-finished>',
+    CLOSED_TASK_BACKGROUND_OPEN,
     `Task "${escapeXml(input.title)}" (session_id="${escapeXml(input.taskSessionId)}") was already closed (${escapeXml(closure)}) when these background tasks it started finished:`,
     ...input.finished.map((task) => `  ${renderTask(task)}`),
     'The task stays closed: the result is recorded in its task history and nothing ran in the task session.',
     "Read a background command's result from its output_file, and a background subagent's reply with the session_messages tool on its session_id.",
     'Decide yourself whether to tell the user, send the task more work, or say nothing.',
-    '</closed-task-background-finished>',
+    CLOSED_TASK_BACKGROUND_CLOSE,
   ].join('\n');
 }
 

@@ -43,7 +43,8 @@ async function main(): Promise<void> {
     const { runTuiCli } = await import('./cli/main.js');
     await runTuiCli({
       allowStartupEnvironmentSelection: internalPackage,
-      exposeBunny: internalPackage,
+      // Every distribution ships the Bunny Agent, so the shortcut is never package-gated.
+      exposeBunny: true,
     });
   } finally {
     prefixProcess.remove();

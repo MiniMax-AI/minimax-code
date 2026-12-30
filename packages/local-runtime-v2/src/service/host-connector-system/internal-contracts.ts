@@ -32,6 +32,8 @@ export interface ConnectorGatewayOptions {
         readonly accessToken?: string;
         readonly realUserID?: string;
         readonly authState?: 'pending' | 'authenticated' | 'logged_out';
+        /** 封控状态服务叠加到登录态上的标记；网关在每次使用凭据时读它。 */
+        readonly accountHold?: { readonly endAt: number };
       }
     | undefined;
   readonly audit?: ConnectorAudit;

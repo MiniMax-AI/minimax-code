@@ -1,4 +1,4 @@
-import { answeredGetLoad, MainFrameNavigationPending } from './browser-main-frame-load.js';
+import { MainFrameNavigationPending, pendingGetLoad } from './browser-main-frame-load.js';
 import { asString, cdp, isRecord, type BrowserSessionState } from './browser-state.js';
 import type { BrowserTransportEvent } from './browser-transport.js';
 
@@ -117,13 +117,15 @@ const NAVIGATION_COMMAND_MARGIN_MS = 1_000;
 
 /**
  * Sends Page.navigate or Page.reload. Page.navigate does not answer until the
- * new document commits, so on a page whose server answers a GET (a redirect,
- * or the response of a slow page) but delivers the document late, the command
- * used to run into its deadline, and the recovery reset the connection and
- * stopped the load. When such an answered GET load is still pending shortly
- * before the command deadline (or `budgetMs`), this throws
- * MainFrameNavigationPending instead; the browser keeps loading. Any other
- * outcome is the command's own.
+ * new document commits, so on a slow page (a forum page whose server took
+ * 40 s to answer the GET, or answered a redirect and delivered the document
+ * late) the command used to run into its deadline, and the recovery reset the
+ * connection and stopped the load. When a GET load is still pending shortly
+ * before the command deadline, this settles the command (the browser keeps
+ * loading) and waits for the commit with browser-side events until `budgetMs`
+ * ends: a commit returns as the command would (no errorText), a load still
+ * pending then throws MainFrameNavigationPending. Nothing is resubmitted by
+ * leaving a GET loading. Any other outcome is the command's own.
  */
 export async function sendMainFrameNavigationCommand<T>(
   state: BrowserSessionState,
@@ -131,6 +133,7 @@ export async function sendMainFrameNavigationCommand<T>(
   params: Record<string, unknown>,
   budgetMs: number,
 ): Promise<T> {
+  const startedAt = Date.now();
   const commandTimeoutMs = state.commandTimeoutMs;
   const decideAfterMs = Math.max(
     1,
@@ -155,13 +158,15 @@ export async function sendMainFrameNavigationCommand<T>(
       }),
     ]);
     if (settled) return settled.value;
-    const load = answeredGetLoad(state.mainFrameLoad?.pending);
-    if (load) {
-      // Settles the command here only; Chromium goes on loading the page.
-      abort.abort();
-      throw new MainFrameNavigationPending(load);
-    }
-    return await command;
+    const mainFrameLoad = state.mainFrameLoad;
+    if (!mainFrameLoad || !pendingGetLoad(mainFrameLoad.pending)) return await command;
+    // Settles the command here only; Chromium goes on loading the page.
+    abort.abort();
+    await mainFrameLoad.waitForCommit(budgetMs - (Date.now() - startedAt), state.commandSignal);
+    if (state.commandSignal?.aborted) return await command;
+    const still = mainFrameLoad.pending;
+    if (still) throw new MainFrameNavigationPending(still);
+    return {} as T;
   } finally {
     clearTimeout(timer);
     state.commandSignal?.removeEventListener('abort', forwardAbort);

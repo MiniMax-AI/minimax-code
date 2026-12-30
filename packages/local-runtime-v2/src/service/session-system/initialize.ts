@@ -1,5 +1,4 @@
 import { PeekContextService, StaleCompactionMessageRepair } from './messages/index.js';
-import type { PromptSnapshotSource } from '@mavis/agent-runtime';
 import { initializeSessionDiffCapability, type SessionDiffService } from './diffs/index.js';
 import {
   RootArchiveTitleService,
@@ -14,6 +13,11 @@ import {
 import type { CommittedQueueCapability, QueueCommittedFactSink } from './queue/index.js';
 import type { SessionSystemOwner } from './owner.js';
 import type { SessionConversationFactSink } from './agent-projection.js';
+import {
+  ConnectorMediaClient,
+  SessionMediaIdentityService,
+  type MediaIdentityCloudOptions,
+} from './media-identity/index.js';
 
 export * from './sessions/repo/drizzle.js';
 export * from './sessions/representation/canonical-history.js';
@@ -54,6 +58,8 @@ export interface SessionSystemExternalPorts {
   readonly goals: {
     deleteSession(sessionId: string): Promise<void>;
   };
+  /** Cloud access for mapping local generated media to Drive nodes; omitted keeps local identity only. */
+  readonly mediaIdentityCloud?: MediaIdentityCloudOptions;
 }
 
 export interface InitializeSessionApplicationSystemOptions {
@@ -65,10 +71,12 @@ export interface InitializeSessionApplicationSystemOptions {
   readonly canvas: {
     deleteSession(sessionId: string): Promise<void>;
   };
+  /** Owner of private PPT preview snapshot files; omitted when the host has none. */
+  readonly pptPreview?: {
+    deleteSession(sessionId: string): Promise<void>;
+  };
   readonly compatibility: SessionSystemExternalPorts;
   readonly archiveTitleModel: RootArchiveTitleModel;
-  /** Optional shared source for direct title-generation model calls. */
-  readonly promptSnapshots?: PromptSnapshotSource;
   readonly maintenance: SessionMaintenanceGuard;
   readonly facts: SessionApplicationFactPorts;
   readonly processStartedAtMs: number;
@@ -76,6 +84,7 @@ export interface InitializeSessionApplicationSystemOptions {
 }
 
 export interface InitializedSessionApplicationSystem {
+  readonly sideChats: SessionSystemOwner['sideChats'];
   readonly repositories: SessionSystemOwner['repositories'];
   readonly session: {
     readonly query: SessionSystemOwner['sessions']['query'];
@@ -94,6 +103,8 @@ export interface InitializedSessionApplicationSystem {
     readonly peekContext: PeekContextService;
   };
   readonly files: SessionSystemOwner['files'];
+  readonly artifactCatalog: SessionSystemOwner['artifactCatalog'];
+  readonly mediaIdentity?: SessionMediaIdentityService;
   readonly usage: SessionSystemOwner['usage']['service'];
   readonly queryCollapse: SessionSystemOwner['queryCollapse']['state'];
   readonly root: {
@@ -103,6 +114,7 @@ export interface InitializedSessionApplicationSystem {
   };
   readonly diff: SessionDiffService;
   readonly queue: {
+    readonly facts: SessionSystemOwner['queue']['facts'];
     readonly committed: Pick<
       CommittedQueueCapability,
       | 'requireMutableSession'
@@ -133,6 +145,7 @@ export interface InitializedSessionApplicationSystem {
     readonly deleteQueryCollapse: (sessionId: string) => Promise<void>;
     readonly removePin: (sessionId: string) => Promise<void>;
     readonly markLegacyMigrationDeleted: (sessionId: string) => Promise<void>;
+    readonly deletePptPreview: (sessionId: string) => Promise<void>;
   };
 }
 
@@ -177,13 +190,10 @@ export function initializeSessionApplicationSystem(
         }),
     },
     model: options.archiveTitleModel,
-    ...(options.promptSnapshots ? { promptSnapshots: options.promptSnapshots } : {}),
     ...(options.facts.archiveTitle ? { facts: options.facts.archiveTitle } : {}),
     ...(options.locale ? { locale: options.locale } : {}),
   });
   const cleanup = {
-    deleteAssignment: async (sessionId: string) => { await owner.repositories.assignmentCleanup?.deleteForSession(sessionId); },
-    deletePptPreview: async () => undefined,
     deleteCanvas: (sessionId: string) => options.canvas.deleteSession(sessionId),
     deleteArtifacts: (sessionId: string, artifactOptions?: { readonly preserveUsage?: boolean }) =>
       owner.artifacts.deleteSession(sessionId, artifactOptions),
@@ -194,16 +204,21 @@ export function initializeSessionApplicationSystem(
       options.compatibility.channelBindings.deleteSession(sessionId),
     deleteQuestionnaires: (sessionId: string) =>
       options.compatibility.questionnaires.deleteSession(sessionId),
+    deleteAssignment: async (sessionId: string) => {
+      await owner.repositories.assignmentCleanup.deleteForSession(sessionId);
+    },
     deletePermissions: (sessionId: string) =>
       options.compatibility.permissions.deleteSession(sessionId),
     deleteGoal: (sessionId: string) => options.compatibility.goals.deleteSession(sessionId),
     deleteQueryCollapse: (sessionId: string) => owner.queryCollapse.state.deleteSession(sessionId),
     removePin: (sessionId: string) => options.pin.removeSession(sessionId),
     markLegacyMigrationDeleted: (sessionId: string) => owner.legacy.markDeleted(sessionId),
+    deletePptPreview: async (sessionId: string) => options.pptPreview?.deleteSession(sessionId),
   };
 
   return {
     repositories: owner.repositories,
+    sideChats: owner.sideChats,
     session: {
       query: owner.sessions.query,
       lifecycle,
@@ -216,6 +231,7 @@ export function initializeSessionApplicationSystem(
             records: owner.sessions.records,
             cleanup,
             facts: options.facts.session,
+            sideChats: owner.sideChats,
           }),
       },
     },
@@ -228,6 +244,15 @@ export function initializeSessionApplicationSystem(
       peekContext,
     },
     files: owner.files,
+    artifactCatalog: owner.artifactCatalog,
+    mediaIdentity: options.compatibility.mediaIdentityCloud
+      ? new SessionMediaIdentityService({
+          sessions: owner.repositories.sessions,
+          messages: owner.repositories.messages,
+          history: owner.canonicalHistory,
+          cloud: new ConnectorMediaClient(options.compatibility.mediaIdentityCloud),
+        })
+      : undefined,
     usage: owner.usage.service,
     queryCollapse: owner.queryCollapse.state,
     root: {
@@ -237,6 +262,7 @@ export function initializeSessionApplicationSystem(
     },
     diff: initializeSessionDiffCapability(owner.repositories.sessions),
     queue: {
+      facts: owner.queue.facts,
       committed: owner.queue.committed,
     },
     stream: owner.stream,

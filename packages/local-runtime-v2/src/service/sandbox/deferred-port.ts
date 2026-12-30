@@ -1,5 +1,7 @@
+import type { ShellConfig } from '@earendil-works/pi-coding-agent/shell';
 import {
   createLocalBashOperations,
+  prewarmWindowsJobHost,
   type BashOperations,
 } from '@earendil-works/pi-coding-agent/tools';
 import type {
@@ -8,8 +10,12 @@ import type {
 } from '@mavis/agent-tools/desktop';
 import { nestedRuntimeGuardEnv } from '@mavis/shared/nested-runtime-guard';
 
+import { settleInBackground } from '../../infra/async/settle.js';
 import { initializeLocalBackgroundBashExecutor } from '../background-bash/index.js';
-import type { DeferredLocalSandboxBashOperationsFactory } from './contracts.js';
+import type {
+  DeferredLocalSandboxBashOperationsFactory,
+  SessionShellBinding,
+} from './contracts.js';
 import type {
   LocalSandboxService,
   SandboxInvocationLease,
@@ -18,6 +24,14 @@ import type {
 import { SandboxError } from './sandbox-errors.js';
 import { sandboxErrorOutcome } from './observability/invocation-trace.js';
 import type { SandboxInvocationOutcome } from './observability/contracts.js';
+import {
+  HEAVY_COMMAND_ADMISSION_WAIT_SYMBOL,
+  type HeavyCommandSignalWaitMetadata,
+} from '../background-task/index.js';
+import {
+  HeavyCommandMemoryGate,
+  sharedHeavyCommandMemoryGate,
+} from './admission/heavy-command-memory-gate.js';
 
 /**
  * Bridges the V1 tool graph constructed before the V2 service owner is ready.
@@ -27,11 +41,26 @@ export function createDeferredLocalSandboxBashOperationsFactory(
   desiredEnabled: () => boolean,
   /** Carries the runtime's PATH shims into background bash; see ensureRmShim. */
   envPolicy: LocalBashEnvPolicySource,
+  getSkipParentDeathGuard: () => boolean = () => false,
 ): DeferredLocalSandboxBashOperationsFactory {
   let current: LocalSandboxBashOperationsFactory | undefined;
-  const fallback = createUnavailableSandboxBashOperationsFactory(desiredEnabled);
+  const fallback = createUnavailableSandboxBashOperationsFactory(
+    desiredEnabled,
+    (id) => port.resolveShell(id),
+    getSkipParentDeathGuard,
+  );
   let executor: ReturnType<typeof initializeLocalBackgroundBashExecutor>;
+  let resolveShell: ((id: string) => Promise<SessionShellBinding | undefined>) | undefined;
   const port: DeferredLocalSandboxBashOperationsFactory = {
+    bindShellResolver: (resolve) => {
+      resolveShell = resolve;
+    },
+    resolveShell: async (id) => {
+      if (process.platform !== 'win32') return undefined;
+      const shell = await resolveShell?.(id);
+      if (!shell) throw new Error('AGENT_SHELL_UNAVAILABLE: Session shell is not bound');
+      return shell;
+    },
     create: (input) => (current ?? fallback).create(input),
     execute: (input) => executor.execute(input),
     bind: (factory) => {
@@ -45,6 +74,8 @@ export function createDeferredLocalSandboxBashOperationsFactory(
 /** Temporary owner adapter until the concrete operation factory is wired. */
 function createUnavailableSandboxBashOperationsFactory(
   effectiveEnabled: () => boolean,
+  resolveShell: (id: string) => Promise<SessionShellBinding | undefined>,
+  getSkipParentDeathGuard: () => boolean,
 ): LocalSandboxBashOperationsFactory {
   return {
     create: (input) => {
@@ -56,15 +87,25 @@ function createUnavailableSandboxBashOperationsFactory(
         );
       }
       const nativeOperations = createLocalBashOperations({
-        parentDeathGuard: input.identity.operationClass !== 'direct_foreground',
+        parentDeathGuard:
+          input.identity.operationClass !== 'direct_foreground' && !getSkipParentDeathGuard(),
       });
       // Unbound and disabled still has to report admission, or a background
       // task started through this fallback would stay `queued` forever.
       return {
         separatesOutputStreams: nativeOperations.separatesOutputStreams,
         exec: async (command, cwd, options) => {
+          const shell = await resolveShell(input.identity.sessionId);
+          const operations = shell
+            ? createLocalBashOperations({
+                shellConfig: toShellConfig(shell),
+                parentDeathGuard:
+                  input.identity.operationClass !== 'direct_foreground' &&
+                  !getSkipParentDeathGuard(),
+              })
+            : nativeOperations;
           await input.onPreflightComplete?.();
-          return nativeOperations.exec(command, cwd, options);
+          return operations.exec(command, cwd, options);
         },
       };
     },
@@ -74,33 +115,80 @@ function createUnavailableSandboxBashOperationsFactory(
 /** Build the single operations path shared by all local Bash operation classes. */
 export function createSandboxBashOperationsFactory(
   service: Pick<LocalSandboxService, 'beginInvocation'>,
+  resolveShell: ((id: string) => Promise<SessionShellBinding | undefined>) | undefined = undefined,
+  getSkipParentDeathGuard: () => boolean = () => false,
+  memoryGate: HeavyCommandMemoryGate = sharedHeavyCommandMemoryGate,
 ): LocalSandboxBashOperationsFactory {
+  if (process.platform === 'win32' && process.env.MAVIS_WIN_JOB_HOST_PATH?.trim()) {
+    settleInBackground(prewarmWindowsJobHost());
+  }
   return {
     create: (input) => {
       const nativeOperations = createLocalBashOperations({
-        parentDeathGuard: input.identity.operationClass !== 'direct_foreground',
+        parentDeathGuard:
+          input.identity.operationClass !== 'direct_foreground' && !getSkipParentDeathGuard(),
       });
       return {
         separatesOutputStreams: nativeOperations.separatesOutputStreams,
         exec: async (command, cwd, options) => {
-          const lease = await service.beginInvocation({
-            identity: input.identity,
-            workspaceRoot: input.workspaceRoot,
-            cwd,
-          });
-          return executeObserved({
-            nativeOperations,
-            lease,
-            command,
-            cwd,
-            options,
-            ...(input.onPreflightComplete
-              ? { onPreflightComplete: input.onPreflightComplete }
-              : {}),
-          });
+          const shell = await resolveShell?.(input.identity.sessionId);
+          const operations = shell
+            ? createLocalBashOperations({
+                shellConfig: toShellConfig(shell),
+                parentDeathGuard:
+                  input.identity.operationClass !== 'direct_foreground' &&
+                  !getSkipParentDeathGuard(),
+              })
+            : nativeOperations;
+          const waitMeta = options.signal
+            ? (Reflect.get(options.signal, HEAVY_COMMAND_ADMISSION_WAIT_SYMBOL) as
+                | HeavyCommandSignalWaitMetadata
+                | undefined)
+            : undefined;
+          waitMeta?.beginAdmissionWait();
+          let gatePermit: Awaited<ReturnType<HeavyCommandMemoryGate['acquire']>>;
+          try {
+            gatePermit = await memoryGate.acquire({
+              command,
+              identity: input.identity,
+              signal: options.signal,
+            });
+          } finally {
+            waitMeta?.endAdmissionWait();
+          }
+          try {
+            const lease = await service.beginInvocation({
+              identity: input.identity,
+              workspaceRoot: input.workspaceRoot,
+              ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
+              cwd,
+            });
+            return await executeObserved({
+              nativeOperations: operations,
+              lease,
+              command,
+              cwd,
+              options,
+              ...(input.onPreflightComplete
+                ? { onPreflightComplete: input.onPreflightComplete }
+                : {}),
+            });
+          } finally {
+            gatePermit.release();
+          }
         },
       };
     },
+  };
+}
+
+/** Preserve the validated family instead of inferring it again from the executable name. */
+function toShellConfig(shell: SessionShellBinding): ShellConfig {
+  const types = { 'git-bash': 'bash', 'windows-powershell': 'powershell', pwsh: 'pwsh' } as const;
+  return {
+    shell: shell.executablePath,
+    type: types[shell.family],
+    args: shell.family === 'git-bash' ? ['-c'] : ['-NoProfile', '-NonInteractive', '-Command'],
   };
 }
 
@@ -130,15 +218,10 @@ async function executeObserved(
     wrapped = await wrapInvocation(input, signal);
     await input.onPreflightComplete?.();
     lease.trace.stage('exec.requested');
-    const baseEnv = wrapped?.env ?? options.env;
-    const childEnv =
-      lease.sandboxed && lease.filesystemMode === 'delete_guard'
-        ? { ...baseEnv, ...nestedRuntimeGuardEnv() }
-        : baseEnv;
     const result = await nativeOperations.exec(wrapped?.command ?? command, cwd, {
       ...options,
       signal,
-      env: childEnv,
+      env: resolveChildEnv(input, wrapped),
       onProcessEvent: processFacts.observe,
     });
     outcome = exitOutcome(result.exitCode);
@@ -152,6 +235,25 @@ async function executeObserved(
   } finally {
     await lease.finish(wrapped?.handle, outcome);
   }
+}
+
+/**
+ * Environment handed to the managed Bash child.
+ *
+ * The bash tool's spawnHook already applied the runtime boundary strip before
+ * `exec` was called, so adding the parent marker here — the last writer of the
+ * child environment — is what makes it unforgeable from inherited env.
+ * Restricted to the effective `delete_guard` cage: that is the only mode where
+ * the child can create the nested Runtime's lock/ownership files without being
+ * able to remove them again.
+ */
+function resolveChildEnv(
+  input: ObservedExecutionInput,
+  wrapped: Awaited<ReturnType<SandboxInvocationLease['backend']['wrap']>> | undefined,
+): NodeJS.ProcessEnv | undefined {
+  const base = wrapped?.env ?? input.options.env;
+  if (!input.lease.sandboxed || input.lease.filesystemMode !== 'delete_guard') return base;
+  return { ...base, ...nestedRuntimeGuardEnv() };
 }
 
 async function wrapInvocation(input: ObservedExecutionInput, signal?: AbortSignal) {

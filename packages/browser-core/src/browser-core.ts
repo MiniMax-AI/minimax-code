@@ -39,9 +39,9 @@ import {
   BROWSER_SCRIPT_CLEANUP_BUDGET_MS,
   BROWSER_SCRIPT_MAX_CODE_BYTES,
   BrowserScriptRun,
-  deliverInputRelease,
   stopPageExecution,
 } from './browser-script.js';
+import { BrowserHeldInput, deliverInputRelease } from './browser-held-input.js';
 import { BrowserDocumentResponseTracker } from './browser-document-response.js';
 import {
   BrowserMainFrameLoad,
@@ -52,7 +52,12 @@ import {
   waitStillLoadingResult,
   type BrowserPendingMainFrameLoad,
 } from './browser-main-frame-load.js';
-import { isBrowserOperationInterruption, withTimeout } from './operation-timeout.js';
+import { FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS } from './browser-action-artifacts.js';
+import {
+  browserOperationInterruptionCode,
+  isBrowserOperationInterruption,
+  withTimeout,
+} from './operation-timeout.js';
 import {
   aimAtProbe,
   probeBrowserClickTarget,
@@ -166,6 +171,8 @@ export interface BrowserCoreSessionOptions {
 /** How a program op replaces an action inside the session gate. */
 interface ProgramGateRun {
   readonly timeoutMs: number;
+  /** The op waits for a pending load itself (page.url() and page.title() answer during one). */
+  readonly runsDuringLoad?: boolean;
   run(): Promise<unknown>;
 }
 
@@ -258,6 +265,11 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     () => this.mainFrameLoad.pending !== undefined,
   );
   private readonly programOps: BrowserProgramOps;
+  /**
+   * The keyboard and mouse of Browser programs on this page: keys and buttons
+   * a program holds across its ops, released by its `releaseInput` op.
+   */
+  private readonly programInput: BrowserHeldInput;
 
   constructor(transport: BrowserTransport, options: BrowserCoreSessionOptions = {}) {
     super(options.clipboardProvider);
@@ -294,6 +306,12 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
       () => this.jsDialogs.current() !== null || this.jsDialogs.awaitingUser(),
     );
     this.documentResponses = new BrowserDocumentResponseTracker(transport);
+    this.programInput = new BrowserHeldInput(this.state, (method, params) =>
+      this.state.transport.send(method, params, undefined, {
+        ...(this.state.commandSignal ? { signal: this.state.commandSignal } : {}),
+        ...(this.state.commandTimeoutMs ? { timeoutMs: this.state.commandTimeoutMs } : {}),
+      }),
+    );
     this.programOps = new BrowserProgramOps(this.programHost());
     this.navigationEventDisposer = transport.onEvent((event) => {
       this.jsDialogs.observeTransportEvent(event);
@@ -339,8 +357,24 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     const state = this.state;
     return {
       state,
-      dispatchMouse: (x, y, type, extra) => this.dispatchMouse(state, x, y, type, extra),
-      dispatchKey: (key, modifiers) => this.dispatchKey(state, key, modifiers),
+      input: this.programInput,
+      // A locator click or hover moves the real pointer, and keys a program
+      // holds (Shift, a movement key) apply to it. A wheel is only anchored at
+      // its point (mouse.wheel without one uses a corner) and moves nothing.
+      dispatchMouse: (x, y, type, extra) => {
+        if (type === 'mousePressed') {
+          this.programInput.assertButtonNotHeld(
+            typeof extra?.button === 'string' ? extra.button : 'left',
+          );
+        }
+        if (type !== 'mouseWheel') this.programInput.notePointer(x, y);
+        return this.dispatchMouse(state, x, y, type, {
+          modifiers: this.programInput.modifiers,
+          buttons: this.programInput.buttons,
+          ...extra,
+        });
+      },
+      dispatchKey: (key, modifiers) => this.programInput.press(key, modifiers),
       enableNetworkForSubmit: () => this.enableNetworkForSubmit(),
       query: (input) => this.query(state, input),
       inspect: (input) => this.inspect(state, input),
@@ -472,6 +506,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    // A single step moves the real pointer without telling the programs' input:
+    // the next program's mouse.down must not press where an earlier program left it.
+    this.programInput.forgetPointer();
     return this.runGated(action, input, signal);
   }
 
@@ -512,6 +549,7 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
             )
           : await this.runGated(action, programGateInput(op, target), signal, {
               timeoutMs: programGateTimeout(op),
+              ...(op.op === 'url' || op.op === 'title' ? { runsDuringLoad: true } : {}),
               run: () => {
                 this.state.keyboardContinuationTarget = undefined;
                 return this.programOps.run(op);
@@ -646,7 +684,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
       if (dialogOutcome !== undefined) return dialogOutcome;
       await this.settleAbandonedAction();
       const reopenedDialog = this.jsDialogs.current();
-      if (reopenedDialog) return browserJsDialogActiveResult(reopenedDialog, action);
+      if (reopenedDialog && action !== INPUT_RELEASE_ACTION) {
+        return browserJsDialogActiveResult(reopenedDialog, action);
+      }
       // The abort listener is added below; a cancellation during the awaits
       // above would otherwise be lost and the action would run on.
       if (signal?.aborted) throw new Error('ABORTED: Browser action was cancelled');
@@ -696,6 +736,11 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     this.state.commandTimeoutMs = Math.min(this.commandTimeoutMs, timeoutMs);
     this.state.actionDeadlineAt = Date.now() + timeoutMs;
     const recoveryGeneration = this.state.cdpHelper.getInterruptionRecoveryState().generation;
+    // A screenshot (also the host's automatic one after an action) never writes: when it is cut
+    // off, the page keeps loading and the connection stays, and the late image is dropped. A
+    // reset would detach in the middle of the capture (over the Chrome extension that left a
+    // full-page capture's enlarged layout on the page).
+    const captureOnly = action === 'screenshot';
     this.documentResponses.beginAction();
 
     const abortResult = new Promise<never>((_resolve, reject) => {
@@ -711,7 +756,12 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
           // server already answered (a submit's 302, or the new document
           // arriving) is the result of an earlier write; stopping it would
           // leave the submitted form on screen as if nothing happened.
-          if (!dialogInterrupted && !this.jsDialogs.current() && !this.mainFrameLoad.answered) {
+          if (
+            !captureOnly &&
+            !dialogInterrupted &&
+            !this.jsDialogs.current() &&
+            !this.mainFrameLoad.answered
+          ) {
             void this.state.transport.stopLoading().catch(() => undefined);
           }
           reject(
@@ -734,8 +784,11 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     let writePage: { url?: string; targetLabel?: string } | undefined;
     // A CSS selector sent as `ref` that names one element runs as that selector.
     let targetInterpretation: BrowserTargetInterpretation | undefined;
-    const dialogOpening = this.jsDialogs.watchOpening();
-    const dialogResult = dialogOpening.promise.then((dialog) => ({ dialog }));
+    const dialogOpening =
+      action === INPUT_RELEASE_ACTION ? undefined : this.jsDialogs.watchOpening();
+    const dialogResult = dialogOpening
+      ? dialogOpening.promise.then((dialog) => ({ dialog }))
+      : new Promise<never>(() => undefined);
     try {
       if (BROWSER_WRITE_ACTIONS[action] === true) {
         const repeated = this.writes.repeatedBy(action, input);
@@ -754,7 +807,9 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
       const runsDuringLoad =
         NAVIGATION_ACTIONS[action] === true ||
         waitKind === 'timeout' ||
-        (program !== undefined && action === 'wait_for');
+        // Lifting a held key or button is browser-side input: never kept waiting.
+        action === INPUT_RELEASE_ACTION ||
+        (program !== undefined && (action === 'wait_for' || program.runsDuringLoad === true));
       if (!runsDuringLoad && this.mainFrameLoad.pending) {
         // Renderer commands wait for the pending commit; wait for it here with
         // browser-side events instead, and report a page that is still
@@ -881,7 +936,7 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
         // reconnect would lose the dialog, so leave the connection as is.
         dialogInterrupted = true;
         if (actionResult) this.abandonedAction = actionResult;
-        this.state.pendingInputRelease = undefined;
+        if (action !== INPUT_RELEASE_ACTION) this.state.pendingInputRelease = undefined;
         this.state.pageUnresponsive = undefined;
         this.invalidate(this.state);
         if (signal?.aborted) throw error;
@@ -917,7 +972,12 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
       // action timer fires. Either interruption leaves an already-sent CDP
       // side effect uncertain, so never release the action gate until the
       // connection has been reset or the session has been poisoned.
-      if (controller.signal.aborted || isBrowserOperationInterruption(error)) {
+      const skipCaptureConnectionReset =
+        captureOnly && browserOperationInterruptionCode(error) !== 'BROWSER_TRANSPORT_CLOSED';
+      if (
+        (controller.signal.aborted || isBrowserOperationInterruption(error)) &&
+        !skipCaptureConnectionReset
+      ) {
         if (!controller.signal.aborted && !this.mainFrameLoad.answered) {
           void this.state.transport.stopLoading().catch(() => undefined);
         }
@@ -951,10 +1011,24 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
           ? recovered && (await stopPageExecution(this.state))
           : true;
         this.poisoned = !recovered || !settled || !released || !responsive;
+      } else if (
+        skipCaptureConnectionReset &&
+        this.state.captureScreenshot !== undefined &&
+        (controller.signal.aborted || isBrowserOperationInterruption(error))
+      ) {
+        // A provider screenshot hook (Electron full-page scroll-stitching) may
+        // temporarily scroll the live page; keep the session gate held until
+        // its cleanup finishes, without resetting the CDP connection.
+        const settled = await this.settleInterruptedOperation(
+          startResult,
+          actionResult,
+          this.commandTimeoutMs,
+        );
+        if (!settled) this.poisoned = true;
       }
       throw error;
     } finally {
-      dialogOpening.cancel();
+      dialogOpening?.cancel();
       clearTimeout(timer);
       signal?.removeEventListener('abort', forwardAbort);
       this.state.commandSignal = undefined;
@@ -975,6 +1049,8 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
     action: string,
     input: Record<string, unknown>,
   ): Promise<unknown> {
+    // Lifting held keys or mouse buttons is browser-side input cleanup; a dialog must not trap them down.
+    if (action === INPUT_RELEASE_ACTION) return undefined;
     if (action === 'get_js_dialog') {
       const dialog = this.jsDialogs.current();
       return {
@@ -1635,6 +1711,13 @@ export class BrowserCoreSession extends BrowserExtendedActionSupport {
   }
 }
 
+/**
+ * The gate action of an op that only lifts held input (keyUp, mouseUp,
+ * releaseInput): no write record, so it is never refused as a repeat, and it
+ * does not wait for a pending load.
+ */
+const INPUT_RELEASE_ACTION = 'release_input';
+
 /** The Browser action whose rules (dialogs, pending loads, write record) an op follows. */
 const PROGRAM_GATE_ACTION: Readonly<Record<Exclude<ProgramOp['op'], 'networkCheckpoint'>, string>> =
   {
@@ -1644,6 +1727,7 @@ const PROGRAM_GATE_ACTION: Readonly<Record<Exclude<ProgramOp['op'], 'networkChec
     click: 'click',
     dblclick: 'double_click',
     hover: 'hover',
+    scrollIntoView: 'scroll',
     check: 'check',
     uncheck: 'uncheck',
     fill: 'fill',
@@ -1656,6 +1740,8 @@ const PROGRAM_GATE_ACTION: Readonly<Record<Exclude<ProgramOp['op'], 'networkChec
     waitFor: 'wait_for',
     waitForResponse: 'wait',
     observe: 'inspect',
+    consoleMessages: 'query',
+    networkRequests: 'query',
     url: 'query',
     title: 'query',
     screenshot: 'screenshot',
@@ -1664,6 +1750,11 @@ const PROGRAM_GATE_ACTION: Readonly<Record<Exclude<ProgramOp['op'], 'networkChec
     mouseMove: 'hover',
     mouseWheel: 'scroll',
     evaluate: 'evaluate',
+    keyDown: 'press_key',
+    mouseDown: 'click',
+    keyUp: INPUT_RELEASE_ACTION,
+    mouseUp: INPUT_RELEASE_ACTION,
+    releaseInput: INPUT_RELEASE_ACTION,
   };
 
 /**
@@ -1684,7 +1775,9 @@ function programGateTimeout(op: ProgramOp): number {
         op.op === 'waitFor' ||
         op.op === 'waitForResponse'
           ? 30_000
-          : 5_000));
+          : op.op === 'screenshot' && op.fullPage === true
+            ? FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS
+            : 5_000));
   return Math.min(MAX_ACTION_TIMEOUT_MS, inner + PENDING_LOAD_WAIT_MS + PROGRAM_GATE_MARGIN_MS);
 }
 
@@ -1695,7 +1788,8 @@ function programGateInput(op: ProgramOp, target: string | undefined): Record<str
   }
   const locatorInput = target ? { selector: target } : {};
   // The key tells an Escape apart from a repeat of an uncertain Enter.
-  return op.op === 'press' ? { ...locatorInput, key: op.key } : locatorInput;
+  if (op.op === 'press' || op.op === 'keyDown') return { ...locatorInput, key: op.key };
+  return op.op === 'mouseDown' ? { button: op.button } : locatorInput;
 }
 
 function programOpFailure(op: string, error: unknown, startedAt: number): ProgramOpResult {
@@ -1773,6 +1867,10 @@ function actionDeadline(
     return Math.max(requested, NAVIGATION_ACTION_TIMEOUT_MS);
   }
   if (action === 'run_script') return browserScriptActionDeadlineMs(input);
+  // A full-page capture has its own deadline, longer than the command budget.
+  if (action === 'screenshot' && input.scope === 'fullPage') {
+    return Math.max(requested, FULL_PAGE_SCREENSHOT_ACTION_TIMEOUT_MS);
+  }
   if (action !== 'wait' && action !== 'wait_for') return requested;
   // `wait.timeout` is the condition budget. Keep a small cleanup margin so a
   // successful timeout wait is not cancelled by the enclosing action timer.

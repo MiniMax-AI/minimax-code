@@ -6,6 +6,7 @@ import {
   type SessionMessagesView,
 } from '@mavis/agent-tools/desktop';
 import { formatBunnyLink } from '@mavis/shared/bunny-links';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import type { WriteReviewGate } from '../../write-review/index.js';
 import type { RefusedCopyMatcher } from './refused-copy.js';
 
@@ -239,12 +240,7 @@ async function refusedMessages(
 ): Promise<{ refused: Set<number>; unsure: Set<number> }> {
   // A read has no caller who could act on where a refusal sits, so it is judged, not narrowed:
   // narrowing would only cost serial probes.
-  const outcomes = units.length
-    ? await gate.checkAll(
-        units.map((unit) => unit.text),
-        { locate: false },
-      )
-    : [];
+  const outcomes = units.length ? await gate.checkAll(units.map((unit) => unit.text)) : [];
   const refused = new Set<number>();
   const unsure = new Set<number>();
   units.forEach((unit, at) => {
@@ -256,7 +252,6 @@ async function refusedMessages(
   const groups = shared.filter((unit) => unit.members.length > 1);
   const alone = await gate.checkAll(
     groups.flatMap((unit) => unit.members.map((member) => texts[member] ?? '')),
-    { locate: false },
   );
   let next = 0;
   for (const unit of groups) {
@@ -400,6 +395,13 @@ function withheldCall(call: Record<string, unknown>): Record<string, unknown> {
 
 /** @internal Exported for focused tests. */
 export function withheldMessage(taskId: string): string {
+  if (isBunnyEnglishLocale()) {
+    return (
+      'This task message was not forwarded: pre-write content review did not pass, and the body, thinking, tool arguments, and tool results were omitted. ' +
+      `The original text remains in the task session; open the task to view it when needed: ${formatBunnyLink({ kind: 'task', id: taskId })} (session ${taskId}). ` +
+      'Decide whether the user should inspect it directly; do not guess the original text or attempt to re-read it by another method.'
+    );
+  }
   return (
     '这条任务消息没有转交：写入前内容审核未通过，正文、思考和工具参数与结果都已略去。' +
     `原文仍在任务会话里，需要时打开任务查看：${formatBunnyLink({ kind: 'task', id: taskId })}（会话 ${taskId}）。` +

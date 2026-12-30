@@ -1,3 +1,4 @@
+import { samePluginId } from '@mavis/shared';
 import type { PluginSnapshotBuildInputs, PluginSnapshotBuildOptions } from './contracts.js';
 import { PluginSystemError } from './errors.js';
 import type { PluginMcpReconcileOptions, PluginMcpRuntimePort } from './mcp/runtime.js';
@@ -5,6 +6,7 @@ import { runAllFinally, settleInBackground } from './plugin-system-helpers.js';
 import { listAcceptedMiniApps } from './plugin/runtime/miniapp/candidate.js';
 import type {
   PreparedMiniAppPluginPublication,
+  PreparedPluginMiniAppTransition,
   SupervisedMiniAppPublicationParticipant,
 } from './plugin/runtime/miniapp/publication.js';
 import type { PreparedOfficialPluginReconciliation } from './plugin/runtime/official-reconciler.js';
@@ -28,6 +30,12 @@ export interface PendingPluginPublication {
     currentSnapshot: PluginSnapshot,
   ) => Promise<PluginPublicationFailureRecovery | undefined>;
   readonly bindMiniAppRestartCancellation?: (removePending: () => void) => void;
+}
+
+export interface PreparedOfficialPluginPublication {
+  readonly next: PluginSnapshot;
+  readonly pending: PendingPluginPublication;
+  readonly completion: Deferred<void>;
 }
 
 interface PluginPublicationFailureRecovery {
@@ -69,6 +77,8 @@ export interface PluginPublicationOptions {
   readonly mcpDiscovery?: PluginMcpDiscoveryPublication;
   readonly requiredMiniAppPluginId?: string;
   readonly forceRuntimePublicationPluginId?: string;
+  /** Cold preparation completed before acquiring the publication gate. */
+  readonly preparedMiniAppStart?: PreparedPluginMiniAppTransition;
   readonly miniAppRosterSource?: PluginSnapshot;
   readonly signal?: AbortSignal;
 }
@@ -204,6 +214,9 @@ async function prepareMiniAppPublicationParticipant(
       : {}),
     ...(input.options.forceRuntimePublicationPluginId
       ? { forceRuntimePublicationPluginId: input.options.forceRuntimePublicationPluginId }
+      : {}),
+    ...(input.options.preparedMiniAppStart
+      ? { preparedMiniAppStart: input.options.preparedMiniAppStart }
       : {}),
     ...(input.options.miniAppRosterSource
       ? { rosterSource: input.options.miniAppRosterSource }
@@ -601,9 +614,11 @@ function publicationUnavailable(input: {
 }
 
 const DEFAULT_MCP_DISCOVERY_DELAYS_MS = [10_000, 30_000, 60_000, 120_000, 300_000] as const;
+const DEFAULT_MCP_DISCOVERY_DRAIN_TIMEOUT_MS = 1_500;
 
 export interface PluginMcpDiscoverySchedulerOptions {
   readonly delaysMs?: readonly number[];
+  readonly maxRetries?: number;
   readonly drainTimeoutMs?: number;
   readonly prepare: (snapshot: PluginSnapshot) => Promise<PendingPluginPublication>;
   readonly isCurrent: (expectedRevision: string, scopeKey: string) => boolean;
@@ -659,7 +674,7 @@ export class PluginMcpDiscoveryScheduler {
       Promise.allSettled(
         [...this.tasks].flatMap((task) => (task.operation ? [task.operation] : [])),
       ),
-      this.options.drainTimeoutMs ?? 5_000,
+      this.options.drainTimeoutMs ?? DEFAULT_MCP_DISCOVERY_DRAIN_TIMEOUT_MS,
     );
   }
 
@@ -682,6 +697,8 @@ export class PluginMcpDiscoveryScheduler {
     }
     if (this.timer) return;
     const delays = this.delays();
+    const maxRetries = this.options.maxRetries ?? delays.length;
+    if (this.failureCount >= maxRetries) return;
     const delayMs = delays[Math.min(this.failureCount, delays.length - 1)] ?? 300_000;
     this.failureCount += 1;
     this.timer = setTimeout(() => {
@@ -844,12 +861,41 @@ export function isPublicationSuperseded(error: unknown): boolean {
   );
 }
 
-export function sameLocalPluginProjection(left: PluginSnapshot, right: PluginSnapshot): boolean {
-  if (left.localPlugins.length !== right.localPlugins.length) return false;
-  return left.localPlugins.every((plugin, index) => {
-    const other = right.localPlugins[index];
+/** Each scope transition gets a fresh instance, even when switching back to the same account. */
+export class LocalPluginPublicationScope {
+  private readonly inputs = new WeakMap<PendingPluginPublication, PluginSnapshot['localPlugins']>();
+  private published: PluginSnapshot['localPlugins'] | undefined;
+  queuedCheck: Promise<void> | undefined;
+
+  recordInputs(publication: PendingPluginPublication, snapshot: PluginSnapshot): void {
+    this.inputs.set(publication, snapshot.localPlugins);
+  }
+
+  commit(publication: PendingPluginPublication): void {
+    const plugins = this.inputs.get(publication);
+    if (plugins) this.published = plugins;
+  }
+
+  matches(snapshot: PluginSnapshot): boolean {
+    return sameLocalPluginProjection(snapshot.localPlugins, this.published ?? []);
+  }
+
+  /** Keep cold Mini App definitions available during partial writes to their manifests. */
+  withPublishedInputs(snapshot: PluginSnapshot): PluginSnapshot {
+    return this.published ? { ...snapshot, localPlugins: this.published } : snapshot;
+  }
+}
+
+function sameLocalPluginProjection(
+  left: PluginSnapshot['localPlugins'],
+  right: PluginSnapshot['localPlugins'],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((plugin, index) => {
+    const other = right[index];
     return (
       other !== undefined &&
+      samePluginId(plugin.id, other.id) &&
       plugin.rootPath === other.rootPath &&
       plugin.contentDigest === other.contentDigest &&
       plugin.enabled === other.enabled

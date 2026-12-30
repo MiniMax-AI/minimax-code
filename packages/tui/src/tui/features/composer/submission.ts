@@ -1,4 +1,6 @@
+import { buildPluginId, parsePluginMentions } from '@mavis/shared/plugin-mention';
 import type { TuiAttachment, TuiTransportAttachment } from '../../../types/invocation.js';
+import { encodePluginMentions } from '../../widgets/editor/plugin-mentions.js';
 import type { EditorDraftSnapshot } from '../../widgets/editor/editor.js';
 import type { TuiComposerDraftSnapshot } from './draft.js';
 import type { TuiPlanClientIntent } from '../../../runtime/port.js';
@@ -10,6 +12,7 @@ export interface TuiSubmissionSeed {
   readonly transportContent?: string;
   readonly transportAttachments?: readonly TuiTransportAttachment[];
   readonly clientIntent?: TuiPlanClientIntent;
+  readonly computerUse?: { readonly enable: boolean };
   readonly reviewRequest?: { readonly scope: 'local_changes' };
 }
 
@@ -23,6 +26,7 @@ export interface TuiSubmissionSnapshot {
   readonly transportAttachments?: readonly TuiTransportAttachment[];
   readonly createdAtMs: number;
   readonly clientIntent?: TuiPlanClientIntent;
+  readonly computerUse?: { readonly enable: boolean };
   readonly reviewRequest?: { readonly scope: 'local_changes' };
 }
 
@@ -43,10 +47,19 @@ export function createTuiSubmissionSnapshot(options: {
   readonly transportAttachments?: readonly TuiTransportAttachment[];
   readonly createdAtMs?: number;
   readonly clientIntent?: TuiPlanClientIntent;
+  readonly computerUse?: { readonly enable: boolean };
   readonly reviewRequest?: { readonly scope: 'local_changes' };
 }): TuiSubmissionSnapshot {
+  const computerUse =
+    options.computerUse ??
+    (parsePluginMentions(
+      encodePluginMentions(options.editor.text, options.editor.pluginMentions ?? []),
+    ).some((mention) => mention.pluginId === buildPluginId('computer-use', 'official'))
+      ? { enable: true }
+      : undefined);
   return {
     submissionId: options.submissionId,
+    ...(computerUse ? { computerUse: { ...computerUse } } : {}),
     ...(options.sessionId ? { sessionId: options.sessionId } : {}),
     editor: cloneEditorDraft(options.editor),
     content: options.content,

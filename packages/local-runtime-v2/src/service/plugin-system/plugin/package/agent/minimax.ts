@@ -66,6 +66,7 @@ function miniMaxCandidateConfig(config: CanonicalAgentConfig): AgentCandidateCon
     systemPrompt: config.systemPrompt,
     ...(config.model ? { model: config.model } : {}),
     ...(config.effort ? { effort: config.effort } : {}),
+    ...(config.modelMode ? { modelMode: config.modelMode } : {}),
     ...(config.tools === undefined ? {} : { tools: config.tools }),
     ...(config.disallowedTools === undefined ? {} : { disallowedTools: config.disallowedTools }),
     ...(config.mcpServers === undefined ? {} : { mcpServers: config.mcpServers }),

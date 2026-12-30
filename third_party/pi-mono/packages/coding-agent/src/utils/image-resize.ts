@@ -19,17 +19,29 @@ function isResizeImageWorkerResponse(value: unknown): value is ResizeImageWorker
 	return value !== null && typeof value === "object";
 }
 
+// Hard safety bound so a pathological image/WASM hang terminates its Worker Isolate
+// instead of burning CPU and holding decode concurrency slots indefinitely.
+const DEFAULT_WORKER_TIMEOUT_MS = 60_000;
+
 function createResizeWorker(workerSpecifier: string | URL): Worker {
 	return new Worker(workerSpecifier);
 }
 
-async function resizeImageInWorker(
+export async function resizeImageInWorker(
 	workerSpecifier: string | URL,
 	inputBytes: Uint8Array,
 	mimeType: string,
 	options?: ImageResizeOptions,
 ): Promise<ResizedImage | null> {
+	const timeoutMs = options?.workerTimeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
 	const worker = createResizeWorker(workerSpecifier);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const clearTimer = (): void => {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
 	try {
 		const inputBytesForWorker = toTransferableBytes(inputBytes);
 		return await new Promise<ResizedImage | null>((resolve, reject) => {
@@ -37,11 +49,13 @@ async function resizeImageInWorker(
 			const settle = (result: ResizedImage | null): void => {
 				if (settled) return;
 				settled = true;
+				clearTimer();
 				resolve(result);
 			};
 			const fail = (error: Error): void => {
 				if (settled) return;
 				settled = true;
+				clearTimer();
 				reject(error);
 			};
 
@@ -70,9 +84,18 @@ async function resizeImageInWorker(
 				},
 				[inputBytesForWorker.buffer],
 			);
+			if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+				timer = setTimeout(() => {
+					// Resolve to null rather than rejecting so resizeImage() does not fall back
+					// to resizeImageInProcess() and block the main event loop on the same input.
+					settle(null);
+				}, timeoutMs);
+				timer.unref?.();
+			}
 		});
 	} finally {
-		void worker.terminate().catch(() => undefined);
+		clearTimer();
+		await worker.terminate().catch(() => undefined);
 	}
 }
 

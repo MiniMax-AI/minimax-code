@@ -9,6 +9,7 @@
  * desktop/ because Desktop tools import them by relative path.
  */
 export {
+  allNamespaceUnlockSkillNames,
   BUILTIN_NAMESPACED_TOOL_NAMES,
   coordinatorHiddenToolNames,
   coordinatorPreloadSkillNames,
@@ -18,10 +19,12 @@ export {
   isPtcTopLevelNamespacedToolName,
   namespaceForSkill,
   namespaceMetricLabel,
+  namespacesForSkill,
   namespacesUnlockingToolName,
   PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES,
   sharedReadsForNamespace,
   skillForNamespace,
+  skillsForNamespace,
   type NamespaceMetricLabelValue,
 } from '../shared/builtin-tool-namespaces.js';
 export {
@@ -37,7 +40,10 @@ export {
   readMavisBackedTarget,
   resolveMavisChildCall,
 } from '../desktop/local-mavis-namespaced-tools.js';
-export { BUNNY_SPACE_TOOL_NAMES } from '../desktop/local-bunny-space-tools.js';
+export {
+  BUNNY_SPACE_TOOL_NAMES,
+  nonCoordinatorBunnyToolRefusal,
+} from '../desktop/local-bunny-space-tools.js';
 export { coordinatorHiddenToolRefusal } from '../desktop/local-coordinator-tool-refusal.js';
 export {
   namesSessionCreateScope,

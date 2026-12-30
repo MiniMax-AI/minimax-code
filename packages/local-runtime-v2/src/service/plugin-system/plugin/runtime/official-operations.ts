@@ -2,10 +2,19 @@ import type { AllowedMetricName } from '@mavis/shared/local-runtime-logging/metr
 import type { PluginSystemOptions } from '../../contracts.js';
 import { PluginSystemError } from '../../errors.js';
 import type { PluginRepositoryScope } from './repository.js';
+import {
+  isPublicationSuperseded,
+  officialPublicationOptions,
+  type PendingPluginPublication,
+  type PluginPublicationOptions,
+  type PreparedOfficialPluginPublication,
+} from '../../publication.js';
+import { deferred, ignoreFailure } from '../../plugin-system-helpers.js';
 import type {
   OfficialPluginMutationState,
   PreparedOfficialPluginReconciliation,
 } from './official-reconciler.js';
+import type { PluginSnapshot } from './snapshot-builder.js';
 
 type Reconciler = NonNullable<PluginSystemOptions['officialReconciler']>;
 export type OfficialSyncTrigger = 'startup' | 'manual' | 'recovery';
@@ -156,7 +165,7 @@ async function prepareOfficialFull(input: {
   return undefined;
 }
 
-export async function prepareOfficialFullState(input: {
+async function prepareOfficialFullState(input: {
   readonly reconciler: Reconciler | undefined;
   readonly scope: PluginRepositoryScope | undefined;
   readonly isCurrentScope: () => boolean;
@@ -189,7 +198,7 @@ export async function prepareOfficialFullState(input: {
   }
 }
 
-export function handleIncompleteOfficialSync(input: {
+function handleIncompleteOfficialSync(input: {
   readonly trigger: OfficialSyncTrigger;
   readonly failedPackageCount: number;
   readonly scheduleRecovery: () => void;
@@ -204,7 +213,7 @@ export function handleIncompleteOfficialSync(input: {
   );
 }
 
-export async function decidePreparedOfficialSync(input: {
+async function decidePreparedOfficialSync(input: {
   readonly unavailable: boolean;
   readonly forcePublication: boolean;
   readonly revisionChanged: boolean;
@@ -230,7 +239,7 @@ export async function decidePreparedOfficialSync(input: {
   return 'proceed';
 }
 
-export async function waitForOfficialPublication(input: {
+async function waitForOfficialPublication(input: {
   readonly completion: Promise<void>;
   readonly requestedScopeKey: string;
   readonly currentScopeKey: () => string;
@@ -240,6 +249,133 @@ export async function waitForOfficialPublication(input: {
     return 'complete';
   } catch (error) {
     if (isSuperseded(error) && input.requestedScopeKey === input.currentScopeKey()) return 'retry';
+    throw error;
+  }
+}
+
+export async function runOfficialSynchronizationAttempt(input: {
+  readonly reconciler: Reconciler | undefined;
+  readonly scope: PluginRepositoryScope | undefined;
+  readonly requestedScopeKey: string;
+  readonly forcePublication: boolean;
+  readonly trigger: OfficialSyncTrigger;
+  readonly signal: AbortSignal;
+  readonly isDisposed: () => boolean;
+  readonly desiredScopeKey: () => string;
+  readonly isCurrentScope: () => boolean;
+  readonly officialStateRevision: () => number;
+  readonly localStateRevision: () => number;
+  readonly cachedRestoreCurrent: () => boolean;
+  readonly recordMetric: (status: 'success' | 'error' | 'superseded', startedAt: number) => void;
+  readonly scheduleRecovery: () => void;
+  readonly markRecoverySucceeded: () => void;
+  readonly invalidatePreview: () => void;
+  readonly buildSnapshot: (
+    prepared?: PreparedOfficialPluginReconciliation,
+  ) => Promise<PluginSnapshot>;
+  readonly preparePublication: (
+    next: PluginSnapshot,
+    options: PluginPublicationOptions,
+  ) => Promise<PendingPluginPublication>;
+  readonly enqueuePublication: (queued: {
+    readonly expectedOfficialRevision: number;
+    readonly expectedLocalRevision: number;
+    readonly next: PluginSnapshot;
+    readonly publication: PendingPluginPublication;
+  }) => Promise<boolean>;
+}): Promise<'complete' | 'retry'> {
+  const expectedOfficialRevision = input.officialStateRevision();
+  const expectedLocalRevision = input.localStateRevision();
+  const prepared = await prepareOfficialFullState({
+    reconciler: input.reconciler,
+    scope: input.scope,
+    isCurrentScope: input.isCurrentScope,
+    signal: input.signal,
+    trigger: input.trigger,
+    record: input.recordMetric,
+    scheduleRecovery: input.scheduleRecovery,
+  });
+  const decision = await decidePreparedOfficialSync({
+    unavailable: input.isDisposed() || input.requestedScopeKey !== input.desiredScopeKey(),
+    forcePublication: input.forcePublication,
+    revisionChanged: expectedOfficialRevision !== input.officialStateRevision(),
+    cachedRestoreCurrent: input.cachedRestoreCurrent(),
+    prepared,
+  });
+  if (decision !== 'proceed') {
+    if (decision === 'complete' && prepared?.incomplete) {
+      handleIncompleteOfficialSync({
+        trigger: input.trigger,
+        failedPackageCount: prepared.failedPackageCount,
+        scheduleRecovery: input.scheduleRecovery,
+      });
+    }
+    return decision;
+  }
+  const publication = await prepareOfficialSyncPublication(input, prepared);
+  if (!publication) return 'retry';
+  const queued = await input.enqueuePublication({
+    expectedOfficialRevision,
+    expectedLocalRevision,
+    next: publication.next,
+    publication: publication.pending,
+  });
+  if (!queued) {
+    await ignoreFailure(publication.pending.cancel?.());
+    return 'retry';
+  }
+  const outcome = await waitForOfficialPublication({
+    completion: publication.completion.promise,
+    requestedScopeKey: input.requestedScopeKey,
+    currentScopeKey: input.desiredScopeKey,
+  });
+  if (outcome !== 'complete') return outcome;
+  input.invalidatePreview();
+  if (prepared?.incomplete) {
+    handleIncompleteOfficialSync({
+      trigger: input.trigger,
+      failedPackageCount: prepared.failedPackageCount,
+      scheduleRecovery: input.scheduleRecovery,
+    });
+    return 'complete';
+  }
+  input.markRecoverySucceeded();
+  return 'complete';
+}
+
+async function prepareOfficialSyncPublication(
+  input: {
+    readonly isDisposed: () => boolean;
+    readonly buildSnapshot: (
+      prepared?: PreparedOfficialPluginReconciliation,
+    ) => Promise<PluginSnapshot>;
+    readonly preparePublication: (
+      next: PluginSnapshot,
+      options: PluginPublicationOptions,
+    ) => Promise<PendingPluginPublication>;
+  },
+  prepared: PreparedOfficialPluginReconciliation | undefined,
+): Promise<PreparedOfficialPluginPublication | undefined> {
+  let next: PluginSnapshot;
+  try {
+    next = await input.buildSnapshot(prepared);
+  } catch (error) {
+    await prepared?.abort();
+    throw error;
+  }
+  const completion = deferred<void>();
+  try {
+    const pending = await input.preparePublication(
+      next,
+      officialPublicationOptions(
+        prepared,
+        completion,
+        () => new PluginSystemError('SCOPE_CHANGED', 'official Plugin identity changed'),
+      ),
+    );
+    return { next, pending, completion };
+  } catch (error) {
+    if (isPublicationSuperseded(error) && !input.isDisposed()) return undefined;
     throw error;
   }
 }

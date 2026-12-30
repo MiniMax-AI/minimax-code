@@ -28,6 +28,8 @@ export type PermissionDecisionSource =
   | 'rule_ask'
   | 'rule_deny'
   | 'local_policy'
+  /** `auto` let a public web_fetch read through; the card the local policy would have raised. */
+  | 'local_policy_public_allow'
   | 'engine_allow'
   | 'engine_ask'
   | 'engine_deny'

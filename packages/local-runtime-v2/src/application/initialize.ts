@@ -17,6 +17,7 @@ import {
 } from "./session/root-application.js";
 import type { GlobalEventPublisher } from "./events.js";
 import type { ApplicationMetricsClient } from "./session/metrics.js";
+import { sessionAssignmentLookup, type ExternalTaskMarks } from "./session/wire.js";
 import {
   SessionConversationMutationApplication,
   type ConversationMutationPort,
@@ -37,6 +38,8 @@ export interface RuntimeApplications {
 
 export interface InitializeApplicationsOptions {
   readonly sessionSystem: InitializedSessionApplicationSystem;
+  readonly externalTaskMarks?: ExternalTaskMarks;
+  readonly stopArchivedSessionBackgroundTasks?: SessionLifecycleApplicationOptions["stopArchivedSessionBackgroundTasks"];
   readonly compatibility: V1SessionCompatibility;
   readonly attachmentRegistration: LocalAttachmentRegistrationPort;
   readonly resolveAgentWriteTarget: (requestRef: string) => Promise<string>;
@@ -117,6 +120,10 @@ export const initializeApplications: InitializeApplications = (options) => {
     });
   const createSideSession =
     options.conversationMutationWorkflow?.createSideSession;
+  const assignments = sessionAssignmentLookup(
+    options.sessionSystem.repositories.assignmentTasks,
+    options.externalTaskMarks,
+  );
   const lifecycle = new SessionLifecycleApplication({
     lifecycle: options.sessionSystem.session.lifecycle,
     ...(createSideSession
@@ -147,10 +154,16 @@ export const initializeApplications: InitializeApplications = (options) => {
     ...(options.assertSessionDeletionAllowed
       ? { assertSessionDeletionAllowed: options.assertSessionDeletionAllowed }
       : {}),
+    ...(options.stopArchivedSessionBackgroundTasks
+      ? { stopArchivedSessionBackgroundTasks: options.stopArchivedSessionBackgroundTasks }
+      : {}),
     ...(options.metrics ? { metrics: options.metrics } : {}),
+    assignments,
   });
   const query = new SessionQueryApplication({
     service: options.sessionSystem.session.query,
+    sideChats: options.sessionSystem.sideChats,
+    assignments,
   });
   const content = new SessionContentApplication({
     messages: options.sessionSystem.messages.query,
@@ -158,6 +171,9 @@ export const initializeApplications: InitializeApplications = (options) => {
     maintenance: options.sessionSystem.session.maintenance,
     staleCompactionRepair: options.sessionSystem.messages.staleCompactionRepair,
     files: options.sessionSystem.files,
+    artifactCatalog: options.sessionSystem.artifactCatalog,
+    assignments: options.sessionSystem.repositories.assignmentTasks,
+    mediaIdentity: options.sessionSystem.mediaIdentity,
     inputSummaries: options.sessionSystem.messages.inputSummaries,
     usage: options.sessionSystem.usage,
     peekContext: options.sessionSystem.messages.peekContext,
@@ -165,6 +181,9 @@ export const initializeApplications: InitializeApplications = (options) => {
     conversationActions: options.sessionSystem.messages.conversationActions,
     conversationMutation: options.conversationMutationPort,
     forkOriginSessions: options.sessionSystem.repositories.sessions,
+    sessionAgentDefinitions: options.sessionSystem.repositories.sessions,
+    ...(options.metrics ? { metrics: options.metrics } : {}),
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
   });
   const diff = new SessionDiffApplication({
     service: options.sessionSystem.diff,

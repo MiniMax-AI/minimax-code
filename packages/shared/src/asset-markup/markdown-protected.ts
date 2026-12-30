@@ -234,3 +234,16 @@ export function mapMarkdownOutsideProtected(
     .map((segment) => (segment.type === 'protected' ? segment.content : transform(segment.content)))
     .join('');
 }
+
+export class MarkdownProtectedText {
+  constructor(readonly value: string) {}
+  replace(
+    pattern: RegExp,
+    replacement: string | ((match: string, ...args: any[]) => string),
+  ): MarkdownProtectedText {
+    return new MarkdownProtectedText(replaceMarkdownOutsideProtected(this.value, pattern, replacement));
+  }
+  map(transform: (content: string) => string): MarkdownProtectedText {
+    return new MarkdownProtectedText(mapMarkdownOutsideProtected(this.value, transform));
+  }
+}

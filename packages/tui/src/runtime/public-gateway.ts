@@ -14,13 +14,13 @@ const PUBLIC_GATEWAY_ORIGINS: Readonly<
     dev: 'https://matrix-test.example.invalid',
     test: 'https://matrix-test.example.invalid',
     staging: 'https://matrix-pre.example.invalid',
-    prod: 'https://agent.minimaxi.com',
+    prod: 'https://code.minimax.cn',
   },
   en: {
     dev: 'https://matrix-overseas-test.example.invalid',
     test: 'https://matrix-overseas-test.example.invalid',
     staging: 'https://matrix-overseas-pre.example.invalid',
-    prod: 'https://agent.minimax.io',
+    prod: 'https://code.minimax.io',
   },
 };
 
@@ -63,14 +63,6 @@ export function createPublicGatewayRequest(input: {
     user_id: input.realUserID.trim(),
     client: 'mcode',
   }).toString();
-  // `yy` / `x-timestamp` / `x-signature` below are client attribution headers built
-  // from two inline literals. Those literals tag a request as coming from a
-  // first-party MiniMax client. They are shared across clients and are not
-  // credentials or a security boundary: request authorization is the
-  // `Authorization: Bearer` token sent on the same request.
-  //
-  // Changing either value requires a coordinated server-side rollout, so treat them
-  // as wire-protocol constants.
   const signatureBody = input.body ?? '';
   const yyBody = input.body ?? '{}';
   const second = Math.floor(input.nowMs / 1_000);

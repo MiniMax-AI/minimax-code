@@ -43,7 +43,11 @@ export const ProjectListToolDef = {
     'pinned state and the section each one sits in, one page at a time. Read this before pinning, ' +
     'renaming or archiving anything so you act on real project ids. One row is marked ' +
     '`is_default`: that is the bucket of chats which are in no project, not a project the user ' +
-    "created. It has no folder, its name is not the user's, and it is never renamed or removed.",
+    "created. It has no folder, its name is not the user's, and it is never renamed or removed. " +
+    '`session_count` counts every chat in the project, including tasks Bunny dispatched; ' +
+    '`bunny_task_count` says how many of them those tasks are. The sidebar hides those tasks ' +
+    'unless the user turns on "Show Bunny tasks in the sidebar" in Bunny\'s settings, so a ' +
+    'project whose chats are all Bunny tasks shows no chats there.',
   schema: Type.Object({ cursor }),
 } as const;
 
@@ -135,8 +139,11 @@ interface ArchiveInput {
 
 export function buildLocalSidebarTools(adapter: LocalSidebarToolsAdapter): LocalRuntimeTool[] {
   return [
-    tool<PageInput>(ProjectListToolDef, (input, signal) =>
-      adapter.listProjects(pageRequest(input), signal),
+    tool<PageInput>(ProjectListToolDef, (input, signal, ctx) =>
+      adapter.listProjects(
+        { ...pageRequest(input), ...(ctx.sessionId ? { callerSessionId: ctx.sessionId } : {}) },
+        signal,
+      ),
     ),
     tool<PageInput>(SidebarReadToolDef, (input, signal) =>
       adapter.readSidebar(pageRequest(input), signal),
@@ -191,7 +198,11 @@ type SidebarToolDef = {
 
 function tool<S>(
   def: SidebarToolDef,
-  run: (input: S, signal?: AbortSignal) => Promise<SidebarToolData>,
+  run: (
+    input: S,
+    signal: AbortSignal | undefined,
+    ctx: LocalRuntimeToolContext,
+  ) => Promise<SidebarToolData>,
 ): LocalRuntimeTool {
   return defineRuntimeTool({
     name: def.name,
@@ -199,9 +210,9 @@ function tool<S>(
     loading: def.loading,
     description: def.description,
     schema: def.schema,
-    execute: async (_ctx: LocalRuntimeToolContext, input: S, signal): Promise<ToolResult> => {
+    execute: async (ctx: LocalRuntimeToolContext, input: S, signal): Promise<ToolResult> => {
       try {
-        const data = await run(input, signal);
+        const data = await run(input, signal, ctx);
         return desktopToolOk(def.name, data, {
           ...(data.has_more === true ? { hasMore: true } : {}),
         });

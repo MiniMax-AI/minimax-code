@@ -13,6 +13,7 @@ import {
 import { isPrimarySessionAgentName, PRIMARY_SESSION_AGENT_NAMES } from '../agent-name.js';
 import { sessionInVisibleProject } from '../../shared/project-removal.js';
 import type { SessionRecord, SessionSearchMessageMatch } from './contract.js';
+import type { ReadonlySqliteWorkerClient } from '../../../../infra/query-worker/readonly-query-worker.js';
 import {
   projectKeySql,
   projectKeysPredicate,
@@ -39,6 +40,32 @@ export interface SessionSearchIdPage {
   readonly hasMore: boolean;
   readonly nextCursor?: string;
   readonly messageMatches?: readonly SessionSearchMessageMatch[];
+}
+
+export function mergeSessionSearchIdPages(
+  titlePage: SessionSearchIdPage,
+  contentPage: SessionSearchIdPage | undefined,
+): {
+  readonly idPage: SessionSearchIdPage;
+  readonly messageMatches: readonly SessionSearchMessageMatch[];
+} {
+  if (!contentPage) {
+    return { idPage: titlePage, messageMatches: titlePage.messageMatches ?? [] };
+  }
+  const titleIdSet = new Set(titlePage.sessionIds);
+  return {
+    idPage: {
+      ...contentPage,
+      sessionIds: [
+        ...titlePage.sessionIds,
+        ...contentPage.sessionIds.filter((id) => !titleIdSet.has(id)),
+      ],
+    },
+    messageMatches: [
+      ...(titlePage.messageMatches ?? []),
+      ...(contentPage.messageMatches?.filter((m) => !titleIdSet.has(m.sessionId)) ?? []),
+    ],
+  };
 }
 
 /**
@@ -115,6 +142,64 @@ export function searchSessionIds(db: AppDb, options: SessionSearchOptions): Sess
   };
 }
 
+interface PreparedContentSearch {
+  readonly fingerprint: string;
+  readonly recencyQuery: ReturnType<typeof buildRecencySearchQuery>;
+}
+
+function prepareSessionContentSearch(
+  db: AppDb,
+  options: SessionSearchOptions,
+): PreparedContentSearch | undefined {
+  const keyword = normalizeSearchText(options.keyword);
+  const query = toSessionSearchMatch(keyword);
+  if (!query) return undefined;
+  const fingerprint = searchFingerprint(options);
+  const cursor = decodeSearchCursor(options.cursor, fingerprint);
+  const recencyQuery = buildRecencySearchQuery(
+    db,
+    options,
+    cursor?.kind === 'content' ? cursor.after : undefined,
+    [
+      sql`${sessions.sessionId} NOT IN (${titleMatchSessionIds(query)})`,
+      sessionHasMessageMatch(sessions.sessionId, options.keyword),
+    ],
+  );
+  return { fingerprint, recencyQuery };
+}
+
+function assembleSessionContentSearchPage(
+  rows: readonly RecencyRow[],
+  options: SessionSearchOptions,
+  fingerprint: string,
+  resolveMatch: (
+    sessionId: string,
+    index: number,
+  ) => { messageId: string; text: string } | undefined,
+): SessionSearchIdPage {
+  const page = rows.slice(0, options.limit);
+  const hasMore = rows.length > options.limit;
+  const messageMatches: SessionSearchMessageMatch[] = [];
+  for (let i = 0; i < page.length; i += 1) {
+    const session = page[i];
+    if (!session) continue;
+    const hit = resolveMatch(session.sessionId, i);
+    if (hit) {
+      messageMatches.push({
+        sessionId: session.sessionId,
+        messageId: hit.messageId,
+        snippet: messageSnippet(hit.text, options.keyword),
+      });
+    }
+  }
+  return {
+    sessionIds: page.map(({ sessionId }) => sessionId),
+    hasMore,
+    ...(hasMore ? { nextCursor: encodeSearchCursor('content', page.at(-1), fingerprint) } : {}),
+    messageMatches,
+  };
+}
+
 /**
  * 搜索的第二阶段，接在全部标题匹配之后：找出有消息按 `sessionHasMessageMatch` 命中关键词、
  * 但标题搜索文档没命中的 Session，按 Session 列表的最近更新顺序排列。沿最近更新索引逐个遍历
@@ -124,39 +209,68 @@ export function searchSessionContentIds(
   db: AppDb,
   options: SessionSearchOptions,
 ): SessionSearchIdPage {
-  const keyword = normalizeSearchText(options.keyword);
-  const query = toSessionSearchMatch(keyword);
-  if (!query) return { sessionIds: [], hasMore: false };
-  const fingerprint = searchFingerprint(options);
-  const cursor = decodeSearchCursor(options.cursor, fingerprint);
-  const rows = recencySearchRows(
-    db,
-    options,
-    cursor?.kind === 'content' ? cursor.after : undefined,
-    [
-      sql`${sessions.sessionId} NOT IN (${titleMatchSessionIds(query)})`,
-      sessionHasMessageMatch(sessions.sessionId, options.keyword),
-    ],
-  );
-  const page = rows.slice(0, options.limit);
-  const hasMore = rows.length > options.limit;
-  return {
-    sessionIds: page.map(({ sessionId }) => sessionId),
-    hasMore,
-    ...(hasMore ? { nextCursor: encodeSearchCursor('content', page.at(-1), fingerprint) } : {}),
-    messageMatches: page.flatMap(({ sessionId }) =>
-      sessionMessageMatch(db, sessionId, options.keyword),
+  const prepared = prepareSessionContentSearch(db, options);
+  if (!prepared) return { sessionIds: [], hasMore: false };
+  const rows = prepared.recencyQuery.all();
+  return assembleSessionContentSearchPage(rows, options, prepared.fingerprint, (sessionId) =>
+    db.get<{ messageId: string; text: string } | undefined>(
+      latestMessageMatch(sessionId, options.keyword),
     ),
-  };
+  );
 }
 
-/** 两个阶段共用的遍历：可搜索的 Session 从游标位置起按最近更新顺序往下走，取满足条件的前 `limit + 1` 个。 */
-function recencySearchRows(
+/**
+ * 异步只读 Worker 版本的内容搜索：与 `searchSessionContentIds` 共用同一份查询准备与分页/片段组装规则，
+ * 仅将 SQL 执行放入只读 Worker 线程以避免多会话 `data_json` 的 `LIKE` 扫描阻塞主事件循环。
+ */
+export async function searchSessionContentIdsAsync(
+  db: AppDb,
+  worker: ReadonlySqliteWorkerClient,
+  options: SessionSearchOptions,
+): Promise<SessionSearchIdPage> {
+  if (!worker.isAvailable()) return searchSessionContentIds(db, options);
+  const prepared = prepareSessionContentSearch(db, options);
+  if (!prepared) return { sessionIds: [], hasMore: false };
+  try {
+    const compiledRecency = prepared.recencyQuery.toSQL();
+    const rawRows = await worker.queryAll<{
+      sessionId?: string;
+      session_id?: string;
+      updatedAtMs?: number;
+      updated_at_ms?: number;
+      createdAtMs?: number | null;
+      created_at_ms?: number | null;
+    }>(compiledRecency.sql, compiledRecency.params);
+    const rows: RecencyRow[] = rawRows.map((row) => ({
+      sessionId: String(row.sessionId ?? row.session_id ?? ''),
+      updatedAtMs: Number(row.updatedAtMs ?? row.updated_at_ms ?? 0),
+      createdAtMs: row.createdAtMs ?? row.created_at_ms ?? null,
+    }));
+    const pageSlice = rows.slice(0, options.limit);
+    const matchQueries = pageSlice.map(({ sessionId }) => {
+      const compiled = buildLatestMessageMatchSql(db, sessionId, options.keyword);
+      return { sql: compiled.sql, params: compiled.params, mode: 'get' as const };
+    });
+    const matchRows = (await worker.executeBatch(matchQueries)) as Array<
+      { messageId: string; text: string } | undefined
+    >;
+    return assembleSessionContentSearchPage(
+      rows,
+      options,
+      prepared.fingerprint,
+      (_sessionId, index) => matchRows[index],
+    );
+  } catch {
+    return searchSessionContentIds(db, options);
+  }
+}
+
+function buildRecencySearchQuery(
   db: AppDb,
   options: SessionSearchOptions,
   after: RecencyCursor | undefined,
   match: readonly SQL[],
-): RecencyRow[] {
+) {
   return db
     .select({
       sessionId: sessions.sessionId,
@@ -166,8 +280,42 @@ function recencySearchRows(
     .from(sessions)
     .where(and(searchableSessionPredicate(options), recencyCursorPredicate(after), ...match))
     .orderBy(...recencyOrder())
-    .limit(options.limit + 1)
-    .all();
+    .limit(options.limit + 1);
+}
+
+interface SqlDialectLike {
+  sqlToQuery(query: SQL): { sql: string; params: unknown[] };
+}
+
+function isSqlDialectLike(value: unknown): value is SqlDialectLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'sqlToQuery' in value &&
+    typeof Reflect.get(value, 'sqlToQuery') === 'function'
+  );
+}
+
+function buildLatestMessageMatchSql(
+  db: AppDb,
+  sessionId: string,
+  keyword: string,
+): { sql: string; params: unknown[] } {
+  const dialect: unknown = Reflect.get(db, 'dialect');
+  if (!isSqlDialectLike(dialect)) {
+    throw new Error('SQLite dialect sqlToQuery is unavailable');
+  }
+  return dialect.sqlToQuery(latestMessageMatch(sessionId, keyword));
+}
+
+/** 两个阶段共用的遍历：可搜索的 Session 从游标位置起按最近更新顺序往下走，取满足条件的前 `limit + 1` 个。 */
+function recencySearchRows(
+  db: AppDb,
+  options: SessionSearchOptions,
+  after: RecencyCursor | undefined,
+  match: readonly SQL[],
+): RecencyRow[] {
+  return buildRecencySearchQuery(db, options, after, match).all();
 }
 
 /** 标题搜索文档命中关键词的 Session id。 */

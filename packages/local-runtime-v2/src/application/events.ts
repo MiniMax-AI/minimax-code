@@ -1,6 +1,13 @@
-import type { GlobalEvent, GlobalEventInput } from '@mavis/shared/global-events';
+import {
+  publishBestEffort,
+  type GlobalEvent,
+  type GlobalEventInput,
+  type GlobalEventPublisher,
+} from '@mavis/shared/global-events';
 
-export type GlobalEventPublisher = (event: GlobalEventInput) => void;
+// Both live in `@mavis/shared` because a Service publishes events too, and a
+// Service may not depend on the Application layer.
+export { publishBestEffort, type GlobalEventPublisher };
 
 export interface RuntimeGlobalEventWriterOptions {
   readonly isClosed: () => boolean;
@@ -90,23 +97,6 @@ function terminalGreetingStatus(
       return { turnId: event.payload.turnId, status: 'cancelled' };
     default:
       return undefined;
-  }
-}
-
-/** A committed business result remains primary when event publication or reporting fails. */
-export function publishBestEffort(
-  publisher: GlobalEventPublisher,
-  event: GlobalEventInput,
-  onFailure?: (event: GlobalEventInput, error: unknown) => void,
-): void {
-  try {
-    publisher(event);
-  } catch (error) {
-    try {
-      onFailure?.(event, error);
-    } catch {
-      // A committed business result remains primary.
-    }
   }
 }
 

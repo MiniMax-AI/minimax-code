@@ -1,8 +1,8 @@
 import {
   SessionActivityKind,
   SessionActivityState,
-  type GetSessionActivityInput as GetSessionActivityReq,
-  type GetSessionActivityResult as GetSessionActivityResp,
+  type GetSessionActivityReq,
+  type GetSessionActivityResp,
   type SessionActivityItem,
 } from '@mavis/protocol/local';
 
@@ -15,7 +15,7 @@ import type {
   LocalRuntimeBackgroundTaskStatus,
   LocalRuntimeBackgroundTaskView,
 } from './process-local-application-contract.js';
-import { isTaskSession } from '../../service/session-system/index.js';
+import { isLocalChildWorkerSession } from '../../service/session-system/index.js';
 
 /**
  * Upper bound on sessions inspected per request; a larger tree is reported as truncated.
@@ -64,7 +64,7 @@ interface SessionActivityCronEntry {
 }
 
 /** Session facts the walk needs: identity, owning agent and the child-worker shape. */
-type SessionActivitySession = Parameters<typeof isTaskSession>[0] & {
+type SessionActivitySession = Parameters<typeof isLocalChildWorkerSession>[0] & {
   readonly sessionId: string;
   readonly agentName: string;
 };
@@ -120,8 +120,7 @@ export interface SessionActivityApplicationOptions {
     getBySession(sessionId: string): Promise<SessionActivityGoal | undefined>;
   };
   readonly cron?: {
-    listDefinitions?: unknown;
-    listSessionWakes?(sessionId: string): readonly SessionActivityCronEntry[];
+    listSessionWakes(sessionId: string): readonly SessionActivityCronEntry[];
   };
   readonly nowMs?: () => number;
 }
@@ -146,7 +145,7 @@ interface RuntimeSessionActivityOwners {
     LocalRuntimeApplication,
     'backgroundTasks' | 'questionnaires' | 'permissions'
   >;
-  readonly goalPort?: SessionActivityApplicationOptions['goals'];
+  readonly goalPort: NonNullable<SessionActivityApplicationOptions['goals']>;
   readonly nowMs: () => number;
 }
 
@@ -171,7 +170,7 @@ export function sessionActivityFor(input: RuntimeSessionActivityOwners): Session
       ...(backgroundTasks ? { backgroundTasks } : {}),
       ...(questionnaires ? { questionnaires } : {}),
       ...(permissions ? { permissions } : {}),
-      ...(input.goalPort ? { goals: input.goalPort } : {}),
+      goals: input.goalPort,
       ...(cron ? { cron } : {}),
       nowMs: input.nowMs,
     }),
@@ -188,6 +187,9 @@ export function sessionActivityFor(input: RuntimeSessionActivityOwners): Session
  * verifier children run their own Turns. Team plans are not read: the desktop toolset has
  * no `team` tool, so no desktop session is ever owned by one, and `SessionActivityKind.TeamPlan`
  * stays an IDL value this reader never emits.
+ *
+ * 评测自动化（Vela/Ludus）的会话收尾判定，不是通用的"会话在干什么"接口；
+ * 新增使用方要先评估 kind 覆盖、子孙遍历上限、非事务快照这三点。
  *
  * Scoped to evaluation automation (Vela/Ludus) that needs to know a session is truly
  * finished — this is not a general "what is the session doing" API. New use cases
@@ -295,14 +297,14 @@ export class SessionActivityApplication {
     // Read what can admit a Turn before the Turn itself: a hand-off (Task delivery, Queue
     // drain, Cron delivery) that lands between the reads then shows up as the new Turn
     // instead of vanishing from both sides.
-    const cronWakes = this.options.cron?.listSessionWakes?.(sessionId) ?? [];
+    const cronWakes = this.options.cron?.listSessionWakes(sessionId) ?? [];
     const [queue, tasks, notifications, goal, questionnaire] = await Promise.all([
       this.options.queue.snapshot(sessionId),
       this.listTasks(sessionId, ACTIVE_TASK_STATUSES, false),
       // Child workers (subagent, verifier) never get a delivery Turn (the
       // scheduler skips them); their finished Tasks are read through task_output by a
       // running child Turn, if at all.
-      isTaskSession(session)
+      isLocalChildWorkerSession(session)
         ? []
         : this.listTasks(sessionId, TERMINAL_TASK_STATUSES, true),
       this.options.goals?.getBySession(sessionId),

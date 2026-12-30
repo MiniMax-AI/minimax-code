@@ -1,10 +1,10 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { loadTuiRuntimeConfig } from '../../src/headless/config.js';
+import { loadTuiRuntimeConfig, resolveTuiRuntimeConfigPath } from '../../src/headless/config.js';
 
 const roots: string[] = [];
 
@@ -13,6 +13,26 @@ afterEach(async () => {
 });
 
 describe('explicit headless config', () => {
+  it('resolves workspace-relative config files and rejects empty, directory, or missing targets', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mcode-headless-config-path-'));
+    roots.push(root);
+    const configPath = join(root, 'run.yaml');
+    await writeFile(configPath, 'permissionMode: auto\n');
+
+    await expect(resolveTuiRuntimeConfigPath('run.yaml', root)).resolves.toBe(
+      await realpath(configPath),
+    );
+    await expect(resolveTuiRuntimeConfigPath(' ', root)).rejects.toThrow(
+      'Path value cannot be empty.',
+    );
+    await expect(resolveTuiRuntimeConfigPath('.', root)).rejects.toThrow(
+      '--config must reference a file.',
+    );
+    await expect(resolveTuiRuntimeConfigPath('missing.yaml', root)).rejects.toThrow(
+      '--config is invalid:',
+    );
+  });
+
   it('loads an explicit config source without changing the active dataDir', async () => {
     const root = await mkdtemp(join(tmpdir(), 'mcode-headless-config-'));
     roots.push(root);

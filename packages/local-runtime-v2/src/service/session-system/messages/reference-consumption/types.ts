@@ -35,6 +35,8 @@ export type ReferenceConsumptionReason =
 export interface ReferenceTarget {
   /** Session id carried by `<session-reference>`. */
   readonly sessionId?: string;
+  /** SSH project runtime id when the referenced session lives on an SSH host. */
+  readonly runtimeId?: string;
   /** Quoted message ids, when the caller knows them. */
   readonly messageIds?: readonly string[];
 }

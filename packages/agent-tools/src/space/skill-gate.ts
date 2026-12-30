@@ -5,6 +5,7 @@ import {
   type ToolImpl,
   type ToolResult,
 } from '@mavis/agent-core/tools';
+import { isTrustedManagedSkillResultDetails } from '@mavis/shared/local-runtime-managed-skills';
 import type { TSchema } from '@sinclair/typebox';
 
 /** Matches the `name` in the space SKILL.md frontmatter. */
@@ -82,13 +83,24 @@ export function trackSpaceSkillLoads<TCtx extends ToolExecutionContext>(
   const impl: ToolImpl<TSchema, TCtx> = {
     async execute(ctx, input, signal, onUpdate): Promise<ToolResult> {
       const result = await inner.execute(ctx, input, signal, onUpdate);
-      const details = result.details;
+      const details = result.details as
+        | {
+            kind?: unknown;
+            found?: unknown;
+            readable?: unknown;
+            skill?: unknown;
+            owner?: unknown;
+            source?: unknown;
+            mutable?: unknown;
+          }
+        | undefined;
       if (
         !result.isError &&
         details?.kind === 'skill' &&
         details.found === true &&
         details.readable === true &&
-        details.skill === skillName
+        details.skill === skillName &&
+        isTrustedManagedSkillResultDetails(details)
       ) {
         loads.mark(ctx.sessionId, skillName);
       }

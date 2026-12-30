@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 import { AuthStorage } from '@earendil-works/pi-coding-agent/auth-storage';
+import { logger } from '@mavis/shared/local-runtime-logging';
 
 import type {
   LocalByokConfigDraft,
@@ -47,8 +48,10 @@ export type CodexOAuthStartResult = CodexOAuthStatus;
 type LoginAttempt = {
   id: string;
   method: CodexOAuthLoginMethod;
+  startedAt: number;
   controller: AbortController;
   start: Promise<CodexOAuthStartResult>;
+  completion?: Promise<CodexOAuthStartResult>;
   resolve: (result: CodexOAuthStartResult) => void;
   reject: (error: Error) => void;
   result?: CodexOAuthStartResult;
@@ -219,18 +222,36 @@ export class CodexOAuthManager {
     const attempt = this.createLoginAttempt(method);
     this.login = attempt;
     this.setLoginTimeout(attempt, 15 * 60 * 1000);
-    const completion = this.finishLogin(authStorage, attempt);
-    return Promise.race([attempt.start, completion]);
+    logger.info(
+      {
+        providerId: OPENAI_CODEX_PROVIDER_ID,
+        loginId: attempt.id,
+        method,
+      },
+      'codex_oauth.login_start',
+    );
+    // finishLogin catches all errors and funnels startup failures into attempt.reject().
+    attempt.completion = this.finishLogin(authStorage, attempt);
+    return attempt.start;
   }
 
-  cancelLogin(loginId: string): CodexOAuthStatus {
+  cancelLogin(loginId?: string): CodexOAuthStatus {
     const attempt = this.login;
-    if (!attempt || attempt.id !== loginId) return this.getStatus();
+    if (!attempt || (loginId !== undefined && attempt.id !== loginId)) return this.getStatus();
     this.login = undefined;
     this.credentialGeneration += 1;
     this.pendingCatalog = undefined;
     this.lastError = undefined;
     clearTimeout(attempt.timeout);
+    logger.info(
+      {
+        providerId: OPENAI_CODEX_PROVIDER_ID,
+        loginId: attempt.id,
+        method: attempt.method,
+        durationMs: Date.now() - attempt.startedAt,
+      },
+      'codex_oauth.login_cancelled',
+    );
     const error = new CodexOAuthError(
       409,
       'Codex OAuth login was cancelled.',
@@ -248,7 +269,15 @@ export class CodexOAuthManager {
       resolve = resolveStart;
       reject = rejectStart;
     });
-    return { id: randomUUID(), method, controller: new AbortController(), start, resolve, reject };
+    return {
+      id: randomUUID(),
+      method,
+      startedAt: Date.now(),
+      controller: new AbortController(),
+      start,
+      resolve,
+      reject,
+    };
   }
 
   private loginStatus(attempt: LoginAttempt): CodexOAuthStartResult {
@@ -274,6 +303,16 @@ export class CodexOAuthManager {
       this.credentialGeneration += 1;
       this.pendingCatalog = undefined;
       this.lastError = error.message;
+      logger.warn(
+        {
+          providerId: OPENAI_CODEX_PROVIDER_ID,
+          loginId: attempt.id,
+          method: attempt.method,
+          timeoutMs,
+          durationMs: Date.now() - attempt.startedAt,
+        },
+        'codex_oauth.login_timeout',
+      );
       attempt.controller.abort(error);
       attempt.reject(error);
     }, timeoutMs);
@@ -292,6 +331,14 @@ export class CodexOAuthManager {
       onAuth: ({ url }) => {
         if (!url.trim())
           throw new CodexOAuthError(502, 'Codex OAuth returned no URL.', 'OAUTH_START_FAILED');
+        logger.info(
+          {
+            providerId: OPENAI_CODEX_PROVIDER_ID,
+            loginId: attempt.id,
+            method: attempt.method,
+          },
+          'codex_oauth.auth_url_ready',
+        );
         settle({ authUrl: url.trim() });
       },
       onDeviceCode: ({ userCode, verificationUri, expiresInSeconds = 900 }) => {
@@ -308,6 +355,15 @@ export class CodexOAuthManager {
           );
         }
         this.setLoginTimeout(attempt, expiresInSeconds * 1000);
+        logger.info(
+          {
+            providerId: OPENAI_CODEX_PROVIDER_ID,
+            loginId: attempt.id,
+            method: attempt.method,
+            expiresInSeconds,
+          },
+          'codex_oauth.device_code_ready',
+        );
         settle({
           deviceCode: {
             userCode,
@@ -322,6 +378,7 @@ export class CodexOAuthManager {
       onSelect: async () => attempt.method,
       ...(attempt.method === 'browser'
         ? {
+            requireLocalCallback: true,
             onManualCodeInput: () =>
               new Promise<string>((_resolve, reject) => {
                 if (signal.aborted) reject(signal.reason);
@@ -331,12 +388,62 @@ export class CodexOAuthManager {
         : {}),
       signal,
       fetch: async (input, init) => {
+        const target = sanitizeUrlForLog(input);
+        const reqStartedAt = Date.now();
         const requestSignal = AbortSignal.any([
           signal,
           AbortSignal.timeout(30_000),
           ...(init?.signal ? [init.signal] : []),
         ]);
-        return (this.deps.fetchImpl ?? globalThis.fetch)(input, { ...init, signal: requestSignal });
+        try {
+          const response = await (this.deps.fetchImpl ?? globalThis.fetch)(input, {
+            ...init,
+            signal: requestSignal,
+          });
+          const durationMs = Date.now() - reqStartedAt;
+          if (response && !response.ok) {
+            logger.warn(
+              {
+                providerId: OPENAI_CODEX_PROVIDER_ID,
+                loginId: attempt.id,
+                method: attempt.method,
+                target,
+                httpStatus: response.status,
+                durationMs,
+              },
+              'codex_oauth.token_request_http_error',
+            );
+          } else if (response) {
+            logger.info(
+              {
+                providerId: OPENAI_CODEX_PROVIDER_ID,
+                loginId: attempt.id,
+                method: attempt.method,
+                target,
+                httpStatus: response.status,
+                durationMs,
+              },
+              'codex_oauth.token_request_ok',
+            );
+          }
+          return response;
+        } catch (error) {
+          const diag = classifyCodexOAuthError(error);
+          logger.warn(
+            {
+              providerId: OPENAI_CODEX_PROVIDER_ID,
+              loginId: attempt.id,
+              method: attempt.method,
+              target,
+              errorCategory: diag.category,
+              ...(diag.httpStatus !== undefined ? { httpStatus: diag.httpStatus } : {}),
+              ...(diag.networkErrorCode ? { networkErrorCode: diag.networkErrorCode } : {}),
+              durationMs: Date.now() - reqStartedAt,
+            },
+            'codex_oauth.token_request_failed',
+          );
+          throw error;
+        }
       },
     };
   }
@@ -368,20 +475,43 @@ export class CodexOAuthManager {
       if (this.login !== attempt) return this.getStatus();
       this.lastError = undefined;
       this.login = undefined;
+      logger.info(
+        {
+          providerId: OPENAI_CODEX_PROVIDER_ID,
+          loginId: attempt.id,
+          method: attempt.method,
+          durationMs: Date.now() - attempt.startedAt,
+        },
+        'codex_oauth.login_succeeded',
+      );
       const connected = this.getStatus();
       attempt.resolve(connected);
       return connected;
     } catch (error) {
       if (this.login !== attempt) return this.getStatus();
       const cause: unknown = attempt.controller.signal.reason ?? error;
-      this.lastError = codexOAuthErrorMessage(cause);
+      const diag = classifyCodexOAuthError(cause);
+      this.lastError = diag.userMessage;
       this.login = undefined;
       const failure =
         cause instanceof CodexOAuthError
           ? cause
           : new CodexOAuthError(502, this.lastError, 'OAUTH_LOGIN_FAILED');
+      logger.warn(
+        {
+          providerId: OPENAI_CODEX_PROVIDER_ID,
+          loginId: attempt.id,
+          method: attempt.method,
+          errorCategory: diag.category,
+          errorCode: failure.code,
+          ...(diag.httpStatus !== undefined ? { httpStatus: diag.httpStatus } : {}),
+          ...(diag.networkErrorCode ? { networkErrorCode: diag.networkErrorCode } : {}),
+          durationMs: Date.now() - attempt.startedAt,
+        },
+        'codex_oauth.login_failed',
+      );
       attempt.reject(failure);
-      throw failure;
+      return this.getStatus();
     } finally {
       clearTimeout(attempt.timeout);
     }
@@ -535,17 +665,193 @@ function mergeCodexModels(
   return Object.fromEntries(models);
 }
 
-function codexOAuthErrorMessage(error: unknown): string {
-  if (error instanceof CodexOAuthError) return error.message;
-  const message = error instanceof Error ? error.message : '';
-  if (message.includes('callback expired')) return message;
-  if (message.includes('EADDRINUSE')) {
-    return 'Codex OAuth callback port 1455 is already in use.';
+type CodexOAuthErrorCategory =
+  | 'port_in_use'
+  | 'port_permission_denied'
+  | 'token_exchange_timeout'
+  | 'network_error'
+  | 'auth_http_4xx'
+  | 'auth_http_5xx'
+  | 'cancelled'
+  | 'login_expired'
+  | 'device_code_disabled'
+  | 'device_code_expired'
+  | 'unknown';
+
+interface CodexOAuthErrorDiagnosis {
+  category: CodexOAuthErrorCategory;
+  userMessage: string;
+  httpStatus?: number;
+  networkErrorCode?: string;
+}
+
+const NETWORK_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ECONNABORTED',
+  'EPIPE',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'CERT_HAS_EXPIRED',
+  'UND_ERR_SOCKET',
+]);
+
+const TIMEOUT_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function extractErrorCode(error: unknown, depth = 0): string | undefined {
+  if (!error || typeof error !== 'object' || depth > 3) return undefined;
+  const record = error as { code?: unknown; cause?: unknown };
+  if (typeof record.code === 'string' && record.code.trim()) return record.code.trim();
+  return record.cause ? extractErrorCode(record.cause, depth + 1) : undefined;
+}
+
+function sanitizeUrlForLog(input: Parameters<typeof fetch>[0]): string {
+  try {
+    let raw: string;
+    if (typeof input === 'string') raw = input;
+    else if (input instanceof URL) raw = input.toString();
+    else raw = input.url;
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return 'unknown';
   }
-  if (message.startsWith('Device flow timed out')) return 'Device code expired. Start login again.';
+}
+
+function classifyPortError(
+  networkErrorCode: string | undefined,
+  message: string,
+): CodexOAuthErrorDiagnosis | undefined {
+  if (networkErrorCode === 'EADDRINUSE' || message.includes('EADDRINUSE')) {
+    return {
+      category: 'port_in_use',
+      networkErrorCode: 'EADDRINUSE',
+      userMessage: 'Codex OAuth callback port 1455 is already in use.',
+    };
+  }
+  if (networkErrorCode === 'EACCES' || networkErrorCode === 'EPERM' || message.includes('EACCES')) {
+    return {
+      category: 'port_permission_denied',
+      networkErrorCode: networkErrorCode ?? 'EACCES',
+      userMessage:
+        'Codex OAuth callback port 1455 could not be opened due to permission restrictions.',
+    };
+  }
+  return undefined;
+}
+
+function classifyFlowError(message: string): CodexOAuthErrorDiagnosis | undefined {
+  if (message.includes('callback expired')) {
+    return { category: 'login_expired', userMessage: message };
+  }
+  if (message.startsWith('Device flow timed out')) {
+    return {
+      category: 'device_code_expired',
+      userMessage: 'Device code expired. Start login again.',
+    };
+  }
   if (message.includes('device code login is not enabled')) {
-    return 'Enable device code login in ChatGPT security settings or workspace permissions, then retry.';
+    return {
+      category: 'device_code_disabled',
+      userMessage:
+        'Enable device code login in ChatGPT security settings or workspace permissions, then retry.',
+    };
   }
-  if (message === 'Login cancelled') return 'Codex OAuth login was cancelled.';
-  return 'Codex OAuth login failed.';
+  if (message === 'Login cancelled') {
+    return { category: 'cancelled', userMessage: 'Codex OAuth login was cancelled.' };
+  }
+  return undefined;
+}
+
+function classifyTokenHttpError(message: string): CodexOAuthErrorDiagnosis | undefined {
+  const match = /OpenAI Codex token (?:exchange|refresh) failed \((\d{3})\)/.exec(message);
+  if (!match) return undefined;
+  const httpStatus = Number(match[1]);
+  if (httpStatus >= 400 && httpStatus < 500) {
+    return {
+      category: 'auth_http_4xx',
+      httpStatus,
+      userMessage: `OpenAI authentication rejected the token request (HTTP ${httpStatus}). Start login again.`,
+    };
+  }
+  if (httpStatus >= 500) {
+    return {
+      category: 'auth_http_5xx',
+      httpStatus,
+      userMessage: `OpenAI authentication service is temporarily unavailable (HTTP ${httpStatus}). Try again later.`,
+    };
+  }
+  return undefined;
+}
+
+function classifyNetworkOrTimeoutError(
+  name: string,
+  networkErrorCode: string | undefined,
+  message: string,
+): CodexOAuthErrorDiagnosis | undefined {
+  if (
+    name === 'TimeoutError' ||
+    (networkErrorCode && TIMEOUT_ERROR_CODES.has(networkErrorCode)) ||
+    /timed out/i.test(message)
+  ) {
+    return {
+      category: 'token_exchange_timeout',
+      ...(networkErrorCode ? { networkErrorCode } : {}),
+      userMessage:
+        'Codex OAuth token exchange timed out after 30s. Check your network or proxy and try again.',
+    };
+  }
+  if (
+    (networkErrorCode && NETWORK_ERROR_CODES.has(networkErrorCode)) ||
+    message === 'fetch failed'
+  ) {
+    return {
+      category: 'network_error',
+      ...(networkErrorCode ? { networkErrorCode } : {}),
+      userMessage:
+        'Failed to connect to OpenAI authentication service. Check your network or proxy settings and try again.',
+    };
+  }
+  return undefined;
+}
+
+function classifyExplicitCodexOAuthError(error: CodexOAuthError): CodexOAuthErrorDiagnosis {
+  let category: CodexOAuthErrorCategory = 'unknown';
+  if (error.code === 'OAUTH_LOGIN_CANCELLED') category = 'cancelled';
+  else if (error.code === 'OAUTH_LOGIN_EXPIRED') category = 'login_expired';
+  return { category, userMessage: error.message };
+}
+
+function classifyCodexOAuthError(error: unknown): CodexOAuthErrorDiagnosis {
+  if (error instanceof CodexOAuthError) {
+    return classifyExplicitCodexOAuthError(error);
+  }
+  const networkErrorCode = extractErrorCode(error);
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : '';
+  return (
+    classifyPortError(networkErrorCode, message) ??
+    classifyFlowError(message) ??
+    classifyTokenHttpError(message) ??
+    classifyNetworkOrTimeoutError(name, networkErrorCode, message) ?? {
+      category: 'unknown',
+      ...(networkErrorCode ? { networkErrorCode } : {}),
+      userMessage: 'Codex OAuth login failed.',
+    }
+  );
+}
+
+function codexOAuthErrorMessage(error: unknown): string {
+  return classifyCodexOAuthError(error).userMessage;
 }

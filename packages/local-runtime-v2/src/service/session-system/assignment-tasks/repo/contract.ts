@@ -8,7 +8,37 @@ import type { AssignmentVerdict } from './verdict.js';
  * byte-identical; the task graph is its only source and Session records no
  * longer carry it.
  */
+export type AssignmentDispatchState =
+  | 'queued'
+  | 'dispatching'
+  | 'dispatched'
+  | 'dispatch_failed'
+  | 'close_pending';
+
+export interface RemoteAssignmentStatePatch {
+  readonly executorId?: string;
+  readonly dispatchState?: AssignmentDispatchState | null;
+  readonly executorViewJson?: string | null;
+  readonly pendingRemoteDispatchJson?: string | null;
+}
+
+export function isRemoteAssignment(
+  assignment: Pick<SessionAssignment, 'executorRuntimeId'> | undefined,
+): boolean {
+  return Boolean(assignment?.executorRuntimeId && assignment.executorRuntimeId !== 'local');
+}
+
 export interface SessionAssignment {
+  /** 仅用于展示和核对，实际执行方由主库会话绑定决定。 */
+  readonly external?: {
+    readonly pluginId: string;
+    readonly label: string;
+    readonly phase?: string;
+    readonly errorCode?: string;
+    readonly attachmentNames?: readonly string[];
+    readonly canWait?: boolean;
+    readonly perRequest?: boolean;
+  };
   readonly goal?: string;
   readonly doneWhen?: readonly string[];
   /** The user's own words that led to the task, as Bunny quoted them when it dispatched (R4.1). */
@@ -29,6 +59,8 @@ export interface SessionAssignment {
     readonly state: 'completed' | 'cancelled' | 'taken_over';
     readonly by: 'assigner' | 'user';
     readonly at: number;
+    /** 结案时最后观察到的执行端轮次。本机结案时间不能与 SSH 机器的时钟比较。 */
+    readonly executorTurn?: { readonly at: number; readonly id?: string };
     /** Why it closed; every closure this runtime writes says so ({@link AssignmentClosure}). */
     readonly reason?: AssignmentCompletionReason;
     /**
@@ -61,8 +93,14 @@ export interface SessionAssignment {
     readonly successorSessionId?: string;
   };
   readonly pendingStart?: {
+    readonly dispatchId?: string;
     readonly content: string;
     readonly queuedAt: number;
+    /**
+     * `continuation` means this queued start resumes a restart-interrupted round via system-level
+     * turn continuation (no synthetic user message). Absent means an ordinary first dispatch.
+     */
+    readonly mode?: 'continuation';
     /**
      * The local paths of the files the task starts with, worked out when it was dispatched (the
      * ones Bunny named, or else the user's files of the dispatching Turn). Absent when none.
@@ -79,14 +117,34 @@ export interface SessionAssignment {
   /** Creation receipt owner remains stable when send replaces the current assigner. */
   readonly requestAssignerSessionId?: string;
   readonly lastReportedKey?: string;
+  /** Execution host: omitted (or 'local') for local tasks, 'ssh-project:<uuid>' for SSH tasks. */
+  readonly executorRuntimeId?: string;
+  /** Stable executor_id reported by the SSH host executing this task. */
+  readonly executorId?: string;
+  /** Remote dispatch lifecycle phase; omitted for local tasks. */
+  readonly dispatchState?: AssignmentDispatchState;
+  /** Last AssignmentExecutionView snapshot (JSON) received from the SSH executor. */
+  readonly executorViewJson?: string;
+  /** Persisted SSH dispatch until the executor confirms or rejects the request. */
+  readonly pendingRemoteDispatchJson?: string;
   /**
    * Redeliveries already spent on one report whose review did not finish. It is
    * a projection of task events, so the retry bound holds across processes.
    */
   readonly reviewRetries?: { readonly reportKey: string; readonly count: number };
   /**
-   * The review of this report was retried and still did not finish (R6.4): the
-   * task waits for the user. `reason` starts with a line written for the user.
+   * Steering-interrupted review deferrals already spent on one report (`reportKey`).
+   * Persisted via `task.details_set` so the 2-deferral cap holds across process restarts (R22),
+   * while remaining distinct from ordinary failure `reviewRetries`.
+   */
+  readonly steeredReviewRetries?: { readonly reportKey: string; readonly count: number };
+  /**
+   * System-level auto-continuations already spent on restart-interrupted rounds for one
+   * assignment (`assignedAt`). Persisted via task events so the retry bound holds across restarts.
+   */
+  readonly restartRetries?: { readonly assignedAt: number; readonly count: number };
+  /**
+   * Review could not verify this report. `reason` starts with a line written for the user.
    */
   readonly reviewError?: {
     readonly reportKey: string;
@@ -99,6 +157,8 @@ export interface SessionAssignment {
      * never got, so the two are kept apart here rather than inferred from `reason`.
      */
     readonly stopped?: true;
+    /** 外部交付存疑，只有用户明确要求核对结案才能写入结论。 */
+    readonly deliveryUnverified?: true;
   };
   /** Root replacement demotes the previous row to branch; retain its original routing role. */
   readonly assignerWasRoot?: boolean;
@@ -212,6 +272,7 @@ export type AssignmentClosure = AssignmentCompletion & {
 };
 export type AssignmentReview = NonNullable<SessionAssignment['review']>;
 export type AssignmentReviewRetries = NonNullable<SessionAssignment['reviewRetries']>;
+export type AssignmentRestartRetries = NonNullable<SessionAssignment['restartRetries']>;
 export type AssignmentReviewError = NonNullable<SessionAssignment['reviewError']>;
 export type { AssignmentVerdict } from './verdict.js';
 
@@ -242,11 +303,15 @@ export interface AssignmentTaskListOptions {
   readonly reviewSessionId?: string;
   readonly pendingStart?: boolean;
   readonly request?: { readonly assignerSessionId: string; readonly requestId: string };
+  /** Defaults to false: tasks whose owning space was soft-deleted are omitted. */
+  readonly includeDeletedSpaces?: boolean;
 }
 
 export interface AssignmentFinishReviewInput {
   /** Retry budget left after this review; absent clears it. */
   readonly reviewRetries?: AssignmentReviewRetries;
+  /** Steering-deferral count spent on this report; persisted across restarts (R22). */
+  readonly steeredReviewRetries?: AssignmentReviewRetries;
   readonly completion?: AssignmentClosure;
   /** The review gave up: retried and still unfinished. */
   readonly reviewError?: AssignmentReviewError;
@@ -295,12 +360,20 @@ export interface AssignmentTaskEventNote {
 }
 
 /** The task runs in a project directory, or in its space's own directory. */
-export type AssignmentExecLocation = 'project' | 'space';
+export const ASSIGNMENT_EXEC_LOCATIONS = ['project', 'space'] as const;
+export type AssignmentExecLocation = (typeof ASSIGNMENT_EXEC_LOCATIONS)[number];
 /**
  * What woke the assigner's Turn that dispatched the task: the user's own input, a cron run, a
  * task report Bunny followed up on, anything else, or a Turn no longer known.
  */
-export type AssignmentDispatchTrigger = 'user' | 'cron' | 'task_report' | 'other' | 'unknown';
+export const ASSIGNMENT_DISPATCH_TRIGGERS = [
+  'user',
+  'cron',
+  'task_report',
+  'other',
+  'unknown',
+] as const;
+export type AssignmentDispatchTrigger = (typeof ASSIGNMENT_DISPATCH_TRIGGERS)[number];
 
 /** An event appended by an observer; a repeated dedupe key is a no-op. */
 export interface AssignmentTaskEventAppend {
@@ -376,9 +449,19 @@ export interface AssignmentCleanupPort {
  * the Session vanished in between, the task just written is removed again.
  * Readers that join Sessions (`list`) drop tasks whose Session is gone.
  */
+export interface BunnySessionRequestAttribution {
+  readonly taskSessionId?: string;
+  readonly bunnyMainSessionId?: string;
+}
+
 export interface AssignmentTaskRepository extends AssignmentCleanupPort {
   get(sessionId: string): Promise<SessionAssignment | undefined>;
+  resolveBunnySessionAttribution?(sessionId: string): BunnySessionRequestAttribution;
   getMany(sessionIds: readonly string[]): Promise<ReadonlyMap<string, SessionAssignment>>;
+  /** 初始化 Bunny 后派工记录会移除，主库中的外部会话仍归原助手。 */
+  externalBindings?(
+    sessionIds: readonly string[],
+  ): ReadonlyMap<string, NonNullable<SessionAssignment['external']>>;
   list(options?: AssignmentTaskListOptions): Promise<AssignedSessionTask[]>;
   /** A brand-new task on a Session created for it. */
   open(
@@ -394,7 +477,11 @@ export interface AssignmentTaskRepository extends AssignmentCleanupPort {
     sessionId: string,
     assignment: SessionAssignment,
     spaceId: string,
-    note?: AssignmentTaskEventNote,
+    note?: AssignmentTaskEventNote & {
+      readonly inTransaction?: (tx: BunnyTx) => void;
+      /** Keep the actual question closure receipt in the same commit as the pending dispatch. */
+      readonly prepareRemoteDispatchInTx?: (tx: BunnyTx) => string;
+    },
   ): Promise<SessionAssignment>;
   /** A new assigner round; undefined when the Session no longer exists. */
   reassign(
@@ -414,6 +501,11 @@ export interface AssignmentTaskRepository extends AssignmentCleanupPort {
   ): Promise<boolean>;
   /** Closes the task and drops any queued start; a review in flight is kept. */
   close(sessionId: string, completion: AssignmentClosure): Promise<SessionAssignment | undefined>;
+  /** Updates remote execution metadata (executorId, dispatchState, executorViewJson) in place. */
+  updateRemoteState?(
+    sessionId: string,
+    patch: RemoteAssignmentStatePatch,
+  ): Promise<SessionAssignment | undefined>;
   /**
    * A turn that started at `startedAt` reopens work completed, reviewed or
    * whose review gave up before it, whoever started the turn. A cancelled task
@@ -424,6 +516,15 @@ export interface AssignmentTaskRepository extends AssignmentCleanupPort {
     sessionId: string,
     note?: AssignmentTaskEventNote,
   ): Promise<SessionAssignment | undefined>;
+  /** Records a spent restart auto-continuation budget and optionally queues a continuation start. */
+  recordRestartRetry(
+    sessionId: string,
+    expected: AssignmentIdentity,
+    input: {
+      readonly restartRetries: AssignmentRestartRetries;
+      readonly pendingStart?: SessionAssignment['pendingStart'];
+    },
+  ): Promise<boolean>;
   /** Marks a report delivered for the expected round, optionally starting its review. */
   recordReport(
     sessionId: string,
@@ -493,9 +594,52 @@ export interface AssignmentTaskRepository extends AssignmentCleanupPort {
   assignerBySession(sessionIds?: readonly string[]): Promise<ReadonlyMap<string, string>>;
 }
 
+export interface AssignmentTaskDevSeed {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly assignerSessionId: string;
+  readonly assignerAgentName?: string;
+  readonly via?: string;
+  readonly depth?: number;
+  readonly assignedAtMs: number;
+  readonly goal?: string;
+  readonly userWords?: string;
+  readonly reportBack?: boolean;
+  readonly completionState?: string | null;
+  readonly completionBy?: string | null;
+  readonly completionSummary?: string | null;
+  readonly completionAtMs?: number | null;
+  readonly createdAtMs?: number;
+  readonly updatedAtMs?: number;
+  readonly spaceId?: string;
+  readonly createSessionRow?: {
+    readonly title: string;
+    readonly status?: string;
+    readonly workspaceDir?: string;
+  };
+}
+
+export interface AssignmentTaskDevPatch {
+  readonly sessionId?: string;
+  readonly sessionIdPrefix?: string;
+  readonly completionState?: string | null;
+  readonly completionBy?: string | null;
+  readonly completionSummary?: string | null;
+  readonly completionAtMs?: number | null;
+  readonly updatedAtMs?: number;
+}
+
+export interface AssignmentTaskDevFixtures {
+  rewindTimestamps(deltaMs: number): void;
+  upsertTask(seed: AssignmentTaskDevSeed): void;
+  patchTask(patch: AssignmentTaskDevPatch): void;
+}
+
 export interface AssignmentRecordReportInput {
   readonly reportKey: string;
   readonly review?: AssignmentReview;
+  /** 同一失败通知可跨轮去重，待确认的交付只能由对应轮次的结论关闭。 */
+  readonly unverifiedDelivery?: Pick<AssignmentReviewError, 'reportKey' | 'reason' | 'at'>;
   /** The task round this report delivers, for task history only. */
   readonly round?: AssignmentRound;
 }
@@ -520,4 +664,6 @@ export interface AssignmentTaskRepositoryOptions {
    * observer only warns: the transition still succeeds.
    */
   readonly historyWritten?: (tx: BunnyTx, events: readonly AssignmentTaskHistoryWrite[]) => void;
+  /** Optional active-space admission check invoked inside `openInSpace` before writing the link. */
+  readonly isSpaceAcceptingTasks?: (spaceId: string) => boolean;
 }

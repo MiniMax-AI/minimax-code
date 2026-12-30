@@ -393,6 +393,8 @@ function toQueueMessage(message: ConversationMessageInput): QueueMessageInput {
     ...(message.origin !== undefined ? { origin: message.origin } : {}),
     ...(message.quotedMessage ? { quotedMessage: { ...message.quotedMessage } } : {}),
     ...(message.channelContext ? { channelContext: { ...message.channelContext } } : {}),
+    ...(message.remoteControl === true ? { remoteControl: true } : {}),
+    ...(message.unattended === true ? { unattended: true } : {}),
   };
 }
 
@@ -512,17 +514,30 @@ function toTurnResult(
   messages: readonly DisplayMessageRecord[],
   workspaceDir: string | undefined,
 ): ConversationTurnResult {
+  const errorCode = outcome.status === 'failed' ? readOutcomeErrorCode(outcome.error) : undefined;
   return {
     turnId,
     status: outcome.status,
     messages: messages.map(toConversationCommittedMessage),
     ...(workspaceDir ? { workspaceDir } : {}),
     ...(outcome.status === 'failed' ? { error: errorMessage(outcome.error) } : {}),
+    ...(errorCode ? { errorCode } : {}),
     ...(outcome.status === 'aborted' && outcome.reason ? { error: outcome.reason } : {}),
     ...(outcome.committedFacts
       ? { committedFacts: toConversationCommittedFacts(outcome.committedFacts) }
       : {}),
   };
+}
+
+function readOutcomeErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const raw = Reflect.get(error, 'code') ?? Reflect.get(error, 'errorCode');
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed && trimmed !== 'RUNTIME_ERROR') return trimmed;
+  }
+  return undefined;
 }
 
 function toConversationCommittedFacts(

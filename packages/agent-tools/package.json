@@ -117,14 +117,15 @@
     "@vscode/ripgrep": "1.18.0",
     "diff": "8.0.4",
     "jszip": "^3.10.1",
-    "js-yaml": "^4",
+    "js-yaml": "^4.3.3",
     "minimatch": "10.2.6",
-    "shell-quote": "^1.8.1",
+    "shell-quote": "^1.12.0",
     "tar": "^7.5.22",
     "undici": "^8.10.2",
     "unpdf": "^1.6.2",
     "zod": "^3",
-    "@earendil-works/pi-ai": "workspace:*"
+    "@earendil-works/pi-ai": "workspace:*",
+    "parse5": "7.3.0"
   },
   "devDependencies": {
     "@types/js-yaml": "^4",

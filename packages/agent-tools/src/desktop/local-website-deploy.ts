@@ -44,6 +44,7 @@ import {
 import { resolveWithinWorkspace } from './path-guard.js';
 import {
   ENTITLEMENT_LIMIT_EXCEEDED_ERROR_CODE,
+  WEBSITE_DOMAIN_LIMIT_EXCEEDED_CODE,
   WEBSITE_ENTITLEMENT_LIMIT_EXCEEDED_CODE,
   buildEntitlementLimitReachedEvent,
   parseEntitlementDenial,
@@ -94,6 +95,11 @@ type LocalSourcePathValidationReason =
 
 export const LocalWebsiteDeployToolDef = {
   name: 'website_deploy',
+  // On demand behind the `website` namespace: an ordinary conversation pays
+  // no top-level cost for it, and `website-manage` (or the legacy
+  // `deploy-website` / `edit-deployed-website`) unlocks it.
+  namespace: 'website',
+  loading: 'on_demand',
   // 有副作用的公开写操作 —— 保持串行(对齐 local `write` 的 sequential),
   // 不标 parallel(避免与 web_fetch 等只读工具走不同的执行/权限分支)。
   executionMode: 'sequential',
@@ -113,7 +119,24 @@ export const LocalWebsiteDeployToolDef = {
     'site is registered as a node in the user drive (category=website). Returns the public URL. ' +
     'Omit `node_id` for a first publish. To update an existing site in place, pass the exact ' +
     'string `node_id` returned by the prior deployment; its original primary and alias URLs stay ' +
-    'attached to that node.\n\n' +
+    'attached to that node. A site has one primary domain — the one its `default_url` and ' +
+    '`display_url` point at — plus optional secondary links, and the service decides how many ' +
+    'domains one site may have through `domain_limit` (2 by default): `subdomain` creates the ' +
+    'site on that domain as its primary domain, or, during an update, switches a secondary link ' +
+    'of that site to the primary domain, or binds a new domain as the primary domain while the ' +
+    'site has room for another one.\n\n' +
+    'On a first publish, check the name before you ask for confirmation: call the read-only ' +
+    'website_domain({ action: "check", subdomain }) without `node_id`, which reports ' +
+    '`custom_domain_supported` for this account and the global availability of the name. When ' +
+    'the user named a subdomain, check that one; when they did not, choose a short, meaningful ' +
+    'label for the site yourself. With `custom_domain_supported: true` and `availability: ' +
+    '"AVAILABLE"`, name that domain in the publication confirmation and publish on it with ' +
+    '`subdomain` once the user confirms. When the name is not available, choose a more specific ' +
+    'label and check again. With `custom_domain_supported: false`, publish without `subdomain` ' +
+    'on the generated default domain instead of blocking the publish; only when the user ' +
+    'explicitly requires a custom domain, tell them it needs a membership plan that supports ' +
+    'it. On an in-place update, omit `subdomain` so the site keeps its current domains, and pass ' +
+    'it only when the user asked for this update to switch or add a domain.\n\n' +
     '⚠️ **Pick in-place update vs new site with the user before calling.** Whenever this publish ' +
     'could target a site that already exists — the user says "update / change that site", an ' +
     'earlier deployment in this context returned a `node_id`, or their drive already holds a site ' +
@@ -159,6 +182,27 @@ export const LocalWebsiteDeployToolDef = {
         'directory as path. If the build path is inside it, the build directory is excluded from ' +
         'the source archive. A source path inside the build path is rejected.',
     }),
+    subdomain: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description:
+          'Optional managed subdomain label, without the managed suffix. On a first publish it ' +
+          'creates the site directly on that domain as its primary domain. On an in-place ' +
+          'update it switches that domain to the primary domain when the site already carries ' +
+          'it as a secondary link, and otherwise binds it as the new primary domain while the ' +
+          'site has room for another one (the service reports how many domains one site may ' +
+          'have through domain_limit, 2 by default); when the site is already full the update ' +
+          'is refused before anything is uploaded. Omit it to leave the domains of the site as ' +
+          'they are, and use website_domain to manage them separately.' +
+          ' On a first publish, pass the label you checked with website_domain (action ' +
+          '"check", without node_id), named after what the site is: 1–63 lowercase letters, ' +
+          'digits and hyphens, no leading or trailing hyphen, ideally two or three specific ' +
+          'topic words such as "aurum-audio-studio" or "pomodoro-focus-timer" rather than a ' +
+          'generic label like "app", "demo", "test" or "my-site" that is likely to be taken. ' +
+          'On an in-place update, omit it unless the user asked for this update to switch or ' +
+          'add a domain.',
+      }),
+    ),
   }),
 } as const satisfies ToolDefinition;
 
@@ -202,6 +246,17 @@ export class LocalWebsiteDeployTool implements ToolImpl<
           source_path: sourcePath,
         },
       );
+    }
+
+    const rawSubdomain: unknown = input.subdomain;
+    let subdomain: string | undefined;
+    if (rawSubdomain !== undefined) {
+      if (typeof rawSubdomain !== 'string' || !rawSubdomain.trim()) {
+        return aiReadableFailure('Cannot deploy: subdomain must be a non-empty string.', {
+          reason: 'invalid_subdomain',
+        });
+      }
+      subdomain = rawSubdomain.trim().toLowerCase();
     }
 
     const rawNodeId: unknown = input.node_id;
@@ -381,6 +436,7 @@ export class LocalWebsiteDeployTool implements ToolImpl<
           projectName: input.project_name,
           sessionId,
           turnId: ctx.turnId,
+          ...(subdomain ? { subdomain } : {}),
         },
         signal,
       );
@@ -418,6 +474,26 @@ export class LocalWebsiteDeployTool implements ToolImpl<
         input.path,
       );
       if (entitlementFailure) return entitlementFailure;
+      // DOMAIN_LIMIT_EXCEEDED (WebsiteManagementCode 20): the site already has
+      // every domain it may have, so nothing was uploaded. Name the concrete
+      // next step instead of leaving the model to guess at the raw code.
+      if (statusCode === WEBSITE_DOMAIN_LIMIT_EXCEEDED_CODE) {
+        return aiReadableFailure(
+          'Deploy was refused before anything was uploaded: this site already has the maximum ' +
+            'number of domains, so the requested subdomain could not be bound. Unbind one ' +
+            'secondary link with website_domain (action "unbind") first, then retry; to replace ' +
+            'the current primary domain, set another domain of the site as the primary domain ' +
+            'with website_domain (action "set") before unbinding the old one. Nothing about the ' +
+            'live site changed.',
+          {
+            reason: 'domain_limit_exceeded',
+            stage: nodeId ? 'update_archive' : 'publish_archive',
+            retryable: false,
+            status_code: statusCode,
+            path: input.path,
+          },
+        );
+      }
       // 面向用户的失败真因由后端 `status_msg` 承载,这里**原样透出**,不在客户端按业务码
       // 硬编码一份文案:只有后端知道当前是哪种业务状态(站点已被用户取消发布、内容审核
       // 未通过、配额用尽…),在客户端再维护一份 code→文案映射会立刻变成前后端双份维护

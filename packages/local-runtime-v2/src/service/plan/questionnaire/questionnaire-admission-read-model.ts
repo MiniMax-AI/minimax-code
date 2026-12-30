@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 
 import type { AppDb } from '../../../infra/db/client.js';
 import { questionnaireRequests } from '../../../infra/db/schema/questionnaire.js';
+import { SESSION_GATING_PENDING_SQL } from '../../../infra/legacy-db/questionnaire-request-queries.js';
 import type { PlanQuestionnaireAdmissionReadModel } from './admission.js';
 
 /** Typed, read-only Plan projection over the shared Questionnaire table. */
@@ -20,6 +21,10 @@ export function createPlanQuestionnaireAdmissionReadModel(): PlanQuestionnaireAd
     ELSE NULL
   END`;
   return {
+    // Session-gating rows only (legacy, not Plugin preparation). An unanswered
+    // AskUser v2 question stays pending for up to 24h and can be answered any
+    // time, and a Plugin preparation card is an inline suggestion, so neither
+    // blocks Plan entry or a Plan card (both call through here).
     hasAnyPendingInTransaction: (db, input) =>
       hasRow(
         db,
@@ -27,6 +32,7 @@ export function createPlanQuestionnaireAdmissionReadModel(): PlanQuestionnaireAd
           eq(questionnaireRequests.sessionId, input.sessionId),
           eq(questionnaireRequests.status, 'pending'),
           gte(questionnaireRequests.createdAt, input.createdAtCutoff),
+          sql.raw(SESSION_GATING_PENDING_SQL),
         ),
       ),
     hasIncompletePlanLifecycleInTransaction: (db, input) =>

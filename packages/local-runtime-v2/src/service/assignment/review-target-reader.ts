@@ -14,13 +14,18 @@
  * column: that needs no change to the send contract, the commit contract, the message row or
  * any of its producers, and it reads references a message was already sent with.
  */
+import { CHAT_MESSAGE_QUOTE_PREFIX_RE, decodeChatMessageQuoteText } from '@mavis/shared/navigation-text';
+
 import type { WriteReviewGate } from '../write-review/index.js';
+import type { AssignmentDispatchModelContext, AssignmentOptions } from './contracts.js';
+import { readRoundReply } from './external/round-result.js';
 import type { ReviewSelectionRef, ReviewTarget } from './review-target.js';
 import { finalReply } from './text-review/report-reply.js';
-import { lastReply, replyRefused } from './text-review/task-text.js';
+import { replyRefused } from './text-review/task-text.js';
 
 /** What reading a review target needs; all of it already exists on `AssignmentOptions`. */
 export interface ReviewTargetSources {
+  readonly externalHarness?: AssignmentOptions['externalHarness'];
   readonly tasks: {
     get(sessionId: string): Promise<
       | {
@@ -48,10 +53,16 @@ export interface ReviewTargetSources {
    * The assignment write review. The checked round's reply goes into the review task's first
    * message, which that task sends to the model, so it is read as the report read it.
    */
-  readonly writeReview?: { readonly report: WriteReviewGate };
+  readonly writeReview?: {
+    readonly report: WriteReviewGate;
+    readonly isByokSession?: (sessionId?: string) => Promise<boolean> | boolean;
+    readonly isByokDispatch?: (
+      input: AssignmentDispatchModelContext,
+    ) => Promise<boolean> | boolean;
+  };
 }
 
-export interface ReviewTargetReadInput {
+export interface ReviewTargetReadInput extends AssignmentDispatchModelContext {
   /** What this dispatch was asked to check. */
   readonly reviewOf: { readonly sessionId: string; readonly reportKey?: string };
   /** The dispatching (Bunny) Session, whose turn input carries the user's references. */
@@ -75,8 +86,8 @@ export async function readReviewTarget(
   const { sessionId, reportKey } = input.reviewOf;
   const assignment = await read(() => sources.tasks.get(sessionId));
   const materials = reportKey
-    ? await readNamedReport(sources, sessionId, reportKey)
-    : await readLatestRound(sources, sessionId);
+    ? await readNamedReport(sources, sessionId, reportKey, input)
+    : await readLatestRound(sources, sessionId, input);
   const refs = await readSelectionRefs(sources, input);
   return {
     sessionId,
@@ -153,12 +164,13 @@ async function readNamedReport(
   sources: ReviewTargetSources,
   sessionId: string,
   reportKey: string,
+  dispatch: AssignmentDispatchModelContext,
 ): Promise<RoundMaterials> {
   const turnId = reportKeyTurn(sessionId, reportKey);
-  const messages = turnId ? await read(() => sources.facts.messages(sessionId, turnId)) : undefined;
-  if (!turnId || !messages?.length) return { reply: [], files: undefined, unavailable: true };
+  const reply = turnId ? await boundReply(sources, sessionId, turnId, dispatch) : undefined;
+  if (!turnId || reply === undefined) return { reply: [], files: undefined, unavailable: true };
   return {
-    ...(await boundReply(sources, messages, sessionId)),
+    ...reply,
     files: await read(() => sources.assets(sessionId, turnId)),
   };
 }
@@ -181,12 +193,13 @@ async function readNamedReport(
 async function readLatestRound(
   sources: ReviewTargetSources,
   sessionId: string,
+  dispatch: AssignmentDispatchModelContext,
 ): Promise<RoundMaterials> {
   const last = await read(() => sources.facts.lastTurn(sessionId));
   if (!last) return { reply: [], files: undefined, unavailable: true };
-  const messages = await read(() => sources.facts.messages(sessionId, last.turnId));
+  const reply = await boundReply(sources, sessionId, last.turnId, dispatch);
   return {
-    ...(await boundReply(sources, messages ?? [], sessionId)),
+    ...(reply ?? { reply: [] }),
     // Delivered files are read with the same round as the reply, never across the Session.
     files: await read(() => sources.assets(sessionId, last.turnId)),
     turnId: last.turnId,
@@ -210,11 +223,15 @@ function reportKeyTurn(sessionId: string, reportKey: string): string | undefined
  */
 async function boundReply(
   sources: ReviewTargetSources,
-  messages: readonly unknown[],
   sessionId: string,
-): Promise<RoundReply> {
-  const raw = lastReply(messages as Parameters<typeof lastReply>[0]);
-  if (await replyRefused(sources.writeReview?.report, raw)) return { reply: [], withheld: true };
+  turnId: string,
+  dispatch: AssignmentDispatchModelContext,
+): Promise<RoundReply | undefined> {
+  const raw = await read(() => readRoundReply(sources, sessionId, turnId));
+  if (raw === undefined) return undefined;
+  const byok = (await sources.writeReview?.isByokDispatch?.(dispatch)) === true;
+  if (!byok && (await replyRefused(sources.writeReview?.report, raw)))
+    return { reply: [], withheld: true };
   return { reply: raw.trim() ? finalReply(raw, sessionId) : [] };
 }
 
@@ -265,8 +282,6 @@ function messageText(message: unknown): string | undefined {
 // `packages/ui/src/store/chat-context-display.ts` does.
 
 const SURFACE_LINE = /^Surface:\s*([\w-]+)\s*$/u;
-const WHOLE_MESSAGE_LINE =
-  /^Quoted message\s*\(message ([^,]+?), part ([^,]*?)(?:, segment \d+ of \d+ in that reply)?(?:, task card)?, full text\):\s*"/u;
 const EXCERPT_LINE =
   /^Quoted excerpt(?:\s+\d+)?\s*\(message ([^,]+?), part (\d+)\)(\s+\[activity card\])?:\s*"/u;
 
@@ -304,7 +319,7 @@ export function parseSelectionRefs(text: string): readonly ReviewSelectionRef[] 
 
 /** A whole-message quote wins over an excerpt on the same line; neither is not a quote. */
 function matchQuoteLine(line: string): RegExpExecArray | null {
-  return WHOLE_MESSAGE_LINE.exec(line) ?? EXCERPT_LINE.exec(line);
+  return CHAT_MESSAGE_QUOTE_PREFIX_RE.exec(line) ?? EXCERPT_LINE.exec(line);
 }
 
 /**
@@ -320,8 +335,8 @@ function appendSelectionRef(
 ): number {
   // Read the quote first: it decides where the scan resumes, even for a reference this
   // scan records nothing for.
-  const quoted = readQuoted(scan.lines, index, match[0].length);
   const messageId = match[1]?.trim();
+  const quoted = readQuoted(scan.lines, index, match[0].length, messageId);
   if (!messageId) return quoted.lastLine;
   const part = match[2]?.trim() ?? '';
   const key = `${messageId}\u0000${part}`;
@@ -343,16 +358,17 @@ function readQuoted(
   lines: readonly string[],
   index: number,
   start: number,
+  messageId?: string,
 ): { readonly text: string; readonly lastLine: number } {
   let text = (lines[index] ?? '').slice(start);
   let cursor = index;
   for (;;) {
     const end = closingQuote(text);
-    if (end >= 0) return { text: unquote(text.slice(0, end)), lastLine: cursor };
+    if (end >= 0) return { text: decodeChatMessageQuoteText(text.slice(0, end), messageId), lastLine: cursor };
     cursor += 1;
     const next = lines[cursor];
     // An unterminated quote is a truncated or edited block; keep what it does carry.
-    if (next === undefined) return { text: unquote(text), lastLine: cursor - 1 };
+    if (next === undefined) return { text: decodeChatMessageQuoteText(text, messageId), lastLine: cursor - 1 };
     text += `\n${next}`;
   }
 }
@@ -368,11 +384,6 @@ function closingQuote(text: string): number {
     if (char === '"') return index;
   }
   return -1;
-}
-
-/** Undoes the formatter's `quoteText` escaping. */
-function unquote(value: string): string {
-  return value.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\').trim();
 }
 
 /** The first sentence, so a reference line stays one line however long the quote is. */

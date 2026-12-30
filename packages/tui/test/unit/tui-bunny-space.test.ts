@@ -62,6 +62,19 @@ describe('Bunny /space', () => {
       spaceId: 'default',
     });
   });
+
+  it('excludes soft-deleted spaces filtered out by the runtime space list (R01)', async () => {
+    const { flow, runtime, append } = createFlow();
+    vi.mocked(runtime.listBunnySpaces).mockResolvedValueOnce([
+      { id: 'ws-a', name: 'ws-b' },
+      { id: 'ws-b', name: '发布' },
+    ]);
+
+    await flow.execute('默认事项');
+
+    expect(runtime.reportBunnyViewState).not.toHaveBeenCalled();
+    expect(append).toHaveBeenCalled();
+  });
 });
 
 describe('Bunny assignment digest', () => {

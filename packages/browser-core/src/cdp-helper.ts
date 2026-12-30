@@ -13,10 +13,14 @@
  * - 提供 waitForDOMStable 方法，智能等待 DOM 稳定
  */
 import type { InteractiveElement } from './browser-core-contracts.js';
-import { browserPrintableKeyDescriptor } from './browser-keyboard.js';
+import { browserKeyPressEvents, browserPrintableKeyDescriptor } from './browser-keyboard.js';
 import { CDPPageScanner } from './cdp-page-scanner.js';
 import type { BrowserTransport } from './browser-transport.js';
-import { EDITABLE_FIELD_SOURCE } from './browser-editable-field.js';
+import {
+  CODE_EDITOR_PASTE_SOURCE,
+  CODE_EDITOR_SOURCE,
+  EDITABLE_FIELD_SOURCE,
+} from './browser-editable-field.js';
 import { type CdpExceptionDetails, describeCdpException, isRecord } from './browser-state.js';
 import {
   browserInputDiagnosticLogger,
@@ -959,8 +963,10 @@ export class CDPHelper {
     } catch (error) {
       // Electron exposes no per-command CDP cancellation primitive. Detaching
       // is the only bounded way to reject a stuck debugger request; the next
-      // command reattaches through ensureAttached().
-      if (isBrowserOperationInterruption(error)) {
+      // command reattaches through ensureAttached(). A screenshot never writes:
+      // its late reply is dropped instead, since a detach in the middle of a
+      // capture can leave the page laid out at the capture's size.
+      if (method !== 'Page.captureScreenshot' && isBrowserOperationInterruption(error)) {
         await this.recoverDebuggerAfterInterruption(timeoutMs);
       }
       throw error;
@@ -1556,26 +1562,11 @@ export class CDPHelper {
     signal?: AbortSignal;
     timeoutMs?: number;
   }): Promise<void> {
-    const selectAllModifiers = process.platform === 'darwin' ? 4 : 2;
+    // Control+A (mask 2) is sent as the platform's select-all chord.
+    const events = browserKeyPressEvents('a', 2);
     const timeoutMs = options?.timeoutMs ?? BROWSER_TIMEOUTS.cdpCommand;
-    await this.sendCommand(
-      'Input.dispatchKeyEvent',
-      {
-        type: 'keyDown',
-        key: 'a',
-        code: 'KeyA',
-        modifiers: selectAllModifiers,
-        commands: ['SelectAll'],
-      },
-      timeoutMs,
-      options?.signal,
-    );
-    await this.sendCommand(
-      'Input.dispatchKeyEvent',
-      { type: 'keyUp', key: 'a', code: 'KeyA', modifiers: selectAllModifiers },
-      timeoutMs,
-      options?.signal,
-    );
+    await this.sendCommand('Input.dispatchKeyEvent', events.keyDown, timeoutMs, options?.signal);
+    await this.sendCommand('Input.dispatchKeyEvent', events.keyUp, timeoutMs, options?.signal);
   }
 
   /**
@@ -1773,9 +1764,16 @@ export class CDPHelper {
         const tag = String(this.tagName || '').toLowerCase();
         const role = String(this.getAttribute?.('role') || '').toLowerCase();
         const editable = (${EDITABLE_FIELD_SOURCE})(this);
-        const text = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement
-          ? String(this.value || '')
-          : String(this.innerText || this.textContent || '');
+        const codeEditor = (${CODE_EDITOR_SOURCE})(this);
+        // A code editor out of reach (Monaco bundled without its global) shows
+        // only the lines around its cursor in its input. A write leaves the
+        // cursor at the end of the text, so those lines must end it.
+        const cursorLinesOnly = Boolean(codeEditor) && codeEditor.text === null;
+        const text = codeEditor && codeEditor.text !== null
+          ? codeEditor.text
+          : this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement
+            ? String(this.value || '')
+            : String(this.innerText || this.textContent || '');
         let hash = 2166136261;
         for (let index = 0; index < text.length; index += 1) {
           hash ^= text.charCodeAt(index);
@@ -1788,12 +1786,15 @@ export class CDPHelper {
           editable,
           focused: this.ownerDocument?.activeElement === this,
           textLength: text.length,
-          fingerprint: (hash >>> 0).toString(16) + ':' + text.length
+          fingerprint: (hash >>> 0).toString(16) + ':' + text.length,
+          ...(codeEditor ? { codeEditor: true } : {}),
+          ...(cursorLinesOnly ? { cursorLinesOnly: true } : {})
         };
         if (arguments.length > 0) {
           const expected = String(expectedText);
-          state.matchesExpected = text === expected;
-          state.containsExpected = text.includes(expected);
+          const endsExpected = cursorLinesOnly && text.length > 0 && expected.endsWith(text);
+          state.matchesExpected = text === expected || endsExpected;
+          state.containsExpected = text.includes(expected) || endsExpected;
         }
         return state;
       }`,
@@ -1802,6 +1803,23 @@ export class CDPHelper {
       options.timeoutMs ?? BROWSER_TIMEOUTS.cdpCommand,
       options.commandSessionId,
     );
+  }
+
+  /** Paste `text` into the code editor holding the node; false when it is none (insert the text instead). */
+  async pasteIntoCodeEditorByBackendNodeId(
+    backendNodeId: number,
+    text: string,
+    options: CDPBackendNodeInspectionOptions = {},
+  ): Promise<boolean> {
+    const pasted = await this.callFunctionOnBackendNode<boolean>(
+      backendNodeId,
+      `function(text) { return (${CODE_EDITOR_PASTE_SOURCE})(this, text); }`,
+      [text],
+      options.signal,
+      options.timeoutMs ?? BROWSER_TIMEOUTS.cdpCommand,
+      options.commandSessionId,
+    );
+    return pasted === true;
   }
 
   async inspectFocusedEditableStateByBackendNodeId(

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type {
   PiHistoryChangedHookInput,
@@ -517,6 +517,7 @@ async function writeJsonl(
   preserveFirst: boolean,
 ): Promise<void> {
   const text = boundedJsonl(rows, maxBytes, preserveFirst);
+  await mkdir(dirname(path), { recursive: true, mode: TRANSCRIPT_DIRECTORY_MODE });
   await writeFile(path, text, { encoding: 'utf8', mode: TRANSCRIPT_FILE_MODE });
 }
 

@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { open, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -7,6 +7,7 @@ import {
   type ResolvedAgentCapabilities,
 } from '@mavis/config';
 import type { SessionContext } from '@mavis/harness';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 
 const LEGACY_AGENT_INSTRUCTIONS_FILE = '\x43\x4c\x41\x55\x44\x45.md';
 const PROJECT_INSTRUCTIONS_MAX_BYTES = 32 * 1024;
@@ -26,6 +27,7 @@ export interface LocalStaticPromptReader {
     options?: {
       readonly includeAllLayer?: boolean;
       readonly builtinCapabilities?: ResolvedAgentCapabilities;
+      readonly memoryEnabled?: boolean;
     },
   ): Promise<string>;
   readSessionPrompt(input: {
@@ -72,7 +74,11 @@ export function createLocalStaticPromptReader(
           ),
         ),
       );
-      return layers.map((layer) => renderCapabilityTemplate(layer, capabilities)).join('\n\n');
+      return layers
+        .map((layer) =>
+          renderCapabilityTemplate(layer, capabilities, { memoryEnabled: gates.memoryEnabled }),
+        )
+        .join('\n\n');
     },
     async readSessionPrompt(input) {
       const root = await requireAgentAssetsDir(options.assetsDir);
@@ -203,13 +209,7 @@ function shouldReadWindowsBase(
 }
 
 export function resolveRuntimeLocale(): string {
-  const electron = process.env.MAVIS_ELECTRON_LOCALE?.trim();
-  if (electron === 'en' || electron === 'zh') return electron;
-  return (
-    Intl.DateTimeFormat().resolvedOptions().locale ||
-    process.env.LANG?.split('.')[0]?.replace('_', '-') ||
-    'en'
-  );
+  return resolveRuntimeProcessLocale();
 }
 
 async function requireAgentAssetsDir(explicit: string | undefined): Promise<string> {
@@ -237,29 +237,82 @@ async function resolveAgentAssetsDir(explicit: string | undefined): Promise<stri
   return undefined;
 }
 
+const PROJECT_INSTRUCTIONS_BOUNDED_READ_BYTES = PROJECT_INSTRUCTIONS_MAX_BYTES * 2;
+
+async function readBoundedLeadingBytes(filePath: string, maxBytes: number): Promise<Buffer> {
+  const handle = await open(filePath, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(maxBytes);
+    let offset = 0;
+    while (offset < maxBytes) {
+      const { bytesRead } = await handle.read(buffer, offset, maxBytes - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readFullProjectInstructions(
+  filePath: string,
+  filename: string,
+  logger: StaticPromptReaderLogger | undefined,
+): Promise<string> {
+  const source = await readFile(filePath);
+  const normalized = Buffer.from(source.toString('utf8').trim(), 'utf8');
+  if (normalized.byteLength === 0) return '';
+  if (normalized.byteLength <= PROJECT_INSTRUCTIONS_MAX_BYTES) {
+    return normalized.toString('utf8');
+  }
+  return formatTruncatedProjectInstructions(normalized, source.byteLength, filename, logger);
+}
+
+function formatTruncatedProjectInstructions(
+  normalized: Buffer,
+  originalBytes: number,
+  filename: string,
+  logger: StaticPromptReaderLogger | undefined,
+): string {
+  const content = truncateProjectInstructions(normalized, filename);
+  logger?.warn(
+    {
+      filename,
+      originalBytes,
+      injectedBytes: Buffer.byteLength(content, 'utf8'),
+      maxBytes: PROJECT_INSTRUCTIONS_MAX_BYTES,
+    },
+    'Project instructions exceeded the prompt budget and were truncated',
+  );
+  return content;
+}
+
 async function readProjectInstructionsOrEmpty(
   filePath: string,
   filename: string,
   logger: StaticPromptReaderLogger | undefined,
 ): Promise<string> {
   try {
-    const source = await readFile(filePath);
-    const normalized = Buffer.from(source.toString('utf8').trim(), 'utf8');
-    if (normalized.byteLength === 0) return '';
-    if (normalized.byteLength <= PROJECT_INSTRUCTIONS_MAX_BYTES) {
-      return normalized.toString('utf8');
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile() || fileStat.size === 0) return '';
+    if (fileStat.size <= PROJECT_INSTRUCTIONS_BOUNDED_READ_BYTES) {
+      return await readFullProjectInstructions(filePath, filename, logger);
     }
-    const content = truncateProjectInstructions(normalized, filename);
-    logger?.warn(
-      {
-        filename,
-        originalBytes: source.byteLength,
-        injectedBytes: Buffer.byteLength(content, 'utf8'),
-        maxBytes: PROJECT_INSTRUCTIONS_MAX_BYTES,
-      },
-      'Project instructions exceeded the prompt budget and were truncated',
+
+    // Oversized file fast-path: read only a bounded leading slice instead of pulling megabytes
+    // into the Node heap during concurrent turn/recovery startups.
+    const headBuffer = await readBoundedLeadingBytes(
+      filePath,
+      PROJECT_INSTRUCTIONS_BOUNDED_READ_BYTES,
     );
-    return content;
+    const decodedHead = decodeUtf8Prefix(headBuffer, headBuffer.byteLength).trimStart();
+    const normalizedHead = Buffer.from(decodedHead, 'utf8');
+    if (normalizedHead.byteLength <= PROJECT_INSTRUCTIONS_MAX_BYTES) {
+      // Leading whitespace consumed most of the bounded window; read full file to preserve trim semantics.
+      return await readFullProjectInstructions(filePath, filename, logger);
+    }
+    return formatTruncatedProjectInstructions(normalizedHead, fileStat.size, filename, logger);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
     throw error;
@@ -312,11 +365,16 @@ async function readBoundedTextOrEmpty(filePath: string, maxBytes: number): Promi
 function renderCapabilityTemplate(
   template: string,
   capabilities: ResolvedAgentCapabilities,
+  options?: { readonly memoryEnabled?: boolean },
 ): string {
-  return template.replaceAll(
+  const withFeatures = template.replaceAll(
     /\{\{#if features\.([A-Za-z][A-Za-z0-9]*)\}\}([\s\S]*?)\{\{\/if\}\}/gu,
     (_match, feature: string, content: string) =>
       Reflect.get(capabilities.features, feature) === true ? content : '',
+  );
+  return withFeatures.replaceAll(
+    /\{\{#if memory\.enabled\}\}\n?([\s\S]*?)\{\{\/if\}\}\n?/gu,
+    (_match, content: string) => (options?.memoryEnabled === true ? content : ''),
   );
 }
 

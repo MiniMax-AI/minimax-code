@@ -68,6 +68,10 @@ export type WorkspaceImagePreviewMimeType =
 
 const WEB_EXTENSIONS = new Set(['html', 'htm']);
 
+export function isHtmlFilePath(value: string): boolean {
+  return /\.html?$/iu.test(value.trim());
+}
+
 export const MIME_BY_EXTENSION: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',

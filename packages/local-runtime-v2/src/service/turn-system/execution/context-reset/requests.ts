@@ -6,6 +6,7 @@ import {
   resetAdmission,
   retriesAdmission,
   waitAtMost,
+  type ContextResetEnd,
   type ContextResetOptions,
   type ContextResetPolicy,
 } from './admission.js';
@@ -78,9 +79,28 @@ class ContextResetRequests {
         // The reset holds the Session's lock from here; queued work waits for its settlement.
         lease.release();
       }
-      return { accepted: true, turnId: started.turnId, outcome: await started.run() };
+      let outcome: CompactionOutcome | undefined;
+      try {
+        outcome = await started.run();
+        return { accepted: true, turnId: started.turnId, outcome };
+      } finally {
+        this.ended({
+          sessionId: input.sessionId,
+          turnId: started.turnId,
+          ...(outcome?.status === 'completed' ? { compactionId: outcome.compactionId } : {}),
+        });
+      }
     } finally {
       admission.release();
+    }
+  }
+
+  /** The reset released the Session; its owner hears of it, whatever the outcome. */
+  private ended(reset: ContextResetEnd): void {
+    try {
+      this.options.contextReset.ended?.(reset);
+    } catch {
+      // The reset's outcome stands; the Session's next Turn end takes what waits up.
     }
   }
 

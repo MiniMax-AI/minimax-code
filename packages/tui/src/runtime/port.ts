@@ -17,6 +17,8 @@ import type {
   TuiQueueReceipt,
   TuiSessionUsage,
   TuiSessionUsageSummary,
+  TuiSetSkillEnabledInput,
+  TuiSetSkillEnabledResult,
   TuiSkillList,
 } from '../types/runtime-models.js';
 import type { TuiRuntimeEvent } from '../types/runtime-events.js';
@@ -112,7 +114,9 @@ export interface TuiSession {
   sessionKind?: string;
   visibility?: 'visible' | 'hidden';
   purpose?: string;
+  /** Coordinator Session that dispatched this task, read from the assignment graph. */
   dispatchedAssignerSessionId?: string;
+  /** Durable closure of the dispatched assignment, absent while open. */
   assignmentCompletionState?: 'completed' | 'failed' | 'stopped';
   archived?: boolean;
   workspaceDir?: string;
@@ -148,7 +152,10 @@ export interface CreateTuiSessionInput {
    * existing Session with the same ID.
    */
   sessionId?: string;
-  /** Agent that owns the new Session; defaults to this TUI's Agent. */
+  /**
+   * Agent that owns the new Session. Defaults to this TUI's Agent; `/bunny`
+   * passes `bunny` so a mavis-started TUI can open Bunny's root conversation.
+   */
   agentName?: string;
   title?: string;
   mcpServers?: readonly TuiSessionMcpServer[];
@@ -297,14 +304,17 @@ export interface TuiSessionForkPort {
  * was created (or last compacted) with, so a change never rewrites a running one.
  */
 export interface TuiPtcSetting {
-  /** Effective switch for this process: `beta.ptc`, the build default, or `--ptc`. */
+  /**
+   * Effective switch for this process: `beta.ptc`, the surface or build default, or
+   * `--ptc` / `--no-ptc`.
+   */
   readonly enabled: boolean;
   /**
-   * What config.yaml (shared with Desktop) resolves to without `--ptc`: the
+   * What config.yaml (shared with Desktop) resolves to without `--ptc` / `--no-ptc`: the
    * value a switch shows and flips. Equals `enabled` when there is no override.
    */
   readonly saved: boolean;
-  /** `--ptc` keeps PTC on for this process whatever config.yaml says. */
+  /** `--ptc` or `--no-ptc` keeps `enabled` for this process whatever config.yaml says. */
   readonly launchOverride: boolean;
 }
 
@@ -331,6 +341,16 @@ export interface TuiConfigurationPort extends McodeProviderRuntimePort {
    * Runtime cannot persist it.
    */
   setPtcEnabled?(enabled: boolean): Promise<TuiPtcSetting | undefined>;
+  /**
+   * Effective per-Session subagent concurrency limit (`subagent.maxConcurrentPerSession`,
+   * shared with Desktop); undefined when the Runtime has none.
+   */
+  getSubagentConcurrencyLimit?(): Promise<number | undefined>;
+  /**
+   * Persists `subagent.maxConcurrentPerSession`; resolves the effective limit,
+   * or undefined when the Runtime cannot persist it.
+   */
+  setSubagentConcurrencyLimit?(limit: number): Promise<number | undefined>;
   listModels(sessionId?: string): Promise<TuiModel[]>;
   selectModel(model: TuiModelSelection, sessionId?: string): Promise<boolean>;
   selectSessionModel(model: TuiModelSelection, sessionId: string): Promise<boolean>;
@@ -395,6 +415,7 @@ export interface TuiInspectionPort {
   getSessionUsage(sessionId: string): Promise<TuiSessionUsage>;
   getSessionUsageSummary?(sessionId: string): Promise<TuiSessionUsageSummary>;
   watchSessionUsageCommits?(signal: AbortSignal): AsyncGenerator<string>;
+  /** `reason` defaults to a manual compaction; Bunny's `/new-bunny` passes its reset reason. */
   requestCompaction(
     sessionId: string,
     agentName?: string,
@@ -402,8 +423,26 @@ export interface TuiInspectionPort {
     reason?: string,
   ): Promise<TuiCompactionResult>;
   listSkills(agentName?: string, keyword?: string, workspaceDir?: string): Promise<TuiSkillList>;
+  listManageableSkills?(
+    agentName?: string,
+    keyword?: string,
+    workspaceDir?: string,
+  ): Promise<TuiSkillList>;
+  setSkillEnabled?(input: TuiSetSkillEnabledInput): Promise<TuiSetSkillEnabledResult>;
   listMcpServers(keyword?: string, sessionId?: string): Promise<TuiMcpServer[]>;
   inspectProjectMcp(sessionId: string): Promise<TuiProjectMcpPreview | undefined>;
+  inspectProjectMcpWorkspace?(workspaceRoot: string): Promise<TuiProjectMcpPreview>;
+  approveProjectMcp?(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+    expectedEntryDigest?: string;
+  }): Promise<TuiProjectMcpServerPreview>;
+  revokeProjectMcp?(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+  }): Promise<{ revoked: boolean; server?: TuiProjectMcpServerPreview }>;
   getContextSnapshot(sessionId: string): Promise<TuiContextSnapshotResponse>;
 }
 
@@ -521,15 +560,33 @@ export interface TuiRuntimeEventPort {
   watchEvents(signal: AbortSignal): AsyncGenerator<TuiRuntimeEvent>;
 }
 
+/**
+ * The Goal as the process-local runtime reports it. `usageRecoveryScheduled`
+ * marks a quota-stopped Goal that resumes by itself at a trusted reset time;
+ * reads and Goal events both carry it.
+ */
+export type TuiThreadGoal = GlobalThreadGoal;
+
+/**
+ * What `/goal resume` actually led to (spec §6): a Goal Turn started, the Goal
+ * waits on `goal.executionWait`, its Goal Turn is queued behind running work,
+ * or the Goal is not active (a concurrent change won). A failed resume rejects.
+ */
+export interface TuiGoalResume {
+  readonly goal: TuiThreadGoal;
+  readonly outcome: 'started' | 'waiting' | 'queued' | 'not_resumed';
+  readonly turnId?: string;
+}
+
 export interface TuiGoalPort {
   isGoalEnabled(): boolean;
-  getGoal(sessionId: string): Promise<GlobalThreadGoal | undefined>;
+  getGoal(sessionId: string): Promise<TuiThreadGoal | undefined>;
   createGoal(input: {
     readonly sessionId: string;
     readonly objective: string;
     readonly tokenBudget?: number | null;
     readonly attachments?: readonly TuiAttachment[];
-  }): Promise<GlobalThreadGoal>;
+  }): Promise<TuiThreadGoal>;
   patchGoal(
     sessionId: string,
     patch: {
@@ -537,8 +594,14 @@ export interface TuiGoalPort {
       readonly objective?: string;
       readonly tokenBudget?: number | null;
     },
-  ): Promise<GlobalThreadGoal>;
+  ): Promise<TuiThreadGoal>;
+  resumeGoal(sessionId: string): Promise<TuiGoalResume>;
   clearGoal(sessionId: string): Promise<boolean>;
+  /**
+   * The Goal Turn running in the Session: the one pausing or clearing its Goal
+   * stops. Undefined when the running Turn, if any, is not one.
+   */
+  runningGoalTurnId(sessionId: string): string | undefined;
 }
 
 export interface TuiSessionTurnPort {
@@ -558,7 +621,7 @@ export interface TuiPluginHookSessionPort {
   markNextPluginHookSessionStart(sessionId: string, source: 'clear'): void;
   abortPluginHookSessionTurn(
     sessionId: string,
-    abortSession?: (executionSessionId: string) => Promise<unknown>,
+    abortSession: (executionSessionId: string) => Promise<unknown>,
   ): Promise<void>;
   endPluginHookSession(sessionId: string, reason: 'clear' | 'resume_other'): Promise<void>;
 }
@@ -733,18 +796,23 @@ export interface TuiDelegationPort {
   ): Promise<TuiDelegationStopReceipt>;
 }
 
+/** Tasks linked by the authoritative assignment graph, including parentless Sessions. */
 export interface TuiDispatchedTaskSession {
   readonly session: TuiSession;
+  /** The coordinator Session that dispatched this round. */
   readonly assignerSessionId: string;
 }
 
 export interface TuiDispatchedTaskQuery {
   readonly assignerSessionIds: readonly string[];
+  /** Open tasks first, newest assigned first; the Runtime bounds the list. */
   readonly limit?: number;
 }
 
 export interface TuiDispatchedTaskCapability {
-  listDispatchedTaskSessions(query: TuiDispatchedTaskQuery): Promise<readonly TuiDispatchedTaskSession[]>;
+  listDispatchedTaskSessions(
+    query: TuiDispatchedTaskQuery,
+  ): Promise<readonly TuiDispatchedTaskSession[]>;
 }
 
 export interface TuiSessionActivityPort {
@@ -823,6 +891,80 @@ export interface TuiActiveRunSnapshot {
   retryReason?: string;
 }
 
+export type TuiBunnyAssignmentState =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'stopped'
+  | 'waiting_approval'
+  | 'waiting_answer'
+  | 'review_failed';
+
+export interface TuiBunnySpace {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface TuiBunnyAssignment {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly state: TuiBunnyAssignmentState;
+  readonly spaceId?: string;
+}
+
+export interface TuiBunnyViewState {
+  readonly panelOpen: boolean;
+  readonly spaceId?: string;
+}
+
+/** One delivered file in the Bunny library, as a terminal surface needs it. */
+export interface TuiBunnyArtifact {
+  readonly id: string;
+  readonly name: string;
+  readonly path: string;
+  readonly category: string;
+  /** Empty for a file the user imported into a space, which belongs to no Session. */
+  readonly sessionId: string;
+  readonly sessionTitle: string;
+  readonly workspaceDir: string;
+  readonly deliveredAtMs: number;
+  readonly spaceId?: string;
+}
+
+export interface TuiBunnyArtifactQuery {
+  readonly limit?: number;
+  readonly cursor?: string;
+  /** One space's library; omit for every space. */
+  readonly spaceId?: string;
+  /** One Session's deliveries, which is how a dispatched task's output is read. */
+  readonly sessionId?: string;
+}
+
+export interface TuiBunnyArtifactPage {
+  readonly artifacts: readonly TuiBunnyArtifact[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  /** True while older messages are still being indexed, so the page is partial. */
+  readonly indexing: boolean;
+  /** Sessions whose indexing failed, so their files are missing from this page. */
+  readonly indexErrorCount: number;
+  readonly spaces: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly count: number;
+  }[];
+}
+
+/** Bunny product surface; only meaningful when the TUI default Agent is Bunny. */
+export interface TuiBunnyPort {
+  getBunnyViewState(): Promise<TuiBunnyViewState | undefined>;
+  reportBunnyViewState(input: TuiBunnyViewState): Promise<void>;
+  listBunnySpaces(): Promise<readonly TuiBunnySpace[]>;
+  listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]>;
+  listBunnyArtifacts(query?: TuiBunnyArtifactQuery): Promise<TuiBunnyArtifactPage>;
+}
+
 export interface TuiActiveRunControlPort {
   getActiveRun(sessionId: string): Promise<TuiActiveRunSnapshot>;
 }
@@ -856,69 +998,6 @@ export type TuiRuntime = TuiSessionPort &
   Partial<TuiPluginHookSessionPort> &
   Partial<TuiBunnyPort> &
   Partial<TuiDispatchedTaskCapability>;
-
-export type TuiBunnyAssignmentState =
-  | 'queued'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'stopped'
-  | 'waiting_approval'
-  | 'waiting_answer'
-  | 'review_failed';
-
-export interface TuiBunnySpace {
-  readonly id: string;
-  readonly name: string;
-}
-
-export interface TuiBunnyAssignment {
-  readonly sessionId: string;
-  readonly title: string;
-  readonly state: TuiBunnyAssignmentState;
-  readonly spaceId?: string;
-}
-
-export interface TuiBunnyViewState {
-  readonly panelOpen: boolean;
-  readonly spaceId?: string;
-}
-
-export interface TuiBunnyArtifact {
-  readonly id: string;
-  readonly name: string;
-  readonly path: string;
-  readonly category: string;
-  readonly sessionId: string;
-  readonly sessionTitle: string;
-  readonly workspaceDir: string;
-  readonly deliveredAtMs: number;
-  readonly spaceId?: string;
-}
-
-export interface TuiBunnyArtifactQuery {
-  readonly limit?: number;
-  readonly cursor?: string;
-  readonly spaceId?: string;
-  readonly sessionId?: string;
-}
-
-export interface TuiBunnyArtifactPage {
-  readonly artifacts: readonly TuiBunnyArtifact[];
-  readonly hasMore: boolean;
-  readonly nextCursor?: string;
-  readonly indexing: boolean;
-  readonly indexErrorCount: number;
-  readonly spaces: readonly { readonly id: string; readonly name: string; readonly count: number }[];
-}
-
-export interface TuiBunnyPort {
-  getBunnyViewState(): Promise<TuiBunnyViewState | undefined>;
-  reportBunnyViewState(input: TuiBunnyViewState): Promise<void>;
-  listBunnySpaces(): Promise<readonly TuiBunnySpace[]>;
-  listBunnyOpenAssignments(limit: number): Promise<readonly TuiBunnyAssignment[]>;
-  listBunnyArtifacts(query?: TuiBunnyArtifactQuery): Promise<TuiBunnyArtifactPage>;
-}
 
 export type TuiPermissionDecision = 'allowOnce' | 'allowAlways' | 'deny';
 export interface TuiModelThinkingSelection {
@@ -954,6 +1033,9 @@ export type {
   TuiSessionUsage,
   TuiSessionUsageRow,
   TuiSessionUsageSummary,
+  TuiSetSkillEnabledInput,
+  TuiSetSkillEnabledResult,
+  TuiSkill,
   TuiSkillList,
 } from '../types/runtime-models.js';
 
@@ -996,6 +1078,7 @@ export interface EnqueueTuiMessageOptions {
   attachments?: readonly TuiTransportAttachment[];
   clientIntent?: TuiPlanClientIntent;
   model?: TuiModelSelection;
+  computerUse?: { readonly enable: boolean };
   reviewRequest?: { readonly scope: 'local_changes' };
 }
 
@@ -1070,15 +1153,36 @@ export interface TuiRuntimeDiagnostics {
   warnings: string[];
 }
 
+export interface TuiProjectMcpServerPreview {
+  name: string;
+  transport: string;
+  target: string;
+  status: 'pending_approval' | 'configured' | 'available' | 'disabled' | 'error';
+  approved?: boolean;
+  entryDigest?: string;
+  referencedEnvVars?: string[];
+  error?: string;
+}
+
 export interface TuiProjectMcpPreview {
+  root?: string;
   path: string;
   digest: string;
   error?: string;
-  servers: Array<{
-    name: string;
-    transport: string;
-    target: string;
-    status: 'configured' | 'available' | 'disabled' | 'error';
-    error?: string;
-  }>;
+  servers: TuiProjectMcpServerPreview[];
+}
+
+export interface TuiProjectMcpApprovalPort {
+  inspectProjectMcpWorkspace(workspaceRoot: string): Promise<TuiProjectMcpPreview>;
+  approveProjectMcp(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+    expectedEntryDigest?: string;
+  }): Promise<TuiProjectMcpServerPreview>;
+  revokeProjectMcp(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+  }): Promise<{ revoked: boolean; server?: TuiProjectMcpServerPreview }>;
 }

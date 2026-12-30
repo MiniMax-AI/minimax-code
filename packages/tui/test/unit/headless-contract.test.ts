@@ -114,6 +114,33 @@ describe('mcode exec result contract', () => {
     });
   });
 
+  it('publishes requested and actual models when Runtime replaced the request', () => {
+    const result = createExecResult(
+      { sessionId: 'session-1', turnId: 'turn-1', status: 'succeeded', durationMs: 25 },
+      {
+        runId: 'run-1',
+        model: { providerId: 'custom_provider:mafia', modelId: 'gpt-6-astra' },
+        requestedModel: { providerId: 'minimax', modelId: 'MiniMax-M78' },
+        modelReplacement: {
+          requestedModel: { providerId: 'minimax', modelId: 'MiniMax-M78' },
+          actualModel: { providerId: 'custom_provider:mafia', modelId: 'gpt-6-astra' },
+          tier: 'runtime_fallback',
+          reason: 'requested_model_not_in_runtime_catalog',
+        },
+      },
+    );
+
+    expect(result).toMatchObject({
+      model: { providerId: 'custom_provider:mafia', modelId: 'gpt-6-astra' },
+      requestedModel: { providerId: 'minimax', modelId: 'MiniMax-M78' },
+      modelReplacement: {
+        tier: 'runtime_fallback',
+        reason: 'requested_model_not_in_runtime_catalog',
+      },
+    });
+    expect(isExecResult(result)).toBe(true);
+  });
+
   it('adds optional usage provenance without changing the numeric usage contract', () => {
     const result = createExecResult(
       { sessionId: 'session-1', turnId: 'turn-1', status: 'cancelled', durationMs: 25 },

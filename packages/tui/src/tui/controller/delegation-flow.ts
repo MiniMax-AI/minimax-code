@@ -11,6 +11,7 @@ import type {
   TuiBackgroundTaskCapability,
   TuiBunnyPort,
 } from '../../runtime/port.js';
+import { writeTuiAutomationDiagnostic } from '../../application/automation-diagnostics.js';
 import { isActiveTuiDelegatedAgent, isTuiDelegatedSession } from '../../runtime/delegation.js';
 import { TuiAgentTeamProjection, type TuiAgentTeamSnapshot } from '../agent-team/model.js';
 import { TuiAgentTeamPanel } from '../agent-team/panel.js';
@@ -49,6 +50,13 @@ const INTERACTION_ADOPT_RETRIES = 3;
 const INTERACTION_ADOPT_RETRY_MS = 400;
 /** Server-side maximum for one page; a Task's deliveries are read in a single shot. */
 const DELIVERED_FILES_PAGE_LIMIT = 200;
+/**
+ * Upper bound for holding `[V]` busy across the seam after a background Task's
+ * root notification binds its delivery Turn in durable receipts and before that
+ * Turn's `session.start` frame reaches the TUI.
+ */
+const NOTIFICATION_HANDOFF_MAX_MS = 60_000;
+const OBSERVED_ROOT_TURN_MEMORY = 256;
 
 type AgentTeamRuntime = TuiDelegationPort &
   TuiBackgroundTaskCapability &
@@ -86,6 +94,12 @@ export interface TuiDelegationFlowOptions {
    * and list its delivered files; every other Agent keeps the previous behaviour.
    */
   readonly bunny?: boolean;
+  /**
+   * Synchronously project a running root Runtime Turn into `TuiRunProjection` before
+   * clearing a notification handoff latch so Chrome never sees a gap while `getActiveRun`
+   * is still in flight or when `session.start` was missed.
+   */
+  readonly adoptRuntimeTurn?: (sessionId: string, turnId: string, acceptedAtMs: number) => void;
   readonly onChanged: () => void;
   readonly onError?: (error: unknown) => void;
 }
@@ -113,12 +127,22 @@ export class TuiDelegationFlow {
   /** Every root Task the Runtime lists, sub-Agent Tasks included. */
   private backgroundTasks: readonly TuiBackgroundTask[] = [];
   private rootRunActive = false;
+  private rootRunAdoptedByPoll = false;
+  private rootLifecycleGeneration = 0;
   private rootSettledAtMs: number | undefined;
   /**
    * Request sequence a successful Task list must exceed before a settled root Turn may report
    * zero background Tasks: a command yielded just before settle may postdate the last list.
    */
   private backgroundTaskListBarrier: number | undefined;
+  /** Root Turn IDs whose lifecycle (`session.start` / terminal) or active Run TUI has observed. */
+  private readonly observedRootTurnIds = new Set<string>();
+  /** Root Task IDs seen active or notification-pending during this live root Session view. */
+  private readonly liveObservedTaskIds = new Set<string>();
+  /** Settled notification delivery `turnId` already consumed per `taskId` in this root Session view. */
+  private readonly settledTaskDeliveryTurns = new Map<string, string>();
+  /** Admitted notification delivery `turnId` -> first observed timestamp while awaiting `session.start`. */
+  private readonly pendingNotificationTurns = new Map<string, number>();
 
   constructor(private readonly options: TuiDelegationFlowOptions) {}
 
@@ -194,6 +218,19 @@ export class TuiDelegationFlow {
     return this.backgroundTaskListBarrier === undefined ? unsettled : Math.max(unsettled, 1);
   }
 
+  /**
+   * True while a finished root background/sub-Agent Task has already bound its notification
+   * delivery to a newly scheduled root Turn in Runtime receipts, but TUI has not yet received
+   * that Turn's `session.start` (or terminal) event. Mirrors `queueHandoffPending` so `[V]`
+   * never flashes a false terminal `done` + `background=0` frame across the ~200ms seam.
+   */
+  hasNotificationHandoffPending(nowMs = Date.now()): boolean {
+    const current = this.options.currentSession();
+    if (!current || this.rootSessionId !== current.sessionId) return false;
+    this.pruneExpiredNotificationHandoffs(nowMs);
+    return this.pendingNotificationTurns.size > 0;
+  }
+
   snapshot(): TuiAgentTeamSnapshot {
     return this.projection.snapshot();
   }
@@ -266,7 +303,10 @@ export class TuiDelegationFlow {
     );
     if (!this.isCurrent(sequence, current.sessionId)) return;
 
-    if (this.rootSessionId !== rootSessionId) this.backgroundTasks = [];
+    if (this.rootSessionId !== rootSessionId) {
+      this.backgroundTasks = [];
+      this.clearNotificationHandoffTracking();
+    }
     this.rootSessionId = rootSessionId;
     this.memberIds = new Set(snapshot.members.map((member) => member.sessionId));
     const nowMs = Date.now();
@@ -283,8 +323,18 @@ export class TuiDelegationFlow {
       this.refreshBackgroundTasks(rootSessionId, current.sessionId),
     ]);
     if (!this.isCurrent(sequence, current.sessionId)) return;
+    this.rootLifecycleGeneration += 1;
     this.rootRunActive = rootRun?.state === 'running' || rootRun?.state === 'decision-blocked';
+    let handoffCleared = false;
+    if (rootRun?.turnId && this.rootRunActive) {
+      if (this.pendingNotificationTurns.has(rootRun.turnId)) {
+        this.options.adoptRuntimeTurn?.(rootSessionId, rootRun.turnId, Date.now());
+      }
+      handoffCleared = this.recordObservedRootTurn(rootRun.turnId);
+    }
+    this.rootRunAdoptedByPoll = this.rootRunActive && handoffCleared;
     if (backgroundTasksChanged) this.publishProjection();
+    else if (handoffCleared) this.options.onChanged();
     this.scheduleBackgroundTaskPoll(current.sessionId);
   }
 
@@ -456,17 +506,35 @@ export class TuiDelegationFlow {
     ) {
       this.rootSessionId = current.sessionId;
     }
-    if (event.sessionId === this.rootSessionId) {
+    const rootSessionId = this.rootSessionId;
+    if (rootSessionId && event.sessionId === rootSessionId) {
       if (event.type === 'session.start') {
+        this.rootLifecycleGeneration += 1;
         this.rootRunActive = true;
+        this.rootRunAdoptedByPoll = false;
         this.rootSettledAtMs = undefined;
+        let handoffCleared = false;
+        if (event.turnId) {
+          if (this.pendingNotificationTurns.has(event.turnId)) {
+            this.options.adoptRuntimeTurn?.(
+              rootSessionId,
+              event.turnId,
+              event.timestampMs ?? Date.now(),
+            );
+          }
+          handoffCleared = this.recordObservedRootTurn(event.turnId);
+        }
+        if (handoffCleared) this.options.onChanged();
       }
       if (
         event.type === 'session.finish' ||
         event.type === 'session.error' ||
         event.type === 'session.abort'
       ) {
+        this.rootLifecycleGeneration += 1;
+        if (event.turnId) this.recordObservedRootTurn(event.turnId);
         this.rootRunActive = false;
+        this.rootRunAdoptedByPoll = false;
         this.rootSettledAtMs = Date.now();
         this.backgroundTaskTerminalPollPending = true;
         if (this.options.runtime.listBackgroundTasks) {
@@ -751,9 +819,10 @@ export class TuiDelegationFlow {
       this.backgroundTaskListBarrier !== undefined &&
       requestSequence > this.backgroundTaskListBarrier;
     if (barrierCleared) this.backgroundTaskListBarrier = undefined;
+    const handoffChanged = this.reconcileNotificationHandoffs(tasks);
     if (sameBackgroundTasks(this.backgroundTasks, tasks)) {
-      // Unchanged Tasks only need the status line to drop its settle barrier.
-      if (barrierCleared) this.options.onChanged();
+      // Unchanged Tasks only need the status line to drop its settle barrier or handoff change.
+      if (barrierCleared || handoffChanged) this.options.onChanged();
       return false;
     }
     this.backgroundTasks = tasks.map((task) => ({ ...task }));
@@ -769,6 +838,7 @@ export class TuiDelegationFlow {
       this.options.currentSession()?.sessionId !== ownerSessionId ||
       (!this.rootRunActive &&
         !hasPendingBackgroundTaskAttention(this.backgroundTasks) &&
+        !this.hasNotificationHandoffPending() &&
         !this.backgroundTaskTerminalPollPending &&
         this.backgroundTaskListBarrier === undefined &&
         (!this.options.bunny || this.agentCounts().active === 0)) ||
@@ -800,11 +870,44 @@ export class TuiDelegationFlow {
         await this.refresh();
         return;
       }
-      const backgroundTasksChanged = await this.refreshBackgroundTasks(
-        rootSessionId,
-        ownerSessionId,
-      );
+      const hadPendingBeforePoll = this.pendingNotificationTurns.size > 0;
+      const activePendingHandoff = this.hasNotificationHandoffPending();
+      const shouldInspectRootRun = activePendingHandoff || this.rootRunAdoptedByPoll;
+      const lifecycleGenBeforePoll = this.rootLifecycleGeneration;
+      const [rootRun, backgroundTasksChanged] = await Promise.all([
+        shouldInspectRootRun
+          ? this.options.runtime.getActiveRun(rootSessionId).catch(() => undefined)
+          : Promise.resolve(undefined),
+        this.refreshBackgroundTasks(rootSessionId, ownerSessionId),
+      ]);
+      let handoffClearedByActiveRun = false;
+      let adoptedRunSettledByPoll = false;
+      if (rootRun !== undefined && this.rootLifecycleGeneration === lifecycleGenBeforePoll) {
+        const rootRunRunning = rootRun.state === 'running' || rootRun.state === 'decision-blocked';
+        if (rootRunRunning) {
+          if (!this.rootRunActive) this.rootRunAdoptedByPoll = true;
+          this.rootRunActive = true;
+          if (rootRun.turnId) {
+            if (this.pendingNotificationTurns.has(rootRun.turnId)) {
+              this.options.adoptRuntimeTurn?.(rootSessionId, rootRun.turnId, Date.now());
+            }
+            handoffClearedByActiveRun = this.recordObservedRootTurn(rootRun.turnId);
+          }
+        } else if (this.rootRunAdoptedByPoll) {
+          // Self-heal when a poll-adopted delivery Turn later finishes while its terminal
+          // lifecycle event was also missed so 1s polling does not stay pinned open.
+          this.rootRunAdoptedByPoll = false;
+          this.rootRunActive = false;
+          this.rootSettledAtMs = Date.now();
+          if (rootRun.turnId) this.recordObservedRootTurn(rootRun.turnId);
+          adoptedRunSettledByPoll = true;
+        }
+      }
+      const handoffExpired = hadPendingBeforePoll && !this.hasNotificationHandoffPending();
       if (backgroundTasksChanged) this.publishProjection();
+      else if (handoffClearedByActiveRun || handoffExpired || adoptedRunSettledByPoll) {
+        this.options.onChanged();
+      }
     } finally {
       this.backgroundTaskPollInFlight = false;
       this.scheduleBackgroundTaskPoll(ownerSessionId);
@@ -865,8 +968,11 @@ export class TuiDelegationFlow {
     this.memberIds = new Set();
     this.backgroundTasks = [];
     this.rootRunActive = false;
+    this.rootRunAdoptedByPoll = false;
+    this.rootLifecycleGeneration += 1;
     this.rootSettledAtMs = undefined;
     this.backgroundTaskListBarrier = undefined;
+    this.clearNotificationHandoffTracking();
     this.clearWatcherRetry();
     this.clearBackgroundTaskPoll();
     this.options.onAgentTeamChanged?.(this.projection.snapshot());
@@ -882,6 +988,91 @@ export class TuiDelegationFlow {
     if (this.refreshErrorReported) return;
     this.refreshErrorReported = true;
     this.options.onError?.(error);
+  }
+
+  private clearNotificationHandoffTracking(): void {
+    this.observedRootTurnIds.clear();
+    this.liveObservedTaskIds.clear();
+    this.settledTaskDeliveryTurns.clear();
+    this.pendingNotificationTurns.clear();
+  }
+
+  private rememberObservedRootTurn(turnId: string): void {
+    this.observedRootTurnIds.add(turnId);
+    if (this.observedRootTurnIds.size > OBSERVED_ROOT_TURN_MEMORY) {
+      const oldest = this.observedRootTurnIds.values().next().value;
+      if (oldest !== undefined) this.observedRootTurnIds.delete(oldest);
+    }
+  }
+
+  private recordObservedRootTurn(turnId: string): boolean {
+    const cleared = this.pendingNotificationTurns.delete(turnId);
+    this.rememberObservedRootTurn(turnId);
+    return cleared;
+  }
+
+  private pruneExpiredNotificationHandoffs(nowMs: number): boolean {
+    let changed = false;
+    for (const [turnId, sinceMs] of this.pendingNotificationTurns) {
+      if (nowMs - sinceMs >= NOTIFICATION_HANDOFF_MAX_MS) {
+        this.pendingNotificationTurns.delete(turnId);
+        // Record the expired delivery Turn so late sibling Task rows bound to the same Turn skip it.
+        this.rememberObservedRootTurn(turnId);
+        if (this.options.machineStatus) {
+          writeTuiAutomationDiagnostic(
+            `[mcode-tui] automation status: notification handoff expired without Turn start ` +
+              `after ${nowMs - sinceMs}ms (limit ${NOTIFICATION_HANDOFF_MAX_MS}ms, ` +
+              `session=${this.rootSessionId ?? 'none'}, deliveryTurn=${turnId})`,
+          );
+        }
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private reconcileNotificationHandoffs(nextTasks: readonly TuiBackgroundTask[]): boolean {
+    const nowMs = Date.now();
+    let changed = this.pruneExpiredNotificationHandoffs(nowMs);
+    const knownBefore = new Set(this.backgroundTasks.map((task) => task.taskId));
+    const liveSessionObserved = this.rootRunActive || this.rootSettledAtMs !== undefined;
+    for (const task of this.backgroundTasks) {
+      if (isActiveTaskStatus(task.status) || owesNotification(task)) {
+        this.liveObservedTaskIds.add(task.taskId);
+        this.settledTaskDeliveryTurns.delete(task.taskId);
+      }
+    }
+    for (const task of nextTasks) {
+      if (isActiveTaskStatus(task.status) || owesNotification(task)) {
+        this.liveObservedTaskIds.add(task.taskId);
+        this.settledTaskDeliveryTurns.delete(task.taskId);
+        continue;
+      }
+      const deliveryTurnId =
+        task.notification?.state === 'settled' ? task.notification.turnId : undefined;
+      if (!deliveryTurnId) continue;
+      const previousSettledTurnId = this.settledTaskDeliveryTurns.get(task.taskId);
+      if (previousSettledTurnId === deliveryTurnId) continue;
+      // Cold-attached history rows already settled before TUI observed any live root activity
+      // or saw the Task active/pending must not hold the status line open; if Runtime later
+      // rebinds an already-seen settled Task to a different `deliveryTurnId` during a live
+      // Session, treat that rebind as a live transition too.
+      const transitionedLive =
+        this.liveObservedTaskIds.has(task.taskId) ||
+        (liveSessionObserved &&
+          (previousSettledTurnId !== undefined || !knownBefore.has(task.taskId)));
+      // Consume this `(taskId, deliveryTurnId)` pair permanently for the current root Session
+      // view so FIFO eviction from `observedRootTurnIds` after 256 later root Turns can never
+      // re-arm an already delivered or expired Task row.
+      this.settledTaskDeliveryTurns.set(task.taskId, deliveryTurnId);
+      this.liveObservedTaskIds.delete(task.taskId);
+      if (!transitionedLive || this.observedRootTurnIds.has(deliveryTurnId)) continue;
+      if (!this.pendingNotificationTurns.has(deliveryTurnId)) {
+        this.pendingNotificationTurns.set(deliveryTurnId, nowMs);
+        changed = true;
+      }
+    }
+    return changed;
   }
 }
 

@@ -32,6 +32,7 @@ export {
 export {
   createDefaultRegistry,
   createBoardNudgeProvider,
+  buildStaticReminderBlocks,
   // Allowlist + policy helpers (cloud-runtime path)
   stripProviderSuffix,
   findReminderPolicy,
@@ -48,8 +49,6 @@ export {
   personaMissingProvider,
   createBranchNotificationProvider,
   pendingSessionRemindersProvider,
-  taskCompletionReminderProvider,
-  evolutionReminderProvider,
   bootstrapProvider,
   worktreeReminderProvider,
   teamMemoryProvider,
@@ -63,17 +62,12 @@ export {
   inboundMetaProvider,
   skillEvolutionChannelsProvider,
   skillSignalReportingProvider,
-  asyncAuditProvider,
   mediaOutputReminderProvider,
-  secretEnvReminderProvider,
   // Threshold constants
   COLD_START_COOLDOWN_MS,
   // Test helpers (intentionally underscored)
   _resetColdStartCooldownForTests,
   _resetMemorySkillReminderStateForTests,
-  _resetAsyncAuditStateForTests,
-  _resetMediaOutputStateForTests,
-  _resetSecretEnvReminderStateForTests,
 } from './providers.js';
 export {
   configureSystemReminderHost,
@@ -81,19 +75,7 @@ export {
   _resetSystemReminderHostForTests,
   type SystemReminderHostUtils,
 } from './collaborators.js';
-export {
-  updateTodoState,
-  getTodoState,
-  clearTodoState,
-  touchTodoStateTurn,
-  shouldInjectTodoCompletionReminder,
-  summarizeTodoStatuses,
-  isTodoTerminal,
-  _resetTodoStateForTests,
-  type TodoStateSummary,
-  type TodoStatus,
-} from './todo-state.js';
-export { boundMap, getEvolutionReminder, type EvolutionState } from './evolution.js';
+export { summarizeTodoStatuses, type TodoStateSummary, type TodoStatus } from './todo-state.js';
 export {
   buildMcodeToolsMasterReminderBlock,
   withMcodeToolsMasterReminder,
@@ -115,6 +97,8 @@ export {
 export {
   formatPeersAggregated,
   buildAgentContextBlock,
+  buildDynamicAgentContextBlock,
+  buildStaticAgentContextBlock,
   buildSlimAgentContextBlock,
   buildPeersUpdateBlock,
   buildActivePlanReminderBlock,
@@ -133,13 +117,11 @@ export {
   buildMemorySkillReminder,
   buildProactiveMemoryBlock,
   buildMemoryTopicsBlock,
-  buildEvolutionReminderBlock,
   buildSkillEvolutionChannelsBlock,
-  buildAsyncAuditBlock,
   buildMediaOutputReminderBlock,
-  buildTaskCompletionReminderBlock,
   buildBoardNudgeBlock,
   buildSecretEnvBlock,
+  SECRET_ENV_DECLARATION_HEADER,
   RUNTIME_MANAGED_RESULT_DELIVERY_LINE,
 } from './blocks.js';
 export type {
@@ -150,14 +132,12 @@ export type {
   PeerInfo,
   AgentIdentity,
   ActivePlanSummary,
-  MemoryDirSnapshot,
   MemorySkillReminderStatus,
   MemoryTopicSummary,
   ReminderPolicyEntry,
   ReminderPolicyFrequency,
   ReminderPolicyThresholds,
 } from './types.js';
-export { EVOLUTION_CONFIG } from './types.js';
 export type {
   DataCollector,
   NudgeInfo,

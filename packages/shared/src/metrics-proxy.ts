@@ -37,8 +37,15 @@ export interface ReportMetricsBatchResponse {
   accepted?: number;
 }
 
+export interface MetricsBatchReportOptions {
+  signal?: AbortSignal;
+}
+
 export interface MetricsBatchReporter {
-  reportBatch(req: ReportMetricsBatchRequest): Promise<ReportMetricsBatchResponse>;
+  reportBatch(
+    req: ReportMetricsBatchRequest,
+    options?: MetricsBatchReportOptions,
+  ): Promise<ReportMetricsBatchResponse>;
 }
 
 export interface MetricsReporterOptions {
@@ -81,13 +88,17 @@ interface MetricsRetryQueueDelivery {
 /**
  * Carry-over delivery (Desktop). A send that gets no response (network error,
  * timeout) or 429, 502, 503 or 504 puts the counter and histogram deltas of its
- * batch back into the pending series, where they add up with what is recorded
- * meanwhile, and the client backs off; there is no attempt limit and no retry
- * queue. Any other status drops the batch and counts its points as
- * `non_retryable_status`. Past `maxCarryOverSeries` series put back since
- * the last flush, merged ones included, or at `maxSeries`, the new series of
- * a failed batch are dropped and counted as `series_limit`. The counts go out as `metrics_client_dropped_points_total`
- * in a request of their own.
+ * batch back into the pending series and the client backs off; there is no
+ * attempt limit and no retry queue. While `maxAgeMs` is active (default 5
+ * minutes, matching gateway-app), counter and histogram deltas are grouped into
+ * rolling `sliceWindowMs` time slices (default 60 seconds) so fresh writes do
+ * not refresh older carried-over `updatedAt`, and slices older than `maxAgeMs`
+ * are dropped and counted as `expired`. Any other HTTP status drops the batch
+ * and counts its points as `non_retryable_status`. Past `maxCarryOverSeries`
+ * series put back since the last flush, merged ones included, or at `maxSeries`,
+ * the new series of a failed batch are dropped and counted as `series_limit`.
+ * The counts go out as `metrics_client_dropped_points_total` in a request of
+ * their own.
  *
  * A request the server processed but answered after the timeout is sent again
  * with the next flush, so those counts are counted twice.
@@ -100,6 +111,17 @@ interface MetricsCarryOverDelivery {
   readonly baseDelayMs?: number;
   /** Cap of the wait, jitter included. Default 60_000. */
   readonly maxDelayMs?: number;
+  /**
+   * Maximum age (ms) of an undelivered counter or histogram slice before it is
+   * dropped and counted as `expired`. Pass `0` or `Infinity` to disable
+   * client-side expiry. Default 300_000.
+   */
+  readonly maxAgeMs?: number;
+  /**
+   * Rolling time-slice width (ms) used to isolate older carried-over deltas
+   * from fresh writes while `maxAgeMs` is enabled. Default 60_000.
+   */
+  readonly sliceWindowMs?: number;
   /** Jitter source in [0, 1); each wait is stretched by up to half. Default Math.random. */
   readonly random?: () => number;
 }
@@ -121,6 +143,12 @@ export interface MetricsClientOptions {
   retry?: MetricsClientRetryOptions;
   /** How undelivered points are handled. Default: the shipped retry queue. */
   delivery?: MetricsDelivery;
+  /**
+   * Total time budget (ms) for `close()`, including any already in-flight flush
+   * and the final flush. Exceeding it aborts in-flight requests and settles
+   * `close()`. Omitted, `0`, or `Infinity` waits until the flush finishes.
+   */
+  closeTimeoutMs?: number;
   onError?: (error: unknown) => void;
   now?: () => number;
   setTimer?: typeof setTimeout;
@@ -143,25 +171,38 @@ export interface CreateDesktopReporterOptions extends Omit<
   isDev?: boolean;
 }
 
-interface MetricStorePoint {
+interface CounterSlice {
+  value: number;
+  updatedAt: number;
+  maxUpdatedAt: number;
+}
+
+interface CounterStoreSeries {
   name: string;
   labels: MetricLabels;
+  slices: CounterSlice[];
+}
+
+interface GaugeStorePoint {
+  name: string;
+  labels: MetricLabels;
+  value: number;
   updatedAt: number;
 }
 
-interface CounterStorePoint extends MetricStorePoint {
-  value: number;
-}
-
-interface GaugeStorePoint extends MetricStorePoint {
-  value: number;
-}
-
-interface HistogramStorePoint extends MetricStorePoint {
-  buckets: number[];
+interface HistogramSlice {
   bucketCounts: number[];
   count: number;
   sum: number;
+  updatedAt: number;
+  maxUpdatedAt: number;
+}
+
+interface HistogramStoreSeries {
+  name: string;
+  labels: MetricLabels;
+  buckets: number[];
+  slices: HistogramSlice[];
 }
 
 interface RetryBatch {
@@ -170,13 +211,22 @@ interface RetryBatch {
 }
 
 /** Normalized options of carry-over delivery. */
-type CarryOverPolicy = Required<Omit<MetricsCarryOverDelivery, 'mode'>>;
+interface CarryOverPolicy {
+  readonly maxCarryOverSeries: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly maxAgeMs: number | undefined;
+  readonly sliceWindowMs: number;
+  readonly random: () => number;
+}
 
 /** Self-report of points the client gave up on, registered in the metric registry. */
 export const METRICS_CLIENT_DROPPED_POINTS_METRIC = 'metrics_client_dropped_points_total';
-export const METRICS_DROP_REASONS = ['non_retryable_status', 'series_limit'] as const;
+export const METRICS_DROP_REASONS = ['non_retryable_status', 'series_limit', 'expired'] as const;
 export type MetricsDropReason = (typeof METRICS_DROP_REASONS)[number];
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 3_000;
+export const DESKTOP_METRICS_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_FLUSH_INTERVAL_MS = 5_000;
 const DEFAULT_MAX_BATCH_SIZE = 1_000;
 const DEFAULT_MAX_SERIES = 50_000;
@@ -198,6 +248,8 @@ const DEFAULT_CARRY_OVER = {
   maxCarryOverSeries: 10_000,
   baseDelayMs: 5_000,
   maxDelayMs: 60_000,
+  maxAgeMs: 300_000,
+  sliceWindowMs: 60_000,
 };
 /** Statuses carry-over delivery sends again; any other answer is final (as OTLP exporters do). */
 const CARRY_OVER_RETRY_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
@@ -226,18 +278,24 @@ export class MetricsReporter implements MetricsBatchReporter {
       ...options,
       ...(options.endpoint
         ? {
-            endpoint: (() => {
-              let end = options.endpoint.length;
-              while (end > 0 && options.endpoint.charCodeAt(end - 1) === 47) end -= 1;
-              return options.endpoint.slice(0, end);
-            })(),
+            endpoint: options.endpoint.replace(/\/+$/, ''),
             batchPath: normalizeBatchPath(options.batchPath ?? DEFAULT_METRICS_BATCH_PATH),
           }
         : {}),
     };
   }
 
-  async reportBatch(req: ReportMetricsBatchRequest): Promise<ReportMetricsBatchResponse> {
+  async reportBatch(
+    req: ReportMetricsBatchRequest,
+    reportOptions?: MetricsBatchReportOptions,
+  ): Promise<ReportMetricsBatchResponse> {
+    const externalSignal = reportOptions?.signal;
+    if (externalSignal?.aborted) {
+      throw new MetricsReportError('Metrics report failed before a response was received', {
+        retryable: true,
+      });
+    }
+
     if (!this.options.endpoint) {
       if (!this.options.reportMetric) {
         throw new MetricsReportError('Metrics reporter requires either endpoint or reportMetric', {
@@ -246,6 +304,11 @@ export class MetricsReporter implements MetricsBatchReporter {
       }
 
       for (const metric of req.metrics) {
+        if (externalSignal?.aborted) {
+          throw new MetricsReportError('Metrics report failed before a response was received', {
+            retryable: true,
+          });
+        }
         await this.options.reportMetric(metric, {
           service: req.service,
           timestamp: req.timestamp,
@@ -256,7 +319,12 @@ export class MetricsReporter implements MetricsBatchReporter {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.options.requestTimeoutMs ?? 3_000);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timeout = setTimeout(
+      () => controller.abort(),
+      this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    );
 
     try {
       const response = await (this.options.fetch ?? fetch)(
@@ -290,6 +358,7 @@ export class MetricsReporter implements MetricsBatchReporter {
       });
     } finally {
       clearTimeout(timeout);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 }
@@ -309,17 +378,21 @@ export class MetricsClient {
   private readonly retry: Required<MetricsClientRetryOptions>;
   /** Set for carry-over delivery; the retry queue is used otherwise. */
   private readonly carryOver: CarryOverPolicy | undefined;
+  private readonly closeTimeoutMs: number | undefined;
   private readonly onError?: (error: unknown) => void;
   private readonly now: () => number;
   private readonly setTimer: typeof setTimeout;
   private readonly clearTimer: typeof clearTimeout;
-  private readonly counters = new Map<string, CounterStorePoint>();
+  private readonly counters = new Map<string, CounterStoreSeries>();
   private readonly gauges = new Map<string, GaugeStorePoint>();
-  private readonly histograms = new Map<string, HistogramStorePoint>();
+  private readonly histograms = new Map<string, HistogramStoreSeries>();
   private readonly metricNameSeriesCounts = new Map<string, Set<string>>();
   private readonly retryBuffer: RetryBatch[] = [];
   private readonly droppedPoints = new Map<MetricsDropReason, number>();
   private readonly collectors = new Set<() => void>();
+  private readonly inflightControllers = new Set<AbortController>();
+  /** Preserves each snapshotted slice's end timestamp across put-back without altering wire MetricPoint objects. */
+  private readonly sliceMaxUpdatedAt = new WeakMap<MetricPoint, number>();
   private collecting = false;
   /** Series put back since the last snapshot, merged ones included. */
   private readonly carriedKeys = new Set<string>();
@@ -331,6 +404,8 @@ export class MetricsClient {
   /** Flushes queued or running. */
   private flushesPending = 0;
   private closed = false;
+  private closeAborted = false;
+  private closePromise: Promise<void> | undefined;
 
   constructor(options: MetricsClientOptions) {
     this.reporter = options.reporter;
@@ -351,6 +426,12 @@ export class MetricsClient {
     this.stickyGauge = options.stickyGauge ?? false;
     this.retry = { ...DEFAULT_RETRY, ...(options.retry ?? {}) };
     this.carryOver = carryOverPolicy(options.delivery);
+    this.closeTimeoutMs =
+      options.closeTimeoutMs !== undefined &&
+      Number.isFinite(options.closeTimeoutMs) &&
+      options.closeTimeoutMs > 0
+        ? options.closeTimeoutMs
+        : undefined;
     this.onError = options.onError;
     this.now = options.now ?? Date.now;
     this.setTimer = options.setTimer ?? setTimeout;
@@ -363,65 +444,53 @@ export class MetricsClient {
 
   counter(name: string, delta = 1, labels: MetricLabels = {}): void {
     if (this.closed || !Number.isFinite(delta) || delta <= 0) return;
-    const mergedLabels = this.validateAndMergeLabels('counter', name, labels);
+    const updatedAt = this.now();
+    const mergedLabels = this.validateAndMergeLabels('counter', name, labels, updatedAt);
     if (!mergedLabels) return;
 
     const key = buildMetricKey('counter', name, mergedLabels);
-    const existing = this.counters.get(key);
-    const updatedAt = this.now();
-    if (existing) {
-      existing.value += delta;
-      existing.updatedAt = updatedAt;
-    } else {
-      this.counters.set(key, { name, labels: mergedLabels, value: delta, updatedAt });
+    let series = this.counters.get(key);
+    if (!series) {
+      series = { name, labels: mergedLabels, slices: [] };
+      this.counters.set(key, series);
+    } else if (this.pruneSeriesSlices(series.slices, updatedAt) && series.slices.length === 0) {
+      this.carriedKeys.delete(key);
     }
+    this.recordCounterSample(series, delta, updatedAt, true);
     this.flushWhenFull();
   }
 
   gauge(name: string, value: number, labels: MetricLabels = {}): void {
     if (this.closed || !Number.isFinite(value)) return;
-    const mergedLabels = this.validateAndMergeLabels('gauge', name, labels);
+    const updatedAt = this.now();
+    const mergedLabels = this.validateAndMergeLabels('gauge', name, labels, updatedAt);
     if (!mergedLabels) return;
 
     this.gauges.set(buildMetricKey('gauge', name, mergedLabels), {
       name,
       labels: mergedLabels,
       value,
-      updatedAt: this.now(),
+      updatedAt,
     });
     this.flushWhenFull();
   }
 
   histogram(name: string, value: number, labels: MetricLabels = {}): void {
     if (this.closed || !Number.isFinite(value)) return;
-    const mergedLabels = this.validateAndMergeLabels('histogram', name, labels);
+    const updatedAt = this.now();
+    const mergedLabels = this.validateAndMergeLabels('histogram', name, labels, updatedAt);
     if (!mergedLabels) return;
 
     const key = buildMetricKey('histogram', name, mergedLabels);
     const buckets = this.histogramBucketsByName[name] ?? this.histogramBuckets;
-    let point = this.histograms.get(key);
-    if (!point) {
-      point = {
-        name,
-        labels: mergedLabels,
-        buckets,
-        bucketCounts: buckets.map(() => 0),
-        count: 0,
-        sum: 0,
-        updatedAt: this.now(),
-      };
-      this.histograms.set(key, point);
+    let series = this.histograms.get(key);
+    if (!series) {
+      series = { name, labels: mergedLabels, buckets, slices: [] };
+      this.histograms.set(key, series);
+    } else if (this.pruneSeriesSlices(series.slices, updatedAt) && series.slices.length === 0) {
+      this.carriedKeys.delete(key);
     }
-
-    point.count += 1;
-    point.sum += value;
-    point.updatedAt = this.now();
-    for (let index = 0; index < point.buckets.length; index += 1) {
-      const bucket = point.buckets[index];
-      if (bucket !== undefined && value <= bucket) {
-        point.bucketCounts[index] = (point.bucketCounts[index] ?? 0) + 1;
-      }
-    }
+    this.recordHistogramSample(series, value, updatedAt);
     this.flushWhenFull();
   }
 
@@ -444,6 +513,7 @@ export class MetricsClient {
   }
 
   async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     if (this.flushTimer) {
       this.clearTimer(this.flushTimer);
       this.flushTimer = undefined;
@@ -451,7 +521,39 @@ export class MetricsClient {
     // Collect while points are still accepted; the final flush below skips it.
     this.runCollectors();
     this.closed = true;
-    await this.flushSerialized(true);
+
+    const flushDone = this.flushSerialized(true);
+    if (this.closeTimeoutMs === undefined) {
+      this.closePromise = flushDone;
+      return this.closePromise;
+    }
+
+    const budgetMs = this.closeTimeoutMs;
+    // Prevent a late rejection after timeout wins the race from going unhandled.
+    void flushDone.catch(() => undefined);
+    this.closePromise = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          flushDone,
+          new Promise<void>((resolve) => {
+            timer = this.setTimer(() => {
+              this.closeAborted = true;
+              for (const controller of this.inflightControllers) {
+                controller.abort();
+              }
+              resolve();
+            }, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          this.clearTimer(timer);
+        }
+      }
+    })();
+    return this.closePromise;
   }
 
   private runCollectors(): void {
@@ -489,17 +591,20 @@ export class MetricsClient {
   }
 
   private async flushOnce(force: boolean): Promise<void> {
+    if (this.closeAborted) return;
     if (this.carryOver) {
       await this.flushCarryingOver(force, this.carryOver);
       return;
     }
     this.runCollectors();
-    const snapshot = this.takeSnapshot();
+    const snapshot = this.takeSnapshot(this.now());
     if (snapshot.length === 0 && this.retryBuffer.length === 0) return;
 
     await this.drainRetryBuffer();
+    if (this.closeAborted) return;
 
     for (const metrics of chunk(snapshot, this.maxBatchSize)) {
+      if (this.closeAborted) return;
       await this.sendOrBuffer({
         service: this.serviceName,
         timestamp: this.now(),
@@ -511,16 +616,38 @@ export class MetricsClient {
   private async drainRetryBuffer(): Promise<void> {
     const pending = this.retryBuffer.splice(0, this.retryBuffer.length);
     for (const batch of pending) {
+      if (this.closeAborted) return;
       await this.sendOrBuffer(batch.request, batch.attempts);
     }
   }
 
+  private async callReportBatch(
+    request: ReportMetricsBatchRequest,
+  ): Promise<ReportMetricsBatchResponse> {
+    if (this.closeAborted) {
+      throw new MetricsReportError('Metrics report aborted by close timeout', {
+        retryable: true,
+      });
+    }
+    if (this.closeTimeoutMs === undefined) {
+      return this.reporter.reportBatch(request);
+    }
+    const controller = new AbortController();
+    this.inflightControllers.add(controller);
+    try {
+      return await this.reporter.reportBatch(request, { signal: controller.signal });
+    } finally {
+      this.inflightControllers.delete(controller);
+    }
+  }
+
   private async sendOrBuffer(request: ReportMetricsBatchRequest, attempts = 0): Promise<void> {
-    if (request.metrics.length === 0) return;
+    if (request.metrics.length === 0 || this.closeAborted) return;
 
     try {
-      await this.reporter.reportBatch(request);
+      await this.callReportBatch(request);
     } catch (error) {
+      if (this.closeAborted) return;
       if (!isRetryableError(error)) {
         // The endpoint refused the batch itself; sending it again cannot succeed.
         this.onError?.(error);
@@ -577,9 +704,11 @@ export class MetricsClient {
     // While backing off, points keep adding up per series; only flush() and close() send.
     if (!force && this.now() < this.retryAt) return;
     this.runCollectors();
-    const batches = chunk(this.takeSnapshot(), this.maxBatchSize);
+    const batches = chunk(this.takeSnapshot(this.now()), this.maxBatchSize);
     for (const [index, metrics] of batches.entries()) {
+      if (this.closeAborted) return;
       if (!(await this.sendCarryingOver(metrics))) {
+        if (this.closeAborted) return;
         let dropped = this.putBack(metrics, false, policy.maxCarryOverSeries);
         for (const unsent of batches.slice(index + 1))
           dropped += this.putBack(unsent, true, policy.maxCarryOverSeries);
@@ -588,20 +717,31 @@ export class MetricsClient {
         return;
       }
     }
+    if (this.closeAborted) return;
     await this.sendDroppedPoints(policy);
   }
 
   /** Returns false when the batch is to be sent again. */
   private async sendCarryingOver(metrics: MetricPoint[]): Promise<boolean> {
+    const timestamp = this.now();
+    const freshMetrics = this.filterExpiredBatchPoints(metrics, timestamp);
+    if (freshMetrics.length === 0) return true;
     try {
-      await this.reporter.reportBatch({
+      await this.callReportBatch({
         service: this.serviceName,
-        timestamp: this.now(),
-        metrics,
+        timestamp,
+        metrics: freshMetrics,
       });
     } catch (error) {
-      if (isCarryOverRetryable(error)) return false;
-      this.countDropped('non_retryable_status', metrics.length);
+      if (this.closeAborted) return false;
+      if (isCarryOverRetryable(error)) {
+        // Only keep the non-expired points if the caller puts `metrics` back.
+        if (freshMetrics.length !== metrics.length) {
+          metrics.splice(0, metrics.length, ...freshMetrics);
+        }
+        return false;
+      }
+      this.countDropped('non_retryable_status', freshMetrics.length);
       this.onError?.(error);
       return true;
     }
@@ -611,15 +751,16 @@ export class MetricsClient {
 
   /** A retryable failure keeps the counts for the next round; any other drops them. */
   private async sendDroppedPoints(policy: CarryOverPolicy): Promise<void> {
-    if (this.droppedPoints.size === 0) return;
+    if (this.closeAborted || this.droppedPoints.size === 0) return;
     const metrics = this.takeDroppedPoints();
     try {
-      await this.reporter.reportBatch({
+      await this.callReportBatch({
         service: this.serviceName,
         timestamp: this.now(),
         metrics,
       });
     } catch (error) {
+      if (this.closeAborted) return;
       if (isCarryOverRetryable(error)) {
         this.restoreDroppedPoints(metrics);
         this.backOff(policy);
@@ -645,6 +786,8 @@ export class MetricsClient {
     keepGauges: boolean,
     maxCarryOverSeries: number,
   ): number {
+    const now = this.now();
+    this.evictExpiredSeries(now);
     let dropped = 0;
     for (const metric of metrics) {
       const labels = metric.labels ?? {};
@@ -659,11 +802,20 @@ export class MetricsClient {
           name: metric.name,
           labels,
           value: metric.value,
-          updatedAt: metric.updatedAt ?? this.now(),
+          updatedAt: metric.updatedAt ?? now,
         });
         this.carriedKeys.add(key);
         continue;
       }
+      const metricUpdatedAt = metric.updatedAt ?? now;
+      if (this.isExpiredTimestamp(metricUpdatedAt, now)) {
+        this.countDropped('expired', 1);
+        continue;
+      }
+      const metricMaxUpdatedAt = Math.max(
+        metricUpdatedAt,
+        this.sliceMaxUpdatedAt.get(metric) ?? metricUpdatedAt,
+      );
       const pending = metric.type === 'counter' ? this.counters.has(key) : this.histograms.has(key);
       if (
         !pending &&
@@ -673,8 +825,11 @@ export class MetricsClient {
         continue;
       }
       this.carriedKeys.add(key);
-      if (metric.type === 'counter') this.carryCounter(key, metric, labels);
-      else this.carryHistogram(key, metric, labels);
+      if (metric.type === 'counter') {
+        this.carryCounter(key, metric, labels, metricUpdatedAt, metricMaxUpdatedAt);
+      } else {
+        this.carryHistogram(key, metric, labels, metricUpdatedAt, metricMaxUpdatedAt);
+      }
     }
     return dropped;
   }
@@ -683,44 +838,205 @@ export class MetricsClient {
     key: string,
     metric: Extract<MetricPoint, { type: 'counter' }>,
     labels: MetricLabels,
+    updatedAt: number,
+    maxUpdatedAt: number,
   ): void {
-    const existing = this.counters.get(key);
-    if (existing) {
-      existing.value += metric.value;
-      return;
+    let series = this.counters.get(key);
+    if (!series) {
+      series = { name: metric.name, labels, slices: [] };
+      this.counters.set(key, series);
     }
-    this.counters.set(key, {
-      name: metric.name,
-      labels,
-      value: metric.value,
-      updatedAt: metric.updatedAt ?? this.now(),
-    });
+    this.recordCounterSample(series, metric.value, updatedAt, false, maxUpdatedAt);
   }
 
   private carryHistogram(
     key: string,
     metric: Extract<MetricPoint, { type: 'histogram' }>,
     labels: MetricLabels,
+    updatedAt: number,
+    maxUpdatedAt: number,
   ): void {
-    let point = this.histograms.get(key);
-    if (!point) {
+    let series = this.histograms.get(key);
+    if (!series) {
       const buckets = normalizeBuckets(Object.keys(metric.buckets).map(Number));
-      point = {
-        name: metric.name,
-        labels,
-        buckets,
-        bucketCounts: buckets.map(() => 0),
+      series = { name: metric.name, labels, buckets, slices: [] };
+      this.histograms.set(key, series);
+    }
+    this.mergeHistogramPoint(series, metric, updatedAt, maxUpdatedAt);
+  }
+
+  private sliceWindowMs(): number | undefined {
+    return this.carryOver?.maxAgeMs !== undefined ? this.carryOver.sliceWindowMs : undefined;
+  }
+
+  private isExpiredTimestamp(updatedAt: number, now: number): boolean {
+    const maxAgeMs = this.carryOver?.maxAgeMs;
+    return maxAgeMs !== undefined && now - updatedAt > maxAgeMs;
+  }
+
+  /** Drops expired slices in place; returns true if at least one slice was dropped. */
+  private pruneSeriesSlices<S extends { updatedAt: number }>(slices: S[], now: number): boolean {
+    if (this.carryOver?.maxAgeMs === undefined || slices.length === 0) return false;
+    let writeIndex = 0;
+    let expired = 0;
+    for (const slice of slices) {
+      if (this.isExpiredTimestamp(slice.updatedAt, now)) {
+        expired += 1;
+      } else {
+        slices[writeIndex] = slice;
+        writeIndex += 1;
+      }
+    }
+    if (expired === 0) return false;
+    slices.length = writeIndex;
+    this.countDropped('expired', expired);
+    return true;
+  }
+
+  private evictExpiredSeries(now: number): void {
+    if (this.carryOver?.maxAgeMs === undefined) return;
+    for (const [key, series] of this.counters) {
+      this.pruneSeriesSlices(series.slices, now);
+      if (series.slices.length === 0) {
+        this.counters.delete(key);
+        this.carriedKeys.delete(key);
+      }
+    }
+    for (const [key, series] of this.histograms) {
+      this.pruneSeriesSlices(series.slices, now);
+      if (series.slices.length === 0) {
+        this.histograms.delete(key);
+        this.carriedKeys.delete(key);
+      }
+    }
+  }
+
+  private filterExpiredBatchPoints(metrics: readonly MetricPoint[], now: number): MetricPoint[] {
+    if (this.carryOver?.maxAgeMs === undefined) return [...metrics];
+    const fresh: MetricPoint[] = [];
+    let expired = 0;
+    for (const metric of metrics) {
+      if (
+        metric.type !== 'gauge' &&
+        metric.updatedAt !== undefined &&
+        this.isExpiredTimestamp(metric.updatedAt, now)
+      ) {
+        expired += 1;
+      } else {
+        fresh.push(metric);
+      }
+    }
+    if (expired > 0) this.countDropped('expired', expired);
+    return fresh;
+  }
+
+  private recordCounterSample(
+    series: CounterStoreSeries,
+    delta: number,
+    updatedAt: number,
+    refreshSingleSlotTimestamp: boolean,
+    maxUpdatedAt = updatedAt,
+  ): void {
+    const windowMs = this.sliceWindowMs();
+    if (windowMs === undefined) {
+      const existing = series.slices[0];
+      if (existing) {
+        existing.value += delta;
+        if (refreshSingleSlotTimestamp) {
+          existing.updatedAt = updatedAt;
+          existing.maxUpdatedAt = maxUpdatedAt;
+        }
+      } else {
+        series.slices.push({ value: delta, updatedAt, maxUpdatedAt });
+      }
+      return;
+    }
+
+    const index = findMergeableSliceIndex(series.slices, updatedAt, maxUpdatedAt, windowMs);
+    const target = index >= 0 ? series.slices[index] : undefined;
+    if (target) {
+      target.value += delta;
+      target.updatedAt = Math.min(target.updatedAt, updatedAt);
+      target.maxUpdatedAt = Math.max(target.maxUpdatedAt, maxUpdatedAt);
+      return;
+    }
+    insertSliceSorted(series.slices, { value: delta, updatedAt, maxUpdatedAt });
+  }
+
+  private recordHistogramSample(
+    series: HistogramStoreSeries,
+    value: number,
+    updatedAt: number,
+  ): void {
+    const windowMs = this.sliceWindowMs();
+    let target: HistogramSlice | undefined;
+    if (windowMs === undefined) {
+      target = series.slices[0];
+      if (target) {
+        target.updatedAt = updatedAt;
+        target.maxUpdatedAt = updatedAt;
+      }
+    } else {
+      const index = findMergeableSliceIndex(series.slices, updatedAt, updatedAt, windowMs);
+      target = index >= 0 ? series.slices[index] : undefined;
+      if (target) {
+        target.updatedAt = Math.min(target.updatedAt, updatedAt);
+        target.maxUpdatedAt = Math.max(target.maxUpdatedAt, updatedAt);
+      }
+    }
+    if (!target) {
+      target = {
+        bucketCounts: series.buckets.map(() => 0),
         count: 0,
         sum: 0,
-        updatedAt: metric.updatedAt ?? this.now(),
+        updatedAt,
+        maxUpdatedAt: updatedAt,
       };
-      this.histograms.set(key, point);
+      insertSliceSorted(series.slices, target);
     }
-    point.count += metric.count;
-    point.sum += metric.sum;
-    point.buckets.forEach((bucket, index) => {
-      point.bucketCounts[index] =
-        (point.bucketCounts[index] ?? 0) + (metric.buckets[String(bucket)] ?? 0);
+    target.count += 1;
+    target.sum += value;
+    for (let index = 0; index < series.buckets.length; index += 1) {
+      const bucket = series.buckets[index];
+      if (bucket !== undefined && value <= bucket) {
+        target.bucketCounts[index] = (target.bucketCounts[index] ?? 0) + 1;
+      }
+    }
+  }
+
+  private mergeHistogramPoint(
+    series: HistogramStoreSeries,
+    metric: Extract<MetricPoint, { type: 'histogram' }>,
+    updatedAt: number,
+    maxUpdatedAt = updatedAt,
+  ): void {
+    const windowMs = this.sliceWindowMs();
+    let target: HistogramSlice | undefined;
+    if (windowMs === undefined) {
+      target = series.slices[0];
+    } else {
+      const index = findMergeableSliceIndex(series.slices, updatedAt, maxUpdatedAt, windowMs);
+      target = index >= 0 ? series.slices[index] : undefined;
+      if (target) {
+        target.updatedAt = Math.min(target.updatedAt, updatedAt);
+        target.maxUpdatedAt = Math.max(target.maxUpdatedAt, maxUpdatedAt);
+      }
+    }
+    if (!target) {
+      target = {
+        bucketCounts: series.buckets.map(() => 0),
+        count: 0,
+        sum: 0,
+        updatedAt,
+        maxUpdatedAt,
+      };
+      insertSliceSorted(series.slices, target);
+    }
+    target.count += metric.count;
+    target.sum += metric.sum;
+    series.buckets.forEach((bucket, index) => {
+      target.bucketCounts[index] =
+        (target.bucketCounts[index] ?? 0) + (metric.buckets[String(bucket)] ?? 0);
     });
   }
 
@@ -771,18 +1087,25 @@ export class MetricsClient {
     return this.counters.size + this.gauges.size + this.histograms.size;
   }
 
-  private takeSnapshot(): MetricPoint[] {
+  private takeSnapshot(snapshotNow: number): MetricPoint[] {
     const points: MetricPoint[] = [];
     this.carriedKeys.clear();
 
-    for (const point of this.counters.values()) {
-      points.push({
-        type: 'counter',
-        name: point.name,
-        labels: point.labels,
-        value: point.value,
-        updatedAt: point.updatedAt,
-      });
+    for (const series of this.counters.values()) {
+      this.pruneSeriesSlices(series.slices, snapshotNow);
+      for (const slice of series.slices) {
+        const point: MetricPoint = {
+          type: 'counter',
+          name: series.name,
+          labels: series.labels,
+          value: slice.value,
+          updatedAt: slice.updatedAt,
+        };
+        if (slice.maxUpdatedAt > slice.updatedAt) {
+          this.sliceMaxUpdatedAt.set(point, slice.maxUpdatedAt);
+        }
+        points.push(point);
+      }
     }
     this.counters.clear();
 
@@ -799,18 +1122,25 @@ export class MetricsClient {
       this.gauges.clear();
     }
 
-    for (const point of this.histograms.values()) {
-      points.push({
-        type: 'histogram',
-        name: point.name,
-        labels: point.labels,
-        count: point.count,
-        sum: point.sum,
-        buckets: Object.fromEntries(
-          point.buckets.map((bucket, index) => [String(bucket), point.bucketCounts[index] ?? 0]),
-        ),
-        updatedAt: point.updatedAt,
-      });
+    for (const series of this.histograms.values()) {
+      this.pruneSeriesSlices(series.slices, snapshotNow);
+      for (const slice of series.slices) {
+        const point: MetricPoint = {
+          type: 'histogram',
+          name: series.name,
+          labels: series.labels,
+          count: slice.count,
+          sum: slice.sum,
+          buckets: Object.fromEntries(
+            series.buckets.map((bucket, index) => [String(bucket), slice.bucketCounts[index] ?? 0]),
+          ),
+          updatedAt: slice.updatedAt,
+        };
+        if (slice.maxUpdatedAt > slice.updatedAt) {
+          this.sliceMaxUpdatedAt.set(point, slice.maxUpdatedAt);
+        }
+        points.push(point);
+      }
     }
     this.histograms.clear();
 
@@ -821,6 +1151,7 @@ export class MetricsClient {
     type: MetricType,
     name: string,
     labels: MetricLabels,
+    now: number,
   ): MetricLabels | null {
     if (!METRIC_NAME_RE.test(name)) {
       this.onError?.(new Error(`Invalid metric name: ${name}`));
@@ -840,7 +1171,7 @@ export class MetricsClient {
     }
 
     const key = buildMetricKey(type, name, merged);
-    if (!this.canAcceptSeries(name, key)) {
+    if (!this.canAcceptSeries(name, key, now)) {
       this.onError?.(new Error(`Metric series limit exceeded for ${name}`));
       return null;
     }
@@ -848,13 +1179,16 @@ export class MetricsClient {
     return merged;
   }
 
-  private canAcceptSeries(name: string, key: string): boolean {
+  private canAcceptSeries(name: string, key: string, now: number): boolean {
     if (this.counters.has(key) || this.gauges.has(key) || this.histograms.has(key)) {
       return true;
     }
 
     if (this.seriesCount() >= this.maxSeries) {
-      return false;
+      this.evictExpiredSeries(now);
+      if (this.seriesCount() >= this.maxSeries) {
+        return false;
+      }
     }
 
     let nameSeries = this.metricNameSeriesCounts.get(name);
@@ -911,6 +1245,7 @@ export function createMetricsClient(options: CreateMetricsClientOptions): Metric
 export function createDesktopReporter(options: CreateDesktopReporterOptions): MetricsReporter {
   return new MetricsReporter({
     ...options,
+    requestTimeoutMs: options.requestTimeoutMs ?? DESKTOP_METRICS_REQUEST_TIMEOUT_MS,
     endpoint: resolveDesktopDomainUrl(options),
     batchPath: DESKTOP_METRICS_BATCH_PATH,
   });
@@ -923,6 +1258,42 @@ export function buildMetricKey(type: MetricType, name: string, labels: MetricLab
     .join(',');
 
   return `${type}:${name}{${labelText}}`;
+}
+
+function findMergeableSliceIndex<S extends { updatedAt: number; maxUpdatedAt: number }>(
+  slices: readonly S[],
+  startTs: number,
+  endTs: number,
+  sliceWindowMs: number,
+): number {
+  const lastIndex = slices.length - 1;
+  const last = slices[lastIndex];
+  if (last !== undefined && startTs >= last.updatedAt) {
+    return Math.max(last.maxUpdatedAt, endTs) - Math.min(last.updatedAt, startTs) < sliceWindowMs
+      ? lastIndex
+      : -1;
+  }
+  for (let index = 0; index < slices.length; index += 1) {
+    const slice = slices[index];
+    if (
+      slice !== undefined &&
+      Math.max(slice.maxUpdatedAt, endTs) - Math.min(slice.updatedAt, startTs) < sliceWindowMs
+    ) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function insertSliceSorted<S extends { updatedAt: number }>(slices: S[], next: S): void {
+  const last = slices[slices.length - 1];
+  if (last === undefined || next.updatedAt >= last.updatedAt) {
+    slices.push(next);
+    return;
+  }
+  const position = slices.findIndex((slice) => slice.updatedAt > next.updatedAt);
+  if (position === -1) slices.push(next);
+  else slices.splice(position, 0, next);
 }
 
 function normalizeLabels(labels: MetricLabels): MetricLabels {
@@ -948,13 +1319,13 @@ function resolveDesktopDomainUrl(options: CreateDesktopReporterOptions): string 
   if (configuredDomainUrl) return configuredDomainUrl;
 
   if (options.isEn) {
-    if (options.isProd) return 'https://agent.minimax.io';
+    if (options.isProd) return 'https://code.minimax.io';
     if (options.isStaging) return 'https://matrix-overseas-pre.example.invalid';
     if (options.isDev) return 'https://matrix-overseas-test.example.invalid';
     return 'https://matrix-overseas-test.example.invalid';
   }
 
-  if (options.isProd) return 'https://agent.minimax.cn';
+  if (options.isProd) return 'https://code.minimax.cn';
   if (options.isStaging) return 'https://matrix-pre.example.invalid';
   if (options.isDev) return 'https://matrix-test.example.invalid';
   return 'https://matrix-test.example.invalid';
@@ -976,10 +1347,23 @@ function isCarryOverRetryable(error: unknown): boolean {
 
 function carryOverPolicy(delivery: MetricsDelivery | undefined): CarryOverPolicy | undefined {
   if (delivery?.mode !== 'carry_over') return undefined;
+  const rawMaxAge = delivery.maxAgeMs ?? DEFAULT_CARRY_OVER.maxAgeMs;
+  const maxAgeMs = Number.isFinite(rawMaxAge) && rawMaxAge > 0 ? rawMaxAge : undefined;
+  const defaultSliceWindow =
+    maxAgeMs !== undefined
+      ? Math.min(DEFAULT_CARRY_OVER.sliceWindowMs, Math.max(1, Math.floor(maxAgeMs / 5)))
+      : DEFAULT_CARRY_OVER.sliceWindowMs;
+  const rawSliceWindow = delivery.sliceWindowMs ?? defaultSliceWindow;
+  const positiveSliceWindow =
+    Number.isFinite(rawSliceWindow) && rawSliceWindow > 0 ? rawSliceWindow : defaultSliceWindow;
+  const sliceWindowMs =
+    maxAgeMs !== undefined ? Math.min(positiveSliceWindow, maxAgeMs) : positiveSliceWindow;
   return {
     maxCarryOverSeries: delivery.maxCarryOverSeries ?? DEFAULT_CARRY_OVER.maxCarryOverSeries,
     baseDelayMs: delivery.baseDelayMs ?? DEFAULT_CARRY_OVER.baseDelayMs,
     maxDelayMs: delivery.maxDelayMs ?? DEFAULT_CARRY_OVER.maxDelayMs,
+    maxAgeMs,
+    sliceWindowMs,
     random: delivery.random ?? Math.random,
   };
 }

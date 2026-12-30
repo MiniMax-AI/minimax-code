@@ -7,6 +7,7 @@ import type {
   ContextCompactionObserver,
 } from '../../agent-host/compaction/contracts.js';
 import type { AgentHostCompactionDependencies } from '../../agent-host/contracts.js';
+import { reportCompactionFailureBestEffort } from '../../agent-host/runner/observability/compaction-failure-metrics.js';
 
 type CompactionMetricsClient = NonNullable<AgentHostCompactionDependencies['metricsClient']>;
 
@@ -15,6 +16,11 @@ type CompactionTrigger = 'auto' | 'manual';
 interface StartedCompaction {
   readonly startedAtMs: number;
   readonly trigger: CompactionTrigger;
+}
+
+interface CompactionMetricSinks {
+  readonly legacy: CompactionMetricsClient;
+  readonly raw: CompactionMetricsClient;
 }
 
 type TerminalCompactionObservation = Extract<
@@ -45,7 +51,7 @@ export class CompactionMetrics {
     nowMs: () => number,
   ): CompactionEffects {
     if (!client) return effects;
-    const metrics = bestEffortMetrics(client);
+    const sinks: CompactionMetricSinks = { legacy: bestEffortMetrics(client), raw: client };
     const { lifecycle, observer } = effects;
     return {
       lifecycle: {
@@ -54,7 +60,7 @@ export class CompactionMetrics {
           bestEffort(() => {
             const started = this.started.get(input.attemptId);
             recordCompleted(
-              metrics,
+              sinks.legacy,
               input.metadata,
               started && nowMs() - started.startedAtMs,
               input.modelRole,
@@ -65,7 +71,7 @@ export class CompactionMetrics {
       },
       observer: {
         observe: (input) => {
-          bestEffort(() => this.track(metrics, input, nowMs));
+          bestEffort(() => this.track(sinks, input, nowMs));
           return observer?.observe(input);
         },
       },
@@ -73,7 +79,7 @@ export class CompactionMetrics {
   }
 
   private track(
-    metrics: CompactionMetricsClient,
+    sinks: CompactionMetricSinks,
     input: ContextCompactionObservation,
     nowMs: () => number,
   ): void {
@@ -89,7 +95,7 @@ export class CompactionMetrics {
     this.started.delete(input.attemptId);
     // A completed attempt was counted when the Host's lifecycle accepted it.
     if (input.status === 'completed') return;
-    recordTerminal(metrics, input, started, nowMs());
+    recordTerminal(sinks, input, started, nowMs());
   }
 }
 
@@ -125,7 +131,7 @@ function recordCompleted(
 }
 
 function recordTerminal(
-  metrics: CompactionMetricsClient,
+  sinks: CompactionMetricSinks,
   input: TerminalCompactionObservation,
   started: StartedCompaction | undefined,
   terminalAtMs: number,
@@ -133,12 +139,19 @@ function recordTerminal(
   const unchanged = input.status === 'unchanged';
   const trigger = started?.trigger ?? (unchanged ? 'auto' : 'unknown');
   const outcome = terminalOutcome(input);
-  metrics.counter('compact_outcome_total', 1, { trigger, outcome, method: 'none' });
+  sinks.legacy.counter('compact_outcome_total', 1, { trigger, outcome, method: 'none' });
+  if (input.status === 'failed' || input.status === 'aborted') {
+    reportCompactionFailureBestEffort(sinks.raw, {
+      trigger,
+      outcome: input.status,
+      errorCode: input.errorCode ?? 'UNKNOWN_ERROR',
+    });
+  }
   if (started) {
-    metrics.histogram('compact_duration_ms', terminalAtMs - started.startedAtMs, { trigger });
+    sinks.legacy.histogram('compact_duration_ms', terminalAtMs - started.startedAtMs, { trigger });
   }
   if (input.status !== 'unchanged') {
-    recordTokenUsage(metrics, input.tokenUsage, {
+    recordTokenUsage(sinks.legacy, input.tokenUsage, {
       trigger,
       outcome,
       // The observation names the model beside its token totals, so the metric reads the role

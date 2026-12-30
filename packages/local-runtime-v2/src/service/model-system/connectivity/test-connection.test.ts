@@ -142,7 +142,7 @@ describe('ModelConnectionTester requests', () => {
 
     const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     const headers = new Headers(init.headers);
-    expect(headers.get('http-referer')).toBe('https://agent.minimax.io/');
+    expect(headers.get('http-referer')).toBe('https://code.minimax.io/');
     expect(headers.get('x-openrouter-title')).toBe('MiniMax Code');
     expect(headers.get('x-openrouter-categories')).toBe('cli-agent');
   });
@@ -248,6 +248,69 @@ describe('ModelConnectionTester requests', () => {
 
       const init = (fetchImpl.mock.calls[0] as unknown as [unknown, RequestInit])[1];
       expect(JSON.parse(String(init.body))).toMatchObject(expectedPatch);
+    },
+  );
+});
+
+describe('ModelConnectionTester provider-default effort sentinel', () => {
+  it.each([
+    [
+      'anthropic-messages',
+      messagesOkResponse,
+      {
+        model: 'MiniMax-M4',
+        max_tokens: 16_384,
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+        thinking: { type: 'adaptive' },
+      },
+    ],
+    [
+      'openai-completions',
+      openAiOkResponse,
+      {
+        model: 'MiniMax-M4',
+        max_tokens: 16_384,
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+      },
+    ],
+    [
+      'openai-responses',
+      openAiResponsesOkResponse,
+      {
+        model: 'MiniMax-M4',
+        input: 'ping',
+        max_output_tokens: 16_384,
+        stream: false,
+      },
+    ],
+    [
+      'google-generative-ai',
+      geminiOkResponse,
+      {
+        contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
+        generationConfig: { maxOutputTokens: 16_384 },
+      },
+    ],
+  ] as const)(
+    'omits the explicit wire effort field when probing %s with the provider-default sentinel "default"',
+    async (api, response, expected) => {
+      const fetchImpl = vi.fn(async () => response());
+      const tester = new ModelConnectionTester({ fetchImpl: fetchImpl as unknown as typeof fetch });
+
+      await expect(
+        tester.test(`default-${api}`, {
+          api,
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: API_KEY,
+          modelId: 'MiniMax-M4',
+          effort: 'default',
+        }),
+      ).resolves.toEqual({ ok: true });
+
+      const init = (fetchImpl.mock.calls[0] as unknown as [unknown, RequestInit])[1];
+      expect(JSON.parse(String(init.body))).toEqual(expected);
     },
   );
 });

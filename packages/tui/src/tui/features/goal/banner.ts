@@ -1,5 +1,9 @@
 import type { ChalkInstance } from 'chalk';
-import type { GlobalThreadGoal } from '@mavis/shared/global-events';
+import type {
+  GlobalThreadGoal,
+  GlobalThreadGoalRequestAccounting,
+} from '@mavis/shared/global-events';
+import type { TuiGoalResume, TuiThreadGoal } from '../../../runtime/port.js';
 import { formatTuiDuration } from '../../rendering/duration.js';
 import type { Component } from '../../rendering/component.js';
 import { sanitizeTerminalText } from '../../rendering/terminal-text.js';
@@ -16,7 +20,7 @@ export interface TuiGoalBannerOptions {
 const TICK_INTERVAL_MS = 1_000;
 
 export class TuiGoalBanner implements Component {
-  private goal: GlobalThreadGoal | undefined;
+  private goal: TuiThreadGoal | undefined;
   private baselineSeconds = 0;
   private baselineAtMs = 0;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -33,7 +37,7 @@ export class TuiGoalBanner implements Component {
     this.chalk = options.chalk ?? tuiChalk;
   }
 
-  setGoal(goal: GlobalThreadGoal | undefined): void {
+  setGoal(goal: TuiThreadGoal | undefined): void {
     const now = this.now();
     const continuesActiveGoal =
       goal !== undefined &&
@@ -41,6 +45,8 @@ export class TuiGoalBanner implements Component {
       goal.goalId === this.goal.goalId &&
       goal.status === 'active' &&
       this.goal.status === 'active';
+    // A wait freezes the counter, so carrying it over never adds waited time;
+    // once the wait ends the count resumes from the runtime's `timeUsedSeconds`.
     const currentSeconds = continuesActiveGoal ? this.elapsedSeconds(now) : 0;
 
     this.goal = goal;
@@ -48,7 +54,7 @@ export class TuiGoalBanner implements Component {
       ? Math.max(goal.timeUsedSeconds, continuesActiveGoal ? currentSeconds : 0)
       : 0;
     this.baselineAtMs = now;
-    if (goal?.status === 'active' && this.animate && !this.animationPaused) this.startTimer();
+    if (goal && goalClockRuns(goal) && this.animate && !this.animationPaused) this.startTimer();
     else this.stopTimer();
     this.requestRender();
   }
@@ -60,10 +66,10 @@ export class TuiGoalBanner implements Component {
       this.stopTimer();
       return;
     }
-    if (this.animate && this.goal?.status === 'active') this.startTimer();
+    if (this.animate && this.goal && goalClockRuns(this.goal)) this.startTimer();
   }
 
-  getGoal(): GlobalThreadGoal | undefined {
+  getGoal(): TuiThreadGoal | undefined {
     return this.goal;
   }
 
@@ -75,7 +81,7 @@ export class TuiGoalBanner implements Component {
     if (!goal || goal.status === 'complete' || width === 0) return [];
 
     const presentation = goalPresentation(goal);
-    const elapsed = formatGoalElapsed(this.elapsedSeconds(this.now()));
+    const elapsed = formatGoalTime(this.elapsedSeconds(this.now()), goal);
     const attachment = goal.hasKickoffAttachments ? ' · Attachment' : '';
     let header =
       this.chalk.hex(colors.dim)('  ') +
@@ -94,7 +100,10 @@ export class TuiGoalBanner implements Component {
     const verification = latestVerificationSummary(goal.lastVerification);
     const objective = oneLine(goal.objective) || 'Untitled Goal';
     const actions = actionHint(goal.status);
-    const lines = [fit(header, width, this.chalk), fit(policy, width, this.chalk)];
+    const lines = [fit(header, width, this.chalk)];
+    const backgroundWait = backgroundWaitLine(goal);
+    if (backgroundWait) lines.push(fit(backgroundWait, width, this.chalk));
+    lines.push(fit(policy, width, this.chalk));
     if (verification) lines.push(fit(verification, width, this.chalk));
 
     if (visibleWidth(`${objective} · ${actions}`) <= width) {
@@ -110,7 +119,8 @@ export class TuiGoalBanner implements Component {
   }
 
   private elapsedSeconds(now: number): number {
-    if (this.goal?.status !== 'active') return Math.max(0, Math.floor(this.baselineSeconds));
+    if (!this.goal || !goalClockRuns(this.goal))
+      return Math.max(0, Math.floor(this.baselineSeconds));
     const liveSeconds = Math.max(0, Math.floor((now - this.baselineAtMs) / 1_000));
     return Math.max(0, Math.floor(this.baselineSeconds + liveSeconds));
   }
@@ -135,23 +145,42 @@ export function formatGoalElapsed(rawSeconds: number): string {
 export function formatGoalCompletionReceipt(goal: GlobalThreadGoal): string {
   return [
     '✓ Goal complete',
-    formatGoalElapsed(goal.timeUsedSeconds),
-    `${formatGoalCount(goal.tokensUsed)} tokens`,
-    `${formatGoalCount(goal.turnsUsed)} turns`,
+    formatGoalTime(goal.timeUsedSeconds, goal),
+    ...goalUsageItems(goal),
   ].join(' · ');
 }
 
 export function formatGoalSummary(goal: GlobalThreadGoal): string {
+  const backgroundWait = backgroundWaitLine(goal);
   const lines = [
     `Goal · ${goalPresentation(goal).label}`,
+    ...(backgroundWait ? [backgroundWait] : []),
     `Objective: ${oneLine(goal.objective) || 'Untitled Goal'}`,
-    `Time used: ${formatGoalElapsed(goal.timeUsedSeconds)}`,
-    `${formatGoalCount(goal.tokensUsed)} tokens · ${formatGoalCount(goal.turnsUsed)} turns`,
+    `Time used: ${formatGoalTime(goal.timeUsedSeconds, goal)}`,
+    goalUsageItems(goal).join(' · '),
+    ...tokenBreakdown(goal),
   ];
+  const accounting = goalRequestAccounting(goal);
+  if (accounting) lines.push(requestBreakdown(accounting));
   const verification = latestVerificationSummary(goal.lastVerification);
   if (verification) lines.push(verification);
   lines.push(actionHint(goal.status));
   return lines.join('\n');
+}
+
+/**
+ * The line `/goal resume` and Goal `/retry` print for what the resume led to.
+ * The flow reports a `queued` resume only once its Goal Turn starts.
+ */
+export function formatGoalResumeReport(resumed: Pick<TuiGoalResume, 'goal' | 'outcome'>): string {
+  if (resumed.outcome === 'started' || resumed.outcome === 'queued') return 'Goal resumed.';
+  if (resumed.outcome === 'waiting') {
+    const wait = resumed.goal.executionWait;
+    if (!wait) return 'Goal resumed.';
+    const backgroundWait = backgroundWaitLine(resumed.goal);
+    return backgroundWait ? `${waitLabel(wait)}\n${backgroundWait}` : waitLabel(wait);
+  }
+  return `Goal not resumed: it is ${statusPresentation(resumed.goal.status).label.toLowerCase()}.`;
 }
 
 function actionHint(status: GlobalThreadGoal['status']): string {
@@ -160,7 +189,8 @@ function actionHint(status: GlobalThreadGoal['status']): string {
     return '/goal <objective> starts a new Goal · /goal clear removes this Goal';
   }
   if (status === 'budget_limited') {
-    return '/goal clear, then /goal <objective> starts a new Goal';
+    // Editing the objective resets the limits and continues the Goal.
+    return '/goal edit · /goal clear';
   }
   if (status === 'paused') {
     return '/goal resume · /goal edit · /goal clear';
@@ -196,7 +226,37 @@ function goalPresentation(goal: GlobalThreadGoal): {
 } {
   const presentation = statusPresentation(goal.status);
   const wait = goal.status === 'active' ? goal.executionWait : undefined;
-  return wait ? { ...presentation, label: WAIT_LABELS[wait.reason] } : presentation;
+  return wait ? { ...presentation, label: waitLabel(wait) } : presentation;
+}
+
+type GoalExecutionWait = NonNullable<GlobalThreadGoal['executionWait']>;
+
+/**
+ * A background wait names how many tasks hold the Goal, and an unreadable
+ * task list says so instead of claiming a wait (spec G2-07). A runtime that
+ * sends no task details keeps the per-reason wording.
+ */
+function waitLabel(wait: GoalExecutionWait): string {
+  if (wait.reason === 'required_background' && wait.waitedTasks) {
+    const count = wait.waitedTasks.length;
+    return `Waiting for ${count} background ${count === 1 ? 'task' : 'tasks'}`;
+  }
+  if (wait.reason === 'dependency_unavailable' && wait.backgroundTasksUnreadable) {
+    return 'Unable to read background task status';
+  }
+  return WAIT_LABELS[wait.reason];
+}
+
+/**
+ * The line under a background wait: the waited task names, then how many of
+ * the Goal's background tasks are done out of all of them (done + waiting).
+ */
+function backgroundWaitLine(goal: GlobalThreadGoal): string | undefined {
+  const wait = goal.status === 'active' ? goal.executionWait : undefined;
+  if (wait?.reason !== 'required_background' || !wait.waitedTasks) return undefined;
+  const done = wait.finishedTaskCount ?? 0;
+  const names = wait.waitedTasks.map((task) => oneLine(task.name) || 'Unnamed task');
+  return `${names.join(', ')} · done ${done} / total ${done + wait.waitedTasks.length}`;
 }
 
 /**
@@ -216,13 +276,155 @@ const WAIT_LABELS: Record<NonNullable<GlobalThreadGoal['executionWait']>['reason
   unknown: 'Waiting for requirements',
 };
 
-function goalPolicySummary(goal: GlobalThreadGoal): string {
-  const items = [
-    `${formatGoalCount(goal.tokensUsed)} tokens`,
-    `${formatGoalCount(goal.turnsUsed)} turns`,
-  ];
-  if (goal.status === 'usage_limited') items.push('Resume after provider access recovers');
+function goalPolicySummary(goal: TuiThreadGoal): string {
+  const items = goalUsageItems(goal);
+  if (goal.status === 'usage_limited') items.push(usageLimitedGuide(goal));
   return items.join(' · ');
+}
+
+/**
+ * Spec §7: a scheduled automatic recovery says so, without a time or a
+ * countdown; without a trusted reset time the Goal waits for a manual resume.
+ */
+function usageLimitedGuide(goal: TuiThreadGoal): string {
+  return goal.usageRecoveryScheduled
+    ? 'Goal will continue automatically after the quota resets.'
+    : 'Resume after provider access recovers';
+}
+
+type GoalRequestAccounting = Required<Omit<GlobalThreadGoalRequestAccounting, 'accountingVersion'>>;
+
+/**
+ * Request accounting exists only on a Goal the runtime marks with accounting
+ * version 2. Any other Goal (Cloud, or an older runtime) keeps its Turn counter;
+ * the two units are never merged.
+ */
+function goalRequestAccounting(goal: GlobalThreadGoal): GoalRequestAccounting | undefined {
+  if (goal.accountingVersion !== 2) return undefined;
+  return {
+    requestsUsed: counter(goal.requestsUsed),
+    workRequests: counter(goal.workRequests),
+    graceRequests: counter(goal.graceRequests),
+    legacyTurns: counter(goal.legacyTurns),
+    reservedRequests: counter(goal.reservedRequests),
+    unknownRequests: counter(goal.unknownRequests),
+    usageIncomplete: goal.usageIncomplete === true,
+  };
+}
+
+/**
+ * Spec §6.8: the Goal clock runs only while the Goal executes. Any non-active
+ * status freezes it, and so does a wait (background tasks, an answer, a
+ * permission, verification) inside `active`.
+ */
+function goalClockRuns(goal: GlobalThreadGoal): boolean {
+  return goal.status === 'active' && !goal.executionWait;
+}
+
+interface GoalLimits {
+  readonly tokenLimit?: number;
+  readonly requestLimit?: number;
+  readonly activeSecondsLimit?: number;
+}
+
+/**
+ * The limits in force (spec §6.11). A runtime that resolves limits sends
+ * `effectiveLimits`, where a missing member means that dimension is unlimited;
+ * an older runtime does not, and only its `tokenBudget` caps the Goal.
+ */
+function goalLimits(goal: GlobalThreadGoal): GoalLimits {
+  const effective = goal.effectiveLimits;
+  if (!effective) {
+    const tokenLimit = limitValue(goal.tokenBudget);
+    return tokenLimit === undefined ? {} : { tokenLimit };
+  }
+  const tokenLimit = limitValue(effective.tokenLimit);
+  const requestLimit = limitValue(effective.requestLimit);
+  const activeSecondsLimit = limitValue(effective.activeSecondsLimit);
+  return {
+    ...(tokenLimit !== undefined ? { tokenLimit } : {}),
+    ...(requestLimit !== undefined ? { requestLimit } : {}),
+    ...(activeSecondsLimit !== undefined ? { activeSecondsLimit } : {}),
+  };
+}
+
+function limitValue(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+/** Time used, followed by the time limit in the same format when one is in force. */
+function formatGoalTime(seconds: number, goal: GlobalThreadGoal): string {
+  const limit = goalLimits(goal).activeSecondsLimit;
+  const used = formatGoalElapsed(seconds);
+  return limit === undefined ? used : `${used} / ${formatGoalElapsed(limit)}`;
+}
+
+/**
+ * Tokens and this Goal's requests, or its Turns when it is not counted in
+ * requests, each as "used / limit" when a limit is in force. A Goal counted in
+ * Turns never shows a request limit.
+ */
+function goalUsageItems(goal: GlobalThreadGoal): string[] {
+  const limits = goalLimits(goal);
+  const accounting = goalRequestAccounting(goal);
+  const incomplete = accounting?.usageIncomplete ? '+' : '';
+  const tokensUsed = `${formatGoalCount(goal.tokensUsed)}${incomplete}`;
+  const tokens =
+    limits.tokenLimit === undefined
+      ? `${tokensUsed} tokens`
+      : `${tokensUsed} / ${formatGoalCount(limits.tokenLimit)} tokens`;
+  if (!accounting) return [tokens, `${formatGoalCount(goal.turnsUsed)} turns`];
+  const requestsUsed = formatGoalCount(accounting.requestsUsed);
+  const requests =
+    limits.requestLimit !== undefined
+      ? `${requestsUsed} / ${formatGoalCount(limits.requestLimit)} requests`
+      : `${requestsUsed} ${accounting.requestsUsed === 1 ? 'request' : 'requests'}`;
+  return [tokens, requests];
+}
+
+/**
+ * `/goal` summary lines under the token count, one part per line, for a Goal
+ * metered in four parts (spec §5.3), leaving out a cache write the model
+ * route never reported. A legacy or Cloud Goal has no breakdown and shows
+ * none; the status banner and completion receipt never show it.
+ */
+function tokenBreakdown(goal: GlobalThreadGoal): string[] {
+  const usage = goal.tokenUsage;
+  if (!usage) return [];
+  return [
+    `  Input ${formatGoalCount(usage.inputTokens)}`,
+    ...(usage.cacheWriteTokens === undefined
+      ? []
+      : [`  Cache write ${formatGoalCount(usage.cacheWriteTokens)}`]),
+    `  Cache read ${formatGoalCount(usage.cacheReadTokens)}`,
+    `  Output ${formatGoalCount(usage.outputTokens)}`,
+  ];
+}
+
+/**
+ * `/goal` summary line listing what the request count is made of: work and
+ * wrap-up requests always (spec §4.7 lists both), unconfirmed requests when
+ * there are any, then in-flight reservations (not yet in the count),
+ * pre-upgrade Turns, and a missing-usage marker when present.
+ */
+function requestBreakdown(accounting: GoalRequestAccounting): string {
+  const parts = [`work ${accounting.workRequests}`, `wrap-up ${accounting.graceRequests}`];
+  if (accounting.unknownRequests > 0) parts.push(`unconfirmed ${accounting.unknownRequests}`);
+  const items = [`Requests: ${accounting.requestsUsed} (${parts.join(', ')})`];
+  if (accounting.reservedRequests > 0) items.push(`${accounting.reservedRequests} in flight`);
+  if (accounting.legacyTurns > 0) {
+    items.push(
+      `${accounting.legacyTurns} ${accounting.legacyTurns === 1 ? 'turn' : 'turns'} before upgrade`,
+    );
+  }
+  if (accounting.usageIncomplete) items.push('usage incomplete');
+  return items.join(' · ');
+}
+
+function counter(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
 function latestVerificationSummary(

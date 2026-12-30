@@ -354,33 +354,6 @@ function signUnsignedCurrentTurnCalls(contents: Content[], turnStart: number): v
 	}
 }
 
-/** `functionResponse.response` key carrying user text that follows a run of tool results. */
-const FUNCTION_RESPONSE_USER_MESSAGE_KEY = "user_message";
-
-/**
- * Vertex AI Gemini 3.6+ rejects a user turn that puts text beside function responses
- * ("Requests ending with a model turn are not supported"), and opening a separate user
- * turn breaks role alternation (see `pushUserParts`). Text that follows tool results
- * (a host reminder or the next user message) therefore rides inside the last function
- * response, keeping the turn function-response only.
- * Returns false, leaving `content` untouched, when it is not a function-response-only
- * user turn or `parts` is not all text.
- */
-function appendTextToFunctionResponses(content: Content | undefined, parts: readonly Part[]): boolean {
-	if (content?.role !== "user" || !content.parts?.length) return false;
-	if (!content.parts.every((part) => part.functionResponse)) return false;
-	if (!parts.every((part) => typeof part.text === "string")) return false;
-	const functionResponse = content.parts[content.parts.length - 1].functionResponse!;
-	const response: Record<string, unknown> = { ...functionResponse.response };
-	const previous = response[FUNCTION_RESPONSE_USER_MESSAGE_KEY];
-	const texts = parts.map((part) => part.text as string);
-	response[FUNCTION_RESPONSE_USER_MESSAGE_KEY] = (typeof previous === "string" ? [previous, ...texts] : texts).join(
-		"\n\n",
-	);
-	functionResponse.response = response;
-	return true;
-}
-
 /**
  * Convert internal messages to Gemini Content[] format.
  */
@@ -394,11 +367,15 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
 
+	// Gemini 3+ on the Gemini Developer API only (a Gemini id that requires tool call ids).
+	const signsPlaceholderThoughtSignatures =
+		model.api === "google-generative-ai" && includeToolCallId && getGeminiMajorVersion(model.id) !== undefined;
+
 	// Gemini expects alternating roles: consecutive user contents (a tool result
 	// followed by a user message, deferred media or a hidden reminder) make Gemini 3
 	// intermittently answer with an empty STOP candidate, so every user-side part
-	// joins the preceding user turn. User text after tool results goes inside the last
-	// function response instead of beside it (see appendTextToFunctionResponses).
+	// joins the preceding user turn. Text that follows tool results is the exception:
+	// it opens its own user content rather than rewriting the tool results it follows.
 	const pushUserParts = (parts: Part[]) => {
 		const lastContent = contents[contents.length - 1];
 		if (lastContent?.role === "user") {
@@ -408,11 +385,22 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 		}
 	};
 
-	// A user message opens a new Gemini turn only when its wire content carries no
-	// function responses; folding text into a function response or appending media
-	// beside one leaves Gemini in the existing tool turn.
+	// Text that follows tool results becomes its own user content instead of being
+	// folded into the last function response, so appending it leaves the tool
+	// results untouched. currentTurnStart then moves past it; the existing
+	// placeholder-signature pass runs once before that move, so converting
+	// "history + text" signs the same calls as converting the history alone.
+	// The signature rules themselves are unchanged.
 	const pushUserMessage = (parts: Part[]) => {
-		if (appendTextToFunctionResponses(contents[contents.length - 1], parts)) return;
+		const lastContent = contents[contents.length - 1];
+		const followsToolResults =
+			lastContent?.role === "user" && lastContent.parts?.some((part) => part.functionResponse);
+		if (followsToolResults && parts.every((part) => typeof part.text === "string")) {
+			if (signsPlaceholderThoughtSignatures) signUnsignedCurrentTurnCalls(contents, currentTurnStart);
+			contents.push({ role: "user", parts });
+			currentTurnStart = contents.length;
+			return;
+		}
 		pushUserParts(parts);
 		if (!contents[contents.length - 1]?.parts?.some((part) => part.functionResponse)) {
 			currentTurnStart = contents.length;
@@ -558,8 +546,8 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	}
 	flushDeferredToolMedia();
 
-	// Gemini 3+ on the Gemini Developer API only (a Gemini id that requires tool call ids).
-	if (model.api === "google-generative-ai" && includeToolCallId && getGeminiMajorVersion(model.id) !== undefined) {
+	// The last tool turn, if the history ends inside one, is still signed here.
+	if (signsPlaceholderThoughtSignatures) {
 		signUnsignedCurrentTurnCalls(contents, currentTurnStart);
 	}
 
@@ -756,6 +744,48 @@ export async function consumeGoogleStream<T extends GoogleApiType>(
 		}
 		currentBlock = null;
 	};
+	// Gemini delivers each functionCall as one atomic part, while terminal errors
+	// (e.g. MALFORMED_RESPONSE) or trailing signature-only / thinking parts can
+	// arrive on later chunks. Defer committing buffered blocks after a functionCall
+	// until visible text starts on a non-error chunk or the finishReason succeeds.
+	const pendingBlocks: Array<ToolCall | ThinkingContent | TextContent> = [];
+	const flushPendingBlocks = () => {
+		for (const pending of pendingBlocks.splice(0)) {
+			blocks.push(pending);
+			if (pending.type === "toolCall") {
+				stream.push({ type: "toolcall_start", contentIndex: blockIndex(), partial: output });
+				stream.push({
+					type: "toolcall_delta",
+					contentIndex: blockIndex(),
+					delta: JSON.stringify(pending.arguments),
+					partial: output,
+				});
+				stream.push({ type: "toolcall_end", contentIndex: blockIndex(), toolCall: pending, partial: output });
+			} else if (pending.type === "thinking") {
+				stream.push({ type: "thinking_start", contentIndex: blockIndex(), partial: output });
+				if (pending.thinking !== "") {
+					stream.push({
+						type: "thinking_delta",
+						contentIndex: blockIndex(),
+						delta: pending.thinking,
+						partial: output,
+					});
+				}
+				stream.push({
+					type: "thinking_end",
+					contentIndex: blockIndex(),
+					content: pending.thinking,
+					partial: output,
+				});
+			} else {
+				stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
+				if (pending.text !== "") {
+					stream.push({ type: "text_delta", contentIndex: blockIndex(), delta: pending.text, partial: output });
+				}
+				stream.push({ type: "text_end", contentIndex: blockIndex(), content: pending.text, partial: output });
+			}
+		}
+	};
 
 	let finishReason: string | undefined;
 	let finishMessage: string | undefined;
@@ -778,40 +808,101 @@ export async function consumeGoogleStream<T extends GoogleApiType>(
 		output.responseId ||= chunk.responseId;
 		blockReason ??= chunk.promptFeedback?.blockReason;
 		const candidate = chunk.candidates?.[0];
+		if (candidate?.finishReason) {
+			finishReason = candidate.finishReason;
+			finishMessage = candidate.finishMessage;
+		}
+		const chunkHasTerminalError =
+			candidate?.finishReason !== undefined &&
+			((candidate.finishReason === "CONTINUATION" && getGeminiMajorVersion(model.id) === 4) ||
+				mapStopReason(candidate.finishReason) === "error" ||
+				mapStopReason(candidate.finishReason) === "aborted");
 		for (const part of candidate?.content?.parts ?? []) {
 			// A final `{text: ""}` part only closes the stream unless it carries the turn's signature.
 			if (part.text !== undefined && (part.text !== "" || part.thoughtSignature)) {
 				const isThinking = isThinkingPart(part);
-				if (!currentBlock || currentBlock.type !== (isThinking ? "thinking" : "text")) {
-					endCurrentBlock();
-					const block: TextContent | ThinkingContent = isThinking
-						? { type: "thinking", thinking: "", thinkingSignature: undefined }
-						: { type: "text", text: "" };
-					currentBlock = block;
-					blocks.push(block);
-					stream.push({
-						type: isThinking ? "thinking_start" : "text_start",
-						contentIndex: blockIndex(),
-						partial: output,
-					});
-				}
-				const block: TextContent | ThinkingContent = currentBlock;
-				if (block.type === "thinking") {
-					block.thinking += part.text;
-					block.thinkingSignature = retainThoughtSignature(block.thinkingSignature, part.thoughtSignature);
-					if (part.text !== "") {
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: blockIndex(),
-							delta: part.text,
-							partial: output,
+				if (pendingBlocks.length > 0 && (isThinking || part.text === "" || chunkHasTerminalError)) {
+					const lastPending = pendingBlocks[pendingBlocks.length - 1];
+					if (isThinking) {
+						if (lastPending?.type === "thinking") {
+							lastPending.thinking += part.text;
+							lastPending.thinkingSignature = retainThoughtSignature(
+								lastPending.thinkingSignature,
+								part.thoughtSignature,
+							);
+						} else {
+							pendingBlocks.push({
+								type: "thinking",
+								thinking: part.text,
+								thinkingSignature: retainThoughtSignature(undefined, part.thoughtSignature),
+							});
+						}
+					} else if (lastPending?.type === "text") {
+						lastPending.text += part.text;
+						lastPending.textSignature = retainThoughtSignature(
+							lastPending.textSignature,
+							part.thoughtSignature,
+						);
+					} else {
+						pendingBlocks.push({
+							type: "text",
+							text: part.text,
+							textSignature: retainThoughtSignature(undefined, part.thoughtSignature),
 						});
 					}
 				} else {
-					block.text += part.text;
-					block.textSignature = retainThoughtSignature(block.textSignature, part.thoughtSignature);
-					if (part.text !== "") {
-						stream.push({ type: "text_delta", contentIndex: blockIndex(), delta: part.text, partial: output });
+					if (pendingBlocks.length > 0) {
+						endCurrentBlock();
+						const trailingText =
+							pendingBlocks[pendingBlocks.length - 1]?.type === "text"
+								? (pendingBlocks.pop() as TextContent)
+								: null;
+						flushPendingBlocks();
+						if (trailingText) {
+							currentBlock = trailingText;
+							blocks.push(trailingText);
+							stream.push({ type: "text_start", contentIndex: blockIndex(), partial: output });
+							if (trailingText.text !== "") {
+								stream.push({
+									type: "text_delta",
+									contentIndex: blockIndex(),
+									delta: trailingText.text,
+									partial: output,
+								});
+							}
+						}
+					}
+					if (!currentBlock || currentBlock.type !== (isThinking ? "thinking" : "text")) {
+						endCurrentBlock();
+						const block: TextContent | ThinkingContent = isThinking
+							? { type: "thinking", thinking: "", thinkingSignature: undefined }
+							: { type: "text", text: "" };
+						currentBlock = block;
+						blocks.push(block);
+						stream.push({
+							type: isThinking ? "thinking_start" : "text_start",
+							contentIndex: blockIndex(),
+							partial: output,
+						});
+					}
+					const block: TextContent | ThinkingContent = currentBlock;
+					if (block.type === "thinking") {
+						block.thinking += part.text;
+						block.thinkingSignature = retainThoughtSignature(block.thinkingSignature, part.thoughtSignature);
+						if (part.text !== "") {
+							stream.push({
+								type: "thinking_delta",
+								contentIndex: blockIndex(),
+								delta: part.text,
+								partial: output,
+							});
+						}
+					} else {
+						block.text += part.text;
+						block.textSignature = retainThoughtSignature(block.textSignature, part.thoughtSignature);
+						if (part.text !== "") {
+							stream.push({ type: "text_delta", contentIndex: blockIndex(), delta: part.text, partial: output });
+						}
 					}
 				}
 			}
@@ -820,7 +911,10 @@ export async function consumeGoogleStream<T extends GoogleApiType>(
 				endCurrentBlock();
 				// Generate unique ID if not provided or if it's a duplicate
 				const providedId = part.functionCall.id;
-				const needsNewId = !providedId || blocks.some((b) => b.type === "toolCall" && b.id === providedId);
+				const needsNewId =
+					!providedId ||
+					blocks.some((b) => b.type === "toolCall" && b.id === providedId) ||
+					pendingBlocks.some((b) => b.type === "toolCall" && b.id === providedId);
 				const toolCall: ToolCall = {
 					type: "toolCall",
 					id: needsNewId ? `${part.functionCall.name}_${Date.now()}_${++toolCallCounter}` : providedId,
@@ -828,21 +922,8 @@ export async function consumeGoogleStream<T extends GoogleApiType>(
 					arguments: (part.functionCall.args as Record<string, any>) ?? {},
 					...(part.thoughtSignature && { thoughtSignature: part.thoughtSignature }),
 				};
-				blocks.push(toolCall);
-				stream.push({ type: "toolcall_start", contentIndex: blockIndex(), partial: output });
-				stream.push({
-					type: "toolcall_delta",
-					contentIndex: blockIndex(),
-					delta: JSON.stringify(toolCall.arguments),
-					partial: output,
-				});
-				stream.push({ type: "toolcall_end", contentIndex: blockIndex(), toolCall, partial: output });
+				pendingBlocks.push(toolCall);
 			}
-		}
-
-		if (candidate?.finishReason) {
-			finishReason = candidate.finishReason;
-			finishMessage = candidate.finishMessage;
 		}
 
 		// Usage is cumulative within a request. Some chunks carry only `trafficType`; skip those
@@ -897,6 +978,7 @@ export async function consumeGoogleStream<T extends GoogleApiType>(
 	if (stopReason === "error" || stopReason === "aborted") {
 		throw new Error(`Provider stopped with: ${finishReason}${finishMessage ? ` (${finishMessage})` : ""}`);
 	}
+	flushPendingBlocks();
 	const doneReason = stopReason === "stop" && blocks.some((b) => b.type === "toolCall") ? "toolUse" : stopReason;
 	output.stopReason = doneReason;
 	stream.push({ type: "done", reason: doneReason, message: output });

@@ -30,15 +30,6 @@ export type {
 } from './factories.js';
 export { Registry } from './registry.js';
 export { resolveExtensions } from './resolve.js';
-export type {
-  PromptReadScope,
-  PromptReadSnapshot,
-  PromptSnapshotSource,
-  PromptTemplateRead,
-} from './prompt-read.js';
-export { isPromptSnapshotInvalidError, PromptSnapshotInvalidError } from './prompt-read.js';
-export { BoundedInternalTurnPromptReadRegistry } from './internal-turn-prompt-read.js';
-export type { InternalTurnPromptReadRegistry } from './internal-turn-prompt-read.js';
 export {
   defineRuntimeTool,
   TURN_STOPPING_TOOL_RESULT_DETAIL,

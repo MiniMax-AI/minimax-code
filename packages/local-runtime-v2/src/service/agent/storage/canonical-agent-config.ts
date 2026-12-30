@@ -11,6 +11,12 @@ import { logger } from '../../../infra/logging/index.js';
 // runtimes, and this parser is also loaded by the UI Agent config tests.
 import { parseSourceQualifiedModelKey } from '../../model-system/resolution/model-key.js';
 import {
+  isAgentModelMode,
+  modelTierFrontmatter,
+  namesBothModelTiers,
+  type AgentModelMode,
+} from './agent-model-mode.js';
+import {
   AGENT_SURFACE_SWITCH_FIELDS,
   parseAgentSurfaceSwitches,
   serializeAgentSurfaceSwitches,
@@ -52,6 +58,8 @@ export interface CanonicalAgentConfig {
   readonly description: string;
   readonly model?: string;
   readonly effort?: string;
+  /** Sub-Agent model tier; `follow` pins the Agent to the parent Session model. */
+  readonly modelMode?: AgentModelMode;
   /** `undefined` inherits the runtime inventory; [] explicitly disables it. */
   readonly tools?: readonly string[];
   readonly disallowedTools?: readonly string[];
@@ -138,6 +146,7 @@ const KNOWN_FIELDS = new Set([
   'description',
   'model',
   'effort',
+  'modelMode',
   'tools',
   'disallowedTools',
   'mcpServers',
@@ -269,49 +278,6 @@ export function parseBuiltinCanonicalAgentMarkdown(
   return { config, ...(features ? { features } : {}) };
 }
 
-/**
- * The model group an unusable Builtin source still holds. Undefined when the
- * bytes are not UTF-8 or the frontmatter does not parse as a YAML mapping;
- * otherwise each of the four values that passes the same check as the full
- * read, and none that fails it.
- */
-export function parseBuiltinModelGroup(raw: Buffer):
-  | {
-      readonly model?: string;
-      readonly effort?: string;
-      readonly contextWindow?: number;
-      readonly maxOutputTokens?: number;
-    }
-  | undefined {
-  let source: Record<string, unknown>;
-  try {
-    source = parseCanonicalAgentMarkdownSource(decodeCanonicalUtf8(raw)).frontmatter;
-  } catch (error) {
-    if (error instanceof AgentConfigError) return undefined;
-    throw error;
-  }
-  const mavis = asPlainObject(source['x-mavis']) ?? {};
-  const model = validOrUndefined(() => optionalModel(source));
-  const effort = validOrUndefined(() => optionalText(source, 'effort'));
-  const contextWindow = validOrUndefined(() => optionalPositiveInteger(mavis, 'contextWindow'));
-  const maxOutputTokens = validOrUndefined(() => optionalPositiveInteger(mavis, 'maxOutputTokens'));
-  return {
-    ...(model ? { model } : {}),
-    ...(effort ? { effort } : {}),
-    ...(contextWindow === undefined ? {} : { contextWindow }),
-    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
-  };
-}
-
-function validOrUndefined<T>(read: () => T | undefined): T | undefined {
-  try {
-    return read();
-  } catch (error) {
-    if (error instanceof AgentConfigError) return undefined;
-    throw error;
-  }
-}
-
 function parseFrontmatterSource(frontmatter: string): Record<string, unknown> {
   const document = parseFrontmatterDocument(frontmatter);
   if (document) return decodeFrontmatterDocument(document);
@@ -399,6 +365,8 @@ function canonicalConfigFromSource(
   const name = requiredText(source, 'name');
   const description = requiredText(source, 'description');
   const model = optionalModel(source);
+  const modelMode = optionalModelMode(source);
+  assertSingleModelTier(model, modelMode);
   const effort = optionalText(source, 'effort');
   const tools = optionalTextArray(source, 'tools');
   const disallowedTools = optionalTextArray(source, 'disallowedTools');
@@ -410,6 +378,7 @@ function canonicalConfigFromSource(
     description,
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(modelMode ? { modelMode } : {}),
     ...(tools === undefined ? {} : { tools }),
     ...(disallowedTools === undefined ? {} : { disallowedTools }),
     ...(mcpServers === undefined ? {} : { mcpServers }),
@@ -467,12 +436,12 @@ function serializeAgentConfig(
   config: Omit<CanonicalAgentConfig, 'diagnostics'>,
   features?: BuiltinAgentFeaturePolicy,
 ): string {
+  assertSingleModelTier(config.model, config.modelMode);
   const frontmatter: Record<string, unknown> = {
     name: config.name,
     description: config.description,
+    ...modelTierFrontmatter(config),
   };
-  if (config.model) frontmatter.model = config.model;
-  if (config.effort) frontmatter.effort = config.effort;
   if (config.tools !== undefined) frontmatter.tools = [...config.tools];
   if (config.disallowedTools !== undefined)
     frontmatter.disallowedTools = [...config.disallowedTools];
@@ -542,7 +511,7 @@ async function readStableRegularFile(
  * lossy conversion would make a GET document impossible to round-trip via
  * PUT. Reject it instead of silently presenting altered source to an editor.
  */
-function decodeCanonicalUtf8(bytes: Buffer): string {
+export function decodeCanonicalUtf8(bytes: Buffer): string {
   try {
     // Preserve a leading UTF-8 BOM as U+FEFF too: the Config API hashes exact
     // bytes, and silently stripping it would break a GET → PUT round trip.
@@ -1076,7 +1045,7 @@ function requiredText(source: Record<string, unknown>, field: string): string {
   return value;
 }
 
-function optionalText(
+export function optionalText(
   source: Record<string, unknown>,
   field: string,
   options: { readonly allowBlank?: boolean } = {},
@@ -1089,7 +1058,23 @@ function optionalText(
   return value;
 }
 
-function optionalModel(source: Record<string, unknown>): string | undefined {
+export function optionalModelMode(source: Record<string, unknown>): AgentModelMode | undefined {
+  const value = source['modelMode'];
+  if (value === undefined) return undefined;
+  if (!isAgentModelMode(value)) throw invalid('modelMode', 'modelMode must be "follow".');
+  return value;
+}
+
+function assertSingleModelTier(
+  model: string | undefined,
+  modelMode: AgentModelMode | undefined,
+): void {
+  if (namesBothModelTiers(model, modelMode)) {
+    throw invalid('modelMode', 'model and modelMode cannot both be set.');
+  }
+}
+
+export function optionalModel(source: Record<string, unknown>): string | undefined {
   const model = optionalText(source, 'model');
   // Split like ModelSystem: the provider ends at the first `/` and the model
   // id may itself contain `/` (for example `openrouter/qwen/qwen3`).
@@ -1114,7 +1099,7 @@ function optionalTextArray(
   return Object.freeze([...value]);
 }
 
-function optionalPositiveInteger(
+export function optionalPositiveInteger(
   source: Record<string, unknown>,
   field: string,
 ): number | undefined {
@@ -1126,7 +1111,7 @@ function optionalPositiveInteger(
   return value;
 }
 
-function asPlainObject(value: unknown): Record<string, unknown> | undefined {
+export function asPlainObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;

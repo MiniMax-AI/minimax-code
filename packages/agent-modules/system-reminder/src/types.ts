@@ -260,10 +260,6 @@ export interface SystemReminderInput {
    * the worktree workflow.
    */
   isInsideWorktree?: boolean | undefined;
-  /** Evolution reminder text to inject (memory-write reminder only; skill creation moved to v3 fallback/proposal). */
-  evolutionReminder?: string | undefined;
-  /** Current snapshot of the agent memory directory, collected by the host. */
-  agentMemorySnapshot?: MemoryDirSnapshot | undefined;
   workspaceDir?: string | undefined;
   /** Available skills for this agent (global + agent-specific). */
   skills?: SkillEntry[] | undefined;
@@ -323,18 +319,14 @@ export interface SystemReminderInput {
    * Consumed (cleared) when injected.
    */
   pendingSessionReminders?: string[] | undefined;
-  /** Latest active TodoWrite state for this session, if any non-terminal todos remain. */
-  activeTodoState?:
-    | {
-        total: number;
-        active: number;
-        completed: number;
-        cancelled: number;
-        lastUpdatedTurn?: number | undefined;
-      }
-    | undefined;
   /** Current conversation turn count (user messages) for this session. */
   turnCount?: number | undefined;
+  /**
+   * When true, cross-session static reminder blocks are emitted separately into
+   * the window's static first user message, and per-turn dynamic providers emit
+   * only session-specific or mid-session backoff/delta blocks.
+   */
+  splitStatic?: boolean | undefined;
   /** True when peer list has changed since last injection (not first call). Triggers <peers_update>. */
   peersChanged?: boolean | undefined;
   /** Active team plans owned by this session — drives <active-plan-reminder> for orchestrators. */
@@ -368,29 +360,6 @@ export interface SystemReminderInput {
    * `CRON_UNSUPPORTED_HOST`. Undefined preserves cloud/legacy behavior.
    */
   cronEnabled?: boolean | undefined;
-  /**
-   * Available encrypted secret env var names for this turn (e.g.
-   * `["OPENAI_API_KEY", "GITHUB_TOKEN"]`). Cloud-runtime path populates
-   * this from the per-process `SecretStore.names()`; daemon path leaves
-   * it undefined.
-   *
-   * The provider `secretEnvReminderProvider` emits a `<secret-env>` block
-   * listing the names so the agent knows what `${SECRET_NAME}` references
-   * are available in shell commands. **Only names** — values are never
-   * surfaced to the LLM (the value path is the cloud-bash export prefix
-   * + the SecretMasker on outbound text).
-   *
-   * Semantics:
-   *   - undefined → no secret store wired (daemon / legacy / test).
-   *     Provider stays silent.
-   *   - []        → store exists but empty. Provider stays silent (no
-   *     point reminding the agent about nothing).
-   *   - non-empty → render the `<secret-env>` block, but only on turn 1
-   *     or when the names set has changed since the last injection
-   *     (per-session hash; create/update-name/delete via the `secret`
-   *     tool naturally triggers a re-inject because the store mutates).
-   */
-  secretNames?: readonly string[] | undefined;
   /**
    * Per-turn allowlist + policy override for cloud-runtime path. Sourced from
    * `AgentConfig.system_reminders` in the runtime protocol.
@@ -432,32 +401,6 @@ export interface ReminderPolicyFrequency {
 
 export interface ReminderPolicyThresholds {
   cooldown_ms?: number | string | undefined;
-  todo_reminder_interval_turns?: number | string | undefined;
-}
-
-export const EVOLUTION_CONFIG = {
-  /** First memory-write reminder fires after this many turns. */
-  MEMORY_REMINDER_INITIAL_INTERVAL: 10,
-  /** Max interval after exponential back-off (caps doubling). */
-  MEMORY_REMINDER_MAX_INTERVAL: 40,
-  /**
-   * @deprecated v3: skill-crystallization in-turn reminder removed —
-   * skill reflection now happens at session end via the daily-digest
-   * fallback re-prompt. Constants kept for back-compat with any external
-   * imports / tests; not read by `getEvolutionReminder` anymore.
-   */
-  SKILL_REMINDER_THRESHOLD: 5,
-  /** @deprecated v3: see SKILL_REMINDER_THRESHOLD. */
-  SKILL_REMINDER_INITIAL_INTERVAL: 10,
-  /** @deprecated v3: see SKILL_REMINDER_THRESHOLD. */
-  SKILL_REMINDER_MAX_INTERVAL: 40,
-  /** @deprecated v3: see SKILL_REMINDER_THRESHOLD. */
-  SKILL_REMINDER_INTERVAL: 20,
-} as const;
-
-export interface MemoryDirSnapshot {
-  files: string[];
-  maxMtime: number;
 }
 
 export interface MemorySkillReminderStatus {

@@ -19,7 +19,7 @@ class TurnFactAssociationError extends Error {
  * projector intentionally writes no second event ledger.
  */
 export function createTurnFactProjector(
-  repository: Pick<TurnRepository, 'findReceipt'>,
+  repository: Pick<TurnRepository, 'findReceipt' | 'recordTurnSafetyWithdrawal'>,
 ): RequiredAgentEventProjector {
   const assertAssociated = async (context: AgentEventContext): Promise<void> => {
     const receipt = await repository.findReceipt(context.turnId);
@@ -32,7 +32,23 @@ export function createTurnFactProjector(
     }
   };
   return {
-    projectRuntimeEvent: ({ context }) => assertAssociated(context),
+    projectRuntimeEvent: async (input) => {
+      await assertAssociated(input.context);
+      const safetyWithdrawal = (
+        input as { readonly safetyWithdrawal?: import('@mavis/harness').TurnSafetyWithdrawal }
+      ).safetyWithdrawal;
+      // Authoritative single writer for safetyWithdrawal: committed right before
+      // RequiredAgentEventDelivery broadcasts `session.finish`, so synchronous
+      // finish consumers (AssignmentReportService / ExternalAssignmentExecutor)
+      // and later restarts read the durable withdrawal atomically.
+      if (safetyWithdrawal) {
+        await repository.recordTurnSafetyWithdrawal?.({
+          sessionId: input.context.sessionId,
+          turnId: input.context.turnId,
+          safetyWithdrawal,
+        });
+      }
+    },
     projectHistoryCommitted: (input: {
       readonly context: AgentEventContext;
       readonly change: CommittedHistoryChange;

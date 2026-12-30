@@ -7,7 +7,6 @@ import {
 
 import type { AgentExecutionSnapshot } from '../../preparation/contracts.js';
 import type { LocalTurnExecutionInput } from '../../runner/contracts.js';
-import { applyProcessLocalToolResultPolicy } from '../../runner/policy/process-local-tool-result-policy.js';
 import { observePtcAdmission } from '../../runner/observability/ptc-admission-observability.js';
 import {
   createPtcToolLabeler,
@@ -16,7 +15,6 @@ import {
 } from '../../runner/ptc/ptc-observability.js';
 import type { LocalRuntimeTurnExecutorOptions } from '../contracts.js';
 import {
-  isNativeTaskOutputTool,
   readPtcChildTools,
   readPtcNativeCatalog,
   readPtcTurnReminder,
@@ -38,7 +36,7 @@ type PtcTurnExecutorOptions = Pick<
 /** The PTC reminder restorer for a Turn; undefined when the Turn has no PTC reminder. */
 export function createPtcTurnCompactionReminder(
   input: Pick<LocalTurnExecutionInput, 'assembly' | 'lease'>,
-  options: PtcTurnExecutorOptions,
+  options: PtcTurnExecutorOptions & { readonly reminderInStaticFirstMessage?: boolean },
 ): PtcCompactionReminderHooks | undefined {
   const store = options.ptcSessionStore;
   return createPtcCompactionReminderRestorer(
@@ -51,6 +49,7 @@ export function createPtcTurnCompactionReminder(
       ...(options.logger ? { logger: options.logger } : {}),
       // Read once per compaction generation, at restore time.
       ...(store ? { storedValues: () => readStoredValues(store, input.lease.sessionId) } : {}),
+      ...(options.reminderInStaticFirstMessage ? { reminderInStaticFirstMessage: true } : {}),
     },
   );
 }
@@ -99,11 +98,9 @@ function readPtcReminderForRestore(
 }
 
 export function preparePtcExecution(
-  tools: readonly RuntimeTool[],
-  nativeTools: readonly RuntimeTool[],
+  ptcTools: readonly RuntimeTool[] | undefined,
   options: Pick<
     LocalRuntimeTurnExecutorOptions<AgentExecutionSnapshot, ToolExecutionContext>,
-    | 'cliProductPolicy'
     | 'createPtcResultProjection'
     | 'logger'
     | 'ptcSurface'
@@ -117,10 +114,6 @@ export function preparePtcExecution(
   > &
     Partial<Pick<LocalTurnExecutionInput, 'preparation'>>,
 ) {
-  const rawPtcTools = readPtcChildTools(tools);
-  const ptcTools = rawPtcTools
-    ? applyProcessLocalToolResultPolicy(rawPtcTools, options.cliProductPolicy === true)
-    : undefined;
   const ptcFactCollector = createPtcToolFactCollector();
   const ptcResultProjection = options.createPtcResultProjection?.(ptcFactCollector);
   // Only PTC Turns get an observer, so only they report program-level metrics.
@@ -130,7 +123,6 @@ export function preparePtcExecution(
   const childDisplay = childDisplayPreview(input, options, ptcTools, labelTool);
   return {
     ptcTools,
-    canConsumeNativeTaskOutput: (ptcTools ?? nativeTools).some(isNativeTaskOutputTool),
     ptcFactCollector,
     context: {
       ptcFactCollector,
@@ -154,8 +146,8 @@ export function preparePtcExecution(
  * the whole copy, so it gets no shaper at all.
  */
 function childDisplayPreview(
-  input: Parameters<typeof preparePtcExecution>[3],
-  options: Parameters<typeof preparePtcExecution>[2],
+  input: Parameters<typeof preparePtcExecution>[2],
+  options: Parameters<typeof preparePtcExecution>[1],
   ptcTools: readonly RuntimeTool[] | undefined,
   labelTool: PtcToolLabeler,
 ) {
@@ -179,7 +171,7 @@ function childDisplayPreview(
  * input on a PTC Turn and the assembled catalog itself otherwise.
  */
 export function observePtcTurnAdmission(
-  input: Parameters<typeof preparePtcExecution>[3] & Pick<LocalTurnExecutionInput, 'assembly'>,
+  input: Parameters<typeof preparePtcExecution>[2] & Pick<LocalTurnExecutionInput, 'assembly'>,
   ptc: Pick<ReturnType<typeof preparePtcExecution>, 'ptcTools'>,
   options: Parameters<typeof observePtcAdmission>[2],
   prefix: Pick<Parameters<typeof observePtcAdmission>[3], 'systemPrompt' | 'tools'>,
@@ -204,8 +196,8 @@ function buildPtcToolLabeler(
 }
 
 function createTurnObserver(
-  input: Parameters<typeof preparePtcExecution>[3],
-  options: Parameters<typeof preparePtcExecution>[2],
+  input: Parameters<typeof preparePtcExecution>[2],
+  options: Parameters<typeof preparePtcExecution>[1],
   labelTool: PtcToolLabeler,
 ) {
   return createPtcTurnObserver({

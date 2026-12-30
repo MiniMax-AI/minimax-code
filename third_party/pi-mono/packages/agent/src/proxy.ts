@@ -11,6 +11,7 @@ import {
 	EventStream,
 	type Model,
 	parseStreamingJson,
+	parseStreamingJsonChunk,
 	type SimpleStreamOptions,
 	type StopReason,
 	type ToolCall,
@@ -321,7 +322,7 @@ function processProxyEvent(
 			const content = partial.content[proxyEvent.contentIndex];
 			if (content?.type === "toolCall") {
 				(content as any).partialJson += proxyEvent.delta;
-				content.arguments = parseStreamingJson((content as any).partialJson) || {};
+				content.arguments = parseStreamingJsonChunk((content as any).partialJson, content.arguments) || {};
 				partial.content[proxyEvent.contentIndex] = { ...content }; // Trigger reactivity
 				return {
 					type: "toolcall_delta",
@@ -336,7 +337,9 @@ function processProxyEvent(
 		case "toolcall_end": {
 			const content = partial.content[proxyEvent.contentIndex];
 			if (content?.type === "toolCall") {
+				content.arguments = parseStreamingJson((content as any).partialJson) || {};
 				delete (content as any).partialJson;
+				partial.content[proxyEvent.contentIndex] = { ...content };
 				return {
 					type: "toolcall_end",
 					contentIndex: proxyEvent.contentIndex,

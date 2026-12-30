@@ -28,6 +28,7 @@ import type {
   LocalCodeReviewToolInput,
 } from './builtin-defs.js';
 import type { DesktopToolErrorCode } from './desktop-tool-result.js';
+import type { TaskOutputBatchItem } from '../shared/task-output-batch.js';
 import type { WebSearchInput } from '../shared/web-search.js';
 
 /**
@@ -47,8 +48,12 @@ export interface LocalPluginAgentDefinition {
   readonly pluginRoot: string;
   readonly description: string;
   readonly displayName?: string;
+  readonly pluginIconUrl?: string;
+  readonly pluginDarkIconUrl?: string;
   readonly systemPrompt: string;
   readonly model?: string;
+  /** Follow tier; mutually exclusive with `model`. Absent = Auto. */
+  readonly modelMode?: 'follow';
   readonly effort?: string;
   readonly tools?: readonly string[];
   readonly disallowedTools?: readonly string[];
@@ -147,6 +152,7 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
     readonly chatId: string;
     readonly senderId: string;
     readonly clientName: string;
+    readonly sourceMessageId?: string;
     /** Thread/topic the inbound message lived in; IM permission cards render there. */
     readonly threadId?: string;
   };
@@ -162,6 +168,7 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
     readonly senderId: string;
     readonly clientName?: string;
     readonly threadId?: string;
+    readonly sourceMessageId?: string;
   };
   /**
    * Active agent config for this turn. Optional so older test fixtures and
@@ -177,6 +184,8 @@ export interface LocalRuntimeToolContext extends ToolExecutionContext {
    * shown or persisted, and closed when that Agent ends.
    */
   readonly browserEphemeral?: boolean;
+  /** Trusted Runtime classification for a page released by a Bunny assignment. */
+  readonly bunnyBrowserHandoff?: true;
   /**
    * Skills successfully read during this turn. The host supplies one mutable
    * set shared by the skill and Browser tools; legacy/test hosts may omit it.
@@ -285,7 +294,9 @@ export type LocalWebFetchRouteReason =
   | 'server_non_html'
   | 'server_fallback_local'
   | 'server_quota_fallback'
-  | 'server_busy';
+  | 'server_busy'
+  /** The account is on hold: the server refuses it, so this read stays on this device. */
+  | 'account_on_hold';
 
 /** Server-reader facts exposed to the model-visible result mapping. */
 export interface LocalWebFetchServerProvenance {
@@ -388,7 +399,12 @@ export type LocalBrowserToolAction =
  */
 export type LocalBrowserProgramOpAction = 'program_op';
 
-export type LocalBrowserAdapterAction = LocalBrowserToolAction | LocalBrowserProgramOpAction;
+export type LocalBrowserHandoffAction = 'bind_handoff' | 'finish_handoff';
+
+export type LocalBrowserAdapterAction =
+  | LocalBrowserToolAction
+  | LocalBrowserProgramOpAction
+  | LocalBrowserHandoffAction;
 
 export interface LocalBrowserAdapter {
   getCapabilities?(): BrowserProviderCapabilities;
@@ -449,12 +465,20 @@ export interface VerificationReport {
   observationNotes: string[];
 }
 
+export interface LocalPluginSubagentPresentation {
+  readonly pluginName: string;
+  readonly iconUrl?: string;
+  readonly darkIconUrl?: string;
+}
+
 export interface LocalTaskRunResult {
   status: 'succeeded' | 'failed' | 'aborted';
   requestedAgentName: string;
   resolvedAgentName?: string;
   /** Optional display label captured at target resolution; never an Agent key. */
   agentDisplayName?: string;
+  /** Frozen owning Plugin presentation when the Task target is a Plugin subagent. */
+  pluginSubagent?: LocalPluginSubagentPresentation;
   /**
    * Task handle for task_query/task_output/task_stop. Present once the runner
    * created a task row, including for a failed or aborted run.
@@ -478,7 +502,9 @@ export interface LocalTaskRunResult {
 
 export interface LocalTaskBackgroundStartResult {
   status: 'started' | 'failed';
+  resolvedAgentName?: string;
   agentDisplayName?: string;
+  pluginSubagent?: LocalPluginSubagentPresentation;
   taskId?: string;
   subSessionId?: string;
   subTurnId?: string;
@@ -591,7 +617,9 @@ export interface LocalTaskAdapter {
     onChildStarted?: (input: {
       subSessionId: string;
       subTurnId: string;
+      resolvedAgentName?: string;
       agentDisplayName?: string;
+      pluginSubagent?: LocalPluginSubagentPresentation;
     }) => void,
   ): Promise<LocalTaskRunResult>;
   startBackground(
@@ -682,6 +710,14 @@ export interface LocalTaskOutputReadResult extends TaskOutputReadResult {
   timedOut?: boolean;
 }
 
+export type LocalTaskBatchWaitItem = TaskOutputBatchItem;
+
+export interface LocalTaskBatchWaitResult {
+  readonly tasks: readonly LocalTaskBatchWaitItem[];
+  readonly allTerminal: boolean;
+  readonly timedOut: boolean;
+}
+
 export interface LocalTaskControlAdapter {
   get(ctx: LocalRuntimeToolContext, taskId: string): Promise<BackgroundTask | undefined>;
   list(ctx: LocalRuntimeToolContext, query: TaskQuery): Promise<LocalTaskListResult>;
@@ -690,6 +726,11 @@ export interface LocalTaskControlAdapter {
     taskId: string,
     options?: LocalTaskOutputReadOptions,
   ): Promise<LocalTaskOutputReadResult>;
+  waitTasks?(
+    ctx: LocalRuntimeToolContext,
+    taskIds: readonly string[],
+    options?: { readonly waitMs?: number; readonly signal?: AbortSignal },
+  ): Promise<LocalTaskBatchWaitResult>;
   stop(
     ctx: LocalRuntimeToolContext,
     taskId: string,
@@ -751,6 +792,11 @@ export interface LocalWebsiteDeployAdapter {
       projectName: string;
       sessionId: string;
       turnId?: string;
+      /**
+       * 可选的受管自定义子域 label。首次发布时直接建站即绑定；原地更新时在
+       * 域名数未达上限时顺带新增，达上限由后端前置拒绝（DOMAIN_LIMIT_EXCEEDED）。
+       */
+      subdomain?: string;
     },
     signal?: AbortSignal,
   ): Promise<{
@@ -765,6 +811,39 @@ export interface LocalWebsiteDeployAdapter {
     entitlement_denial?: Record<string, unknown>;
     base_resp?: { status_code?: number; status_msg?: string };
   }>;
+}
+
+/**
+ * `website_read` / `website_domain` / `website_traffic` / `website_lifecycle`
+ * 的本机委托。实现由 local-runtime 注入，走网关的网站管理接口；本层只做参数
+ * 校验与结果整形，不持有任何网关凭据。
+ *
+ * 返回值保持网关原始 JSON（snake_case），由工具层统一判业务码并整形，这样新增
+ * 字段不需要同步改适配器签名。
+ */
+export interface LocalWebsiteManagementAdapter {
+  listWebsites(
+    offset: number,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  getState(nodeId: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  getTraffic(
+    nodeId: string,
+    days: number,
+    query: { path?: string; granularity?: 'hour' | 'day' },
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  checkAlias(nodeId: string, alias: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  setAlias(nodeId: string, alias: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  unbindAlias(
+    nodeId: string,
+    alias: string,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
+  unpublish(nodeId: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  republish(nodeId: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  cancel(nodeId: string, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
 
 export interface LocalMemoryAdapter {
@@ -928,16 +1007,32 @@ export interface LocalSidebarProjectView {
    */
   is_default?: boolean;
   session_count: number;
+  /**
+   * How many of `session_count` are tasks Bunny dispatched. The sidebar leaves them out unless
+   * the user turns on "Show Bunny tasks in the sidebar"; absent when there are none.
+   */
+  bunny_task_count?: number;
   pinned: boolean;
   hidden: boolean;
   /** Absent while the project is in no section. */
   section?: LocalSidebarSectionRef;
 }
 
+export type LocalSidebarSshProjectView = {
+  runtime_id: string;
+  name: string;
+  host: string;
+  workspace_dir: string;
+  dispatchable: boolean;
+  reason?: 'offline' | 'outdated' | 'identity_changed';
+};
+
 export type LocalSidebarProjectPage = {
   projects: LocalSidebarProjectView[];
   has_more: boolean;
   next_cursor?: string;
+  /** Appended only when Bunny lists projects with sshAssignmentEnabled active. */
+  ssh_projects?: readonly LocalSidebarSshProjectView[];
 };
 
 /** One chat as `sidebar_read` reports it. */
@@ -1044,7 +1139,7 @@ export type LocalSidebarArchiveResult = {
  */
 export interface LocalSidebarToolsAdapter {
   listProjects(
-    req: { cursor?: string; limit: number },
+    req: { cursor?: string; limit: number; callerSessionId?: string },
     signal?: AbortSignal,
   ): Promise<LocalSidebarProjectPage>;
   readSidebar(
@@ -1112,6 +1207,7 @@ export type LocalUiRequestResult =
       readonly ok: false;
       readonly code: DesktopToolErrorCode;
       readonly message: string;
+      readonly canvasError?: import('@mavis/shared/canvas-agent').CanvasFailureDetails;
     };
 
 /**
@@ -1200,10 +1296,29 @@ export type LocalPluginMutationResult = {
   readonly uninstalled?: boolean;
 };
 
+export type LocalSkillSummary = {
+  readonly name: string;
+  readonly display_name?: string;
+  readonly description?: string;
+  readonly scope?: string;
+  readonly source_type?: string;
+  readonly source_kind?: string;
+  readonly enabled: boolean;
+  readonly location_uri?: string;
+  readonly agent_name?: string;
+};
+
+export type LocalSkillMutationResult = {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly verified: boolean;
+  readonly location_uri?: string;
+};
+
 /**
- * Plugin capabilities behind the `app` tools. The Runtime owns plugin state,
- * so these need no UI round trip. A failure throws an Error carrying a stable
- * `code` from `DESKTOP_TOOL_ERROR_CODES`.
+ * Plugin and skill capabilities behind the `app` tools. The Runtime owns plugin
+ * and skill state, so these need no UI round trip. A failure throws an Error
+ * carrying a stable `code` from `DESKTOP_TOOL_ERROR_CODES`.
  */
 export interface LocalAppManageAdapter {
   listPlugins(signal?: AbortSignal): Promise<{ plugins: LocalPluginSummary[] }>;
@@ -1213,6 +1328,34 @@ export interface LocalAppManageAdapter {
     signal?: AbortSignal,
   ): Promise<LocalPluginMutationResult>;
   uninstallPlugin(req: { name: string }, signal?: AbortSignal): Promise<LocalPluginMutationResult>;
+  listSkills(
+    req?: {
+      keyword?: string;
+      cursor?: string;
+      sessionId?: string;
+      workspaceDir?: string;
+      agentName?: string;
+      excludeAgentResources?: boolean;
+      expectedAgentInstanceId?: string;
+      skipAgentResolution?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ skills: LocalSkillSummary[]; has_more?: boolean; next_cursor?: string }>;
+  /** Target state, so repeating the same call is a no-op. Verifies persisted state after toggling. */
+  setSkillEnabled(
+    req: {
+      name: string;
+      enabled: boolean;
+      location_uri?: string;
+      sessionId?: string;
+      workspaceDir?: string;
+      agentName?: string;
+      excludeAgentResources?: boolean;
+      expectedAgentInstanceId?: string;
+      skipAgentResolution?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<LocalSkillMutationResult>;
 }
 
 /**
@@ -1598,6 +1741,50 @@ export interface LocalMavisSessionAdapter {
   }): Promise<unknown>;
   listWorklines?(req: { callerSessionId: string }): Promise<unknown>;
   getWorkline?(req: { callerSessionId: string; spaceId: string }): Promise<unknown>;
+  deleteWorkline?(req: { callerSessionId: string; spaceId: string }): Promise<unknown>;
+  mergeWorklines?(req: {
+    callerSessionId: string;
+    sourceSpaceIds: readonly string[];
+    targetSpaceId: string;
+    name?: string;
+    goal?: string;
+    projects?: string[];
+  }): Promise<unknown>;
+  splitWorkline?(req: {
+    callerSessionId: string;
+    sourceSpaceId: string;
+    targets: readonly {
+      name: string;
+      goal?: string;
+      projects?: string[];
+      sessionIds?: readonly string[];
+      importIds?: readonly string[];
+    }[];
+    sourceName?: string;
+    sourceGoal?: string;
+    deleteSource?: boolean;
+  }): Promise<unknown>;
+  moveWorklineTasks?(req: {
+    callerSessionId: string;
+    targetSpaceId: string;
+    sessionIds: readonly string[];
+  }): Promise<unknown>;
+  linkWorklineSession?(req: {
+    callerSessionId: string;
+    spaceId: string;
+    sessionId: string;
+  }): Promise<unknown>;
+  unlinkWorklineSession?(req: {
+    callerSessionId: string;
+    sessionId: string;
+    spaceId?: string;
+  }): Promise<unknown>;
+  readWorklineLedger?(req: {
+    callerSessionId: string;
+    spaceId: string;
+    limit?: number;
+    cursor?: string;
+  }): Promise<unknown>;
   /** The space's context.md: `<goal>` mirrors the space goal, `<summary>` is Bunny's. */
   readSpaceContext?(req: { callerSessionId: string; spaceId: string }): Promise<unknown>;
   /**
@@ -1613,7 +1800,7 @@ export interface LocalMavisSessionAdapter {
     /** The tool call's signal: a Turn stopped while the write is under review writes nothing. */
     signal?: AbortSignal;
   }): Promise<unknown>;
-  /** The saved task model and the models the settings offer. */
+  /** The saved task model and the models (with selectable thinking efforts) the settings offer. */
   listTaskModels?(req: { callerSessionId: string }): Promise<unknown>;
   /** Saves the model the user named, only on an exact catalog match, and reads it back. */
   setTaskModel?(req: { callerSessionId: string; model: string }): Promise<unknown>;
@@ -1661,6 +1848,10 @@ export interface LocalMavisSessionAdapter {
       project?: string;
       space?: string;
       worktree?: boolean;
+      /** Optional skill names required on the target SSH host. */
+      skills?: readonly string[];
+      /** Optional session ID of an earlier task on the same SSH project whose worktree is reused. */
+      reuseWorktreeOf?: string;
       title: string;
       content: string;
       /**
@@ -1673,11 +1864,19 @@ export interface LocalMavisSessionAdapter {
        * The user's own words that led to this task, quoted as given. The task record keeps
        * them, and the task instruction and execution reminder show them.
        */
+      executor?: { pluginId: string; harnessId?: string; targetRef?: string };
+      externalPrompt?: string;
       userWords: string;
       doneWhen?: readonly string[];
       agent?: string;
+      /** Optional temporary model name/id (`<provider>/<model>`, display name, or model ID) named by the user for this task only. */
+      model?: string;
+      /** Optional temporary thinking effort named by the user for this task only. */
+      effort?: string;
       reportBack?: boolean;
       requestId?: string;
+      /** Active `open_question` ledger entry IDs closed in the same transaction on acceptance. */
+      closesQuestionIds?: readonly string[];
       /** One of Bunny's open tasks this one takes over; it is stopped and closed first. */
       takesOver?: string;
       /**
@@ -1712,6 +1911,8 @@ export interface LocalMavisSessionAdapter {
     req: {
       callerSessionId: string;
       sessionId: string;
+      content?: string;
+      attachments?: readonly string[];
       /** Why the assigner sent another round; recorded in task history only. */
       reason?: 'rework' | 'supplement' | 'decision';
       /** The assigner's Turn that sent this round; recorded in task history only. */
@@ -1725,7 +1926,13 @@ export interface LocalMavisSessionAdapter {
       computerUse?: AssignmentComputerUseGrant;
     },
     signal?: AbortSignal,
-  ): Promise<{ origin: unknown; reportBack: boolean; title: string; projectName: string }>;
+  ): Promise<{
+    origin: unknown;
+    reportBack: boolean;
+    title: string;
+    projectName: string;
+    externalDispatchId?: string;
+  }>;
 
   listSessions(
     req: {
@@ -1915,6 +2122,7 @@ export interface LocalMavisSessionAdapter {
  * of it and never stored with the task.
  */
 export interface AssignmentOriginChannelAddress {
+  readonly sourceMessageId?: string;
   readonly platform: string;
   readonly clientName: string;
   readonly chatId: string;
@@ -1922,3 +2130,24 @@ export interface AssignmentOriginChannelAddress {
   readonly senderId?: string;
   readonly threadId?: string;
 }
+
+/**
+ * Proactive IM notification contract. Declared next to the tools that own it
+ * and re-exported here so hosts can import it from the usual adapter module.
+ */
+export type {
+  LocalImNotifyAdapter,
+  LocalImNotifyBotGroup,
+  LocalImNotifyBotPrivate,
+  LocalImNotifyBotView,
+  LocalImNotifyContentInput,
+  LocalImNotifyContentType,
+  LocalImNotifyFileInput,
+  LocalImNotifyFileResult,
+  LocalImNotifyFileStatus,
+  LocalImNotifyGroupPolicy,
+  LocalImNotifyListInput,
+  LocalImNotifySendInput,
+  LocalImNotifySendResult,
+  LocalImNotifyStatus,
+} from './local-im-notify-tools.js';

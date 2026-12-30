@@ -11,6 +11,7 @@ import {
   findLastCompactionSummary,
   projectToolSearchContext,
 } from '../../tools/tool-search.js';
+import { projectStaticFirstUserMessage } from '../model-hooks/static-first-user-message.js';
 
 type RequestMessage = PiBeforeLlmCallHookInput['messages'][number];
 
@@ -59,7 +60,7 @@ export function projectTurnRequestContext(
   sessionId: string,
   messages: readonly RequestMessage[],
 ): readonly RequestMessage[] {
-  return projectToolSearchContext(sessionId, messages);
+  return projectStaticFirstUserMessage(sessionId, projectToolSearchContext(sessionId, messages));
 }
 
 /** Drops the admission latch kept for a disposed Session. */
@@ -76,6 +77,12 @@ export interface PtcCompactionReminderOptions {
    * store never rewrite the prefix inside the same compaction window.
    */
   readonly storedValues?: () => string | undefined;
+  /**
+   * When true, the PTC declaration itself is already carried by the request-only
+   * static first message right after the compaction summary, so a durable marker
+   * is needed only when `storedValues` has session-store entries to restore.
+   */
+  readonly reminderInStaticFirstMessage?: boolean;
 }
 
 interface RestorerContext {
@@ -85,6 +92,7 @@ interface RestorerContext {
     | ((input: PiBeforeLlmCallHookInput, marker: RequestMessage) => boolean)
     | undefined;
   readonly storedValues: (() => string | undefined) | undefined;
+  readonly reminderInStaticFirstMessage: boolean;
   readonly readInitialSnapshot: () => InitialCompactionSnapshot | undefined;
   readonly logOnce: (
     input: PiBeforeLlmCallHookInput,
@@ -126,6 +134,7 @@ export function createPtcCompactionReminderRestorer(
     reminder,
     canAppend,
     storedValues,
+    reminderInStaticFirstMessage: options?.reminderInStaticFirstMessage === true,
     readInitialSnapshot: () => initialSnapshot,
     logOnce: createOnceLogger(logger),
   };
@@ -189,7 +198,10 @@ function restoreAfterCompaction(
     rejectedBySession.delete(context.sessionId);
     return undefined;
   }
-  if (afterSummary.some((message) => carriesUserReminder(message, context.reminder))) {
+  if (
+    !context.reminderInStaticFirstMessage &&
+    afterSummary.some((message) => carriesUserReminder(message, context.reminder))
+  ) {
     context.logOnce(input, summary, PTC_REMINDER_SKIPPED_LOG, 'already_present');
     return undefined;
   }
@@ -205,7 +217,14 @@ function admitAndBuildDecision(
   const capacity = requestCapacity(input);
   if (isLatchedRejection(context.sessionId, generation, capacity)) return undefined;
   rejectedBySession.delete(context.sessionId);
-  const marker = buildReminderMarker(context.reminder, context.storedValues?.());
+  const stored = context.storedValues?.();
+  if (context.reminderInStaticFirstMessage && stored === undefined) {
+    return undefined;
+  }
+  const marker = buildReminderMarker(
+    context.reminderInStaticFirstMessage ? undefined : context.reminder,
+    stored,
+  );
   if (context.canAppend && !context.canAppend(input, marker)) {
     rememberRejection(context.sessionId, { generation, capacity });
     context.logOnce(input, summary, PTC_REMINDER_SKIPPED_LOG, 'does_not_fit');
@@ -232,13 +251,14 @@ function shouldPlaceBeforeCurrentUser(
 }
 
 function buildReminderMarker(
-  reminder: string,
+  reminder: string | undefined,
   stored: string | undefined,
 ): PiBeforeLlmCallAppendMessage {
+  const content = [reminder, stored].filter(Boolean).join('\n\n');
   return {
     role: 'custom',
     customType: PTC_COMPACTION_REMINDER_CUSTOM_TYPE,
-    content: stored === undefined ? reminder : `${reminder}\n\n${stored}`,
+    content,
     display: false,
     timestamp: Date.now(),
   };

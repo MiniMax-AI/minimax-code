@@ -371,13 +371,14 @@ describe('mavis session messages projection', () => {
   });
 
   it('projects a cloud page by the same rules and keeps its paging fields', async () => {
+    // The runtime maps a cloud page into the local display shape before it gets here.
     const listMessages = vi.fn(async () => ({
       messages: [
         {
-          msgId: 'cloud-1',
+          msg_id: 'cloud-1',
           role: 'assistant',
-          msgContent: LONG_TEXT,
-          msgType: 2,
+          msg_content: LONG_TEXT,
+          msg_type: 2,
           thinking_content: 'cloud thinking',
           usage: { total_tokens: 1, context_window: 1 },
           tool_calls: [
@@ -411,10 +412,10 @@ describe('mavis session messages projection', () => {
     expect(await responseOf(result)).toEqual({
       messages: [
         {
-          msgId: 'cloud-1',
+          msg_id: 'cloud-1',
           role: 'assistant',
-          msgContent: LONG_TEXT,
-          msgType: 2,
+          msg_content: LONG_TEXT,
+          msg_type: 2,
           tool_calls: [
             {
               tool_name: 'read',

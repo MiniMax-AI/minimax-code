@@ -9,6 +9,8 @@ import {
 import { tokenUsage } from '../../../../infra/db/schema/usage.js';
 import type { SessionRewindCommitInput, SessionRewindCommitResult } from './contracts.js';
 import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
+import { canAdvanceSessionAssetIndex } from '../asset-index.js';
+import { findRewindTargetRow } from '../repo/boundary-queries/shared-row-fields.js';
 import { MessageWriteObservers } from '../repo/write-observers.js';
 
 const NO_OBSERVERS = new MessageWriteObservers();
@@ -53,7 +55,9 @@ export function commitSessionRewind(
           .run();
       }
       const displayRevision = latestDisplayRevision(tx, input.sessionId);
-      markAssetIndexCurrent(tx, input.sessionId, displayRevision, nowMs());
+      if (canAdvanceSessionAssetIndex(tx, input.sessionId)) {
+        markAssetIndexCurrent(tx, input.sessionId, displayRevision, nowMs());
+      }
       return { deletedMessageIds, displayRevision };
     },
     { behavior: 'immediate' },
@@ -64,17 +68,8 @@ function requireTargetOrIdempotent(db: AppDb, input: SessionRewindCommitInput) {
   if (!input.fromMessageId.startsWith('msg-user-v1-')) {
     throw new Error(`Rewind target must be a committed user message: ${input.fromMessageId}`);
   }
-  const target = db
-    .select({ id: messageRows.id, role: messageRows.role })
-    .from(messageRows)
-    .where(
-      and(
-        eq(messageRows.sessionId, input.sessionId),
-        eq(messageRows.messageId, input.fromMessageId),
-      ),
-    )
-    .get();
-  if (target?.role === 'user') return target;
+  const target = findRewindTargetRow(db, input.sessionId, input.fromMessageId);
+  if (target?.effectiveRole === 'user') return target;
   const remaining =
     input.expectedDeletedMessageIds.length === 0
       ? undefined

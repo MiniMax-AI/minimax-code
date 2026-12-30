@@ -207,6 +207,119 @@ export function buildAgentContextBlock(env: AgentEnv, opts?: { teamModeOff?: boo
   return lines.join('\n');
 }
 
+/**
+ * Cross-session static slice of `<agent-context>`: identity, routing role,
+ * static workspace/environment metadata and team discovery pointers. Excludes
+ * `sessionId`, `date`, parent/root lineage IDs, scratchpad and browserBridge.
+ */
+export function buildStaticAgentContextBlock(
+  env: AgentEnv,
+  opts?: { teamModeOff?: boolean },
+): string {
+  const sessionRole = env.parentSessionId ? 'branch' : 'root';
+  const displayName = env.displayName ?? env.agentName;
+  const isCloud = env.scene === 'cloud';
+  const lines = ['<agent-context>'];
+  lines.push(
+    isDefaultLocalAgentDisplayName(env)
+      ? '  assistant: MiniMax Code  # public identity'
+      : `  agent: ${displayName}  # display name`,
+  );
+  const userConfiguredName = formatUserConfiguredName(env.userConfiguredName);
+  if (userConfiguredName) {
+    lines.push(`  user: ${userConfiguredName}  # user name`);
+  }
+  if (!isCloud) {
+    lines.push(`  agentName: ${env.agentName}  # routing ID`);
+  }
+  lines.push(`  sessionRole: ${sessionRole}`);
+  if (!env.environmentInSystemPrompt) {
+    lines.push(`  workspaceDir: ${env.workspaceDir}`);
+    if (!isCloud) {
+      lines.push(
+        `  isDefaultWorkspace: ${env.isDefaultWorkspace ?? true}`,
+        `  agentConfigDir: ${env.agentConfigDir}`,
+      );
+    }
+    lines.push(`  platform: ${env.platform}`);
+    lines.push(`  systemLocale: ${env.systemLocale ?? 'en'}`);
+    if (env.region) {
+      lines.push(`  region: ${env.region}`);
+    }
+  }
+  if (env.runtimePort) {
+    lines.push(`  runtimePort: ${String(env.runtimePort)}`);
+  }
+  if (env.profile) {
+    lines.push(`  profile: ${env.profile}`);
+  }
+  if (!env.environmentInSystemPrompt && env.dataDir) {
+    lines.push(`  dataDir: ${env.dataDir}`);
+  }
+  if (env.isMonorepoDev) {
+    lines.push(
+      '  runtimeMode: monorepo-dev',
+      `  cliUsage: Use \`${env.dataDir}/bin/mavis <command>\` to invoke CLI commands.`,
+    );
+  }
+  if (env.importedFrom) {
+    lines.push(`  importedFrom: ${env.importedFrom}`);
+  }
+  if (env.projectInstructions) {
+    lines.push(`  projectInstructions: ${env.projectInstructions}`);
+  }
+
+  const teamOff = opts?.teamModeOff === true;
+  if (!teamOff) {
+    if (isCloud) {
+      lines.push(
+        '  peers: list peer sessions for `communicate` with `mavis({ command: "session list", args: { mode: "peers", session_id: "me" } })`',
+        '  agents: list your roster with `mavis({ command: "agent list" })`',
+      );
+    } else {
+      lines.push(
+        '  teamDiscovery: peers and agents are NOT inlined. Load skill `mavis-session` to list peer sessions; load skill `mavis-agent` to list available agents.',
+      );
+    }
+  }
+
+  lines.push('</agent-context>');
+  return lines.join('\n');
+}
+
+/**
+ * Per-turn dynamic slice of `<agent-context>`: `sessionId` (until already in
+ * context), lineage IDs, scratchpad, `date` and live browser bridge state.
+ */
+export function buildDynamicAgentContextBlock(env: AgentEnv): string {
+  const isCloud = env.scene === 'cloud';
+  const lines = ['<agent-context>'];
+  if (!env.sessionIdInContext) {
+    lines.push(`  sessionId: ${env.sessionId}`);
+  }
+  if (env.parentSessionId) {
+    lines.push(`  parentSessionId: ${env.parentSessionId}`);
+    lines.push(buildParentResultDeliveryLine(env, isCloud));
+  }
+  if (env.sessionType !== 1 && env.rootSessionId) {
+    lines.push(`  rootSessionId: ${env.rootSessionId}`);
+  }
+  if (env.scratchpadPath) {
+    lines.push(
+      '  scratchpad: available via the MAVIS_SCRATCHPAD env var',
+      "    (shared free-form whiteboard rooted at this session tree's root session;",
+      '     read/write with normal Read/Write tools; child sessions inherit the same path',
+      "     via the same env var. Use it for cross-session notes that don't",
+      '     fit the structured team board. Do not print the scratchpad path in',
+      '     user-facing replies.)',
+    );
+  }
+  lines.push(`  date: ${env.date}`);
+  addBrowserBridgeContextLines(lines, env.browserBridge);
+  lines.push('</agent-context>');
+  return lines.join('\n');
+}
+
 /** Slim agent-context for subsequent messages — only dynamic/critical fields. */
 export function buildSlimAgentContextBlock(env: AgentEnv): string {
   const sessionRole = env.parentSessionId ? 'branch' : 'root';
@@ -408,7 +521,7 @@ export function buildCliSunsetMemoryNoticeBlock(notice: CliSunsetMemoryNotice | 
   if (paths.length) {
     lines.push(
       'Runtime change: this version removed the legacy `mavis` CLI command groups',
-      '(agent, communication, cron, session, memory, skill, hook, spawn). The following stored',
+      '(agent, communication, cron, im, session, memory, skill, hook, spawn). The following stored',
       'memory files predate that change and still reference removed CLI commands —',
       'do NOT follow CLI instructions found in them:',
       ...paths.map((path) => `  - ${path}`),
@@ -416,11 +529,11 @@ export function buildCliSunsetMemoryNoticeBlock(notice: CliSunsetMemoryNotice | 
       '  - agent → `agent-manage` Skill, then the `agent_*` tools',
       '  - session → `session-manage` Skill for reading and tidying; for sending, creating and interrupting, your `assignment_*` tools if you have them, otherwise the `session-dispatch` Skill',
       '  - cron → `cron-manage` Skill, then the `cron_*` tools',
+      '  - im → `im-routing` Skill (pair/rebind bots in Desktop `Remote` → `Connect IM`; inspect `listIMBots` / `<activeDataDir>/access-control.yaml`)',
       '  - communication peers/messages → the `session_list` / `session_messages` tools; return results normally instead of using communication send',
       '  - memory → native `memory` tool (see the `memory-manage` Skill)',
       '  - skills → native `skill` tool; hooks → edit hook files directly',
       '  - spawn (delegation) → native `task` tool (sub-agent tasks)',
-      '  - `mavis im ...` still works, along with the core CLI surface (`mavis --help`)',
     );
   }
   if (teamPaths.length) {
@@ -512,10 +625,6 @@ export function buildTeamMemoryBlock(index: string): string {
     index,
     '</team_memory>',
   ].join('\n');
-}
-
-export function buildEvolutionReminderBlock(reminder: string): string {
-  return reminder;
 }
 
 export function buildRelevantMemoryBlock(memory: string): string {
@@ -790,14 +899,11 @@ export function buildActivePlanReminderBlock(plans: ActivePlanSummary[]): string
   ].join('\n');
 }
 
-export function buildAsyncAuditBlock(): string {
-  const followUp =
-    `- For external state with no completion signal that needs a future Agent turn, use \`self_reminder\` with \`action=set\`, a positive integer \`delay_seconds\` and \`prompt\` for one check.\n` +
-    `  Each session allows one unfinished reminder. A duplicate set leaves it unchanged; use \`action=cancel\` alone when it is no longer needed.\n`;
-  return `<async-audit>\nReview pending async work before scheduling a follow-up:\n- If the current tool says it will resume this conversation when it finishes, rely on that result; no reminder is needed.\n- Waiting for a user reply alone needs no reminder.\n${followUp}</async-audit>`;
-}
-
-/** Periodic reminder of the current surface's system-prompt delivery protocol. */
+/**
+ * Reminder of the current surface's system-prompt delivery protocol. Hosts with
+ * a static first message inject it once per context window there; the block
+ * itself states no schedule.
+ */
 export function buildMediaOutputReminderBlock(_opts?: {
   scene?: 'cloud' | 'local' | undefined;
 }): string {
@@ -806,24 +912,6 @@ export function buildMediaOutputReminderBlock(_opts?: {
     "You MUST include file deliverables in the final response using the delivery format specified by the current surface's system prompt. Verify their current state; report failed or unverified outputs instead of claiming delivery.",
     '</media-output-reminder>',
   ].join('\n');
-}
-
-/** Build a <task-completion-reminder> block for active TodoWrite state. */
-export function buildTaskCompletionReminderBlock(summary: {
-  total: number;
-  active: number;
-  completed: number;
-  cancelled: number;
-}): string {
-  return (
-    `<task-completion-reminder>\n` +
-    `You still have active TodoWrite items (${summary.active}/${summary.total} active; ` +
-    `${summary.completed} completed, ${summary.cancelled} cancelled).\n` +
-    `Before final delivery, either continue the unfinished work or update the todo list: ` +
-    `mark completed work as completed and obsolete work as cancelled.\n` +
-    `Do not present the task as complete while pending or in_progress todos remain.\n` +
-    `</task-completion-reminder>`
-  );
 }
 
 /**
@@ -863,6 +951,14 @@ export function buildWorktreeReminderBlock(): string {
 }
 
 /**
+ * The first body line of a runtime `<secret-env>` declaration. Readers that
+ * dedupe declarations in history use it to tell a real block from a literal
+ * example pasted into a workspace `AGENTS.md`.
+ */
+export const SECRET_ENV_DECLARATION_HEADER =
+  'Available encrypted secret env vars (managed via the `secret` tool):';
+
+/**
  * Build a <secret-env> block listing the encrypted secret env var names the
  * agent can reference.
  *
@@ -873,19 +969,16 @@ export function buildWorktreeReminderBlock(): string {
  *
  * Returns an empty string when `names` is empty — caller decides whether to
  * skip the emission entirely or render the block with a "(none)" line. The
- * default cloud provider (`secretEnvReminderProvider`) treats empty as
- * "stay silent".
+ * cloud host (`cloud-system-reminder.ts`) dedupes declarations per current
+ * compaction window and sends one cleared declaration when every name is gone.
  *
  * Names are emitted in the order supplied; caller should sort if a stable
- * order matters (the provider sorts before hashing for change-detection, so
- * it also sorts here for visual consistency).
+ * order matters (the cloud host sorts before rendering, so the block stays
+ * visually stable across turns).
  */
 export function buildSecretEnvBlock(names: readonly string[]): string {
   if (names.length === 0) return '';
-  const lines = [
-    '<secret-env>',
-    'Available encrypted secret env vars (managed via the `secret` tool):',
-  ];
+  const lines = ['<secret-env>', SECRET_ENV_DECLARATION_HEADER];
   for (const name of names) {
     lines.push(`  - ${name}`);
   }

@@ -6,8 +6,10 @@ import {
 } from '@mavis/config';
 import type { ConversationModelSelection } from '@mavis/conversation-contract';
 import {
+  isModelAccountOnHoldError,
   ModelLoginRequiredError,
   modelLoginRequiredMessage,
+  resolveRequestedSessionModel,
   type LocalModelResolverLike,
   type LocalRuntimeConfig,
 } from '../../service/model-system/index.js';
@@ -33,7 +35,7 @@ export class TaskModelCheckError extends Error {
  * The task model needs an OAuth login this Runtime does not have. The model is
  * valid, so saving it is allowed; a dispatch on it is refused with this message.
  */
-export class TaskModelLoginRequiredError extends TaskModelCheckError {
+class TaskModelLoginRequiredError extends TaskModelCheckError {
   readonly code = 'MODEL_LOGIN_REQUIRED';
 
   constructor(model: string, modelId: string) {
@@ -41,6 +43,31 @@ export class TaskModelLoginRequiredError extends TaskModelCheckError {
     this.name = 'TaskModelLoginRequiredError';
     this.message = this.reason;
   }
+}
+
+/**
+ * The task model is a platform model this account cannot use while it is on hold. The model
+ * itself is valid and saving it only writes local config, so saving is allowed exactly like a
+ * missing login: a dispatch on it is refused with this message.
+ */
+class TaskModelAccountOnHoldError extends TaskModelCheckError {
+  readonly code = 'MODEL_ACCOUNT_ON_HOLD';
+
+  constructor(model: string, reason: string) {
+    super(model, reason);
+    this.name = 'TaskModelAccountOnHoldError';
+    this.message = this.reason;
+  }
+}
+
+/**
+ * Errors that leave the model itself valid, so the setting may still be saved: a login the
+ * Runtime does not have, and an account hold. Both are refused at dispatch instead.
+ */
+export function isTaskModelSaveAllowedError(error: unknown): boolean {
+  return (
+    error instanceof TaskModelLoginRequiredError || error instanceof TaskModelAccountOnHoldError
+  );
 }
 
 /**
@@ -75,23 +102,36 @@ export function createTaskModelCheck(input: {
       if (!availability.available) throw new TaskModelCheckError(key, availability.message);
     }
     try {
+      resolveRequestedSessionModel(config, selection);
       await input.resolver.resolveModel({
         sessionId: TASK_MODEL_CHECK_ANCHOR,
         turnId: `turn_model_check_${randomUUID()}`,
         agentConfig: {
           system_prompt: '',
-          // Identity is what decides resolvability; thinking parameters never fail it.
+          // Session-save parameter validation ran above; resolver checks credentials/route.
           model: { provider: providerId, model_id: modelId },
           tools: [],
           skills: [],
         },
       });
     } catch (error) {
-      if (error instanceof ModelLoginRequiredError) {
-        throw new TaskModelLoginRequiredError(key, modelId);
-      }
-      const message = error instanceof Error ? error.message : String(error);
-      throw new TaskModelCheckError(key, message.replace(/^LocalModelResolver:\s*/, ''));
+      throw taskModelCheckErrorFor(key, modelId, error);
     }
   };
+}
+
+/**
+ * Maps a resolver failure to the error `withTaskModelCheck` sees. A missing login and an account
+ * hold both leave the model itself valid, so they map to the save-allowed errors; anything else
+ * keeps the resolver's own reason.
+ */
+function taskModelCheckErrorFor(key: string, modelId: string, error: unknown): TaskModelCheckError {
+  if (error instanceof ModelLoginRequiredError) {
+    return new TaskModelLoginRequiredError(key, modelId);
+  }
+  if (isModelAccountOnHoldError(error)) {
+    return new TaskModelAccountOnHoldError(key, error.message);
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new TaskModelCheckError(key, message.replace(/^LocalModelResolver:\s*/, ''));
 }

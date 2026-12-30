@@ -34,7 +34,7 @@ export async function withPreparedGoalResources<T>(
   const registered = await registerMessageAttachments({
     dataDir,
     sessionId,
-    attachments: sources.map((resource) => ({ ...resource })),
+    attachments: sources.map((resource) => ({ ...resource })) as any,
   });
   const created = registered.flatMap((resource, index) =>
     resource.assetId && resource.assetId !== sources[index]?.assetId

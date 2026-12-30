@@ -1,14 +1,14 @@
 /**
  * Cloud permission classifier — endpoint resolution + gating.
  *
- * The desktop permission model step (Stage-2 LLM decision) runs server-side through the managed
- * `/mavis` namespace: `POST /mavis/api/v1/permission/check`, sharing the managed gateway with
- * content safety at `/mavis/api/v1/content`. This module only handles:
- * - {@link getPermissionCheckApiUrl}: Resolve the endpoint URL by region × buildEnv for actual
- *   requests by `HttpCloudGatewayClient`.
- * - {@link shouldUseCloudClassify}: Decide whether the current runtime uses cloud classification.
+ * 桌面端权限的「模型那一步」(Stage-2 LLM 判定) 在服务端跑,入口走 managed
+ * `/mavis` 命名空间:`POST /mavis/api/v1/permission/check`(与内容安审
+ * `/mavis/api/v1/content` 同一个 managed 网关入口)。本模块只负责两件事:
+ *   - {@link getPermissionCheckApiUrl}:按 region × buildEnv 解析端点 URL,
+ *     供 `HttpCloudGatewayClient` 发起实际请求。
+ *   - {@link shouldUseCloudClassify}:判断当前 runtime 是否走云端判定。
  *
- * Actual HTTP calls / fail-closed behavior live in `../http-cloud-gateway-client.ts`.
+ * 实际的 HTTP 调用 / fail-closed 逻辑在 `../http-cloud-gateway-client.ts`。
  */
 
 import {
@@ -20,25 +20,25 @@ import {
 } from '../host-utils.js';
 
 /**
- * Base URL for permission/check, routed by region × buildEnv. Uses the same managed gateway hosts
- * as SAFETY_API_BASE in safety-client.ts (same `/mavis` origin).
+ * permission/check 接口 base URL,按 region × buildEnv 路由。
+ * 与 safety-client.ts 的 SAFETY_API_BASE 同一组 managed 网关主机(`/mavis` 同源)。
  */
 const PERMISSION_API_BASE: Record<MavisRegion, Record<MavisBuildEnv, string>> = {
   cn: {
     dev: 'https://matrix-test.example.invalid',
     test: 'https://matrix-test.example.invalid',
     staging: 'https://matrix-pre.example.invalid',
-    prod: 'https://agent.minimax.cn',
+    prod: 'https://code.minimax.cn',
   },
   en: {
     dev: 'https://matrix-overseas-test.example.invalid',
     test: 'https://matrix-overseas-test.example.invalid',
     staging: 'https://matrix-overseas-pre.example.invalid',
-    prod: 'https://agent.minimax.io',
+    prod: 'https://code.minimax.io',
   },
 };
 
-/** The permission/check endpoint URL for the current runtime. */
+/** 当前运行时的 permission/check 端点 URL。 */
 export function getPermissionCheckApiUrl(): string {
   const region = getRuntimeRegion();
   const buildEnv = getRuntimeBuildEnv();
@@ -52,11 +52,10 @@ export function getPermissionCheckApiUrl(): string {
 }
 
 /**
- * Whether to use cloud classification.
+ * 是否走云端判定。
  *
- * MVP: Use server-side classification only in managed runtimes (managed desktop / cloud). Unmanaged
- * / purely local development daemons retain the local path to avoid affecting UI-only development
- * and offline use.
+ * MVP:仅在 managed runtime(桌面托管端/云端化) 走服务端;非托管/纯本地 dev
+ * daemon 保持原本地路径,避免影响纯 UI 开发与离线场景。
  */
 export function shouldUseCloudClassify(): boolean {
   return isManagedRuntime();

@@ -48,6 +48,7 @@ export interface TurnExecutionServiceOptions {
   readonly preparation: TurnPreparationProjection;
   readonly failures: TurnFailureProjection;
   readonly operations: Pick<SessionOperationGate, 'tryRun' | 'tryAcquireExclusive'>;
+  readonly onBeginSettlement?: (sessionId: string, turnId: string) => void;
   readonly onInterruptSendReleased?: (sessionId: string) => Promise<void>;
   readonly sessions: Pick<TurnSessionCapabilities, 'has'>;
   readonly submissionPreparation?: TurnSubmissionPreparation;
@@ -66,6 +67,7 @@ export interface TurnExecutionServiceOptions {
   readonly logger?: Pick<NonNullable<InitializeTurnSystemOptions['logger']>, 'info'>;
   /** Sessions the context reset reason resets (context reset spec 1.1); absent: it compacts. */
   readonly contextReset?: ContextResetPolicy;
+  readonly turnSettlement?: InitializeTurnSystemOptions['turnSettlement'];
 }
 
 /** Durable admission, in-process ownership, and AgentHost execution only. */
@@ -164,12 +166,7 @@ export function createTurnExecutionService(
         throw error;
       }
       if (result.status === 'turn-mismatch') {
-        // Race: the check above saw no conflict, but a newer Turn took over before
-        // the abort landed, so the controller rejected it. Same outcome as a
-        // stale stop — release the window, cascade nothing, and never `accept`:
-        // a rejected stop must leave the Goal exactly as it was.
-        releaseUserStopCascade(cascade, 'turn_mismatch');
-        return result;
+        return handleTurnMismatchAbort(options, input, cascade, result);
       }
       if (result.status === 'not-running') {
         // Nothing was running, so the controller had no identity to check and
@@ -197,6 +194,34 @@ export function createTurnExecutionService(
     },
     activeTurnId: (sessionId) => options.controller.activeTurnId(sessionId),
   };
+}
+
+async function handleTurnMismatchAbort(
+  options: TurnExecutionServiceOptions,
+  input: AbortTurnInput,
+  cascade: UserStopCascadeRun | undefined,
+  result: AbortTurnResult,
+): Promise<AbortTurnResult> {
+  // If no newer Turn is active and the stopped Turn still owns live background
+  // work, downgrade turn-mismatch into an accepted not-running cascade instead
+  // of returning 409; a genuinely newer active Turn stays rejected as 409.
+  const canCascadeFinishedTurn =
+    cascade !== undefined &&
+    input.turnId !== undefined &&
+    !options.controller.activeTurnId(input.sessionId) &&
+    (await options.userStop?.hasActiveBackgroundWork?.(input.sessionId, input.turnId)) === true;
+  if (canCascadeFinishedTurn) {
+    markUserStopBoundary(options, input, cascade, 'not_running');
+    if (await isOwnedByOtherRuntime(options, input.sessionId)) {
+      releaseUserStopCascade(cascade, 'owned_by_other_runtime');
+      return { status: 'not-running' };
+    }
+    await acceptUserStopCascade(cascade, 'not_running');
+    cascade.complete({ status: 'not-running' });
+    return { status: 'not-running' };
+  }
+  releaseUserStopCascade(cascade, 'turn_mismatch');
+  return result;
 }
 
 function runtimeDrainingRejection() {
@@ -818,16 +843,22 @@ async function rollbackAcceptedSubmission(
   const { input, turnId, admitted, preparation, submission } = accepted;
   const failure = await compensateStartedPreparation(preparation, error);
   const outcome = preHostOutcome(submission, failure);
+  const projectionInput = {
+    sessionId: input.sessionId,
+    turnId,
+    turnSequence: admitted.acceptedSequence,
+    eventId: `${turnId}:pre-host-${outcome.status ?? 'failed'}`,
+    ...outcome,
+    provenance: { source: submissionProvenance(input).source },
+  };
+  let projected = false;
   let revoked = false;
   try {
     await options.failures.project({
-      sessionId: input.sessionId,
-      turnId,
-      turnSequence: admitted.acceptedSequence,
-      eventId: `${turnId}:pre-host-${outcome.status ?? 'failed'}`,
-      ...outcome,
-      provenance: { source: submissionProvenance(input).source },
+      ...projectionInput,
+      skipGlobalTerminalEvent: true,
     });
+    projected = true;
     revoked = await options.repository.revokeAdmission({
       sessionId: input.sessionId,
       turnId,
@@ -845,6 +876,13 @@ async function rollbackAcceptedSubmission(
       return STOPPED_BEFORE_ADMISSION;
     }
     throw failure;
+  }
+  if (projected && outcome.status === 'aborted') {
+    try {
+      await options.failures.project(projectionInput);
+    } catch {
+      // Best-effort broadcast when revocation failed; failAcceptedBeforeRegistration releases lease.
+    }
   }
   return failAcceptedBeforeRegistration(options, {
     input,

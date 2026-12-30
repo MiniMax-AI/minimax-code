@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	loginOpenAICodex,
@@ -525,4 +526,177 @@ describe("OpenAI Codex OAuth", () => {
 		);
 		expect(consoleError).not.toHaveBeenCalled();
 	});
+
+	it("rejects immediately without calling onAuth when requireLocalCallback is true and port 1455 is in use", async () => {
+		const blocker = await occupyPort1455();
+		const onAuth = vi.fn();
+		const onPrompt = vi.fn(async () => "unused");
+		try {
+			await expect(
+				loginOpenAICodex({
+					onAuth,
+					onPrompt,
+					requireLocalCallback: true,
+				}),
+			).rejects.toMatchObject({ code: "EADDRINUSE" });
+			expect(onAuth).not.toHaveBeenCalled();
+			expect(onPrompt).not.toHaveBeenCalled();
+		} finally {
+			await closeServer(blocker);
+		}
+	});
+
+	it("keeps manual fallback compatibility when requireLocalCallback is false and port 1455 is in use", async () => {
+		const blocker = await occupyPort1455();
+		const accessToken = createAccessToken("account-fallback");
+		let authorizationUrl = "";
+		const onAuth = vi.fn(({ url }: { url: string }) => {
+			authorizationUrl = url;
+		});
+		const onPrompt = vi.fn(async () => {
+			const state = new URL(authorizationUrl).searchParams.get("state");
+			return `http://localhost:1455/auth/callback?code=fallback-code&state=${state}`;
+		});
+		const injectedFetch = vi.fn(async (): Promise<Response> =>
+			jsonResponse({
+				access_token: accessToken,
+				refresh_token: "refresh-fallback",
+				expires_in: 3600,
+			}),
+		);
+		try {
+			await expect(
+				loginOpenAICodex({
+					onAuth,
+					onPrompt,
+					fetch: injectedFetch as typeof fetch,
+				}),
+			).resolves.toMatchObject({
+				access: accessToken,
+				refresh: "refresh-fallback",
+				accountId: "account-fallback",
+			});
+			expect(onAuth).toHaveBeenCalledTimes(1);
+			expect(onPrompt).toHaveBeenCalledTimes(1);
+		} finally {
+			await closeServer(blocker);
+		}
+	});
+
+	it("forwards callbacks.signal through provider browser login to token exchange", async () => {
+		const controller = new AbortController();
+		let authorizationUrl = "";
+		let seenSignal: AbortSignal | null | undefined;
+		const injectedFetch = vi.fn(async (_input: unknown, init?: RequestInit): Promise<Response> => {
+			seenSignal = init?.signal;
+			controller.abort();
+			throw new DOMException("Aborted", "AbortError");
+		});
+
+		await expect(
+			openaiCodexOAuthProvider.login({
+				onSelect: async () => "browser",
+				onAuth: ({ url }) => {
+					authorizationUrl = url;
+				},
+				onDeviceCode: () => {},
+				onPrompt: async () => {
+					throw new Error("Prompt should not be used");
+				},
+				onManualCodeInput: async () => {
+					const state = new URL(authorizationUrl).searchParams.get("state");
+					return `http://localhost:1455/auth/callback?code=abort-code&state=${state}`;
+				},
+				signal: controller.signal,
+				fetch: injectedFetch as typeof fetch,
+			}),
+		).rejects.toThrow("Login cancelled");
+
+		expect(seenSignal).toBe(controller.signal);
+	});
+
+	it("does not leak port 1455 when aborted during PKCE generation before onAuth", async () => {
+		const controller = new AbortController();
+		const originalDigest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+		const digestSpy = vi
+			.spyOn(globalThis.crypto.subtle, "digest")
+			.mockImplementationOnce(async (...args) => {
+				const result = await originalDigest(...args);
+				controller.abort();
+				return result;
+			});
+		const onAuth = vi.fn();
+
+		await expect(
+			loginOpenAICodex({
+				onAuth,
+				onPrompt: async () => "unused",
+				requireLocalCallback: true,
+				signal: controller.signal,
+			}),
+		).rejects.toThrow("Login cancelled");
+
+		expect(digestSpy).toHaveBeenCalledTimes(1);
+		expect(onAuth).not.toHaveBeenCalled();
+
+		// Verify port 1455 is free and can be bound by a subsequent strict-callback login
+		const nextController = new AbortController();
+		await expect(
+			loginOpenAICodex({
+				onAuth: () => {
+					nextController.abort();
+				},
+				onPrompt: async () => "unused",
+				requireLocalCallback: true,
+				signal: nextController.signal,
+			}),
+		).rejects.toThrow("Login cancelled");
+	});
+
+	it("closes the local callback server if onAuth throws so port 1455 can be reused", async () => {
+		await expect(
+			loginOpenAICodex({
+				onAuth: () => {
+					throw new Error("Login cancelled");
+				},
+				onPrompt: async () => "unused",
+				requireLocalCallback: true,
+			}),
+		).rejects.toThrow("Login cancelled");
+
+		// Subsequent strict-callback login must be able to bind port 1455 without EADDRINUSE
+		const nextController = new AbortController();
+		const nextOnAuth = vi.fn(() => {
+			nextController.abort();
+		});
+		await expect(
+			loginOpenAICodex({
+				onAuth: nextOnAuth,
+				onPrompt: async () => "unused",
+				requireLocalCallback: true,
+				signal: nextController.signal,
+			}),
+		).rejects.toThrow("Login cancelled");
+		expect(nextOnAuth).toHaveBeenCalledTimes(1);
+	});
 });
+
+async function occupyPort1455(): Promise<Server | null> {
+	const host = process.env.PI_OAUTH_CALLBACK_HOST || "127.0.0.1";
+	const server = createServer();
+	return new Promise((resolve, reject) => {
+		server.once("error", (err: NodeJS.ErrnoException) => {
+			if (err.code === "EADDRINUSE") {
+				resolve(null);
+				return;
+			}
+			reject(err);
+		});
+		server.listen(1455, host, () => resolve(server));
+	});
+}
+
+async function closeServer(server: Server | null): Promise<void> {
+	if (!server) return;
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+}

@@ -20,7 +20,12 @@ import {
 import { openTuiExternalTarget } from '../host/open-external.js';
 import { prepareTuiDataDir } from '../runtime/data-dir.js';
 import { createTuiRuntime, shutdownTuiRuntime } from '../runtime/lifecycle.js';
-import type { TuiMcpAuthPort, TuiMcpAuthScope, TuiMcpAuthTarget } from '../runtime/port.js';
+import type {
+  TuiMcpAuthPort,
+  TuiMcpAuthScope,
+  TuiMcpAuthTarget,
+  TuiProjectMcpApprovalPort,
+} from '../runtime/port.js';
 import { sanitizeTerminalText } from '../terminal-text.js';
 import { isSshSession } from '../tui/platform/terminal-capabilities.js';
 
@@ -51,7 +56,22 @@ export type McodeMcpCliRequest =
       readonly openBrowser: boolean;
       readonly setClientSecret: boolean;
     })
-  | (McodeMcpTargetRequest & { readonly action: 'logout' });
+  | (McodeMcpTargetRequest & { readonly action: 'logout' })
+  | {
+      readonly action: 'approve';
+      readonly serverName: string;
+      readonly projectDir: string;
+      readonly confirmed?: boolean;
+    }
+  | {
+      readonly action: 'revoke';
+      readonly serverName: string;
+      readonly projectDir: string;
+    }
+  | {
+      readonly action: 'list';
+      readonly projectDir: string;
+    };
 
 /** Terminal side effects; tests replace them, the default uses this process's TTY. */
 export interface McodeMcpCommandIo {
@@ -69,6 +89,7 @@ export interface McodeMcpCommandIo {
 
 export interface McodeMcpCommandContext {
   readonly auth: TuiMcpAuthPort;
+  readonly project?: TuiProjectMcpApprovalPort;
   shutdown(): Promise<void>;
 }
 
@@ -99,7 +120,10 @@ export async function runMcodeMcpCommand(options: RunMcodeMcpCommandOptions): Pr
       '--client-secret is only supported for servers in your user MCP configuration.',
     );
   }
-  if (request.plugin?.marketplace === OFFICIAL_PLUGIN_MARKETPLACE) {
+  if (
+    (request.action === 'login' || request.action === 'logout') &&
+    request.plugin?.marketplace === OFFICIAL_PLUGIN_MARKETPLACE
+  ) {
     throw new Error(
       `MCP servers from official Plugins don't use OAuth, so ${sanitizeTerminalText(request.plugin.name)}@${OFFICIAL_PLUGIN_MARKETPLACE} has nothing to authorize. OAuth applies to user, project, and local (custom) Plugin servers.`,
     );
@@ -110,8 +134,33 @@ export async function runMcodeMcpCommand(options: RunMcodeMcpCommandOptions): Pr
     ? await options.createContext(resolved.workspaceDir, options.lane)
     : await createMcpCommandContext(resolved.workspaceDir, options.version, options.lane);
   try {
+    if (request.action === 'approve') {
+      return await approveProjectServer(
+        requireProjectApprovalPort(context),
+        io,
+        request,
+        resolved.workspaceDir,
+      );
+    }
+    if (request.action === 'revoke') {
+      return await revokeProjectServer(
+        requireProjectApprovalPort(context),
+        request.serverName,
+        resolved.workspaceDir,
+      );
+    }
+    if (request.action === 'list') {
+      return await listProjectServers(requireProjectApprovalPort(context), resolved.workspaceDir);
+    }
     const target = await resolveTarget(context.auth, request, resolved.scope);
     if (request.action === 'logout') return await logout(context.auth, target, resolved.scope);
+    if (target.kind === 'project' && context.project) {
+      await ensureProjectServerApprovedForLogin(
+        context.project,
+        target.serverName,
+        target.workspaceRoot,
+      );
+    }
     return await login(context.auth, io, request, target, resolved.scope, {
       pollIntervalMs: options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       waitDeadlineMs: options.waitDeadlineMs ?? DEFAULT_WAIT_DEADLINE_MS,
@@ -119,6 +168,129 @@ export async function runMcodeMcpCommand(options: RunMcodeMcpCommandOptions): Pr
   } finally {
     await context.shutdown();
   }
+}
+
+function requireProjectApprovalPort(context: McodeMcpCommandContext): TuiProjectMcpApprovalPort {
+  if (!context.project) {
+    throw new Error('Project MCP approval management is unavailable in this runtime.');
+  }
+  return context.project;
+}
+
+async function ensureProjectServerApprovedForLogin(
+  project: TuiProjectMcpApprovalPort,
+  serverName: string,
+  workspaceRoot: string,
+): Promise<void> {
+  const preview = await project.inspectProjectMcpWorkspace(workspaceRoot);
+  const entry = preview.servers.find((candidate) => candidate.name === serverName);
+  if (entry?.status === 'pending_approval') {
+    throw new Error(
+      `Project MCP server "${sanitizeTerminalText(serverName)}" is pending approval. Run "mcode mcp approve ${sanitizeTerminalText(serverName)} --project" first.`,
+    );
+  }
+}
+
+async function approveProjectServer(
+  project: TuiProjectMcpApprovalPort,
+  io: McodeMcpCommandIo,
+  request: Extract<McodeMcpCliRequest, { action: 'approve' }>,
+  workspaceRoot: string,
+): Promise<string> {
+  const preview = await project.inspectProjectMcpWorkspace(workspaceRoot);
+  if (preview.digest === 'missing') {
+    throw new Error(`No project .mcp.json found in ${sanitizeTerminalText(workspaceRoot)}.`);
+  }
+  if (preview.error) {
+    throw new Error(
+      `${sanitizeTerminalText(preview.error)} (${sanitizeTerminalText(preview.path)})`,
+    );
+  }
+  const targetName = request.serverName.trim();
+  const entry = preview.servers.find((candidate) => candidate.name === targetName);
+  if (!entry) {
+    throw new Error(
+      `No MCP server "${sanitizeTerminalText(request.serverName)}" found in ${sanitizeTerminalText(preview.path)}.`,
+    );
+  }
+  if (entry.status === 'error') {
+    throw new Error(
+      `Cannot approve "${sanitizeTerminalText(entry.name)}": ${sanitizeTerminalText(entry.error ?? 'Invalid MCP configuration.')}`,
+    );
+  }
+  if (entry.approved && entry.status !== 'pending_approval') {
+    return `Project MCP server "${sanitizeTerminalText(entry.name)}" is already approved for ${sanitizeTerminalText(workspaceRoot)}.`;
+  }
+  const envVars = entry.referencedEnvVars?.length
+    ? entry.referencedEnvVars.map(sanitizeTerminalText).join(', ')
+    : 'none';
+  if (!request.confirmed) {
+    io.write(
+      [
+        `Project MCP server "${sanitizeTerminalText(entry.name)}" requests local execution/connection permission:`,
+        `  Source: ${sanitizeTerminalText(preview.path)}`,
+        `  Transport: ${sanitizeTerminalText(entry.transport)}`,
+        `  Target: ${sanitizeTerminalText(entry.target || '(unspecified)')}`,
+        `  Referenced env vars: ${envVars}`,
+        '',
+      ].join('\n'),
+    );
+    const confirmed = await io.confirm(
+      'Approve only if you trust this repository. Approve this project MCP server? [y/N] ',
+    );
+    if (!confirmed) throw new Error('Approval cancelled.');
+  }
+  const approved = await project.approveProjectMcp({
+    serverName: entry.name,
+    workspaceRoot,
+    ...(entry.entryDigest ? { expectedEntryDigest: entry.entryDigest } : {}),
+  });
+  return `Approved project MCP server "${sanitizeTerminalText(approved.name)}" for ${sanitizeTerminalText(workspaceRoot)}.`;
+}
+
+async function revokeProjectServer(
+  project: TuiProjectMcpApprovalPort,
+  serverName: string,
+  workspaceRoot: string,
+): Promise<string> {
+  const result = await project.revokeProjectMcp({
+    serverName,
+    workspaceRoot,
+  });
+  const label = sanitizeTerminalText(result.server?.name ?? serverName);
+  if (!result.revoked) {
+    return `Project MCP server "${label}" has no stored approval for ${sanitizeTerminalText(workspaceRoot)}.`;
+  }
+  return `Revoked approval for project MCP server "${label}" in ${sanitizeTerminalText(workspaceRoot)}.`;
+}
+
+async function listProjectServers(
+  project: TuiProjectMcpApprovalPort,
+  workspaceRoot: string,
+): Promise<string> {
+  const preview = await project.inspectProjectMcpWorkspace(workspaceRoot);
+  if (preview.digest === 'missing') {
+    return `No project .mcp.json found in ${sanitizeTerminalText(workspaceRoot)}.`;
+  }
+  if (preview.error) {
+    throw new Error(
+      `${sanitizeTerminalText(preview.error)} (${sanitizeTerminalText(preview.path)})`,
+    );
+  }
+  if (preview.servers.length === 0) {
+    return `No MCP servers configured in ${sanitizeTerminalText(preview.path)}.`;
+  }
+  return [
+    `Project MCP servers · ${sanitizeTerminalText(preview.path)}`,
+    ...preview.servers.map((server) => {
+      const envVars = server.referencedEnvVars?.length
+        ? ` · env: ${server.referencedEnvVars.map(sanitizeTerminalText).join(', ')}`
+        : ' · env: none';
+      const target = server.target ? ` · target: ${sanitizeTerminalText(server.target)}` : '';
+      const error = server.error ? ` (${sanitizeTerminalText(server.error)})` : '';
+      return `- ${sanitizeTerminalText(server.name)}: ${server.status} · ${sanitizeTerminalText(server.transport)}${target}${envVars}${error}`;
+    }),
+  ].join('\n');
 }
 
 /**
@@ -418,6 +590,7 @@ async function createMcpCommandContext(
   });
   return {
     auth: runtime.adapter,
+    project: runtime.adapter,
     shutdown: () => shutdownTuiRuntime(runtime).then(() => undefined),
   };
 }

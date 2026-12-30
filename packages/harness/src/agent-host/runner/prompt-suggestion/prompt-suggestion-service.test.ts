@@ -1150,4 +1150,32 @@ describe('terminal facts carried for analytics', () => {
     });
     expect(terminals(failed.publish)[0]).not.toHaveProperty('msgId');
   });
+
+  it('supports multi-tenant maxConcurrent and reports requestTimeoutMs expiry as error instead of user cancel', async () => {
+    const publish = vi.fn();
+    const service = createPromptSuggestionService({
+      enabled: () => true,
+      perTurnPolicy: true,
+      maxConcurrent: 4,
+      requestTimeoutMs: 25,
+      publish,
+      review: async () => true,
+      policy: () => ({ killSwitch: false, sampleRate: 1 }),
+      identity: { identity: () => 'cloud' },
+    });
+    const slow = fixture(() => new Promise<AssistantMessage>(() => undefined));
+    for (const i of [1, 2, 3, 4]) {
+      service.schedule(`s-${i}`, `t-${i}`, slow.capture);
+    }
+    await service.whenIdle();
+    const events = terminals(publish);
+    expect(events).toHaveLength(4);
+    for (const ev of events) {
+      expect(ev).toMatchObject({
+        status: 'unavailable',
+        reason: 'error',
+        requested: true,
+      });
+    }
+  });
 });

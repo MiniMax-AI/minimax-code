@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
 
-import { and, asc, eq, inArray, isNotNull, lte, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, lte, sql } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
+import {
+  queueSessionFilter,
+  queueSessionIdFromStorage,
+  queueStatusFilter,
+} from '../../../../infra/db/queue-storage.js';
 import {
   legacyQueues,
   queueItems,
@@ -38,14 +43,13 @@ import {
   type QueuePause,
   type QueuePauseInput,
 } from './contract.js';
-import { decodeQueueRow, encodeQueueItem, isQueueItem } from './codec.js';
+import { decodeQueueRowSafely, decodeQueueRowsSafely, encodeQueueRow, isQueueItem } from './codec.js';
 import { enqueueBatchInTransaction, writeQueuePause } from './enqueue-batch.js';
 import {
   completePermutation,
   groupRecoverable,
   transferExpired,
   makeQueued,
-  routingFingerprint,
   validEnqueue,
   validUpdate,
   replaceItemMessage,
@@ -75,13 +79,13 @@ class DrizzleQueueRepository implements QueueRepository {
   }
 
   async listPendingSessionIds(): Promise<readonly string[]> {
-    return this.options.db
+    const rows = this.options.db
       .selectDistinct({ sessionId: queueItems.sessionId })
       .from(queueItems)
-      .where(inArray(queueItems.status, ['queued', 'claimed']))
+      .where(queueStatusFilter('queued', 'claimed'))
       .orderBy(asc(queueItems.sessionId))
-      .all()
-      .map(({ sessionId }) => sessionId);
+      .all();
+    return [...new Set(rows.map(({ sessionId }) => queueSessionIdFromStorage(sessionId)))].sort();
   }
 
   async snapshot(sessionId: string): Promise<CommittedQueueResult<QueueExecutionSnapshot>> {
@@ -564,21 +568,22 @@ class DrizzleQueueRepository implements QueueRepository {
     return this.transaction(sessionId, (db) => {
       const nowMs = this.nowMs();
       const expiredItems = this.deleteExpired(db, sessionId, nowMs);
-      const selected = db
-        .select()
-        .from(queueItems)
-        .where(
-          and(
-            eq(queueItems.sessionId, sessionId),
-            eq(queueItems.status, 'queued'),
-            eq(queueItems.source, 'api'),
-            sql`trim(json_extract(${queueItems.dataJson}, '$.message.content')) <> ''`,
-            sql`json_array_length(json_extract(${queueItems.dataJson}, '$.message.attachments')) = 0`,
-          ),
-        )
-        .orderBy(asc(queueItems.id))
-        .all()
-        .map(decodeQueueRow);
+      const selected = decodeQueueRowsSafely(
+        db
+          .select()
+          .from(queueItems)
+          .where(
+            and(
+              queueSessionFilter(sessionId),
+              queueStatusFilter('queued'),
+              eq(queueItems.source, 'api'),
+              sql`trim(json_extract(${queueItems.dataJson}, '$.message.content')) <> ''`,
+              sql`json_array_length(json_extract(${queueItems.dataJson}, '$.message.attachments')) = 0`,
+            ),
+          )
+          .orderBy(asc(queueItems.id))
+          .all(),
+      );
       selected.forEach((item) => this.deleteItem(db, sessionId, item.itemId));
       return committed(selected, [
         ...expiredItems.map((item) => removalFact(item, 'expired', nowMs)),
@@ -617,7 +622,7 @@ class DrizzleQueueRepository implements QueueRepository {
       const nowMs = this.nowMs();
       const expiredItems = this.deleteExpired(db, sessionId, nowMs);
       const remaining = this.allRows(db, sessionId);
-      db.delete(queueItems).where(eq(queueItems.sessionId, sessionId)).run();
+      db.delete(queueItems).where(queueSessionFilter(sessionId)).run();
       db.delete(queueRowMigrations).where(eq(queueRowMigrations.sessionId, sessionId)).run();
       db.delete(legacyQueues).where(eq(legacyQueues.sessionId, sessionId)).run();
       return committed(undefined, [
@@ -778,12 +783,20 @@ class DrizzleQueueRepository implements QueueRepository {
     const row = db
       .select()
       .from(queueItems)
-      .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.itemId, itemId)))
+      .where(and(queueSessionFilter(sessionId), eq(queueItems.itemId, itemId)))
       .get();
-    return row ? decodeQueueRow(row) : undefined;
+    return row ? decodeQueueRowSafely(row) : undefined;
   }
   private write(db: AppDb, item: QueueItem) {
-    const row = storage(item);
+    const row = encodeQueueRow(item);
+    // A pre-release QQ row moves into the reserved namespace without changing its FIFO position.
+    if (row.sessionId !== item.sessionId) {
+      const relocated = db.update(queueItems)
+        .set(row)
+        .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.itemId, item.itemId)))
+        .run();
+      if (relocated.changes > 0) return;
+    }
     db.insert(queueItems)
       .values(row)
       .onConflictDoUpdate({
@@ -805,42 +818,53 @@ class DrizzleQueueRepository implements QueueRepository {
   }
   private replaceItem(db: AppDb, previous: QueueItem, item: QueueItem) {
     db.update(queueItems)
-      .set(storage(item))
+      .set(encodeQueueRow(item))
       .where(
-        and(eq(queueItems.sessionId, previous.sessionId), eq(queueItems.itemId, previous.itemId)),
+        and(queueSessionFilter(previous.sessionId), eq(queueItems.itemId, previous.itemId)),
       )
       .run();
   }
+  private collectUnreadableRows(rows: readonly (typeof queueItems.$inferSelect)[]) {
+    return rows
+      .filter((row) => decodeQueueRowSafely(row, { log: false }) === undefined)
+      .map(({ id: _ignoredId, ...rawRow }) => rawRow);
+  }
   private replaceRows(db: AppDb, sessionId: string, items: readonly QueueItem[]) {
-    db.delete(queueItems).where(eq(queueItems.sessionId, sessionId)).run();
-    items.forEach((item) => db.insert(queueItems).values(storage(item)).run());
+    const preservedRows = this.collectUnreadableRows(
+      db.select().from(queueItems).where(queueSessionFilter(sessionId)).orderBy(asc(queueItems.id)).all(),
+    );
+    db.delete(queueItems).where(queueSessionFilter(sessionId)).run();
+    items.forEach((item) => db.insert(queueItems).values(encodeQueueRow(item)).run());
+    preservedRows.forEach((rawRow) => db.insert(queueItems).values(rawRow).run());
   }
   private moveQueuedToFront(db: AppDb, item: QueueItem) {
-    const queued = this.rowsByStatus(db, item.sessionId, 'queued');
+    const existingRows = db
+      .select().from(queueItems)
+      .where(and(queueSessionFilter(item.sessionId), queueStatusFilter('queued')))
+      .orderBy(asc(queueItems.id)).all();
+    const queued = decodeQueueRowsSafely(existingRows);
+    const preservedRows = this.collectUnreadableRows(existingRows);
     const reordered = [item, ...queued.filter(({ itemId }) => itemId !== item.itemId)];
     db.delete(queueItems)
-      .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.status, 'queued')))
+      .where(and(queueSessionFilter(item.sessionId), queueStatusFilter('queued')))
       .run();
-    reordered.forEach((queuedItem) => db.insert(queueItems).values(storage(queuedItem)).run());
+    reordered.forEach((queuedItem) => db.insert(queueItems).values(encodeQueueRow(queuedItem)).run());
+    preservedRows.forEach((rawRow) => db.insert(queueItems).values(rawRow).run());
   }
   private deleteItem(db: AppDb, sessionId: string, itemId: string) {
     db.delete(queueItems)
-      .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.itemId, itemId)))
+      .where(and(queueSessionFilter(sessionId), eq(queueItems.itemId, itemId)))
       .run();
   }
   private clearQueuedApi(db: AppDb, sessionId: string): QueueItem[] {
     const queuedApiRows = and(
-      eq(queueItems.sessionId, sessionId),
-      eq(queueItems.status, 'queued'),
+      queueSessionFilter(sessionId),
+      queueStatusFilter('queued'),
       eq(queueItems.source, 'api'),
     );
-    const selected = db
-      .select()
-      .from(queueItems)
-      .where(queuedApiRows)
-      .orderBy(asc(queueItems.id))
-      .all()
-      .map(decodeQueueRow);
+    const selected = decodeQueueRowsSafely(
+      db.select().from(queueItems).where(queuedApiRows).orderBy(asc(queueItems.id)).all(),
+    );
     db.delete(queueItems).where(queuedApiRows).run();
     return selected;
   }
@@ -877,66 +901,60 @@ class DrizzleQueueRepository implements QueueRepository {
     return released;
   }
   private claimRows(db: AppDb, sessionId: string, claimId: string) {
-    return db
-      .select()
-      .from(queueItems)
-      .where(
-        and(
-          eq(queueItems.sessionId, sessionId),
-          eq(queueItems.status, 'claimed'),
-          eq(queueItems.claimId, claimId),
-        ),
-      )
-      .orderBy(asc(queueItems.id))
-      .all()
-      .map(decodeQueueRow);
+    return decodeQueueRowsSafely(
+      db
+        .select()
+        .from(queueItems)
+        .where(
+          and(
+            queueSessionFilter(sessionId),
+            queueStatusFilter('claimed'),
+            eq(queueItems.claimId, claimId),
+          ),
+        )
+        .orderBy(asc(queueItems.id))
+        .all(),
+    );
   }
 
   private rowsByStatus(db: AppDb, sessionId: string, status: QueueItem['status']) {
-    return db
-      .select()
-      .from(queueItems)
-      .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, status)))
-      .orderBy(asc(queueItems.id))
-      .all()
-      .map(decodeQueueRow);
+    return decodeQueueRowsSafely(
+      db
+        .select()
+        .from(queueItems)
+        .where(and(queueSessionFilter(sessionId), queueStatusFilter(status)))
+        .orderBy(asc(queueItems.id))
+        .all(),
+    );
   }
 
   private allRows(db: AppDb, sessionId: string): QueueItem[] {
-    return db
-      .select()
-      .from(queueItems)
-      .where(eq(queueItems.sessionId, sessionId))
-      .orderBy(asc(queueItems.id))
-      .all()
-      .map(decodeQueueRow);
+    return decodeQueueRowsSafely(
+      db
+        .select()
+        .from(queueItems)
+        .where(queueSessionFilter(sessionId))
+        .orderBy(asc(queueItems.id))
+        .all(),
+    );
   }
 
   private deleteExpired(db: AppDb, sessionId: string, nowMs: number): QueueItem[] {
-    const expiredItems = db
+    const expiredRows = db
       .select()
       .from(queueItems)
       .where(
         and(
-          eq(queueItems.sessionId, sessionId),
-          eq(queueItems.status, 'queued'),
+          queueSessionFilter(sessionId),
+          queueStatusFilter('queued'),
           isNotNull(queueItems.expiresAtMs),
           lte(queueItems.expiresAtMs, nowMs),
         ),
       )
       .orderBy(asc(queueItems.id))
-      .all()
-      .map(decodeQueueRow);
-    db.delete(queueItems)
-      .where(
-        and(
-          eq(queueItems.sessionId, sessionId),
-          eq(queueItems.status, 'queued'),
-          isNotNull(queueItems.expiresAtMs),
-          lte(queueItems.expiresAtMs, nowMs),
-        ),
-      )
-      .run();
+      .all();
+    const expiredItems = decodeQueueRowsSafely(expiredRows);
+    for (const item of expiredItems) this.deleteItem(db, sessionId, item.itemId);
     return expiredItems;
   }
 
@@ -945,7 +963,7 @@ class DrizzleQueueRepository implements QueueRepository {
       db
         .select({ id: queueItems.id })
         .from(queueItems)
-        .where(and(eq(queueItems.sessionId, sessionId), eq(queueItems.status, 'claimed')))
+        .where(and(queueSessionFilter(sessionId), queueStatusFilter('claimed')))
         .limit(1)
         .get(),
     );
@@ -958,8 +976,8 @@ class DrizzleQueueRepository implements QueueRepository {
         .from(queueItems)
         .where(
           and(
-            eq(queueItems.sessionId, sessionId),
-            inArray(queueItems.status, ['queued', 'claimed']),
+            queueSessionFilter(sessionId),
+            queueStatusFilter('queued', 'claimed'),
           ),
         )
         .get()?.total ?? 0
@@ -994,7 +1012,7 @@ class DrizzleQueueRepository implements QueueRepository {
     const row = db
       .select({ id: queueItems.id })
       .from(queueItems)
-      .where(and(eq(queueItems.sessionId, item.sessionId), eq(queueItems.itemId, item.itemId)))
+      .where(and(queueSessionFilter(item.sessionId), eq(queueItems.itemId, item.itemId)))
       .get();
     if (!row) return { item, position: 1 };
     const position =
@@ -1003,8 +1021,8 @@ class DrizzleQueueRepository implements QueueRepository {
         .from(queueItems)
         .where(
           and(
-            eq(queueItems.sessionId, item.sessionId),
-            eq(queueItems.status, 'queued'),
+            queueSessionFilter(item.sessionId),
+            queueStatusFilter('queued'),
             lte(queueItems.id, row.id),
           ),
         )
@@ -1028,11 +1046,11 @@ class DrizzleQueueRepository implements QueueRepository {
       .select()
       .from(queueItems)
       .where(
-        and(eq(queueItems.sessionId, sessionId), eq(queueItems.clientRequestId, clientRequestId)),
+        and(queueSessionFilter(sessionId), eq(queueItems.clientRequestId, clientRequestId)),
       )
       .limit(1)
       .get();
-    return row ? decodeQueueRow(row) : undefined;
+    return row ? decodeQueueRowSafely(row) : undefined;
   }
 
   private findByDedupeKey(db: AppDb, sessionId: string, dedupeKey: string) {
@@ -1041,37 +1059,20 @@ class DrizzleQueueRepository implements QueueRepository {
       .from(queueItems)
       .where(
         and(
-          eq(queueItems.sessionId, sessionId),
-          eq(queueItems.status, 'queued'),
+          queueSessionFilter(sessionId),
+          queueStatusFilter('queued'),
           eq(queueItems.dedupeKey, dedupeKey),
         ),
       )
       .orderBy(asc(queueItems.id))
       .limit(1)
       .get();
-    return row ? decodeQueueRow(row) : undefined;
+    return row ? decodeQueueRowSafely(row) : undefined;
   }
 }
 
 function onlyQueuedItem(item: QueueItem | undefined): QueueItem | undefined {
   return item?.status === 'queued' ? item : undefined;
-}
-
-function storage(item: QueueItem) {
-  return {
-    sessionId: item.sessionId,
-    itemId: item.itemId,
-    status: item.status,
-    createdAtMs: item.createdAt,
-    dataJson: encodeQueueItem(item),
-    source: item.source,
-    clientRequestId: item.clientRequestId ?? null,
-    dedupeKey: item.dedupeKey ?? null,
-    expiresAtMs: item.expiresAt ?? null,
-    claimId: item.claimId ?? null,
-    claimLeaseExpiresAtMs: item.claimLeaseExpiresAt ?? null,
-    routingFingerprint: routingFingerprint(item),
-  };
 }
 
 function committed<T>(

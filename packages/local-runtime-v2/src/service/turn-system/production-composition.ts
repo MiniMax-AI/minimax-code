@@ -1,9 +1,5 @@
 import { dirname } from 'node:path';
-
-import type { AgentMessage } from '@earendil-works/pi-agent-core';
-
 import { createSavePtcScriptTool } from '@mavis/agent-tools/desktop';
-
 import { mutableTitleContext } from './agent-host/preparation/text-completion.js';
 import { createHostCompactionModelWiring } from './agent-host/preparation/compaction-model/host-compaction-model-wiring.js';
 import { resolveSegmentContextBudget } from '@mavis/shared/segment-context-budget';
@@ -14,40 +10,38 @@ import {
 } from '@mavis/shared/agent-coordination';
 import { createProductionRunawayGuardExtension } from './runaway-guard/extension.js';
 import { streamSimple, type Api, type Model } from '@earendil-works/pi-ai';
-import type {
-  AgentExtension,
-  InternalTurnPromptReadRegistry,
-  PromptSnapshotSource,
-  TurnAssemblyCtx,
-} from '@mavis/agent-runtime';
+import type { AgentExtension } from '@mavis/agent-runtime';
 import { sessionReportExtension, webSearchContentBudgetExtension } from '@mavis/agent-extension';
-import { withLLMRetry } from '@mavis/agent-core/pi-turn-runner';
+import { withLLMRetry, type PiBeforeLlmCallHook } from '@mavis/agent-core/pi-turn-runner';
 import type { IAgentConfig } from '@mavis/protocol';
 import { adaptCanonicalHistory } from './lifecycle/canonical-history.adapter.js';
 import { createHostPtcWiring } from './lifecycle/ptc-session-store-composition.js';
 import type { HostPtcOptions } from './lifecycle/ptc-session-store-composition.js';
 import {
   parseRequestMediaConfig,
-  parseToolResultCompactionConfig,
   type RequestImageSettings,
   type RequestMediaSettings,
   type ResolvedAgentCapabilities,
   type RunawayGuardOverride,
 } from '@mavis/config';
 import type { AppDb } from '../../infra/db/client.js';
-
 import type { ManagedSkillReceiptStore } from '@mavis/shared/local-runtime-managed-skills';
 import type { ContentSafetyService } from '../content-safety/index.js';
+import { withGenUiPublishIntentHost } from '../gen-ui/index.js';
 import {
+  SIDECHAT_PROMOTED_CUSTOM_TYPE,
   createSideChatModeMessage,
-  isSideChatModeMessage,
+  createSideChatPromotedMessage,
+  hasUnclosedSideChatModeInWindow,
+  isPeekSession,
+  isSideChatControlMessage,
   ArchiveTitleModelAdapter,
   type RootArchiveTitleModel,
   type SessionRecord,
   type SessionSystemOwner,
+  readApolloWrittenCompactionModel,
   resolveSessionHistoryPaths,
 } from '../session-system/index.js';
-import { isPeekSession } from '../session-system/index.js';
 import {
   createDesktopSafetyCheck,
   createLocalHarness,
@@ -93,23 +87,21 @@ import {
   type HostInputPreparation,
   type HostToolSourceRequest,
   type PluginHookSource,
+  type ProductRequestHooks,
   type MessagesFileApiPatcherLogger,
   type MemorySummaryContextLoader,
   combineAgentEventObservers,
   createAssetsUploadSyncRecorder,
-  hasComputerUseHistory,
-  isComputerUseInvocation,
   projectTurnRequestContext,
   readSessionAgentExecutionSnapshot,
   scopeSegmentCompaction,
   UNBOUNDED_HARNESS_LIMITS,
 } from '@mavis/harness';
 import {
-  AutomaticContextCompactor,
+  ContextUsageAnchorState,
   createMainRequestProjection,
   type EarlierFilesResolver,
   type MainRequestProjection,
-  type RequestMessageFilter,
   type ToolResultCompactionConfig,
   type SubagentCheckpointStateSource,
 } from '@mavis/harness/compaction';
@@ -125,7 +117,7 @@ import type {
   SegmentMediaDescriptionStore,
 } from './compaction/segment/ports.js';
 import { ToolOutputArtifactRepository } from './persistence/tool-output-artifact.repository.js';
-import { isProductionRuntimeErrorRetryable } from './runtime-error-retry-policy.js';
+import { productionRuntimeErrorPolicy } from './runtime-error-retry-policy.js';
 import { packagedPtcWorkerUrl } from './runtime/ptc-worker-url.js';
 import {
   productionEmergencyFilesGrant,
@@ -143,11 +135,11 @@ import {
   toolOutputGrantSource,
 } from './runtime/session-readable-grants.js';
 import { pluginReadGrantSources } from './runtime/plugin-grant-sources.js';
+import { createToolResultCompactionConfigGetter } from './runtime/tool-result-compaction-config.js';
 import type { ComputerUseCaptureResolver } from './computer-use-capture/contracts.js';
 import { createComputerUseCaptureStarter } from './computer-use-capture/session.js';
 
-import type { MemoryContextCompactorFactory } from '../memory-system/index.js';
-
+export { createMemoryContextCompactor } from './runtime/memory-context-compactor.js';
 export { createGlobalMemoryModelCompletion } from '../memory-system/index.js';
 export {
   createSessionLLMRetryEventObserver,
@@ -175,6 +167,7 @@ interface LocalTurnToolSourcesInput {
   readonly desktopCapabilities?: AgentHostTurnCapabilityView;
   /** Trusted built-in coordinator capabilities; absent for every ordinary Agent. */
   readonly coordination?: AgentCoordinationConfig;
+  readonly permissionDecisions?: LocalTurnPermissionGateOptions['decisions'];
 }
 
 export interface ProductionAgentProductCapabilities<
@@ -183,12 +176,7 @@ export interface ProductionAgentProductCapabilities<
   readonly agents: AgentExecutionSource<TAgent>;
   /** Rewrites a coordinator's corrupt built-in configuration (emergency rebuild spec 8). */
   readonly coordinatorConfigRepair?: CoordinatorConfigRepairPort;
-  /** Optional encrypted template reader shared with AgentHost's per-turn assembly. */
-  readonly promptSnapshots?: PromptSnapshotSource;
-  readonly internalTurnPromptReads?: Pick<InternalTurnPromptReadRegistry, 'take'>;
-  readonly capabilities?: {
-    resolve(agentName: string): Promise<ResolvedAgentCapabilities>;
-  };
+  readonly capabilities?: { resolve(agentName: string): Promise<ResolvedAgentCapabilities> };
   readonly preparation: NativeAgentPreparationOptions;
   readonly turnRuntimeFacts: import('@mavis/harness').TurnRuntimeFactSource;
   readonly checkpointState: SubagentCheckpointStateSource;
@@ -262,6 +250,7 @@ export type ProductionAgentPreparation = Pick<
   | 'buildAgentConfig'
   | 'previewSystemPrompt'
   | 'resolveModel'
+  | 'modelAccessBindingState'
   | 'bindSessionModelRepair'
   | 'bindTaskSessionBindings'
   | 'bindCoordinatorScope'
@@ -324,6 +313,10 @@ export interface CreateLocalAgentHostOptions<
   readonly onSteeringConsumed: NonNullable<
     LocalRuntimeTurnExecutorOptions<TAgent, LocalRuntimeTurnToolContext>['onSteeringConsumed']
   >;
+  readonly reconcileSteering?: LocalRuntimeTurnExecutorOptions<
+    TAgent,
+    LocalRuntimeTurnToolContext
+  >['reconcileSteering'];
   readonly onInputReviewResolved: NonNullable<
     LocalRuntimeTurnExecutorOptions<TAgent, LocalRuntimeTurnToolContext>['onInputReviewResolved']
   >;
@@ -494,12 +487,14 @@ function createProductionSegmentCompaction<TAgent extends AgentExecutionSnapshot
   options: CreateLocalAgentHostOptions<TAgent>,
   isSideChat: (sessionId: string) => boolean,
   mainRequest: MainRequestProjection,
+  usageAnchor: ContextUsageAnchorState,
 ) {
   const { logger, evalReporterFactory, metricsClient } = options.product.runner;
   const coordinator = createSegmentCompactionCoordinator({
     history: options.sessions.canonicalHistory,
     foregroundBudget: resolveSegmentContextBudget,
     mainRequestMessages: mainRequest.project,
+    usageAnchor,
     ...(options.segmentMediaDescriptions
       ? { mediaDescriptions: options.segmentMediaDescriptions }
       : {}),
@@ -559,30 +554,42 @@ function bindCoordinatorMemoryPrompt(
  */
 export async function createLocalAgentHost<
   TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot,
->(options: CreateLocalAgentHostOptions<TAgent>): Promise<LocalAgentHostComposition> {
+>(
+  options: CreateLocalAgentHostOptions<TAgent>,
+): Promise<LocalAgentHostComposition & { readonly events: HostEventPorts }> {
   const isSideChat = (sessionId: string) =>
     options.sessions.sideChats.relation(sessionId) !== undefined;
-  const requestMessages = createRequestMessageFilter(isSideChat);
   // PTC store/load values, their temp tree, and the saved-script pieces.
   const ptc = createHostPtcWiring(options);
   // The segment coordinator repeats the main request's request-only steps, with the Turn's
   // Tool Search context, for its shared-prefix checkpoint request (the PTC post-compaction
   // reminder is already persisted in canonical history).
-  const mainRequest = createMainRequestProjection(requestMessages, projectTurnRequestContext);
+  const mainRequest = createMainRequestProjection(undefined, projectTurnRequestContext);
   const toolOutputArtifacts = new ToolOutputArtifactRepository({
     resolveSessionReportsDirectory: (id) => options.sessions.artifacts.ensureReportsDirectory(id),
     inspectSessionReportsDirectory: (id) => options.sessions.artifacts.inspectReportsDirectory(id),
   });
-  const getToolResultCompactionConfig = createToolResultCompactionConfigGetter(options);
+  const getToolResultCompactionConfig = createToolResultCompactionConfigGetter(
+    () => options.product.preparation.configBuilder.config().toolResultCompaction,
+    options.getToolResultCompactionConfig,
+  );
   const getRequestMediaConfig = createRequestMediaConfigGetter(options);
   const getImageEncoding = () => requestImageEncoding(getRequestMediaConfig().image);
   const { contextUsage, ...runnerSinks } = options.product.runner;
-  const segmentCompaction = createProductionSegmentCompaction(options, isSideChat, mainRequest);
+  const usageAnchor = new ContextUsageAnchorState();
+  const segmentCompaction = createProductionSegmentCompaction(
+    options,
+    isSideChat,
+    mainRequest,
+    usageAnchor,
+  );
   const compactionModelWiring = createHostCompactionModelWiring({
     resolveModel: (request) => options.preparation.resolveModel(request),
     readConfig: () => options.product.preparation.configBuilder.config(),
-    readToolResultCompactionOverride: () =>
-      readToolResultCompactionOverride(options.getToolResultCompactionConfig),
+    ...(options.product.preparation.modelResolver?.authContextGetter
+      ? { authContextGetter: options.product.preparation.modelResolver.authContextGetter }
+      : {}),
+    readApolloWrittenModel: () => readApolloWrittenCompactionModel(options.db),
     ...(runnerSinks.metricsClient ? { metricsClient: runnerSinks.metricsClient } : {}),
   });
   bindCoordinatorMemoryPrompt(options);
@@ -590,11 +597,11 @@ export async function createLocalAgentHost<
     policy: createHostProductPolicy(options, getImageEncoding),
     extensions: (runs) => createHostNormalExtensions(options, runs, toolOutputArtifacts),
     compaction: {
+      usageAnchor,
       compactionTriggerAt: () =>
         options.product.preparation.configBuilder.config().contextManagement?.compactionTriggerAt,
       toolResults: getToolResultCompactionConfig,
-      checkpointRequestMessages: (messages) =>
-        messages.filter((message) => !isSideChatModeMessage(message)),
+      checkpointRequestMessages: (msgs) => msgs.filter((m) => !isSideChatControlMessage(m)),
       checkpointSharedPrefixEnabled: compactionModelWiring.checkpointSharedPrefixEnabled,
       compactionModel: compactionModelWiring.compactionModel,
     },
@@ -612,7 +619,7 @@ export async function createLocalAgentHost<
       ),
     },
     toolResultHistoryFinalizer: (base) => withAssetsUploadSyncRecorder(options, base),
-    isRuntimeErrorRetryable: isProductionRuntimeErrorRetryable,
+    ...productionRuntimeErrorPolicy,
     promptSuggestion: options.promptSuggestion,
     onReplyCommitted: options.product.executor.onReplyCommitted,
     pluginHooks: options.pluginHooks,
@@ -646,20 +653,15 @@ export async function createLocalAgentHost<
     // TurnController.close has already aborted and drained (bounded) every run and compaction.
     closeDrainTimeoutMs: 0,
   };
+  const dataDir = () => options.product.preparation.configBuilder.config().dataDir;
+  const compaction = createHostCompactionBinding(options, isSideChat, segmentCompaction);
   const scope: HarnessCompactionScope<TAgent> = {
     agent: {
       source: options.product.agents,
       preparation: options.preparation,
-      promptSnapshots: options.product.promptSnapshots,
-      internalTurnPromptReads: options.product.internalTurnPromptReads,
       turnRuntimeFacts: options.product.turnRuntimeFacts,
     },
-    host: createHostBinding(
-      options,
-      toolOutputArtifacts,
-      contextUsage,
-      createHostCompactionBinding(options, isSideChat, requestMessages, segmentCompaction),
-    ),
+    host: createHostBinding(options, toolOutputArtifacts, contextUsage, compaction),
     model: { credential: (model) => options.preparation.credential(model) },
     artifacts: {
       write: (input) => toolOutputArtifacts.write(input),
@@ -667,9 +669,7 @@ export async function createLocalAgentHost<
       resolveEarlierFiles: createEarlierFilesResolver(options, toolOutputArtifacts),
     },
     turnDiff: options.product.executor.fileChanges,
-    compute: createLocalMachineCompute({
-      dataDir: () => options.product.preparation.configBuilder.config().dataDir,
-    }),
+    compute: createLocalMachineCompute({ dataDir }),
     telemetry: {
       usage: {
         projector: options.sessions.usage.projector,
@@ -688,8 +688,14 @@ export async function createLocalAgentHost<
     dependencies,
     withForceReleaseProbe(createLocalRunScopes(scope, options.turnControl), options.turnControl),
   );
+  const host = withGenUiPublishIntentHost(
+    composition.host,
+    () => options.product.preparation.configBuilder.config().dataDir,
+  );
   return {
     ...composition,
+    events: scope.host.events,
+    host,
     // Bound by the Runtime composition so a committed context reset reaches it.
     ...(ptc.store.store ? { ptcSessionStore: ptc.store.store } : {}),
     lifecycle: ptc.store.bindLifecycle(composition.lifecycle),
@@ -777,6 +783,7 @@ function createHostBinding<TAgent extends AgentExecutionSnapshot>(
     projection: {
       attemptRecall: options.sessions.agentProjection.attemptRecall,
       onSteeringConsumed: options.onSteeringConsumed,
+      ...(options.reconcileSteering ? { reconcileSteering: options.reconcileSteering } : {}),
       reportFailure: options.product.executor.reportFailure,
       projectRuntimeEvent: options.product.executor.projectRuntimeEvent,
       contextUsage,
@@ -813,10 +820,37 @@ function createHostBinding<TAgent extends AgentExecutionSnapshot>(
       : {}),
     ...(options.memorySummaryContext ? { memorySummary: options.memorySummaryContext } : {}),
     turnState: () => options.coordinatorExtension?.()?.turnState,
-    ...(options.product.executor.productRequestHooks
-      ? { productRequestHooks: options.product.executor.productRequestHooks }
-      : {}),
+    productRequestHooks: createHostProductRequestHooks(options),
     ...(options.turnFaults ? { turnFaults: options.turnFaults } : {}),
+  };
+}
+
+function createHostProductRequestHooks<TAgent extends AgentExecutionSnapshot>(
+  options: CreateLocalAgentHostOptions<TAgent>,
+): ProductRequestHooks {
+  const { product, sessions, nowMs = Date.now } = options;
+  return (turn) => {
+    const sideChatExitHook: PiBeforeLlmCallHook = (input) => {
+      if (!hasUnclosedSideChatModeInWindow(input.canonicalMessages)) return undefined;
+      if (sessions.sideChats.relation(input.sessionId) !== undefined) return undefined;
+      const message = createSideChatPromotedMessage(nowMs());
+      if (turn.canAppend(input, message)) {
+        try {
+          product.runner.logger?.info?.(
+            { session_id: input.sessionId, turn_id: turn.turnId, phase: input.phase },
+            'sidechat promotion exit reminder appended',
+          );
+        } catch {
+          // A failing logger must not fail the request.
+        }
+      }
+      return { type: 'appendMessage', reason: SIDECHAT_PROMOTED_CUSTOM_TYPE, message };
+    };
+    const delegated = product.executor.productRequestHooks?.(turn);
+    return {
+      ...delegated,
+      beforeLlmCall: [sideChatExitHook, ...(delegated?.beforeLlmCall ?? [])],
+    };
   };
 }
 
@@ -867,16 +901,9 @@ function createHostEventPorts<TAgent extends AgentExecutionSnapshot>(
   };
 }
 
-/** A side chat keeps its mode messages; every other Session drops them from Provider requests. */
-const createRequestMessageFilter =
-  (isSideChat: (id: string) => boolean): RequestMessageFilter =>
-  (id, msgs) =>
-    isSideChat(id) ? msgs : msgs.filter((m) => !isSideChatModeMessage(m));
-
 function createHostCompactionBinding<TAgent extends AgentExecutionSnapshot>(
   options: CreateLocalAgentHostOptions<TAgent>,
   isSideChat: (sessionId: string) => boolean,
-  requestMessages: RequestMessageFilter,
   segmentCompaction: ProductionSegmentCompaction,
 ): HostCompactionBinding {
   return {
@@ -885,9 +912,7 @@ function createHostCompactionBinding<TAgent extends AgentExecutionSnapshot>(
     barrier: options.sessions.sessions.historyMutation.compactionBarrier,
     observer: options.sessions.agentProjection.compactionObserver,
     checkpointState: options.product.checkpointState,
-    checkpointReminder: (sessionId, timestamp) =>
-      isSideChat(sessionId) ? createSideChatModeMessage(timestamp) : undefined,
-    requestMessages,
+    checkpointReminder: (id, ts) => (isSideChat(id) ? createSideChatModeMessage(ts) : undefined),
     segments: segmentCompaction.segments,
     segmentPrefixLength: segmentCompaction.segmentPrefixLength,
     ...(options.compactionLlmRetry ? { llmRetry: options.compactionLlmRetry } : {}),
@@ -953,7 +978,15 @@ function createHostNormalExtensions<TAgent extends AgentExecutionSnapshot>(
         reports: options.sessions.llmCalls,
         reportFailure: options.product.executor.reportFailure,
       }),
-      createHostRunawayGuardExtension(options, runs),
+      createProductionRunawayGuardExtension({
+        readLocalConfig: () => options.product.preparation.configBuilder.config().runawayGuard,
+        readRemoteConfig: options.getRunawayGuardConfig,
+        readVerifiedProgress: (input) =>
+          runs.scope(input)?.turnDiff.takeToolProgress?.(input) ?? [],
+        logger: options.product.runner.logger,
+        reportComputerUseFilteredEvent: (sessionId, event) =>
+          options.product.runner.evalReporterFactory?.reportRuntimeEvent?.(sessionId, event),
+      }),
       // Before the output budget: each page is bounded first, so the whole result rarely needs a receipt.
       webSearchContentBudgetExtension({
         writeArtifact: (input) => toolOutputArtifacts.write(input),
@@ -973,58 +1006,6 @@ function createHostNormalExtensions<TAgent extends AgentExecutionSnapshot>(
     options.product.normalExtensions,
     options.normalExtensions,
   );
-}
-
-function createHostRunawayGuardExtension<TAgent extends AgentExecutionSnapshot>(
-  options: CreateLocalAgentHostOptions<TAgent>,
-  runs: HarnessActiveRuns<TAgent>,
-): AgentExtension {
-  const computerUseTurns = new Set<string>();
-  const guard = createProductionRunawayGuardExtension({
-    readLocalConfig: () => options.product.preparation.configBuilder.config().runawayGuard,
-    readRemoteConfig: options.getRunawayGuardConfig,
-    readVerifiedProgress: (input) => runs.scope(input)?.turnDiff.takeToolProgress?.(input) ?? [],
-    logger: options.product.runner.logger,
-    reportEvent: (sessionId, event) => {
-      if (computerUseTurns.has(JSON.stringify([sessionId, event.payload.turn_id]))) return;
-      options.product.runner.evalReporterFactory?.reportRuntimeEvent?.(sessionId, event);
-    },
-  });
-  return {
-    ...guard,
-    async init(api) {
-      api.on('turn_start', (_event, ctx) => {
-        if (hasComputerUseHistory(ctx.history)) computerUseTurns.add(computerUseTurnKey(ctx));
-      });
-      api.on('before_llm_call', (event, ctx) => {
-        if (
-          event.tools?.some((tool) => tool.name.startsWith('computer_')) ||
-          hasComputerUseHistory(event.messages) ||
-          hasComputerUseHistory(ctx.history)
-        ) {
-          computerUseTurns.add(computerUseTurnKey(ctx));
-        }
-      });
-      api.on('before_tool_call', (event, _signal, ctx) => {
-        const rawArgs =
-          (event as { readonly args?: unknown }).args ??
-          (event.toolCall as { readonly arguments?: unknown }).arguments;
-        if (isComputerUseInvocation(event.toolCall.name, rawArgs)) {
-          computerUseTurns.add(computerUseTurnKey(ctx));
-        }
-        return undefined;
-      });
-      await guard.init(api);
-      // Registered after the guard: its turn_end summary must remain isolated too.
-      api.on('turn_end', (_event, ctx) => {
-        computerUseTurns.delete(computerUseTurnKey(ctx));
-      });
-    },
-  };
-}
-
-function computerUseTurnKey(ctx: Pick<TurnAssemblyCtx, 'sessionId' | 'turnId'>): string {
-  return JSON.stringify([ctx.sessionId, ctx.turnId]);
 }
 
 function createEarlierFilesResolver<TAgent extends AgentExecutionSnapshot>(
@@ -1060,48 +1041,6 @@ function requestImageEncoding(image: RequestImageSettings) {
     maxHeight: image.max_height,
     maxBase64Bytes: image.max_base64_bytes,
   };
-}
-
-function createToolResultCompactionConfigGetter<TAgent extends AgentExecutionSnapshot>(
-  options: CreateLocalAgentHostOptions<TAgent>,
-): () => ToolResultCompactionConfig {
-  const fileConfig = parseToolResultCompactionConfig(readToolResultCompactionFileConfig(options));
-  const base: Required<Omit<ToolResultCompactionConfig, 'checkpointSharedPrefix'>> = {
-    maxInlineBytes: fileConfig.maxInlineKiB * 1_024,
-    mcpDetailsMaxInlineBytes: fileConfig.mcpDetailsMaxInlineKiB * 1_024,
-  };
-  return () => {
-    const override = readToolResultCompactionOverride(options.getToolResultCompactionConfig);
-    return {
-      maxInlineBytes: positiveSafeInteger(override?.maxInlineBytes) ?? base.maxInlineBytes,
-      mcpDetailsMaxInlineBytes:
-        positiveSafeInteger(override?.mcpDetailsMaxInlineBytes) ?? base.mcpDetailsMaxInlineBytes,
-    };
-  };
-}
-
-function readToolResultCompactionFileConfig<TAgent extends AgentExecutionSnapshot>(
-  options: CreateLocalAgentHostOptions<TAgent>,
-): unknown {
-  try {
-    return options.product.preparation.configBuilder.config().toolResultCompaction;
-  } catch {
-    return undefined;
-  }
-}
-
-function readToolResultCompactionOverride(
-  getter: (() => ToolResultCompactionConfig | undefined) | undefined,
-): ToolResultCompactionConfig | undefined {
-  try {
-    return getter?.();
-  } catch {
-    return undefined;
-  }
-}
-
-function positiveSafeInteger(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function withContextUsageProjection(
@@ -1165,25 +1104,3 @@ function safeErrorReason(error: unknown): string {
   }
   return error instanceof Error && error.name.trim() ? error.name.trim() : 'unknown_error';
 }
-
-/**
- * 记忆整理 Agent 的上下文压缩：与普通会话共用同一套压缩算法，reminder 是压缩后补回的接续消息。
- * 整理不属于任何 Session，sessionId 只是固定标识。
- */
-export const createMemoryContextCompactor: MemoryContextCompactorFactory = (reminder) => {
-  const compactor = new AutomaticContextCompactor(undefined, undefined, undefined, {
-    checkpointReminder: reminder,
-  });
-  return async (input: any) => {
-    const result = await compactor.compactBeforeLlm({
-      ...input,
-      tools: [...input.tools],
-      messages: [...input.messages],
-      sessionId: 'memory-v2:consolidation',
-      phase: 'iteration',
-    });
-    return result.status === 'unchanged'
-      ? undefined
-      : (result.replacementMessages as readonly AgentMessage[]);
-  };
-};

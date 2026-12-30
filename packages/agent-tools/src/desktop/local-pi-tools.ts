@@ -69,10 +69,7 @@ import {
 import { localCoreToolHost } from './local-core-tool-host.js';
 
 export { normalizeLocalExistingPath } from '../core-tools/paths.js';
-export {
-  resolveForegroundTimeout,
-  resolvePtcForegroundTimeout,
-} from '../core-tools/bash-tool.js';
+export { resolveForegroundTimeout, resolvePtcForegroundTimeout } from '../core-tools/bash-tool.js';
 
 /**
  * Platform, OS release and shell as this machine states them now. Each call
@@ -251,7 +248,10 @@ export class LocalReadTool implements ToolImpl<
   ): Promise<ToolResult | undefined> {
     const audioMime = nativeAudioMimeForExtension(extname(absolutePath));
     const kind = audioMime ? 'audio' : 'pdf';
-    if (!audioMime && (!isPdfReadPath(absolutePath) || input.pages !== undefined)) {
+    if (
+      !audioMime &&
+      (!isPdfReadPath(absolutePath) || input.pages !== undefined || input.pdf_offset !== undefined)
+    ) {
       return undefined;
     }
     try {
@@ -500,6 +500,8 @@ function directForegroundIdentity(ctx: LocalRuntimeToolContext): LocalSandboxInv
 
 export {
   DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS,
+  DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS,
   MAX_FOREGROUND_BASH_TIMEOUT_SECONDS,
   DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS,
+  PTC_HARD_KILL_SHORT_TIMEOUT_SECONDS,
 } from './local-bash-timing.js';

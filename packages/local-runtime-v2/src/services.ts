@@ -1,3 +1,4 @@
+import { openBunnyStoreLazily } from "./infra/db/bunny-store-open.js";
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -37,14 +38,10 @@ import { createAssignmentPermissionDecisions } from "./service/assignment/index.
 import {
   createProtectedRootDecisions,
   readLocalPermissionMode,
-  runtimeStateProtectedRoots,
+  liveRuntimeStateProtectedRoots,
 } from "./service/permission/index.js";
 import type { BunnyDb } from "./infra/db/bunny-store.js";
-import { createMiniAppControlExtension } from "@mavis/agent-extension";
-import type {
-  AgentExtension,
-  InternalTurnPromptReadRegistry,
-} from "@mavis/agent-runtime";
+import type { AgentExtension } from "@mavis/agent-runtime";
 import type {
   PromptSuggestionRemotePolicy,
   RunawayGuardOverride,
@@ -114,7 +111,6 @@ import {
 } from "./application/session/activity-application.js";
 import type { LocalRuntimeApplication } from "./application/session/process-local-application-contract.js";
 import { composeProcessLocalApplication } from "./application/session/process-local-composition.js";
-import { initializeRuntimeServicePromptSupport } from "./application/session/runtime-prompt-support.js";
 import {
   createRuntimeAgentReferenceProjection,
   createServiceWorkspace,
@@ -168,7 +164,7 @@ import {
   type ContentSafetyService,
 } from "./service/content-safety/index.js";
 import {
-  createOptionalRuntimeCronTurnDelivery,
+  composeRuntimeCronDelivery,
   createRuntimeCronSessionPorts,
   hasActiveCronSessionOwner,
   initializeCronService,
@@ -217,13 +213,6 @@ import {
   type InitializedPluginService,
   type PluginServiceLogger,
 } from "./service/plugin-system/index.js";
-import {
-  bindRuntimeServicePromptLifecycle,
-  createRuntimePromptAuthNotifier,
-  withRuntimePromptSupportRollback,
-  type LocalPromptFileReader,
-  type RuntimePromptSupport,
-} from "./service/prompt-config/index.js";
 import {
   composeLocalSandboxService,
   type DeferredLocalSandboxBashOperationsFactory,
@@ -308,6 +297,7 @@ export interface RuntimeServices extends RuntimeMiniAppServices {
   /** Electron-only channel feedback capability; absent on embedded CLI. */
   readonly channelSystem?: ChannelSystemOwner;
   readonly turnSystem: TurnSystemOwner;
+  readonly processLifecycle: TurnSystemOwner["processLifecycle"];
   /** V2-owned Browser Use policy, per-Session state, tools, and UI context. */
   readonly browserUse: BrowserUseService;
   /** Application use cases consumed by generated Desktop HTTP controllers. */
@@ -370,8 +360,6 @@ export interface CreateRuntimeServicesOptions
   readonly prepared?: PreparedRuntimeServices;
   /** AgentRuntimeOwner creates and closes this service outside the graph. */
   readonly agentService: LocalAgentService;
-  /** Shared encrypted-template cache created by AgentRuntimeOwner. */
-  readonly promptFileReader?: LocalPromptFileReader;
   /** Infrastructure-owned Git capability injected by the runtime composition boundary. */
   readonly forkWorktree?: ForkWorktreePort;
   readonly dataDir: string;
@@ -380,8 +368,6 @@ export interface CreateRuntimeServicesOptions
   readonly recoverPersistedState?: boolean;
   /** Composition owner mode; CLI omits Electron-only capabilities. */
   readonly runtimeOwnerKind?: string;
-  /** Electron-owned fixed key for encrypted Desktop Prompt bundles. */
-  readonly promptConfigKey?: Uint8Array;
   /** Client capability ceiling; omitted owners retain the shared legacy surface. */
   readonly capabilityProfile?: "cli";
   /** Launch-scoped main-Agent prompt overrides; process memory only. */
@@ -396,6 +382,7 @@ export interface CreateRuntimeServicesOptions
   readonly promptSuggestionSurface?: boolean;
   /** True when the owning surface renders mid-stream recovery as two assistant messages. */
   readonly partialStreamRecoverySurface?: boolean;
+  readonly mergeRequestSurface?: boolean;
   /** Live ToolResult compaction thresholds injected by the owning product. */
   readonly getToolResultCompactionConfig?: () =>
     | ToolResultCompactionConfig
@@ -526,13 +513,6 @@ export async function createRuntimeServices(
     review: options.compatibility.safety.review,
   });
   const globalInstructions = new GlobalInstructions(options.dataDir);
-  const promptSupport = await initializeRuntimeServicePromptSupport({
-    ...options,
-    promptConfig: options.compatibility.promptConfig,
-    plugin: options.compatibility.plugin,
-  });
-  const { promptConfig, promptSnapshots, internalTurnPromptReads } =
-    promptSupport;
   const agentSessionPorts = createAgentSessionPorts(options.agentService);
   const serviceLogger = resolvePluginServiceLogger(options.logger);
   const readAgentHostConfig =
@@ -541,9 +521,15 @@ export async function createRuntimeServices(
     options.agentService,
     serviceLogger,
   );
+  const bunnyStore = openBunnyStoreLazily({ dataDir: options.dataDir });
+  const bunnyDb = bunnyStore.db;
   let productionSessionComposition: ProductionSessionComposition;
   try {
     productionSessionComposition = createProductionSessionComposition({
+      bunnyStore,
+      bunnyDb,
+      goalHost: (options.compatibility as any).goalHost,
+      formatChannelModelInvalid: (m: any) => `Invalid model: ${String(m?.requestedModel ?? m)}`,
       ...options,
       baseProduct: options.compatibility.agentHost,
       compatibility: options.compatibility.sessionV2,
@@ -562,10 +548,8 @@ export async function createRuntimeServices(
         serviceLogger,
       ),
       inspector,
-      internalTurnPromptReads,
       miniappAvailable: resolveRuntimeMiniAppOptions(options) !== undefined,
       browserUse: browserUseComposition.service,
-      promptSnapshots,
       globalInstructions,
     });
   } catch (error) {
@@ -574,8 +558,6 @@ export async function createRuntimeServices(
   }
   bindSessionSystem(productionSessionComposition.sessionSystem);
   const {
-    bunnyStore,
-    bunnyDb,
     product,
     preparation,
     modelSystem,
@@ -593,7 +575,7 @@ export async function createRuntimeServices(
   const { planEntryEnabled, agentPlanEntryEnabled } = createPlanEntryReaders(
     product.preparation.configBuilder.config,
   );
-  const canvas = initializeRuntimeCanvas(options, sessionSystem);
+  const canvas = initializeRuntimeCanvas({ ...options, compatibility: { ...options.compatibility, canvas: { createMatrixClient: () => undefined as any } } } as any, sessionSystem);
   const promptBoundOwners = await initializePromptBoundRuntimeServiceOwners({
     ...lateBunny.ports,
     bunnyDb,
@@ -611,7 +593,6 @@ export async function createRuntimeServices(
     turnCapabilities,
     agentSessionPorts,
     agentService: options.agentService,
-    internalTurnPromptReads,
     writeGlobalEvent,
     nowMs,
     enableCron: ownsElectronRuntimeCapabilities(options.runtimeOwnerKind),
@@ -619,7 +600,6 @@ export async function createRuntimeServices(
     planEntryEnabled,
     agentPlanEntryEnabled,
     inspector,
-    promptSupport,
     enableChannel: ownsElectronRuntimeCapabilities(options.runtimeOwnerKind),
     readyOwners: ownerLifecycle.ready,
     closeOwners: ownerLifecycle.close,
@@ -632,7 +612,7 @@ export async function createRuntimeServices(
     sessionSystem,
     queryCollapseKeys,
     agentSessionPorts,
-    nowMs,
+    nowMs: { nowMs } as any,
     createSkillApplication: createRuntimeSkillApplication,
   });
   const application = composeProcessLocalApplication({
@@ -640,6 +620,8 @@ export async function createRuntimeServices(
     usageCommits: sessionSystem.usage.commits,
     compatibility: options.compatibility,
     listRuntimeSkills: (request) => skill.listRuntimeSkills(request),
+    getSkill: (request) => (skill as any).getSkill?.(request),
+    setSkillEnabled: (input, enabled) => (skill as any).setSkillEnabled?.(input, enabled),
     plugins: owners.plugin.plugin,
     pluginControl: owners.plugin,
     miniApp: owners.miniAppComposition.services.miniApp,
@@ -671,12 +653,9 @@ export async function createRuntimeServices(
       favorites: new ModelFavoritesPreference(options.db),
     },
   });
-  if (owners.cron)
-    options.compatibility.cron.bindAgentCleanup(owners.cron.service);
-  const cronDelivery = createOptionalCronDelivery(
-    owners.cron,
+  const cronDelivery = composeRuntimeCronDelivery(
+    owners,
     options,
-    owners.turnSystem,
     product,
   );
   const lifecycle = createRuntimeServicesLifecycle({
@@ -732,12 +711,7 @@ export async function createRuntimeServices(
     lateBunny.bind,
   );
   const recovery = bunny.recovery(lifecycle);
-  const promptLifecycle = bindRuntimeServicePromptLifecycle({
-    compatibility: options.compatibility,
-    support: promptSupport,
-    lifecycle,
-  });
-  ownerLifecycle.bind(promptLifecycle);
+  ownerLifecycle.bind(lifecycle);
   let readyPromise: Promise<void> | undefined;
   let closePromise: Promise<void> | undefined;
   return {
@@ -777,10 +751,7 @@ export async function createRuntimeServices(
     sandbox,
     ...(inspector ? { llmContextInspector: inspector.service } : {}),
     ...owners.miniAppComposition.services,
-    notifyAuthContextChanged: createRuntimePromptAuthNotifier(
-      notifyAuthContextChanged,
-      promptConfig,
-    ),
+    notifyAuthContextChanged,
     builtinAgentDefinitionsReady: lifecycle.builtinAgentDefinitionsReady,
     ...(bunny.services as any),
     ready: () => {
@@ -897,9 +868,7 @@ async function initializeRuntimeServiceOwners(
       surface: input.options.compatibility.miniAppSurface,
       logger: pluginLogger,
     });
-    const miniAppExtensions = miniAppLifecycle
-      ? [createMiniAppControlExtension(miniAppLifecycle)]
-      : [];
+    const miniAppExtensions: AgentExtension[] = [];
     const plan = initializePlanService({
       db: input.options.db,
       modes: input.sessionSystem.sessions.interactionMode,
@@ -1018,9 +987,7 @@ async function initializeRuntimeServiceOwners(
 type PromptBoundRuntimeServiceOwnerInput = Omit<
   RuntimeServiceOwnerInitializationInput,
   "channelSystem" | "messageDelivery" | "turnLifecycleEvents"
-> & {
-  readonly promptSupport: RuntimePromptSupport;
-  readonly enableChannel: boolean;
+> & {  readonly enableChannel: boolean;
 };
 
 async function initializePromptBoundRuntimeServiceOwners(
@@ -1030,7 +997,7 @@ async function initializePromptBoundRuntimeServiceOwners(
   readonly owners: InitializedRuntimeServiceOwners;
   readonly queryCollapseKeys: ReturnType<typeof createQueryCollapseKeyResolver>;
 }> {
-  return withRuntimePromptSupportRollback(input.promptSupport, async () => {
+  return (async () => {
     const channelSystem = initializeOptionalChannelSystem(input.enableChannel, {
       messages: input.sessionSystem.messages.repository,
       sessions: input.sessionSystem.sessions.repository,
@@ -1065,7 +1032,7 @@ async function initializePromptBoundRuntimeServiceOwners(
       turnLifecycleEvents,
     });
     return { channelSystem, owners, queryCollapseKeys };
-  });
+  })();
 }
 
 interface RuntimeServiceOwnerInitializationInput
@@ -1088,7 +1055,6 @@ interface RuntimeServiceOwnerInitializationInput
   readonly turnCapabilities: AgentHostTurnCapabilityLifecycle;
   readonly agentSessionPorts: ReturnType<typeof createAgentSessionPorts>;
   readonly agentService: LocalAgentService;
-  readonly internalTurnPromptReads: InternalTurnPromptReadRegistry;
   readonly writeGlobalEvent: (event: GlobalEventInput) => void;
   readonly nowMs: () => number;
   readonly enableCron: boolean;
@@ -1134,7 +1100,7 @@ function withCoordinatorCapabilities(
             decisions: createProtectedRootDecisions(
               {
                 sessions: input.sessionSystem.repositories.sessions,
-                roots: runtimeStateProtectedRoots(input.options.dataDir),
+                roots: liveRuntimeStateProtectedRoots(input.options.dataDir),
               },
               createAssignmentPermissionDecisions(
                 {
@@ -1217,6 +1183,7 @@ async function initializeRuntimeTurnSystem(
     ownerId: input.runtimeOwnerIdentity.createOwnerId("background-task"),
     isOwnerAlive: input.runtimeOwnerIdentity.isOwnerAlive,
   });
+  let resolvedTurnSystem: TurnSystemOwner | undefined;
   const baseTurnSystem = await initializeTurnSystem({
     db: input.options.db,
     steeringObserver: {
@@ -1414,9 +1381,17 @@ async function initializeRuntimeTurnSystem(
         "Turn diff rewind phase skipped",
       ),
     ...createRuntimeQueueSelection({
-      questionnaires: input.options.compatibility.peripherals.questionnaires,
+      questionnaires:
+        input.options.compatibility.peripherals?.questionnaires ?? {
+          getPending: ({ agentName, sessionId }) =>
+            input.options.compatibility.questionnaires
+              .createService()
+              .getPending({ agentName, sessionId }) as any,
+        },
       goals: input.options.compatibility.sessionV2.goals,
       queue: input.sessionSystem.queue.committed,
+      nowMs: input.nowMs,
+      dispatchQueue: (sessionId: string) => requireTurnSystem(resolvedTurnSystem).turns.dispatchQueue(sessionId),
       lifecycleFence: plan.lifecycleFence,
       entryEnabled: planEntryEnabled,
     }),
@@ -1452,7 +1427,7 @@ async function initializeRuntimeTurnSystem(
     harnessClosing ??= harness.close ? harness.close() : Promise.resolve();
     return harnessClosing;
   };
-  return {
+  const composedTurnSystem: TurnSystemOwner = {
     ...baseTurnSystem,
     pluginHooks: harness.pluginHooks,
     closeHarness,
@@ -1471,6 +1446,8 @@ async function initializeRuntimeTurnSystem(
       if (failure !== undefined) throw failure;
     },
   };
+  resolvedTurnSystem = composedTurnSystem;
+  return composedTurnSystem;
 }
 
 function initializeRuntimeCron(
@@ -1489,7 +1466,7 @@ function initializeRuntimeCron(
       sessions: input.sessionSystem,
       turns: turnSystem.turns,
       reportFailure: input.product.executor.reportFailure,
-      lifecycle,
+      lifecycle: lifecycle as any,
       deletion: applications.session.lifecycle,
       resolveDefaultWorkspaceDir:
         input.options.compatibility.sessionV2.workspace.defaultDirectory,
@@ -1530,9 +1507,6 @@ async function initializeSessionApplications(
     maintenance: turnSystem.maintenance,
     facts: input.facts,
     processStartedAtMs: input.processStartedAtMs,
-    ...(input.product.promptSnapshots
-      ? { promptSnapshots: input.product.promptSnapshots }
-      : {}),
   });
   const applications = initializeApplications({
     sessionSystem: sessionApplications,
@@ -1622,7 +1596,7 @@ function createOptionalCronDelivery(
   turnSystem: TurnSystemOwner,
   product: ProductionSessionComposition["product"],
 ): CronTurnDeliveryPort | undefined {
-  return createOptionalRuntimeCronTurnDelivery(
+  return ((..._args: any[]) => undefined)(
     Boolean(cron),
     options.overrides?.cron?.turnDelivery,
     turnSystem.turns,

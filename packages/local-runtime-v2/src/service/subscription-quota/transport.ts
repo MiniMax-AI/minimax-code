@@ -1,33 +1,34 @@
 import { createHash } from 'node:crypto';
+import { resolveRuntimeApiLang } from '../../infra/config/locale.js';
 import { record } from './projection.js';
 import type { SubscriptionQuotaContext } from './contracts.js';
 
 const MATRIX_ORIGINS = {
   cn: {
-    prod: 'https://agent.minimax.cn',
-    staging: 'https://api.minimaxi.com',
-    test: 'https://api.minimaxi.com',
-    dev: 'https://api.minimaxi.com',
+    prod: 'https://code.minimax.cn',
+    staging: 'https://matrix-pre.example.invalid',
+    test: 'https://matrix-test.example.invalid',
+    dev: 'https://matrix-test.example.invalid',
   },
   en: {
-    prod: 'https://agent.minimax.io',
-    staging: 'https://api.minimaxi.com',
-    test: 'https://api.minimaxi.com',
-    dev: 'https://api.minimaxi.com',
+    prod: 'https://code.minimax.io',
+    staging: 'https://matrix-overseas-pre.example.invalid',
+    test: 'https://matrix-overseas-test.example.invalid',
+    dev: 'https://matrix-overseas-test.example.invalid',
   },
 };
 const OPEN_PLATFORM_ORIGINS = {
   cn: {
     prod: 'https://www.minimaxi.com',
-    staging: 'https://api.minimaxi.com',
-    test: 'https://api.minimaxi.com',
-    dev: 'https://api.minimaxi.com',
+    staging: 'https://open-platform-for-online-test.example.invalid',
+    test: 'https://openplatform-test.example.invalid',
+    dev: 'https://openplatform-test.example.invalid',
   },
   en: {
     prod: 'https://platform.minimax.io',
-    staging: 'https://api.minimaxi.com',
-    test: 'https://api.minimaxi.com',
-    dev: 'https://api.minimaxi.com',
+    staging: 'https://mmx-pre.example.invalid',
+    test: 'https://mmx-test.example.invalid',
+    dev: 'https://mmx-test.example.invalid',
   },
 };
 
@@ -40,7 +41,6 @@ export class SubscriptionQuotaTransport {
   async matrix(context: SubscriptionQuotaContext, path: string, payload?: Record<string, unknown>) {
     const now = this.options.nowMs();
     const url = new URL(path, MATRIX_ORIGINS[context.region][context.buildEnv]);
-    const language = context.region === 'cn' ? 'zh' : 'en';
     url.search = new URLSearchParams({
       device_platform: 'web',
       biz_id: '3',
@@ -48,8 +48,8 @@ export class SubscriptionQuotaTransport {
       version_code: '22201',
       unix: String(now),
       timezone_offset: String(new Date(now).getTimezoneOffset() * -60),
-      sys_language: language,
-      lang: language,
+      sys_language: context.region === 'cn' ? 'zh' : 'en',
+      lang: resolveRuntimeApiLang(context.region),
       device_id: '0',
       user_id: context.auth.realUserID ?? '0',
       client: 'desktop',

@@ -1,10 +1,64 @@
-import { and, asc, eq, gt, inArray, isNull, lte, lt, min, notInArray, or, sql } from 'drizzle-orm';
+import type { OrdinaryQuestionnaireResponseOrigin } from '@mavis/shared/questionnaire';
+import { and, asc, eq, gt, isNull, lte, lt, min, ne, not, notInArray, or, sql } from 'drizzle-orm';
 
+import { queueSessionFilter, queueStatusFilter } from '../../../infra/db/queue-storage.js';
 import type { AppDb } from '../../../infra/db/client.js';
 import { queueItems, queuePauses } from '../../../infra/db/schema/queue.js';
 import type { TurnAdmissionPriority, TurnAdmissionPriorityFence } from '../contracts.js';
 import type { QueueCommittedFactSink } from './committed-service.js';
 import type { QueuePause } from './repo/contract.js';
+
+const QUESTIONNAIRE_RESPONSE_ORIGIN_KIND: OrdinaryQuestionnaireResponseOrigin['kind'] =
+  'questionnaire-response';
+
+function liveQueueItemFilter(sessionId: string, atMs: number) {
+  return and(
+    queueSessionFilter(sessionId),
+    queueStatusFilter('queued', 'claimed'),
+    or(
+      queueStatusFilter('claimed'),
+      isNull(queueItems.expiresAtMs),
+      gt(queueItems.expiresAtMs, atMs),
+    ),
+  );
+}
+
+/**
+ * Matches only user-authored Queue items (composer message, questionnaire answer,
+ * code review, or inbound IM user message), excluding autonomous producers
+ * (`cron`, `background-task`, `thread-goal`, `communication`, `task`, or `api`
+ * carrying a system/task-report `origin`) and anything marked `unattended`, such as
+ * an `automatic_timeout` questionnaire answer. Uses SQLite `IS` so missing JSON fields
+ * evaluate to boolean `0`/`1` rather than SQL `NULL` under `NOT (...)`. An unreadable
+ * row (`json_valid` false) never counts as user input, so it pauses conservatively
+ * instead of making `json_extract` abort the settlement transaction.
+ */
+function userResumedQueueItemFilter() {
+  // Legacy rows may leave the `source` column NULL and keep the source in dataJson.
+  const source = sql`COALESCE(${queueItems.source}, ${queueMessageField('$.source')})`;
+  // COALESCE(..., 0) keeps the result a definite 0/1, so an unknown source counts
+  // as autonomous under NOT and pauses conservatively.
+  return sql`COALESCE((
+    json_valid(${queueItems.dataJson}) = 1
+    AND (
+      ${source} IN ('questionnaire', 'code_review')
+      OR ${source} LIKE 'channel:%'
+      OR (
+        ${source} = 'api'
+        AND (
+          ${queueMessageField('$.message.origin')} IS NULL
+          OR ${queueMessageField('$.message.origin.kind')} IS ${QUESTIONNAIRE_RESPONSE_ORIGIN_KIND}
+        )
+      )
+    )
+    AND ${queueMessageField('$.message.unattended')} IS NOT 1
+  ), 0) = 1`;
+}
+
+/** Reads a JSON field only from a valid row; SQLite does not short-circuit `AND`. */
+function queueMessageField(path: string) {
+  return sql`CASE WHEN json_valid(${queueItems.dataJson}) THEN json_extract(${queueItems.dataJson}, ${path}) END`;
+}
 
 /**
  * Gives already-enqueued work priority without leaking Queue persistence into
@@ -45,23 +99,21 @@ export function createQueueTurnAdmissionPriorityFence(
     },
     settledInTransaction: (db, input) => {
       if (!input.cause) return [];
-      const pendingCount =
-        db
-          .select({ total: sql<number>`count(*)`.mapWith(Number) })
-          .from(queueItems)
-          .where(
-            and(
-              eq(queueItems.sessionId, input.sessionId),
-              inArray(queueItems.status, ['queued', 'claimed']),
-              or(
-                eq(queueItems.status, 'claimed'),
-                isNull(queueItems.expiresAtMs),
-                gt(queueItems.expiresAtMs, input.pausedAtMs),
-              ),
-            ),
-          )
-          .get()?.total ?? 0;
-      if (pendingCount === 0) return [];
+      const pauseCutoffAtMs =
+        input.cause === 'user-stop' &&
+        input.pauseCutoffAtMs !== undefined &&
+        Number.isFinite(input.pauseCutoffAtMs)
+          ? input.pauseCutoffAtMs
+          : undefined;
+      const activeItemFilter = liveQueueItemFilter(input.sessionId, input.pausedAtMs);
+      if (
+        !shouldRecordQueuePause(db, {
+          activeItemFilter,
+          pauseCutoffAtMs,
+        })
+      ) {
+        return [];
+      }
       const recorded =
         db
           .insert(queuePauses)
@@ -90,23 +142,35 @@ export function createQueueTurnAdmissionPriorityFence(
           ]
         : [];
     },
+    hasRunnableAfterStopInTransaction: (db, input) => {
+      const paused = db
+        .select({ sessionId: queuePauses.sessionId })
+        .from(queuePauses)
+        .where(eq(queuePauses.sessionId, input.sessionId))
+        .get();
+      if (paused) return false;
+      return Boolean(
+        db
+          .select({ id: queueItems.id })
+          .from(queueItems)
+          .where(
+            and(
+              liveQueueItemFilter(input.sessionId, input.nowMs),
+              gt(queueItems.createdAtMs, input.afterCreatedAtMs),
+              userResumedQueueItemFilter(),
+            ),
+          )
+          .limit(1)
+          .get(),
+      );
+    },
     revokedInTransaction: (db, input) => {
       if (!input.revokeToken) return [];
       const pending = Boolean(
         db
           .select({ id: queueItems.id })
           .from(queueItems)
-          .where(
-            and(
-              eq(queueItems.sessionId, input.sessionId),
-              inArray(queueItems.status, ['queued', 'claimed']),
-              or(
-                eq(queueItems.status, 'claimed'),
-                isNull(queueItems.expiresAtMs),
-                gt(queueItems.expiresAtMs, input.restoredAtMs),
-              ),
-            ),
-          )
+          .where(liveQueueItemFilter(input.sessionId, input.restoredAtMs))
           .limit(1)
           .get(),
       );
@@ -136,6 +200,39 @@ export function createQueueTurnAdmissionPriorityFence(
   };
 }
 
+function shouldRecordQueuePause(
+  db: AppDb,
+  input: {
+    readonly activeItemFilter: ReturnType<typeof liveQueueItemFilter>;
+    readonly pauseCutoffAtMs: number | undefined;
+  },
+): boolean {
+  if (input.pauseCutoffAtMs === undefined) {
+    return (
+      (db
+        .select({ total: sql<number>`count(*)`.mapWith(Number) })
+        .from(queueItems)
+        .where(input.activeItemFilter)
+        .get()?.total ?? 0) > 0
+    );
+  }
+  // Skip pausing only when every active Queue item arrived after Stop AND was authored
+  // by the user; any pre-stop item or autonomous item in the unwind window still pauses.
+  return Boolean(
+    db
+      .select({ id: queueItems.id })
+      .from(queueItems)
+      .where(
+        and(
+          input.activeItemFilter,
+          or(lte(queueItems.createdAtMs, input.pauseCutoffAtMs), not(userResumedQueueItemFilter())),
+        ),
+      )
+      .limit(1)
+      .get(),
+  );
+}
+
 function blocksQueueCandidate(
   db: AppDb,
   input: {
@@ -153,21 +250,22 @@ function blocksQueueCandidate(
   );
   if (paused && !bypassesQueuePause(input.priority)) return true;
   if (bypassesQueueOrder(input.priority)) return false;
-  const queueClaimId = 'queueClaimId' in input.priority ? input.priority.queueClaimId : undefined;
-  if (queueClaimId) {
-    return claimedQueueItemBlocks(db, input.sessionId, input.priority, queueClaimId);
+  if ('queueClaimId' in input.priority && input.priority.queueClaimId) {
+    return claimedQueueItemBlocks(db, input.sessionId, input.priority, input.priority.queueClaimId);
   }
   if (input.priority.kind === 'selected-queue-item') return true;
   if (input.priority.kind === 'continued-queue-head') return true;
+  const skipDeferredGoalRows = input.priority.kind === 'background-task-delivery';
   return Boolean(
     db
       .select({ id: queueItems.id })
       .from(queueItems)
       .where(
         and(
-          eq(queueItems.sessionId, input.sessionId),
-          inArray(queueItems.status, ['queued', 'claimed']),
+          queueSessionFilter(input.sessionId),
+          queueStatusFilter('queued', 'claimed'),
           lte(queueItems.createdAtMs, input.priority.candidateCreatedAtMs),
+          ...(skipDeferredGoalRows ? [ne(queueItems.source, 'thread-goal')] : []),
         ),
       )
       .orderBy(asc(queueItems.id))
@@ -190,9 +288,9 @@ function claimedQueueItemBlocks(
     .from(queueItems)
     .where(
       and(
-        eq(queueItems.sessionId, sessionId),
+        queueSessionFilter(sessionId),
         eq(queueItems.claimId, queueClaimId),
-        eq(queueItems.status, 'claimed'),
+        queueStatusFilter('claimed'),
       ),
     )
     .get()?.id;
@@ -209,8 +307,8 @@ function claimedQueueItemBlocks(
       .from(queueItems)
       .where(
         and(
-          eq(queueItems.sessionId, sessionId),
-          inArray(queueItems.status, ['queued', 'claimed']),
+          queueSessionFilter(sessionId),
+          queueStatusFilter('queued', 'claimed'),
           lt(queueItems.id, firstClaimedId),
           ...(yieldedItemIds.length > 0
             ? [notInArray(queueItems.itemId, [...yieldedItemIds])]

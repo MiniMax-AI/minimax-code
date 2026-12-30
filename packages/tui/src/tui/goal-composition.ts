@@ -22,11 +22,14 @@ interface TuiGoalCompositionOptions {
   readonly chrome: () => TuiChromeFlow | undefined;
   readonly isStopped: () => boolean;
   readonly hasLiveRun?: () => boolean;
+  readonly liveRunIsGoalTurn?: () => boolean;
   readonly updateChrome: () => void;
   readonly onEditorChanged?: () => void;
   readonly requestRender: () => void;
   readonly editAttachmentPlaceholders?: () => readonly EditorAttachmentPlaceholder[];
   readonly editAttachmentCount?: () => number;
+  /** Attach the live view to a Goal Turn a resume just started. */
+  readonly adoptRuntimeTurn?: (sessionId: string, turnId: string, acceptedAtMs: number) => void;
 }
 
 /** Keeps Composer attachment ownership and Goal assembly outside the app composition root. */
@@ -117,10 +120,12 @@ export function createTuiGoalComposition(options: TuiGoalCompositionOptions): {
     append: options.append,
     setHint: (message) => options.chrome()?.setHint(message),
     ...(options.hasLiveRun ? { hasLiveRun: options.hasLiveRun } : {}),
+    ...(options.liveRunIsGoalTurn ? { liveRunIsGoalTurn: options.liveRunIsGoalTurn } : {}),
     onChanged: () => {
       options.updateChrome();
       options.requestRender();
     },
+    ...(options.adoptRuntimeTurn ? { adoptRuntimeTurn: options.adoptRuntimeTurn } : {}),
   });
   return { composerDraft, goalFlow };
 }

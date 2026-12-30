@@ -2,11 +2,15 @@ import type {
   LLMModelConfig,
   PiBeforeLlmCallHookInput,
   PiEventWriter,
+  PiTurnHooks,
   PiTurnTiming,
   RunTurnInput,
+  UserMessageInput,
 } from '@mavis/agent-core/pi-turn-runner';
 import type { RuntimeTool, ToolExecutionContext } from '@mavis/agent-core/tools';
 
+import { readTrustedAgentCoordination } from '../assembly/local-turn-tool-catalog-source.js';
+import { AgentHostDependencyUnavailableError } from '../empty-dependencies.js';
 import { settlesInterruptedToolCalls } from '../history/continuation-history.js';
 import type { HistoryReconcileIntent } from '../history/contracts.js';
 import type { AgentExecutionSnapshot } from '../preparation/contracts.js';
@@ -19,7 +23,16 @@ import type {
   LocalTurnExecutionInput,
   LocalTurnOutputTokenCapResolver,
 } from '../runner/contracts.js';
-import type { LocalRuntimeTurnExecutorOptions, LocalRuntimeTurnRunnerResult } from './contracts.js';
+import type {
+  LocalRuntimeTurnExecutorOptions,
+  LocalRuntimeTurnRunnerInput,
+  LocalRuntimeTurnRunnerResult,
+  LocalTurnHookMergeOptions,
+  ProductRequestTurn,
+} from './contracts.js';
+import { createControlledToolHooks } from './plugin-hook-tool-lifecycle.js';
+import type { ContextTaskReads } from './task-output-read.js';
+import { createContinuationControl, userSteeringToolContext } from './user-input-control.js';
 
 type PiAgentMessage = NonNullable<RunTurnInput['history']>[number];
 
@@ -148,15 +161,19 @@ export function attachCommittedFacts(
   fileChangeObservation: AgentHostFileChangeObservation | undefined,
   candidates: TurnCommittedFactCandidates,
 ): AgentHostTurnOutcome {
-  // Only a completed Turn durably carried its reads and its reminder block, so
-  // only it may confirm them; the next Turn announces or reads them again.
-  const completed = outcome.status === 'completed';
+  // Only a completed Turn whose history was not retracted durably carried its
+  // reads and its reminder block, so only it may confirm them; the next Turn
+  // announces or reads them again. A PTC safety stop (`safety-reconcile`)
+  // completes the Turn but rewrites its run_code results to "PTC output was
+  // withheld", so the child task_output bodies never stay in history either.
+  const completed =
+    outcome.status === 'completed' &&
+    outcome.historyReconcile?.kind !== 'output-recall' &&
+    outcome.historyReconcile?.kind !== 'safety-reconcile';
   const fragments: Partial<AgentHostCommittedFacts> = {
     ...(fileChangeObservation ? { fileChangeObservation } : {}),
     // Saved scripts are already on disk, so a failed or aborted Turn reports them too.
-    ...listFact('savedPtcScripts', [
-      ...(candidates.savedPtcScripts ?? NO_SAVED_SCRIPTS).values(),
-    ]),
+    ...listFact('savedPtcScripts', [...(candidates.savedPtcScripts ?? NO_SAVED_SCRIPTS).values()]),
     ...listFact(
       'backgroundTaskReadCandidates',
       completed ? [...candidates.backgroundTaskReadCandidates] : [],
@@ -260,7 +277,7 @@ export function providerHistory(
   return (input.runnerHistory ?? input.history).messages;
 }
 
-export async function ackCommittedToolResultTailClaims(
+async function ackCommittedToolResultTailClaims(
   messages: readonly PiAgentMessage[],
   pendingClaims: Set<string>,
   input: Pick<LocalTurnExecutionInput, 'control'>,
@@ -323,4 +340,262 @@ export function describeUnknownError(error: unknown): string {
   } catch {
     return 'unknown error';
   }
+}
+
+export function withoutInitialHistoryMessages<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+): LocalTurnExecutionInput<TAgent> {
+  if (!input.history && !input.runnerHistory) return input;
+  const copy = {
+    ...input,
+    ...(input.history
+      ? {
+          history: {
+            revision: input.history.revision,
+            messages: [],
+            ...(input.history.identityVector
+              ? { identityVector: input.history.identityVector }
+              : {}),
+          },
+        }
+      : {}),
+  };
+  Reflect.deleteProperty(copy, 'runnerHistory');
+  return copy;
+}
+
+/** The Turn facts a product request hook gets (`ProductRequestTurn` without the admission). */
+export function productRequestTurn<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+  isWorkClosed: (() => Promise<boolean>) | undefined,
+): Omit<ProductRequestTurn, 'canAppend'> {
+  return {
+    sessionId: input.lease.sessionId,
+    turnId: input.lease.turnId,
+    signal: input.lease.signal,
+    ...(input.preparation.advisor ? { advisor: input.preparation.advisor } : {}),
+    ...userSteeringToolContext(input.control),
+    ...(isWorkClosed ? { isWorkClosed } : {}),
+  };
+}
+
+export function isTurnUserMessage(message: PiAgentMessage, userMessage: UserMessageInput): boolean {
+  if (message.role !== 'user') return false;
+  const [first] = Array.isArray(message.content) ? message.content : [];
+  return first?.type === 'text' && first.text === userMessage.text;
+}
+
+export function toRunnerLlmConfig(
+  prepared: LocalTurnExecutionInput<AgentExecutionSnapshot>['preparation']['llm'],
+): LLMModelConfig {
+  const { maxRequestBodyBytes, ...preparedLlm } = prepared;
+  return {
+    ...preparedLlm,
+    ...(maxRequestBodyBytes === undefined ? {} : { maxSerializedInputBytes: maxRequestBodyBytes }),
+  };
+}
+
+/** The Turn registry the event bridge fills for post-commit observers; absent in older callers. */
+export function toolCallContentOption(
+  input: LocalTurnExecutionInput,
+): Pick<LocalRuntimeTurnRunnerInput, 'toolCallContent'> {
+  return input.toolCallContent ? { toolCallContent: input.toolCallContent } : {};
+}
+
+export function continuationLeaseOf(input: LocalTurnExecutionInput): {
+  continuationLeaseId?: string;
+} {
+  return input.request.executionMode === 'continuation' && input.isYieldStopped
+    ? { continuationLeaseId: input.lease.leaseId }
+    : {};
+}
+
+/**
+ * Assembly plus host LLM-call hooks, kept in their own function so `mergeTurnHooks`
+ * stays under the complexity limit. Both arrays keep the order they had inline.
+ */
+function mergeLlmCallHooks<
+  TAgent extends AgentExecutionSnapshot,
+  TContext extends ToolExecutionContext,
+>(
+  options: LocalTurnHookMergeOptions<TAgent, TContext>,
+): Pick<PiTurnHooks, 'beforeLlmCallHook' | 'afterLlmCallHook' | 'onLlmCallPreparedHook'> {
+  const assemblyHooks = options.input.assembly.hooks;
+  const mainRequestObserver = options.input.mainRequestObserver;
+  const productPrepared = options.productOnLlmCallPreparedHooks;
+  const hasPreparedOverride = Boolean(mainRequestObserver) || (productPrepared?.length ?? 0) > 0;
+  return {
+    beforeLlmCallHook: [
+      ...(assemblyHooks.beforeLlmCallHook ?? []),
+      ...options.hostBeforeLlmCallHooks,
+    ],
+    // Host observers first: a later hook that rejects the response cannot hide that it arrived.
+    // Product response hooks last: they may consult a model before the Turn goes on (the
+    // proactive advisor's review before delivery), so they run only on a response every other
+    // hook kept. A retry ends the chain before them.
+    afterLlmCallHook: [
+      ...options.hostAfterLlmCallHooks,
+      ...(assemblyHooks.afterLlmCallHook ?? []),
+      ...options.productAfterLlmCallHooks,
+    ],
+    ...(hasPreparedOverride
+      ? {
+          onLlmCallPreparedHook: [
+            ...(assemblyHooks.onLlmCallPreparedHook ?? []),
+            ...(productPrepared ?? []),
+            ...(mainRequestObserver ? [mainRequestObserver] : []),
+          ],
+        }
+      : {}),
+  };
+}
+
+export function mergeTurnHooks<
+  TAgent extends AgentExecutionSnapshot,
+  TContext extends ToolExecutionContext,
+>(options: LocalTurnHookMergeOptions<TAgent, TContext>): PiTurnHooks {
+  const {
+    input,
+    toolResolution,
+    pendingToolResultTailClaims,
+    readTaskOutputTaskIds,
+    contextTaskReads,
+    savedPtcScripts,
+    ptcObserver,
+    toolsDisabled,
+    toolSafetyGuard,
+    toolPolicyGuard,
+    finalizeToolResultForHistory,
+    ptcFactCollector,
+    reportCommittedHistory,
+  } = options;
+  // The same trusted declaration the tool context carries, so a coordinator's
+  // legacy mavis call reads one refusal everywhere.
+  const coordination = readTrustedAgentCoordination(input.preparation.agentConfig);
+  const toolHooks = createControlledToolHooks({
+    input,
+    effectiveTurnTools: options.effectiveTurnTools,
+    pluginHookCoordinator: options.pluginHookCoordinator,
+    permissionGuard: toolResolution.permissionGuard,
+    ...(coordination ? { coordination } : {}),
+    pendingToolResultTailClaims,
+    readTaskOutputTaskIds,
+    ...(contextTaskReads ? { contextTaskReads } : {}),
+    savedPtcScripts,
+    ptcObserver,
+    toolsDisabled,
+    toolSafetyGuard,
+    toolPolicyGuard,
+    finalizeToolResultForHistory,
+    deferredExecutionReason: options.deferredExecutionReason,
+    ...(ptcFactCollector ? { ptcFactCollector } : {}),
+    toolContentReview: options.toolContentReview,
+    ...(options.logger ? { logger: options.logger } : {}),
+  });
+  return {
+    ...input.assembly.hooks,
+    ...toolHooks,
+    ...mergeLlmCallHooks(options),
+    onHistoryChangedHook: [
+      async (change) => {
+        await input.onHistoryChanged(change);
+        if (change.reason === 'messageDelta') {
+          contextTaskReads?.onHistoryCommitted(change.messages);
+        }
+        reportCommittedHistory(change.messages);
+        try {
+          await input.pluginHookTranscriptWriter?.apply(change);
+        } catch (error) {
+          options.logger?.warn?.(
+            { session_id: change.sessionId, turn_id: change.turnId, error },
+            '[agent-host] plugin hook transcript projection failed; continuing committed turn',
+          );
+        }
+        await ackCommittedToolResultTailClaims(change.messages, pendingToolResultTailClaims, input);
+      },
+      ...(input.assembly.hooks.onHistoryChangedHook ?? []),
+      ...(options.productOnHistoryChangedHooks ?? []),
+    ],
+    onStepEndHook: input.assembly.hooks.onStepEndHook ?? [],
+    ...mergeFailureHook(input),
+  };
+}
+
+function mergeFailureHook<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+): Pick<PiTurnHooks, 'turnFailureHook'> {
+  return {
+    ...(input.turnFailureHook
+      ? {
+          turnFailureHook: [...(input.assembly.hooks.turnFailureHook ?? []), input.turnFailureHook],
+        }
+      : {}),
+  };
+}
+
+export function outputAttemptRecallOption<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+  contextTaskReads: ContextTaskReads,
+  readTaskOutputTaskIds: Set<string>,
+): { readonly recallOutputAttemptHistory: (attempt: number) => Promise<void> } {
+  return {
+    recallOutputAttemptHistory: async (attempt: number) => {
+      if (!input.recallOutputAttemptHistory) {
+        throw new AgentHostDependencyUnavailableError('history-retract-turn');
+      }
+      await input.recallOutputAttemptHistory(attempt);
+      contextTaskReads.reset();
+      readTaskOutputTaskIds.clear();
+      input.rearmPrimaryUserMessageIdAfterOutputRecall();
+    },
+  };
+}
+
+export function reconcileSteeringOption(
+  reconcileSteering: LocalRuntimeTurnExecutorOptions<
+    AgentExecutionSnapshot,
+    ToolExecutionContext
+  >['reconcileSteering'],
+  lease: Pick<LocalTurnExecutionInput['lease'], 'sessionId' | 'turnId'>,
+  contextTaskReads: ContextTaskReads,
+): Pick<Parameters<typeof createContinuationControl>[3], 'reconcileSteering'> {
+  if (!reconcileSteering) return {};
+  return {
+    reconcileSteering: (message) =>
+      reconcileSteering({
+        sessionId: lease.sessionId,
+        turnId: lease.turnId,
+        message,
+        seenTaskIds: contextTaskReads.seenTaskIds(),
+      }),
+  };
+}
+
+export function preparedMessageRunnerOptions(prepared: {
+  readonly beforeUserMessages: NonNullable<LocalRuntimeTurnRunnerInput['beforeUserMessages']>;
+  readonly continuationMessages: NonNullable<LocalRuntimeTurnRunnerInput['continuationMessages']>;
+}): Pick<LocalRuntimeTurnRunnerInput, 'beforeUserMessages' | 'continuationMessages'> {
+  return {
+    ...(prepared.beforeUserMessages.length > 0
+      ? { beforeUserMessages: prepared.beforeUserMessages }
+      : {}),
+    ...(prepared.continuationMessages.length > 0
+      ? { continuationMessages: prepared.continuationMessages }
+      : {}),
+  };
+}
+
+export function preparedContextUsageRunnerOptions(prepared: {
+  readonly contextUsagePromptRanges?: LocalRuntimeTurnRunnerInput['contextUsagePromptRanges'];
+  readonly contextUsageRequiresProviderAnchor?: boolean;
+}): Pick<
+  LocalRuntimeTurnRunnerInput,
+  'contextUsagePromptRanges' | 'contextUsageRequiresProviderAnchor'
+> {
+  return prepared.contextUsagePromptRanges !== undefined
+    ? {
+        contextUsagePromptRanges: prepared.contextUsagePromptRanges,
+        contextUsageRequiresProviderAnchor: prepared.contextUsageRequiresProviderAnchor,
+      }
+    : {};
 }

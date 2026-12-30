@@ -114,7 +114,7 @@ export interface SteeringRequeue {
    * timed-out shutdown abort may never resolve, and the persisted items are
    * recovered by the next process regardless.
    */
-  readonly drain: () => Promise<void>;
+  readonly drain: (options?: { readonly unreleasedRoute?: 'requeue' }) => Promise<void>;
 }
 
 // Wake publications may legitimately outlive `drain` — they await
@@ -145,6 +145,7 @@ interface TrackedDiscard {
 export function createSteeringRequeue(options: SteeringRequeueOptions): SteeringRequeue {
   const inflight = new Map<string, Promise<void>>();
   const settled = new WeakMap<Promise<void>, Set<string>>();
+  const releasedBatches = new WeakSet<DiscardedSteeringBatch>();
   const pending = new Map<string, TrackedDiscard>();
 
   // Never rejects: the persist lanes shield their own failures and the wake
@@ -234,6 +235,17 @@ export function createSteeringRequeue(options: SteeringRequeueOptions): Steering
       if (messages.length === 0) return;
       const key = batchIdentity(batch, messages);
       if (pending.has(key) || settled.get(batch.turnReleased)?.has(key)) return;
+      detachedWakes.add(
+        (async () => {
+          try {
+            await batch.turnReleased;
+          } catch {
+            // A rejected release still settles the Turn lifecycle.
+          } finally {
+            releasedBatches.add(batch);
+          }
+        })(),
+      );
       const retry: TrackedDiscard = { batch, messages, route: resolveRoute(batch) };
       pending.set(key, retry);
       logHandOver(options, retry);
@@ -295,11 +307,18 @@ export function createSteeringRequeue(options: SteeringRequeueOptions): Steering
       }
       return false;
     },
-    async drain() {
+    async drain(drainOptions) {
       await Promise.all([...inflight.values()]);
       // Shutdown commits sequentially; send order across batches of the same
       // Turn follows the earliest admitted member, not the discard order.
       for (const [key, retry] of drainOrder(pending)) {
+        if (
+          drainOptions?.unreleasedRoute === 'requeue' &&
+          retry.route === 'teardown' &&
+          !releasedBatches.has(retry.batch)
+        ) {
+          retry.route = 'requeue';
+        }
         await start(key, retry);
         if (retry.route === 'teardown' && pending.has(key)) {
           retry.route = 'requeue';
@@ -866,6 +885,10 @@ function remoteControlMark(remote: boolean): { readonly remoteControl?: true } {
   return remote ? { remoteControl: true } : {};
 }
 
+function unattendedMark(unattended: boolean): { readonly unattended?: true } {
+  return unattended ? { unattended: true } : {};
+}
+
 function batchQueueMessage(
   members: QueueImmediateSendBatch['members'],
 ): QueueEnqueueInput['message'] {
@@ -877,6 +900,7 @@ function batchQueueMessage(
       ? { computerUse: { enable: true } }
       : {}),
     ...remoteControlMark(members.every((member) => member.message.remoteControl === true)),
+    ...unattendedMark(members.some((member) => member.message.unattended === true)),
     hideUserMessage: members.every((member) => member.message.hideUserMessage === true),
     ...(members.some((member) => member.message.displayContent !== undefined)
       ? {
@@ -933,27 +957,36 @@ function toRequeueInput(
   };
 }
 
+function requeueDeliveryFields(
+  delivery: AgentHostSteeringMessage['delivery'],
+): Pick<QueueEnqueueInput['message'], 'hideUserMessage' | 'displayContent' | 'displayAttachments'> {
+  return {
+    ...(delivery?.hideUserMessage !== undefined
+      ? { hideUserMessage: delivery.hideUserMessage }
+      : {}),
+    ...(delivery?.displayContent !== undefined ? { displayContent: delivery.displayContent } : {}),
+    ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
+  };
+}
+
 /** One requeued steer's Queue message, carrying its own IM reply target. */
 function toRequeueMessage(
   message: AgentHostSteeringMessage,
   channelContext: QueueChannelContext | undefined,
 ): QueueEnqueueInput['message'] {
   const input = message.message;
-  const delivery = message.delivery;
   const origin = message.provenance.sourceContext?.origin ?? input.origin;
   return {
     content: input.text,
     attachments: (input.attachments ?? []).flatMap(toRequeueAttachment),
     ...(channelContext ? { channelContext: { ...channelContext } } : {}),
     ...(input.computerUse ? { computerUse: { ...input.computerUse } } : {}),
-    ...(delivery?.hideUserMessage !== undefined
-      ? { hideUserMessage: delivery.hideUserMessage }
-      : {}),
-    ...(delivery?.displayContent !== undefined ? { displayContent: delivery.displayContent } : {}),
-    ...(delivery?.displayAttachments ? { displayAttachments: delivery.displayAttachments } : {}),
+    ...requeueDeliveryFields(message.delivery),
     ...(origin !== undefined ? { origin } : {}),
     ...(input.quotedMessage ? { quotedMessage: { ...input.quotedMessage } } : {}),
+    ...(input.genUi ? { genUi: structuredClone(input.genUi) } : {}),
     ...remoteControlMark(message.provenance.sourceContext?.remoteControl === true),
+    ...unattendedMark(message.provenance.sourceContext?.unattended === true),
   };
 }
 

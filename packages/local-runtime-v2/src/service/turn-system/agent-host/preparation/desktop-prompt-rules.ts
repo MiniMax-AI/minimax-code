@@ -27,7 +27,7 @@ export const ENVIRONMENT_RULES = [
   'Use the working directory unless the user specifies another path.',
   'Write shell commands for the Shell and OS Version above: use the utilities, flags and Bash features that release ships instead of assuming GNU/Linux or a newer Bash, and check with `command -v` before relying on an optional tool.',
   'Resolve runtime-owned files (config, MCP configuration, agents, skills, memory, logs) from activeDataDir; older paths in context may belong to an inactive profile. This does not override workspace files, external skill paths, or explicit user paths.',
-  "Never write, move, or delete MiniMax Code's own state under activeDataDir (its SQLite databases, auth/, background-tasks/, and session data under v2/): the running app depends on it. Reading it is fine.",
+  "Never write, move, or delete MiniMax Code's live SQLite databases (top-level *.sqlite/*.db and v2/sqlite/), permission policy (permission.json), or prompt overrides (internal/prompts/) under activeDataDir. Modifying activeDataDir sign-in or integration credentials requires explicit user confirmation.",
 ].join('\n');
 
 export const FILE_OPERATION_RULES = [

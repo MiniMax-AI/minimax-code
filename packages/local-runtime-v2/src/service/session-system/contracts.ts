@@ -51,7 +51,8 @@ export type TurnAdmissionPriority =
   | { readonly kind: 'retry-continuation' }
   | { readonly kind: 'paused-queue-send' }
   | { readonly kind: 'user-input-resume' }
-  | { readonly kind: 'turn-continuation' };
+  | { readonly kind: 'turn-continuation' }
+  | { readonly kind: 'background-task-delivery'; readonly candidateCreatedAtMs: number };
 
 /**
  * Session-owned ordering decision used by Turn admission in the same SQLite
@@ -85,8 +86,18 @@ export interface TurnAdmissionPriorityFence {
       readonly triggerTurnId: string;
       readonly cause?: import('./queue/repo/contract.js').QueuePauseCause;
       readonly pausedAtMs: number;
+      /** When set for `user-stop`, only items created at or before this cutoff pause the Queue. */
+      readonly pauseCutoffAtMs?: number;
     },
   ): readonly QueueCommittedFact[];
+  hasRunnableAfterStopInTransaction?(
+    db: AppDb,
+    input: {
+      readonly sessionId: string;
+      readonly afterCreatedAtMs: number;
+      readonly nowMs: number;
+    },
+  ): boolean;
   revokedInTransaction(
     db: AppDb,
     input: {

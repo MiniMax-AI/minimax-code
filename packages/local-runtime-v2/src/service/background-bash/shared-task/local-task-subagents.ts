@@ -1,4 +1,7 @@
-import type { LocalPluginAgentRoster } from '@mavis/agent-tools/desktop';
+import type {
+  LocalPluginAgentRoster,
+  LocalPluginSubagentPresentation,
+} from '@mavis/agent-tools/desktop';
 import {
   resolveTaskTarget,
   type AgentReferenceResolver,
@@ -10,6 +13,12 @@ import {
   inferNameResolutionSource,
   telemetryErrorCode,
 } from '../../agent/index.js';
+import {
+  isPlanModeReadOnlyRoleName,
+  isSessionInActivePlanScope,
+  isTrustedBuiltinPlanReadOnlyAgent,
+  PLAN_MODE_READ_ONLY_DELEGATION_CODE,
+} from '../../../infra/conversation/plan-delegation-policy.js';
 import type { ModuleMetricsReporter } from '../../../infra/logging/metrics.js';
 import type { LocalTaskRunnerHost } from '../task-host-contracts.js';
 
@@ -116,6 +125,29 @@ export function taskSessionOwner(target: LocalTaskTargetFacts): {
   return { agentName: PLUGIN_AGENT_STORAGE_OWNER, pluginAgentDefinition: target.pluginAgent };
 }
 
+/** Frozen target presentation carried into Task receipts and child-started updates. */
+export function taskTargetPresentation(target: LocalTaskTargetFacts): {
+  readonly resolvedAgentName?: string;
+  readonly agentDisplayName?: string;
+  readonly pluginSubagent?: LocalPluginSubagentPresentation;
+} {
+  const plugin = target.pluginAgent;
+  const carriesResolvedName = Boolean(plugin) || target.resolvedAgentName !== target.requestedName;
+  return {
+    ...(carriesResolvedName ? { resolvedAgentName: target.resolvedAgentName } : {}),
+    ...(target.agentDisplayName ? { agentDisplayName: target.agentDisplayName } : {}),
+    ...(plugin
+      ? {
+          pluginSubagent: {
+            pluginName: plugin.pluginName,
+            ...(plugin.pluginIconUrl ? { iconUrl: plugin.pluginIconUrl } : {}),
+            ...(plugin.pluginDarkIconUrl ? { darkIconUrl: plugin.pluginDarkIconUrl } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 function resolvePluginTarget(
   host: LocalTaskAgentResolverHost,
   requested: string,
@@ -165,4 +197,63 @@ function isUnknownAgentError(error: unknown): boolean {
   if (!error || typeof error !== 'object' || !('code' in error)) return false;
   const code = (error as { code?: unknown }).code;
   return code === 'UNKNOWN_AGENT_NAME' || code === 'AGENT_NOT_FOUND';
+}
+
+export { PLAN_MODE_READ_ONLY_DELEGATION_CODE };
+
+export async function isPlanModeReadOnlyTaskTarget(
+  agentResolver: AgentReferenceResolver | undefined,
+  target: LocalTaskTargetFacts,
+): Promise<boolean> {
+  if (
+    target.trustedBuiltin !== true ||
+    target.pluginAgent !== undefined ||
+    typeof target.canonicalRole !== 'string' ||
+    !isPlanModeReadOnlyRoleName(target.canonicalRole)
+  ) {
+    return false;
+  }
+  return isTrustedBuiltinPlanReadOnlyAgent(agentResolver, target.requestedName);
+}
+
+export function planModeTaskDenialMessage(agentName: string): string {
+  return `Plan Mode policy denied task (${agentName}): only read-only subagents (explore or verifier) may be dispatched while Plan Mode is active.`;
+}
+
+export async function isPlanRestrictedParentSession(
+  host: {
+    getSessionById?: (sessionId: string) => Promise<
+      | {
+          readonly interactionMode?: string;
+          readonly sessionKind?: string;
+          readonly parentSessionId?: string | null;
+        }
+      | undefined
+    >;
+    runtimeConversation?: {
+      readonly query?: {
+        getSession?: (sessionId: string) => Promise<
+          | {
+              readonly interactionMode?: string;
+              readonly sessionKind?: string;
+              readonly parentSessionId?: string | null;
+            }
+          | undefined
+        >;
+      };
+    };
+  },
+  parentSession: {
+    readonly sessionId: string;
+    readonly interactionMode?: string;
+    readonly sessionKind?: string;
+    readonly parentSessionId?: string | null;
+  },
+): Promise<boolean> {
+  return isSessionInActivePlanScope(
+    async (sessionId) =>
+      (await host.getSessionById?.(sessionId)) ??
+      (await host.runtimeConversation?.query?.getSession?.(sessionId)),
+    parentSession,
+  );
 }

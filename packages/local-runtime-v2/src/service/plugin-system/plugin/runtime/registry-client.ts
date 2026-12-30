@@ -396,6 +396,7 @@ function readCapabilities(value: unknown) {
     skillCount: requireNumber(record, 'skill_count', 'skillCount'),
     ...optionalNumberProjection(record, 'hook_count', 'hookCount', 'hookCount'),
     ...optionalNumberProjection(record, 'agent_count', 'agentCount', 'agentCount'),
+    ...optionalNumberProjection(record, 'harness_count', 'harnessCount', 'harnessCount'),
   };
 }
 

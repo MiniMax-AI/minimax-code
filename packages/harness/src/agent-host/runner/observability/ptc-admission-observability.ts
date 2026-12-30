@@ -44,6 +44,11 @@ const REPORTED_SOURCES: ReadonlySet<string> = new Set([
   'channel:wechat',
   'channel:feishu',
   'channel:telegram',
+  'channel:qq',
+  'channel:wecom',
+  'channel:dingtalk',
+  'channel:slack',
+  'channel:discord',
   'miniapp',
   /** Explicit Continue of an interrupted Turn. */
   'turn-continuation',

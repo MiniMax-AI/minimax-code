@@ -57,6 +57,15 @@ const QUEUE_CONVERGENCE_INDEX_NAMES = new Set([
 const QUEUE_CONVERGENCE_TABLE_NAMES = new Set(['local_runtime_queue_migration_quarantine']);
 const FILE_API_TABLE_NAMES = new Set(['local_runtime_file_api_uploads']);
 const FILE_API_INDEX_NAMES = new Set(['idx_local_runtime_file_api_uploads_session_expiry']);
+const FILE_API_CROSS_SESSION_INDEX_NAMES = new Set([
+  'idx_local_runtime_file_api_uploads_cache_key_expiry',
+  'idx_local_runtime_file_api_uploads_expires_at',
+]);
+const SIDEBAR_PROJECT_LIST_INDEX_NAMES = new Set([
+  'idx_local_runtime_projects_listed_position_v1',
+  'idx_local_runtime_sessions_project_sidebar_recency_v1',
+  'idx_local_runtime_sessions_conversation_roots_v1',
+]);
 const QUERY_COLLAPSE_TABLE_NAMES = new Set(['local_runtime_query_view_states']);
 const TASK_SESSION_BINDING_TABLE_NAMES = new Set(['local_runtime_task_session_bindings']);
 const QUEUE_PAUSE_TABLE_NAMES = new Set(['local_runtime_queue_pauses']);
@@ -239,6 +248,9 @@ function assertRequiredTableColumns(db: BetterSqlite3Instance): void {
 
 /** Tables checked only once the migration that creates each table has run. */
 const TABLE_MIGRATIONS: ReadonlyMap<string, number> = new Map([
+  ['local_runtime_external_harness_bindings', 79],
+  ['local_runtime_external_dispatch_ledger', 79],
+  ['local_runtime_external_wait_rounds', 80],
   ['local_runtime_v2_goals', 46],
   ['local_runtime_v2_goal_requests', 47],
   ['local_runtime_v2_goal_token_charges', 48],
@@ -508,6 +520,10 @@ function indexMigrationGates(db: BetterSqlite3Instance) {
     { applied: queryIndexesApplied(db), names: SESSION_QUERY_INDEX_NAMES },
     { applied: queueConvergenceApplied(db), names: QUEUE_CONVERGENCE_INDEX_NAMES },
     { applied: fileApiCacheApplied(db), names: FILE_API_INDEX_NAMES },
+    {
+      applied: fileApiCacheApplied(db) && migrationApplied(db, 77),
+      names: FILE_API_CROSS_SESSION_INDEX_NAMES,
+    },
     { applied: queryCollapseApplied(db), names: QUERY_COLLAPSE_BASE_INDEX_NAMES },
     { applied: queryCollapseApplied(db), names: QUERY_COLLAPSE_CURRENT_TURN_INDEX_NAMES },
     { applied: cronExecutionFieldsApplied(db), names: CRON_EXECUTION_FIELD_INDEX_NAMES },
@@ -519,6 +535,10 @@ function indexMigrationGates(db: BetterSqlite3Instance) {
     {
       applied: migrationApplied(db, 63),
       names: new Set(['idx_local_runtime_sessions_hidden_purpose_v3']),
+    },
+    {
+      applied: migrationApplied(db, 78),
+      names: SIDEBAR_PROJECT_LIST_INDEX_NAMES,
     },
   ] as const;
 }

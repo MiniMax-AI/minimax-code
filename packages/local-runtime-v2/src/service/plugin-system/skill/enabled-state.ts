@@ -12,15 +12,16 @@ interface PersistedSkillState {
   readonly disabledLocationUris: readonly string[];
 }
 
+type PreferenceDb = Parameters<typeof readPreferenceValue>[0];
+
 /** V2-owned enabled-state capability injected into the V1 discovery engine. */
 export class SkillEnabledState {
-  private loaded: Set<string> | undefined;
   private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly db: AppDb) {}
 
   async getDisabledLocationUris(): Promise<ReadonlySet<string>> {
-    return new Set(this.read());
+    return this.read(this.db);
   }
 
   async setEnabled(locationUri: string, enabled: boolean): Promise<void> {
@@ -42,39 +43,43 @@ export class SkillEnabledState {
     });
     await previous;
     try {
-      const next = new Set(this.read());
-      update(next);
-      this.write(next);
-      this.loaded = next;
+      // Read and write inside one immediate transaction so concurrent runtimes
+      // sharing a dataDir database do not overwrite each other's skill toggles.
+      this.db.transaction(
+        (tx) => {
+          const next = this.read(tx);
+          update(next);
+          this.write(tx, next);
+        },
+        { behavior: 'immediate' },
+      );
     } finally {
       release();
     }
   }
 
-  private read(): Set<string> {
-    if (this.loaded) return this.loaded;
+  private read(db: PreferenceDb): Set<string> {
     const parsed = readPreferenceValue<Partial<PersistedSkillState>>(
-      this.db,
+      db,
       STANDALONE_SKILL_STATE_KEY,
     );
     const values =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? parsed.disabledLocationUris
         : undefined;
-    this.loaded = new Set(
+    return new Set(
       Array.isArray(values)
         ? values.filter((value): value is string => typeof value === 'string' && value.length > 0)
         : [],
     );
-    return this.loaded;
   }
 
-  private write(disabled: ReadonlySet<string>): void {
+  private write(db: PreferenceDb, disabled: ReadonlySet<string>): void {
     if (disabled.size === 0) {
-      deletePreferenceValue(this.db, STANDALONE_SKILL_STATE_KEY);
+      deletePreferenceValue(db, STANDALONE_SKILL_STATE_KEY);
       return;
     }
-    upsertPreferenceValue(this.db, STANDALONE_SKILL_STATE_KEY, {
+    upsertPreferenceValue(db, STANDALONE_SKILL_STATE_KEY, {
       version: 1,
       disabledLocationUris: [...disabled].sort(),
     } satisfies PersistedSkillState);

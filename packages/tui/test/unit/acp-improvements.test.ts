@@ -666,7 +666,8 @@ describe('ACP improvements reproduction & regression suite', () => {
         return { outcome: { outcome: 'cancelled' } };
       });
 
-    expect(TUI_ACP_AVAILABLE_COMMANDS.some((c) => c.name === 'btw')).toBe(true);
+    expect(TUI_ACP_AVAILABLE_COMMANDS.some((c) => c.name === 'side')).toBe(true);
+    expect(TUI_ACP_AVAILABLE_COMMANDS.some((c) => c.name === 'btw')).toBe(false);
 
     await client.connectWith(agent, async (connection) => {
       const init = await connection.request(acp.methods.agent.initialize, {
@@ -715,6 +716,12 @@ describe('ACP improvements reproduction & regression suite', () => {
       const mainSendCountBeforeBtw = sendCalls.filter(
         (c) => c.sessionId === session.sessionId,
       ).length;
+      mainUpdates.length = 0;
+      const sideSlashResp = await connection.request(acp.methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: '/side check primary' }],
+      });
+      expect(sideSlashResp).toMatchObject({ stopReason: 'end_turn' });
       mainUpdates.length = 0;
       const slashResp = await connection.request(acp.methods.agent.session.prompt, {
         sessionId: session.sessionId,
@@ -1249,5 +1256,427 @@ describe('ACP improvements reproduction & regression suite', () => {
       undefined,
       'work',
     );
+  });
+
+  it('forwards MCODE_EXECUTION_DEADLINE_AT_MS through the main ACP session/prompt entry point', async () => {
+    const prevDeadline = process.env.MCODE_EXECUTION_DEADLINE_AT_MS;
+    const futureDeadline = Date.now() + 900_000;
+    process.env.MCODE_EXECUTION_DEADLINE_AT_MS = String(futureDeadline);
+    try {
+      const { runtime } = createHarness();
+      const agent = createTuiAcpAgent({ runtime, version: '1.2.3' });
+      const client = acp
+        .client({ name: 'test-client' })
+        .onNotification(acp.methods.client.session.update, () => undefined);
+
+      await client.connectWith(agent, async (connection) => {
+        await connection.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        const session = await connection.request(acp.methods.agent.session.new, {
+          cwd: '/workspace',
+          mcpServers: [],
+        });
+        await connection.request(acp.methods.agent.session.prompt, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'Run with ambient deadline' }],
+        });
+      });
+
+      const sendMock = runtime.sendMessage as ReturnType<typeof vi.fn>;
+      expect(sendMock).toHaveBeenCalledOnce();
+      expect(sendMock.mock.calls[0]?.[0]).toMatchObject({
+        content: 'Run with ambient deadline',
+        executionDeadlineAtMs: futureDeadline,
+      });
+    } finally {
+      if (prevDeadline === undefined) delete process.env.MCODE_EXECUTION_DEADLINE_AT_MS;
+      else process.env.MCODE_EXECUTION_DEADLINE_AT_MS = prevDeadline;
+    }
+  });
+
+  it('includes plan markdown in approval across form, permission fallback, and form-error fallback when client lacks plan capability (#704)', async () => {
+    const planRequest = (sessionId: string, id: string, marker: string) => ({
+      schemaVersion: 2,
+      id,
+      title: 'Review implementation plan',
+      mode: 'plan' as const,
+      modePayload: {
+        planReview: {
+          markdown: `# ${marker}\n\n1. Inspect baseline\n2. Apply minimal patch`,
+          path: '/workspace/.plan.md',
+        },
+      },
+      requester: { sessionId, agentName: 'mavis' },
+      presentation: { replaceComposer: true, showProgress: true, allowBackNavigation: true },
+      steps: [
+        {
+          id: 'plan-review',
+          question: 'Approve this plan and start implementation?',
+          description: 'Showing first 200 lines of plan.',
+          selectionMode: 'single' as const,
+          options: [{ id: 'approve', label: 'Approve' }],
+          allowOther: true,
+          required: true,
+        },
+      ],
+    });
+
+    // 1. Form elicitation enabled, no `plan` capability -> message embeds plan markdown
+    {
+      const { runtime, emitRuntimeEvent, replyQuestionnaire } = createHarness();
+      const elicitations: acp.CreateElicitationRequest[] = [];
+      const client = acp
+        .client({ name: 'form-without-plan' })
+        .onRequest(acp.methods.client.elicitation.create, async ({ params }) => {
+          elicitations.push(params);
+          return { action: 'accept', content: { 'plan-review': 'approve' } };
+        });
+
+      await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+        await conn.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: { elicitation: { form: {} } },
+        });
+        const session = await openMaterializedSession(conn);
+        emitRuntimeEvent({
+          type: 'questionnaire.ask',
+          timestampMs: 1,
+          source: 'runtime',
+          sessionId: session.sessionId,
+          agentName: 'mavis',
+          request: planRequest(session.sessionId, 'plan-form-1', 'PLAN_FORM_MARKER'),
+        });
+        await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+      });
+      expect(elicitations[0]?.message).toContain('PLAN_FORM_MARKER');
+    }
+
+    // 2. No form elicitation, no `plan` capability -> requestPermission carries plan markdown & description
+    {
+      const { runtime, emitRuntimeEvent, replyQuestionnaire } = createHarness();
+      const permissionRequests: acp.RequestPermissionRequest[] = [];
+      const client = acp
+        .client({ name: 'perm-without-plan' })
+        .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+          permissionRequests.push(params);
+          return {
+            outcome: { outcome: 'selected', optionId: params.options[0]!.optionId },
+          };
+        });
+
+      await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+        await conn.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {},
+        });
+        const session = await openMaterializedSession(conn);
+        emitRuntimeEvent({
+          type: 'questionnaire.ask',
+          timestampMs: 1,
+          source: 'runtime',
+          sessionId: session.sessionId,
+          agentName: 'mavis',
+          request: planRequest(session.sessionId, 'plan-perm-1', 'PLAN_PERM_MARKER'),
+        });
+        await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+      });
+      const contentJson = JSON.stringify(permissionRequests[0]?.toolCall.content);
+      expect(contentJson).toContain('PLAN_PERM_MARKER');
+      expect(contentJson).toContain('Showing first 200 lines of plan.');
+      expect(permissionRequests[0]?.toolCall.locations).toEqual([{ path: '/workspace/.plan.md' }]);
+    }
+
+    // 3. Form elicitation throws -> fallback requestPermission still carries plan markdown
+    {
+      const { runtime, emitRuntimeEvent, replyQuestionnaire } = createHarness();
+      const permissionRequests: acp.RequestPermissionRequest[] = [];
+      const client = acp
+        .client({ name: 'throwing-form-without-plan' })
+        .onRequest(acp.methods.client.elicitation.create, async () => {
+          throw new Error('elicitation form rejected');
+        })
+        .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+          permissionRequests.push(params);
+          return {
+            outcome: { outcome: 'selected', optionId: params.options[0]!.optionId },
+          };
+        });
+
+      await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+        await conn.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: { elicitation: { form: {} } },
+        });
+        const session = await openMaterializedSession(conn);
+        emitRuntimeEvent({
+          type: 'questionnaire.ask',
+          timestampMs: 1,
+          source: 'runtime',
+          sessionId: session.sessionId,
+          agentName: 'mavis',
+          request: planRequest(session.sessionId, 'plan-throw-1', 'PLAN_THROW_MARKER'),
+        });
+        await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+      });
+      expect(JSON.stringify(permissionRequests[0]?.toolCall.content)).toContain(
+        'PLAN_THROW_MARKER',
+      );
+    }
+  });
+
+  it('supports multi-select ask_user steps over session/request_permission when form elicitation is absent (#645)', async () => {
+    const { runtime, emitRuntimeEvent, replyQuestionnaire, dismissQuestionnaire } = createHarness();
+    const permissionRequests: acp.RequestPermissionRequest[] = [];
+    const client = acp
+      .client({ name: 'no-form-multi-select' })
+      .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+        permissionRequests.push(params);
+        if (permissionRequests.length === 1) {
+          const optA = params.options.find((o) => o.optionId.endsWith(':tui'))!;
+          return { outcome: { outcome: 'selected', optionId: optA.optionId } };
+        }
+        if (permissionRequests.length === 2) {
+          const optC = params.options.find((o) => o.optionId.endsWith(':acp'))!;
+          return { outcome: { outcome: 'selected', optionId: optC.optionId } };
+        }
+        const submit = params.options.find((o) => o.optionId.endsWith(':done'))!;
+        return { outcome: { outcome: 'selected', optionId: submit.optionId } };
+      });
+
+    await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+      await conn.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const session = await openMaterializedSession(conn);
+      emitRuntimeEvent({
+        type: 'questionnaire.ask',
+        timestampMs: 1,
+        source: 'runtime',
+        sessionId: session.sessionId,
+        agentName: 'mavis',
+        request: {
+          schemaVersion: 1,
+          id: 'ask-multi-1',
+          requester: { sessionId: session.sessionId, agentName: 'mavis' },
+          presentation: { replaceComposer: false, showProgress: false, allowBackNavigation: false },
+          steps: [
+            {
+              id: 'surfaces',
+              question: 'Which CLI surfaces should be verified?',
+              description: 'Pick one or more targets.',
+              selectionMode: 'multiple',
+              options: [
+                { id: 'tui', label: 'Interactive TUI', description: 'Terminal UI' },
+                { id: 'exec', label: 'Headless exec', description: 'Single-shot CLI' },
+                { id: 'acp', label: 'ACP stdio', description: 'Editor protocol' },
+              ],
+              allowOther: true,
+              required: true,
+            },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+    });
+
+    expect(replyQuestionnaire).toHaveBeenCalledWith('mavis', 'ask-multi-1', [
+      { stepId: 'surfaces', selectedOptionIds: ['tui', 'acp'] },
+    ]);
+    expect(dismissQuestionnaire).not.toHaveBeenCalled();
+  });
+
+  it('avoids optionId collisions when multi-select or single-select options use done, skip, or cancel IDs (#645)', async () => {
+    const { runtime, emitRuntimeEvent, replyQuestionnaire, dismissQuestionnaire } = createHarness();
+    const permissionRequests: acp.RequestPermissionRequest[] = [];
+    const client = acp
+      .client({ name: 'colliding-option-ids' })
+      .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+        permissionRequests.push(params);
+        if (permissionRequests.length === 1) {
+          // Pick real option id "cancel" first (must NOT reject the questionnaire!)
+          const realCancel = params.options.find((o) => o.name.startsWith('Cancel hook'))!;
+          return { outcome: { outcome: 'selected', optionId: realCancel.optionId } };
+        }
+        if (permissionRequests.length === 2) {
+          // Pick real option id "done" second (must NOT submit early without "done"!)
+          const realDone = params.options.find((o) => o.name.startsWith('Done callback'))!;
+          const submitControl = params.options.find((o) => o.name.startsWith('Submit ('))!;
+          expect(realDone.optionId).not.toBe(submitControl.optionId);
+          return { outcome: { outcome: 'selected', optionId: realDone.optionId } };
+        }
+        const submitControl = params.options.find((o) => o.name.startsWith('Submit ('))!;
+        return { outcome: { outcome: 'selected', optionId: submitControl.optionId } };
+      });
+
+    await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+      await conn.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const session = await openMaterializedSession(conn);
+      emitRuntimeEvent({
+        type: 'questionnaire.ask',
+        timestampMs: 1,
+        source: 'runtime',
+        sessionId: session.sessionId,
+        agentName: 'mavis',
+        request: {
+          schemaVersion: 1,
+          id: 'ask-collision-1',
+          requester: { sessionId: session.sessionId, agentName: 'mavis' },
+          presentation: { replaceComposer: false, showProgress: false, allowBackNavigation: false },
+          steps: [
+            {
+              id: 'hooks',
+              question: 'Which lifecycle hooks should run?',
+              selectionMode: 'multiple',
+              options: [
+                { id: 'done', label: 'Done callback' },
+                { id: 'skip', label: 'Skip guard' },
+                { id: 'cancel', label: 'Cancel hook' },
+              ],
+              allowOther: false,
+              required: false,
+            },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+    });
+
+    expect(replyQuestionnaire).toHaveBeenCalledWith('mavis', 'ask-collision-1', [
+      { stepId: 'hooks', selectedOptionIds: ['cancel', 'done'] },
+    ]);
+    expect(dismissQuestionnaire).not.toHaveBeenCalled();
+  });
+
+  it('dismisses mixed questionnaires with a required optionless free-text step before prompting earlier steps (#645)', async () => {
+    const { runtime, emitRuntimeEvent, replyQuestionnaire, dismissQuestionnaire } = createHarness();
+    const permissionRequests: acp.RequestPermissionRequest[] = [];
+    const client = acp
+      .client({ name: 'mixed-free-text-client' })
+      .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+        permissionRequests.push(params);
+        return { outcome: { outcome: 'selected', optionId: params.options[0]!.optionId } };
+      });
+
+    await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+      await conn.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const session = await openMaterializedSession(conn);
+      emitRuntimeEvent({
+        type: 'questionnaire.ask',
+        timestampMs: 1,
+        source: 'runtime',
+        sessionId: session.sessionId,
+        agentName: 'mavis',
+        request: {
+          schemaVersion: 1,
+          id: 'ask-mixed-free-text',
+          requester: { sessionId: session.sessionId, agentName: 'mavis' },
+          presentation: { replaceComposer: false, showProgress: false, allowBackNavigation: false },
+          steps: [
+            {
+              id: 'choice',
+              question: 'Pick environment',
+              selectionMode: 'single',
+              options: [{ id: 'prod', label: 'Production' }],
+              allowOther: false,
+              required: true,
+            },
+            {
+              id: 'custom_note',
+              question: 'Enter deployment justification',
+              selectionMode: 'single',
+              options: [],
+              allowOther: true,
+              required: true,
+            },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(dismissQuestionnaire).toHaveBeenCalledOnce());
+    });
+
+    expect(permissionRequests).toHaveLength(0);
+    expect(replyQuestionnaire).not.toHaveBeenCalled();
+  });
+
+  it('offers Skip on optional single-select steps so earlier answers in a mixed questionnaire are preserved (#645)', async () => {
+    const { runtime, emitRuntimeEvent, replyQuestionnaire, dismissQuestionnaire } = createHarness();
+    const permissionRequests: acp.RequestPermissionRequest[] = [];
+    const client = acp
+      .client({ name: 'optional-single-select-skip' })
+      .onRequest(acp.methods.client.session.requestPermission, async ({ params }) => {
+        permissionRequests.push(params);
+        if (permissionRequests.length === 1) {
+          const optA = params.options.find((o) => o.optionId.endsWith(':tui'))!;
+          return { outcome: { outcome: 'selected', optionId: optA.optionId } };
+        }
+        if (permissionRequests.length === 2) {
+          const submit = params.options.find((o) => o.name.startsWith('Submit ('))!;
+          return { outcome: { outcome: 'selected', optionId: submit.optionId } };
+        }
+        const skipOption = params.options.find((o) => o.name === 'Skip')!;
+        expect(skipOption).toBeDefined();
+        return { outcome: { outcome: 'selected', optionId: skipOption.optionId } };
+      });
+
+    await client.connectWith(createTuiAcpAgent({ runtime, version: '1.2.3' }), async (conn) => {
+      await conn.request(acp.methods.agent.initialize, {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        clientCapabilities: {},
+      });
+      const session = await openMaterializedSession(conn);
+      emitRuntimeEvent({
+        type: 'questionnaire.ask',
+        timestampMs: 1,
+        source: 'runtime',
+        sessionId: session.sessionId,
+        agentName: 'mavis',
+        request: {
+          schemaVersion: 1,
+          id: 'ask-mixed-optional-single',
+          requester: { sessionId: session.sessionId, agentName: 'mavis' },
+          presentation: { replaceComposer: false, showProgress: false, allowBackNavigation: false },
+          steps: [
+            {
+              id: 'targets',
+              question: 'Select required targets',
+              selectionMode: 'multiple',
+              options: [
+                { id: 'tui', label: 'TUI' },
+                { id: 'acp', label: 'ACP' },
+              ],
+              allowOther: false,
+              required: true,
+            },
+            {
+              id: 'optional_tier',
+              question: 'Optional priority tier',
+              selectionMode: 'single',
+              options: [
+                { id: 'p1', label: 'P1' },
+                { id: 'skip', label: 'Literal skip tier' },
+              ],
+              allowOther: false,
+              required: false,
+            },
+          ],
+        },
+      });
+      await vi.waitFor(() => expect(replyQuestionnaire).toHaveBeenCalledOnce());
+    });
+
+    expect(replyQuestionnaire).toHaveBeenCalledWith('mavis', 'ask-mixed-optional-single', [
+      { stepId: 'targets', selectedOptionIds: ['tui'] },
+      { stepId: 'optional_tier', skipped: true },
+    ]);
+    expect(dismissQuestionnaire).not.toHaveBeenCalled();
   });
 });

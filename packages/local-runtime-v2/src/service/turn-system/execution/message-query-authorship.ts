@@ -22,14 +22,15 @@ interface MessageQueryAuthorshipInput {
 
 /** Resolves exact user-query authorship before execution and display diverge. */
 export function resolveGenuineUserQueryText(input: MessageQueryAuthorshipInput): string {
-  if (input.provenance.source === 'background-task') return '';
+  const userAuthored = isUserAuthoredSource(input.provenance.source);
+  if (!userAuthored && input.provenance.source !== 'questionnaire') return '';
   const displayContent = input.delivery?.displayContent;
   if (typeof displayContent === 'string' && displayContent.length > 0) {
     // A task reports its result to the assigner even when it has a visible chat bubble.
     return resolveInputWakeReason(input) === 'task_report' ? '' : displayContent;
   }
   if (input.delivery?.hideUserMessage === true) return '';
-  return isUserAuthoredSource(input.provenance.source) ? input.input.text : '';
+  return userAuthored ? input.input.text : '';
 }
 
 /**

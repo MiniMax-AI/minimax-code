@@ -47,6 +47,31 @@ export interface CanonicalHistoryLegacyMigration {
   readonly checkpoints: CanonicalHistoryMigrationCheckpoints;
 }
 
+/**
+ * Raised when a migrated session's canonical history file is absent (ENOENT) and
+ * the session is not a known empty session. The emergency history repair channel
+ * can recover it from a local snapshot, or the user can reset via /new-bunny.
+ */
+export class CanonicalHistoryTargetMissingError extends Error {
+  override readonly name = 'CanonicalHistoryTargetMissingError';
+  readonly code = 'CANONICAL_HISTORY_MISSING' as const;
+  readonly recoverableViaReset = true as const;
+  readonly sessionId: string;
+  readonly expectedPath: string;
+  readonly checkpointMessageCount: number;
+
+  constructor(input: {
+    readonly sessionId: string;
+    readonly expectedPath: string;
+    readonly checkpointMessageCount: number;
+  }) {
+    super(`Canonical history target is missing after migration: ${input.sessionId}`);
+    this.sessionId = input.sessionId;
+    this.expectedPath = input.expectedPath;
+    this.checkpointMessageCount = input.checkpointMessageCount;
+  }
+}
+
 interface CanonicalHistoryMaterializerOptions {
   readonly sessionId: string;
   readonly paths: SessionHistoryPaths;
@@ -72,15 +97,27 @@ export async function ensureCanonicalHistoryMaterialized(
   options: CanonicalHistoryMaterializerOptions,
 ): Promise<void> {
   if (!options.legacyHistory) {
-    if (!(await targetExists(options)))
+    if (!(await targetExists(options))) {
+      if ((await listSnapshotNames(options.paths.snapshots)).length > 0) {
+        throw new CanonicalHistoryTargetMissingError({
+          sessionId: options.sessionId,
+          expectedPath: options.paths.messages,
+          checkpointMessageCount: 0,
+        });
+      }
       await options.files.publishInitial(options.paths.messages, []);
+    }
     return;
   }
 
   const checkpoint = await options.legacyHistory.checkpoints.getCheckpoint(options.sessionId);
   if (checkpoint) {
     if (!(await targetExists(options))) {
-      throw new Error(`Canonical history target is missing after migration: ${options.sessionId}`);
+      throw new CanonicalHistoryTargetMissingError({
+        sessionId: options.sessionId,
+        expectedPath: options.paths.messages,
+        checkpointMessageCount: checkpoint.messageCount,
+      });
     }
     return;
   }

@@ -4,6 +4,7 @@ import type {
   TurnEndHandler,
   TurnStartHandler,
 } from '@mavis/agent-runtime';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { BUNNY_AGENT_NAME } from './contracts.js';
 import { isBunnyRoundCountedCall } from './round-budget.js';
 
@@ -38,6 +39,8 @@ const RUN_CODE_TOOL = 'run_code';
 const BASH_TOOL = 'bash';
 const SKILL_TOOL = 'skill';
 const DISPATCH_TOOL = 'assignment_create';
+/** Loads an on-demand tool's definition: it looks nothing up, so the check waits for the call after it. */
+const TOOL_SEARCH_TOOL = 'tool_search';
 
 const SURVEY_COMMAND = /\b(?:git|glab|gh|lark-cli|curl)\s+[a-z-]/g;
 const SURVEY_TOOL_CALL = /\btools\.(?:bash|read|grep|glob|web_fetch|web_search)\s*\(/g;
@@ -95,6 +98,20 @@ export function bunnyFirstLookupRefusal(
   kind: 'survey' | 'deliverable',
   skillName?: string,
 ): string {
+  if (isBunnyEnglishLocale()) {
+    if (kind === 'deliverable') {
+      return [
+        `This call was not executed: the first step of this turn attempted to load a deliverable-producing skill${skillName ? ` (${skillName})` : ''}.`,
+        'Per <dispatch>, dispatch a task directly with assignment_create to produce deliverables: put the user requirements, constraints, and completion criteria in the brief so the task loads this skill and completes the deliverable.',
+        'If the user is only asking what this skill can do without requesting an actual deliverable, proceed directly: this check blocks at most once per turn, and subsequent calls will go through.',
+      ].join('\n');
+    }
+    return [
+      'This call was not executed: the first step of this turn is a multi-source check across time windows or historical states (querying by dates, merged records, tags, or releases).',
+      'Per <dispatch>, dispatch a task directly with assignment_create for this kind of check: put the scope, sources, time window, and expected output format in the brief instead of surveying first yourself.',
+      'If the user only needs a single ready fact answerable in one or two reads, proceed directly: this check blocks at most once per turn, and subsequent calls will go through.',
+    ].join('\n');
+  }
   if (kind === 'deliverable') {
     return [
       `这次调用没有执行：本轮第一步是加载制作交付物的 skill${skillName ? `（${skillName}）` : ''}。`,
@@ -183,6 +200,7 @@ function checkFirstCall(
     state.decided = true;
     return undefined;
   }
+  if (name === TOOL_SEARCH_TOOL) return undefined;
   if (name !== RUN_CODE_TOOL && !isBunnyRoundCountedCall(name, args)) return undefined;
   state.decided = true;
   if (!state.eligible) return undefined;

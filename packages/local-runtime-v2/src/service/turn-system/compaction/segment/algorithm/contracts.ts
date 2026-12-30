@@ -54,12 +54,14 @@ export type ParsedLedgerOperation =
       readonly scope: string;
       readonly text: string;
       readonly replaces?: string;
+      readonly supersedes?: string;
       readonly source: number;
     }
   | {
       readonly op: 'update';
       readonly entryId: string;
       readonly text: string;
+      readonly scope?: string;
       readonly source: number;
     }
   | {
@@ -83,6 +85,8 @@ export interface ParsedSegmentCheckpoint {
   readonly sections: readonly { readonly heading: string; readonly body: string }[];
   readonly ledger: readonly ParsedLedgerOperation[];
   readonly media: readonly ParsedMediaDescription[];
+  /** Well-formed JSON object ledger lines dropped individually for invalid field values. */
+  readonly droppedLedger?: number;
 }
 
 /** One numbered visible message of the covered range (12.3). */

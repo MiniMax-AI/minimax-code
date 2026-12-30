@@ -1,5 +1,10 @@
 import { OMIT_DATA_URLS_SOURCE } from '../browser-data-url.js';
 import { sanitizeDomElementSource } from '../browser-dom-sanitize.js';
+import {
+  CODE_EDITOR_INPUT_SOURCE,
+  CODE_EDITOR_PASTE_SOURCE,
+  CODE_EDITOR_SOURCE,
+} from '../browser-editable-field.js';
 import { PAGE_CREDENTIAL_CONTROL_SOURCE, REDACTED_VALUE } from '../browser-form-state.js';
 import { UNIQUE_SELECTOR_SOURCE } from '../browser-unique-selector.js';
 
@@ -74,9 +79,16 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
   const omitDataUrls = ${OMIT_DATA_URLS_SOURCE};
   const sanitizeHtml = ${sanitizeDomElementSource(true)};
   const clickReach = ${CLICK_REACH_SOURCE};
+  const codeEditor = ${CODE_EDITOR_SOURCE};
+  const codeEditorInput = ${CODE_EDITOR_INPUT_SOURCE};
+  const pasteIntoCodeEditor = ${CODE_EDITOR_PASTE_SOURCE};
   const CURSOR_HOST = '[data-mavis-agent-cursor-host]';
   const NO_TEXT_TAGS = { script: 1, style: 1, noscript: 1, template: 1, head: 1, meta: 1, link: 1, title: 1, base: 1 };
   const NAME_FROM_CONTENT = { button: 1, link: 1, heading: 1, checkbox: 1, radio: 1, tab: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, option: 1, cell: 1, gridcell: 1, columnheader: 1, rowheader: 1, row: 1, switch: 1, treeitem: 1, tooltip: 1, listitem: 1, status: 1 };
+  // Roles a user sees as "something to click": a named getByRole of one of
+  // them that matches nothing also takes the others (a menu's <a role=menuitem>
+  // is the "link" on screen; a link styled as a button is the "button").
+  const CLICKABLE_ROLES = { link: 1, button: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, tab: 1 };
   const TAG_ROLES = { button: 'button', summary: 'button', textarea: 'textbox', option: 'option', optgroup: 'group', h1: 'heading', h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading', ul: 'list', ol: 'list', menu: 'list', li: 'listitem', table: 'table', thead: 'rowgroup', tbody: 'rowgroup', tfoot: 'rowgroup', tr: 'row', nav: 'navigation', main: 'main', aside: 'complementary', article: 'article', dialog: 'dialog', p: 'paragraph', hr: 'separator', progress: 'progressbar', meter: 'meter', fieldset: 'group', details: 'group', output: 'status', figure: 'figure', dfn: 'term', dt: 'term', dd: 'definition' };
   const INPUT_ROLES = { button: 'button', submit: 'button', reset: 'button', image: 'button', checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox' };
   const VALUE_CONTROLS = { date: 1, time: 1, 'datetime-local': 1, month: 1, week: 1, color: 1, range: 1 };
@@ -84,16 +96,24 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
   const NON_TEXT_INPUTS = { button: 1, checkbox: 1, file: 1, hidden: 1, image: 1, radio: 1, reset: 1, submit: 1 };
 
   const norm = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
-  const matcher = (spec, exact) => {
+  // loose: case never matters. Pages show text with CSS text-transform (the
+  // Magento admin menu reads "CATALOG" for the text "Catalog"), and programs
+  // copy what they see; a step whose case-sensitive match finds nothing is
+  // matched again this way (see selectElements).
+  const matcher = (spec, exact, loose) => {
     if (spec && typeof spec === 'object') {
-      const pattern = new RegExp(spec.regex, spec.flags || '');
+      const flags = spec.flags || '';
+      const pattern = new RegExp(spec.regex, loose && flags.indexOf('i') < 0 ? flags + 'i' : flags);
       return (text) => { pattern.lastIndex = 0; return pattern.test(text); };
     }
     const wanted = norm(spec);
-    if (exact) return (text) => text === wanted;
     const lower = wanted.toLowerCase();
+    if (exact) return loose ? (text) => text.toLowerCase() === lower : (text) => text === wanted;
     return (text) => text.toLowerCase().indexOf(lower) >= 0;
   };
+  // Whether matching without case can find more than the case-sensitive match.
+  const caseMatters = (spec, exact) =>
+    spec && typeof spec === 'object' ? String(spec.flags || '').indexOf('i') < 0 : exact === true;
   const viewOf = (element) => (element.ownerDocument && element.ownerDocument.defaultView) || window;
 
   // A same-origin frame's document, or null (cross-origin frames are resolved through their own session).
@@ -152,12 +172,21 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     return !element.closest('[aria-disabled="true"]');
   };
   const isEditable = (element) => {
+    const editorField = codeEditorInput(element);
+    if (editorField && editorField !== element) return isEditable(editorField);
     const tag = element.localName;
     if (tag === 'textarea') return !element.readOnly;
     if (tag === 'input') return !element.readOnly && NON_TEXT_INPUTS[String(element.type || '').toLowerCase()] !== 1;
     if (element.isContentEditable) return true;
     const role = String(element.getAttribute('role') || '').toLowerCase();
     return (role === 'textbox' || role === 'searchbox' || role === 'combobox') && element.getAttribute('aria-readonly') !== 'true';
+  };
+  const hasTextTransform = (element) => {
+    for (let at = element; at && at.nodeType === 1; at = at.parentElement) {
+      const tt = String(viewOf(at).getComputedStyle(at).textTransform || '').toLowerCase();
+      if (tt && tt !== 'none') return true;
+    }
+    return false;
   };
 
   const roleOf = (element) => {
@@ -284,43 +313,37 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     return norm(element.getAttribute('title') || element.getAttribute('placeholder'));
   };
 
-  const selectElements = (step, root) => {
-    if (step.by === 'css') {
-      const scopes = treeScopes(root);
-      const out = [];
-      for (let index = 0; index < scopes.length; index += 1) {
-        const matches = scopes[index].querySelectorAll(step.selector);
-        for (let at = 0; at < matches.length; at += 1) if (!inHost(matches[at])) out.push(matches[at]);
-      }
-      return out;
-    }
-    const elements = allElements(root);
+  // One pass of a role, placeholder, label or text step over elements.
+  // loose: without case; family: a role step takes every clickable role.
+  const matchElements = (step, elements, loose, family, onlyTransformed) => {
     const out = [];
     if (step.by === 'role') {
       const wanted = step.role.toLowerCase();
-      const nameMatch = step.name === undefined ? null : matcher(step.name, step.exact === true);
+      const nameMatch = step.name === undefined ? null : matcher(step.name, step.exact === true, loose);
       for (let index = 0; index < elements.length; index += 1) {
         const element = elements[index];
+        if (onlyTransformed && !hasTextTransform(element)) continue;
         const role = roleOf(element);
-        if (role !== wanted && !(wanted === 'textbox' && role === 'searchbox')) continue;
+        if (family ? CLICKABLE_ROLES[role] !== 1 : role !== wanted && !(wanted === 'textbox' && role === 'searchbox')) continue;
         if (isHiddenFromTree(element)) continue;
         if (nameMatch && !nameMatch(nameOf(element, role))) continue;
         out.push(element);
       }
       return out;
     }
+    const match = matcher(step.value, step.exact === true, loose);
     if (step.by === 'placeholder') {
-      const match = matcher(step.value, step.exact === true);
       for (let index = 0; index < elements.length; index += 1) {
+        if (onlyTransformed && !hasTextTransform(elements[index])) continue;
         const value = elements[index].getAttribute('placeholder');
         if (value !== null && match(norm(value))) out.push(elements[index]);
       }
       return out;
     }
     if (step.by === 'label') {
-      const match = matcher(step.value, step.exact === true);
       for (let index = 0; index < elements.length; index += 1) {
         const element = elements[index];
+        if (onlyTransformed && !hasTextTransform(element)) continue;
         const tag = element.localName;
         if (tag === 'label' || (tag === 'input' && String(element.type || '').toLowerCase() === 'hidden')) continue;
         if (!element.hasAttribute('aria-label') && !element.hasAttribute('aria-labelledby') && !(element.labels && element.labels.length)) continue;
@@ -329,12 +352,12 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
       return out;
     }
     // Text: the smallest elements holding it. Reverse document order sees children first.
-    const match = matcher(step.value, step.exact === true);
     const matched = new Set();
     const texts = new Map();
     for (let index = elements.length - 1; index >= 0; index -= 1) {
       const element = elements[index];
       if (NO_TEXT_TAGS[element.localName]) continue;
+      if (onlyTransformed && !hasTextTransform(element)) continue;
       const tag = element.localName;
       const type = tag === 'input' ? String(element.type || '').toLowerCase() : '';
       const own = type === 'button' || type === 'submit' || type === 'reset' ? element.value : shownText(element, texts);
@@ -347,6 +370,31 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
       if (!hasMatchedChild) out.push(element);
     }
     return out.reverse();
+  };
+
+  const selectElements = (step, root) => {
+    if (step.by === 'css') {
+      const scopes = treeScopes(root);
+      const out = [];
+      for (let index = 0; index < scopes.length; index += 1) {
+        const matches = scopes[index].querySelectorAll(step.selector);
+        for (let at = 0; at < matches.length; at += 1) if (!inHost(matches[at])) out.push(matches[at]);
+      }
+      return out;
+    }
+    const elements = allElements(root);
+    const found = matchElements(step, elements, false, false, false);
+    const value = step.by === 'role' ? step.name : step.value;
+    if (found.length > 0 || value === undefined) return found;
+    // Nothing matched as written. With exact: true, retry without case ONLY on
+    // elements styled with CSS text-transform (e.g. "Catalog" rendered on screen
+    // as "CATALOG") and never cross roles. Without exact: true, match again
+    // without case (for case-sensitive regexes) and across clickable roles.
+    const exact = step.exact === true;
+    const loose = caseMatters(value, exact);
+    const again = loose ? matchElements(step, elements, true, false, exact) : found;
+    if (exact || again.length > 0 || step.by !== 'role' || CLICKABLE_ROLES[step.role.toLowerCase()] !== 1) return again;
+    return matchElements(step, elements, loose, true, false);
   };
   // A selector list's matches together in document order (shadow roots and
   // same-origin frames after the document, as css steps list them).
@@ -583,8 +631,7 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     return out;
   };
 
-  const textOf = (element, inner) => {
-    if (credential(element)) return REDACTED;
+  const sanitizedTextSource = (element) => {
     const areas = element.querySelectorAll ? element.querySelectorAll('textarea') : [];
     let source = element;
     let hasCredential = false;
@@ -596,8 +643,18 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
         if (credential(areas[index])) copies[index].textContent = REDACTED;
       }
     }
+    return source;
+  };
+  const textOf = (element, inner) => {
+    if (credential(element)) return REDACTED;
+    const source = sanitizedTextSource(element);
     const raw = inner && source === element ? element.innerText : source.innerText || source.textContent;
     return omitDataUrls(inner ? String(raw == null ? '' : raw) : norm(raw || source.textContent));
+  };
+  const textContentOf = (element) => {
+    if (credential(element)) return REDACTED;
+    const source = sanitizedTextSource(element);
+    return omitDataUrls(String(source.textContent == null ? '' : source.textContent));
   };
   const valueOf = (element) => {
     if (credential(element)) return REDACTED;
@@ -657,6 +714,7 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     const copy = {
       attrs,
       text: bound('text', textOf(element, false)),
+      textContent: bound('textContent', textContentOf(element)),
       innerText: bound('innerText', textOf(element, true)),
       value: bound('value', valueOf(element)),
       visible: isVisible(element),
@@ -670,6 +728,7 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     if (what && typeof what === 'object') return what.element ? elementCopy(element, what.element) : attributeOf(element, what.attr);
     switch (what) {
       case 'text': return textOf(element, false);
+      case 'textContent': return textContentOf(element);
       case 'innerText': return textOf(element, true);
       case 'value': return valueOf(element);
       case 'selectedText': return selectedTextOf(element);
@@ -703,11 +762,28 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     const offset = frameOffset(element);
     return { x: box.x + offset.x, y: box.y + offset.y, width: box.width, height: box.height };
   };
+  // One frame, or 34 ms of wall time when no frame comes. A background tab gets
+  // no frames and Chrome wakes its timers at most once a second, so a timer
+  // alone made every pointer action wait up to 1 s there (bench round 5: click
+  // and check medians 0.8-1 s). MessageChannel tasks are not throttled: the
+  // wall clock is read through them until a frame or the 34 ms come.
   const nextFrame = () => new Promise((resolve) => {
+    const started = performance.now();
     let done = false;
-    const finish = () => { if (!done) { done = true; resolve(); } };
+    const channel = new MessageChannel();
+    const finish = () => {
+      if (done) return;
+      done = true;
+      channel.port1.onmessage = null;
+      channel.port1.close();
+      resolve();
+    };
     requestAnimationFrame(finish);
-    setTimeout(finish, 34);
+    channel.port1.onmessage = () => {
+      if (performance.now() - started >= 34) finish();
+      else channel.port2.postMessage(0);
+    };
+    channel.port2.postMessage(0);
   });
   const deepHit = (startX, startY) => {
     let x = startX;
@@ -799,6 +875,12 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     if (checks.enabled && !isEnabled(element)) return { reason: 'disabled' };
     if (checks.nativeDisabled && element.matches(':disabled')) return { reason: 'disabled' };
     if (checks.editable && !isEditable(element)) return { reason: 'not_editable' };
+    // scroll: scrollIntoViewIfNeeded, which neither needs the pointer nor
+    // minds what covers the element.
+    if (checks.scroll) {
+      if (!inViewport(rootRect(pointer))) pointer.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      return { ok: true };
+    }
     if (!checks.pointer) return { ok: true };
     // reveal: the caller found the point outside the main viewport (a frame
     // below the fold), which this realm cannot see; scrolling the target into
@@ -1002,25 +1084,30 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
     return active;
   };
   const prepareFill = (element, value) => {
-    const tag = element.localName;
-    const type = tag === 'input' ? String(element.type || '').toLowerCase() : '';
+    const editorField = codeEditorInput(element);
+    const field = editorField || element;
+    const tag = field.localName;
+    const type = tag === 'input' ? String(field.type || '').toLowerCase() : '';
     if (VALUE_CONTROLS[type] === 1) {
-      element.focus();
-      const setter = Object.getOwnPropertyDescriptor(viewOf(element).HTMLInputElement.prototype, 'value');
-      if (setter && setter.set) setter.set.call(element, value); else element.value = value;
-      element.dispatchEvent(new (viewOf(element).Event)('input', { bubbles: true }));
-      element.dispatchEvent(new (viewOf(element).Event)('change', { bubbles: true }));
-      return { ok: true, mode: 'value', actual: String(element.value) };
+      field.focus();
+      const setter = Object.getOwnPropertyDescriptor(viewOf(field).HTMLInputElement.prototype, 'value');
+      if (setter && setter.set) setter.set.call(field, value); else field.value = value;
+      field.dispatchEvent(new (viewOf(field).Event)('input', { bubbles: true }));
+      field.dispatchEvent(new (viewOf(field).Event)('change', { bubbles: true }));
+      return { ok: true, mode: 'value', actual: String(field.value) };
     }
-    element.focus();
-    if (deepActive() !== element && !element.contains(deepActive())) return { reason: 'not_editable' };
+    field.focus();
+    if (deepActive() !== field && !field.contains(deepActive())) return { reason: 'not_editable' };
+    // A code editor keeps its document in a model: fill selects all with the
+    // editor's key and pastes (see CODE_EDITOR_PASTE_SOURCE).
+    if (codeEditor(field)) return { ok: true, mode: 'codeEditor', empty: String(value) === '' };
     if (tag === 'input' || tag === 'textarea') {
-      if (typeof element.select === 'function') element.select();
+      if (typeof field.select === 'function') field.select();
     } else {
-      const doc = element.ownerDocument;
+      const doc = field.ownerDocument;
       const selection = doc.getSelection();
       const range = doc.createRange();
-      range.selectNodeContents(element);
+      range.selectNodeContents(field);
       selection.removeAllRanges();
       selection.addRange(range);
     }
@@ -1029,15 +1116,24 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
   // The fill's own field (or the focused field inside it), never whatever holds
   // focus now: a page that moves focus on input would show another field's text.
   const fillCheck = (element, expected) => {
+    const editorField = codeEditorInput(element);
     const active = deepActive();
-    const field = active && active !== element && element.contains(active) ? active : element;
+    const field = editorField || (active && active !== element && element.contains(active) ? active : element);
+    // One out of reach (Monaco bundled without its global) shows the lines around
+    // its cursor in its input, which ends the text after a write: they must end it.
+    const editor = codeEditor(field);
+    const model = Boolean(editor && editor.text !== null);
     const editable = field.localName === 'input' || field.localName === 'textarea';
-    const raw = editable ? String(field.value == null ? '' : field.value) : norm(field.innerText);
-    const wanted = editable ? expected : norm(expected);
+    const raw = model ? editor.text : editable ? String(field.value == null ? '' : field.value) : norm(field.innerText);
+    const wanted = model || editable ? expected : norm(expected);
+    const cursorLinesOnly = Boolean(editor) && !model && editable;
     const type = field.localName === 'input' ? String(field.type || '').toLowerCase() : '';
     return {
       ok: true,
-      matches: raw === wanted || (type === 'number' && Number(raw) === Number(wanted)),
+      matches:
+        raw === wanted ||
+        (type === 'number' && Number(raw) === Number(wanted)) ||
+        (cursorLinesOnly && raw.length > 0 && wanted.endsWith(raw)),
       ...(credential(field) ? {} : { actual: raw.slice(0, 200) }),
     };
   };
@@ -1084,7 +1180,18 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
             return { error: 'invalid', message: 'Field ' + names[at] + ': ' + String(error && error.message) };
           }
         }
-        const value = target ? readValue(target, field.what) : null;
+        let what = field.what;
+        if (target && field.sel && what === 'text') {
+          const tag = target.localName;
+          if (tag === 'select') what = 'selectedText';
+          else if (tag === 'textarea') what = 'value';
+          else if (tag === 'input') {
+            const type = String(target.type || '').toLowerCase();
+            if (type === 'checkbox' || type === 'radio') what = 'checked';
+            else if (!NON_FIELD_INPUTS[type] && type !== 'file') what = 'value';
+          }
+        }
+        const value = target ? readValue(target, what) : null;
         if (typeof value === 'string') chars += value.length;
         else if (value && typeof value === 'object') chars += JSON.stringify(value).length;
         row[names[at]] = value;
@@ -1096,6 +1203,13 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
 
   const run = async () => {
     if (request.kind === 'page') return pageInfo();
+    if (request.kind === 'pasteFocusedCodeEditor') {
+      const active = deepActive();
+      return {
+        ok: true,
+        pasted: Boolean(active && codeEditor(active) && pasteIntoCodeEditor(active, request.value)),
+      };
+    }
     const matches = resolveChain(request.chain);
     switch (request.kind) {
       case 'count': {
@@ -1127,18 +1241,20 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
       case 'focus': {
         const state = await probe(element, { enabled: true });
         if (!state.ok) return state;
-        element.focus();
+        const editorField = codeEditorInput(element);
+        const focusTarget = editorField || element;
+        focusTarget.focus();
         // Keys and text go to whatever holds focus. The target must take it itself:
         // a container whose focus() does nothing would pass them on to a field
         // focused before, inside it or not (and Enter would submit that field's form).
         // Only elements that hand focus on by definition may hold it inside: a
-        // shadow host with delegatesFocus, and a frame.
+        // shadow host with delegatesFocus, a frame, or a code editor widget root.
         const active = deepActive();
-        const delegates = (element.shadowRoot && element.shadowRoot.delegatesFocus) || element.localName === 'iframe' || element.localName === 'frame';
+        const delegates = Boolean(editorField) || (element.shadowRoot && element.shadowRoot.delegatesFocus) || element.localName === 'iframe' || element.localName === 'frame';
         let inside = false;
         for (let at = active; delegates && at && !inside; at = at.parentNode || at.host || (at.nodeType === 9 && at.defaultView ? at.defaultView.frameElement : null)) inside = at === element;
-        if (active !== element && !inside) return { reason: 'not_focusable' };
-        return { ok: true };
+        if (active !== focusTarget && active !== element && !inside) return { reason: 'not_focusable' };
+        return { ok: true, ...(codeEditor(focusTarget) ? { codeEditor: true } : {}) };
       }
       case 'checkState': {
         const type = element.localName === 'input' ? String(element.type || '').toLowerCase() : '';
@@ -1158,10 +1274,19 @@ export const PROGRAM_PAGE_SOURCE = String.raw`function (request, selectMutation)
         return { ok: true, reached: clickReach(element, false), connected: element.isConnected };
       case 'focused': {
         const active = deepActive();
-        return { ok: true, focused: active === element || element.contains(active) };
+        const editorField = codeEditorInput(element);
+        return {
+          ok: true,
+          focused:
+            active === element ||
+            (editorField !== null && active === editorField) ||
+            element.contains(active),
+        };
       }
       case 'fillCheck':
         return fillCheck(element, request.expected);
+      case 'pasteCodeEditor':
+        return { ok: true, pasted: pasteIntoCodeEditor(element, request.value) };
       case 'mainHit': {
         // The owner element of a frame: the point a frame's realm measured, moved
         // into the main viewport, must be on screen and reach the frame, not an

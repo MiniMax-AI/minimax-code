@@ -59,6 +59,8 @@ export interface PiBeforeLlmCallHookInput {
   /** Host-owned serialized request cap used by final context admission. */
   maxSerializedInputBytes?: number;
   cacheRetention?: CacheRetention;
+  /** Resolved transport for this turn (carries managed gzip and OAuth retry when applicable). */
+  fetch?: SimpleStreamOptions['fetch'];
   /** Host-composed auxiliary provider stream (for example auto compaction). */
   streamFn?: StreamFn;
   /**

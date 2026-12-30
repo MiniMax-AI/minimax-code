@@ -23,7 +23,6 @@
  * region/build-env, datetime) flow through `configurePermissionHost`.
  */
 
-// ── Core types ──
 export type {
   PermissionBehavior,
   PermissionMode,
@@ -47,6 +46,35 @@ export type {
 
 // ── Deterministic safety registries (verbatim regex source of truth) ──
 export {
+  HARD_BLOCKED_REGISTRY,
+  SOFT_RISK_REGISTRY,
+  SUBCOMMAND_DANGEROUS_PATTERNS,
+  ALL_DANGEROUS_COMMAND_PATTERNS,
+  DESTRUCTIVE_STANDALONE_COMMANDS,
+  CROSS_PLATFORM_CODE_EXEC,
+  DANGEROUS_BASH_PATTERNS,
+  PIPE_TO_SHELL_PATTERN,
+  LOCAL_SCRIPT_INTERPRETERS_RE,
+  hardBlockedCategoryIsFinalDeny,
+  matchHardBlockedBash,
+  matchHardBlockedFsRead,
+  matchSecretReadForm,
+  allPipeToShellAreInlineLiteralC,
+  isDangerousBashPermission,
+  type HardBlockedMatch,
+  type HardBlockedCategory,
+  type SoftRiskCategory,
+  type ClassifierRule,
+  type ClassifierRuleValue,
+} from './classifier/dangerous-patterns.js';
+
+export { PermissionEngine } from './engine.js';
+export { registerDefaultCheckers } from './tools/index.js';
+export {
+  EXTENSION_DEV_ROOT_SEGMENTS,
+  EXTENSION_DEV_SESSION_SEGMENT,
+} from './tools/extension-dev-directory.js';
+export {
   unwrapCommandWrappers,
   unwrapBashCommandWrappers,
   readBashInlineScript,
@@ -54,6 +82,7 @@ export {
 export { isRmCommand, parseRmTargets, splitCommand } from './tools/bash-permission.js';
 export { stripDataHeredocBodies } from './tools/bash-safety-scan.js';
 export { splitShellSourceSegments } from './tools/bash-split.js';
+export { shellTokenizeWithMetadata, type ShellToken } from './tools/shell-tokenize.js';
 export {
   parseScriptPlainCommands,
   parseShellLcPlainCommands,
@@ -68,6 +97,15 @@ export {
   withWindowsTrashExecution,
   type WindowsTrashExecution,
 } from './windows-trash-execution.js';
+export {
+  canonicalMavisTrashProgramName,
+  isMavisTrashProgramName,
+  isRuntimeMavisTrashProgramName,
+  windowsTrashLauncherPath,
+  windowsTrashRuntimeFileNames,
+  windowsTrashRuntimeId,
+  type WindowsTrashRuntimeFileNames,
+} from './windows-trash-launcher.js';
 export { snapshotPermissionEffectiveInput, snapshotPermissionInput } from './effective-input.js';
 export {
   createPermissionExecutionPlan,
@@ -85,7 +123,7 @@ export { resolveWriteTargetLocation, type WriteTargetLocation } from './tools/fs
 export type { ToolPermissionChecker } from './engine.js';
 export { createToolPermissionContext } from './context.js';
 export { resolvePermissionPath } from './path-resolver.js';
-export { extractBashPathIntents } from './tools/path-capability.js';
+export { extractApplyPatchIntents, extractBashPathIntents } from './tools/path-capability.js';
 export { readBashCommand, gitBashCommandName } from './tools/bash-command.js';
 export { findHeredocBodies } from './tools/bash-split.js';
 export {
@@ -99,7 +137,6 @@ export {
 } from './tools/bash-safety-scan.js';
 export type { PermissionPathResolutionContext } from './path-resolver.js';
 
-// ── Permission Core contract / reducer ──
 export {
   reducePermissionClassifierDecision,
   reducePermissionDecision,
@@ -142,7 +179,6 @@ export type {
   LegacyParserAdapterResult,
 } from './legacy-permission-adapter.js';
 
-// ── Cloud gateway gating ──
 export { shouldUseCloudClassify } from './classifier/cloud-classify-client.js';
 
 // ── Default cloud-gateway classifier budget. `HttpCloudGatewayClient` uses
@@ -154,12 +190,16 @@ export {
   configurePermissionHost,
   resetPermissionHostForTesting,
   getPermissionManagedAuthToken,
+  getPermissionManagedBackendRoutingHeaders,
+  getPermissionAccountHoldReporter,
   getPermissionPrompt,
   type PermissionHostUtils,
 } from './host-utils.js';
 export type {
   PermissionPromptProvider,
   ManagedAuthTokenGetter,
+  ManagedBackendRoutingHeadersGetter,
+  AccountHoldReporter,
   PermissionStorePort,
   SessionResolverPort,
   AgentResolverPort,
@@ -183,7 +223,6 @@ export {
 // ── User-locale detection (used by hosts to pick zh/en templates) ──
 export { detectTextLocale, detectMessagesLocale, type UserLocaleHint } from './locale-detect.js';
 
-// ── Ask-policy + cloud gateway ──
 export { modeToAskPolicy } from './ask-policy.js';
 export type { AskForApproval, ProposedRule, ProposedRuleScope } from './ask-policy.js';
 export { renderConversationContext } from './conversation-renderer.js';
@@ -210,17 +249,28 @@ export type {
   LocalPluginHookPermissionCapability,
 } from './plugin-hook-permission-port.js';
 
-
-export { PermissionEngine } from './engine.js';
-export { registerDefaultCheckers } from './tools/index.js';
-export { matchHardBlockedBash } from './classifier/dangerous-patterns.js';
-
+// ── Shared host policy helpers (consumed identically by desktop & cloud hosts) ──
+export { selectMatchingRule, type MatchablePermissionRule } from './host-policy/rule-match.js';
 export {
-  canonicalMavisTrashProgramName,
-  isMavisTrashProgramName,
-  isRuntimeMavisTrashProgramName,
-  windowsTrashLauncherPath,
-  windowsTrashRuntimeFileNames,
-  windowsTrashRuntimeId,
-  type WindowsTrashRuntimeFileNames,
-} from './windows-trash-launcher.js';
+  localPermissionRuleToolName,
+  buildLocalPermissionRuleContents,
+  buildPermissionToolDescription,
+} from './host-policy/host-rules.js';
+export { sensitivePathScanSurface } from './host-policy/sensitive-command-surface.js';
+export {
+  buildLocalBypassImmuneDenyReason,
+  buildLocalPolicyDenyReason,
+  readHostPermissionCommand,
+  type HostHardCheckResult,
+} from './host-policy/hard-safety.js';
+export { applyAskGate } from './host-policy/ask-gate.js';
+export {
+  resolveBoundaryDenial,
+  resolveLocalPolicyAsk,
+  isOrdinaryFallbackAsk,
+  classifyDenySource,
+  mapClassifierRecommendation,
+  serializeToolInput,
+  formatTimeoutSuffixSeconds,
+  type HostPermissionVerdictShape,
+} from './host-policy/verdict-mapping.js';

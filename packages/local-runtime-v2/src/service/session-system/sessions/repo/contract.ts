@@ -151,6 +151,8 @@ export interface SessionRecord {
   readonly titleReviewAttempts?: number;
   readonly parentSessionId?: string | null;
   readonly visibility?: SessionVisibility;
+  /** Set only when startup stale-empty sweep hid a visible conversation; cleared on reopen. */
+  readonly staleEmptyHidden?: true;
   readonly purpose?: string;
   readonly originCronId?: string;
   /** Mini App that owns this hidden Agent session; immutable after create. */
@@ -555,12 +557,17 @@ export interface SessionRepository {
     projectIds: readonly number[],
     options?: SessionProjectPreviewOptions,
   ): Promise<ReadonlyMap<number, SessionPage>>;
+  close?(): Promise<void>;
 }
 
 export interface SessionRepositoryOptions {
   readonly agentInternalWorkspaceDir?: (agentName: string) => string;
   readonly db: AppDb;
   readonly nowMs?: () => number;
+  /** Optional path to the on-disk SQLite file so slow content searches run in a read-only Worker. */
+  readonly readonlyDatabasePath?: string;
+  /** Optional native SQLite module override directory or entry path. */
+  readonly sqlite3ModulePath?: string;
 }
 
 export class SessionUniqueViolation extends Error {

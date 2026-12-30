@@ -26,6 +26,51 @@ import { joinUserPrompt } from './prompt.js';
 type PiAgentMessage = NonNullable<RunTurnInput['history']>[number];
 const MAX_PLUGIN_STOP_CONTINUATIONS = 8;
 
+type ReconcileSteeringFn = (
+  message: AgentHostSteeringMessage,
+) => AgentHostSteeringMessage | undefined | Promise<AgentHostSteeringMessage | undefined>;
+
+async function reconcileSteeringBatchClaim(
+  claim: AgentHostSteeringMessage,
+  batchMembers: readonly AgentHostSteeringMessage[],
+  reconcile: ReconcileSteeringFn,
+): Promise<AgentHostSteeringMessage | undefined> {
+  const nextMembers: AgentHostSteeringMessage[] = [];
+  for (const member of batchMembers) {
+    const reconciled = await reconcile(member);
+    if (reconciled) nextMembers.push(reconciled);
+  }
+  if (nextMembers.length === 0) return undefined;
+  const unchanged =
+    nextMembers.length === batchMembers.length &&
+    nextMembers.every((member, index) => member === batchMembers[index]);
+  return unchanged ? claim : { ...claim, batchMembers: nextMembers };
+}
+
+async function drainReconciledSteeringClaims(
+  control: LocalTurnExecutionInput['control'],
+  reconcile?: ReconcileSteeringFn,
+): Promise<readonly AgentHostSteeringMessage[]> {
+  const rawClaims = await control.drainSteering();
+  if (!reconcile || rawClaims.length === 0) return rawClaims;
+  const claims: AgentHostSteeringMessage[] = [];
+  const supersededClaims: AgentHostSteeringMessage[] = [];
+  try {
+    for (const claim of rawClaims) {
+      const reconciled = claim.batchMembers
+        ? await reconcileSteeringBatchClaim(claim, claim.batchMembers, reconcile)
+        : await reconcile(claim);
+      if (reconciled) claims.push(reconciled);
+      else supersededClaims.push(claim);
+    }
+  } catch (error) {
+    await control.restoreSteering(rawClaims);
+    throw error;
+  }
+  if (supersededClaims.length > 0) await control.ackSteering(supersededClaims);
+  return claims;
+}
+
 /**
  * Wait for the Turn's own background shell only at a natural exit with
  * nothing else to run; never once the Turn's work is closed.
@@ -43,10 +88,29 @@ export function waitsForChildBash(
   );
 }
 
+// Match the queue's batch rule: the last explicit choice wins. Desktop model
+// selections are usually stored on the session instead of sent with the text.
+function desktopSteeringModel(messages: readonly AgentHostSteeringMessage[]) {
+  let desktop = false;
+  let selection: AgentHostSteeringMessage['requeueModel'];
+  for (const message of messages) {
+    if (!isUserSteeringProducer(message.producerId) || message.producerId === 'miniapp-steer')
+      continue;
+    desktop = true;
+    selection = message.requeueModel ?? message.message.model ?? selection;
+  }
+  return desktop ? { selection } : undefined;
+}
+
 export function createContinuationControl(
   input: Pick<
     LocalTurnExecutionInput,
-    'lease' | 'control' | 'registerCanonicalUserMessageIds' | 'pluginHooks' | 'session'
+    | 'lease'
+    | 'control'
+    | 'registerCanonicalUserMessageIds'
+    | 'pluginHooks'
+    | 'session'
+    | 'steeringModelChanged'
   >,
   prepare: (input: AgentHostSteeringMessage) => Promise<PreparedSteeringUserMessage>,
   onConsumed: LocalRuntimeTurnExecutorOptions<
@@ -67,6 +131,9 @@ export function createContinuationControl(
      */
     readonly recallPointers?: RecallPointers;
     readonly onAcceptedInput?: (item: AgentHostSteeringMessage | undefined) => void;
+    readonly reconcileSteering?: (
+      message: AgentHostSteeringMessage,
+    ) => AgentHostSteeringMessage | undefined | Promise<AgentHostSteeringMessage | undefined>;
   },
 ): Pick<
   LocalRuntimeTurnRunnerInput,
@@ -77,20 +144,20 @@ export function createContinuationControl(
   // Only Bunny's main conversation answers steering through send_to_user and
   // needs the reminder; elsewhere a steered message stays a plain user message.
   const replyReminder = options.replyToSteeringThroughSendToUser
-    ? 'First use send_to_user to respond naturally to what the user just said, then continue any work that still applies.'
+    ? "First use send_to_user to respond naturally to the user's pending messages (including any earlier unanswered one in this turn unless superseded), then continue any work that still applies."
     : undefined;
   const hookFollowUps: PiAgentMessage[] = [];
   const pluginStopState: PluginStopState = { coordinator, active: false, continuationCount: 0 };
   let stopAfterSteering = false;
   return {
     getSteeringMessages: async (context) => {
-      const claims = await control.drainSteering();
+      const claims = await drainReconciledSteeringClaims(control, options.reconcileSteering);
       const messages = claims.flatMap((message) => message.batchMembers ?? [message]);
       // Exit-boundary rule (immediate-send-steering Decision v2): user
       // steering never extends a finished answer. It stays unconsumed so the
       // close that follows an empty poll requeues it as a fresh query, while
       // non-user producers keep injecting into the current turn.
-      const deferUserProducers = context?.boundary === 'exit';
+      let deferUserProducers = context?.boundary === 'exit';
       const prepared: PiAgentMessage[] = [];
       const replyTargets: ReturnType<typeof toPiUserMessage>[] = [];
       let batched = context?.resendBatch === true;
@@ -178,6 +245,18 @@ export function createContinuationControl(
         }
       };
       try {
+        // A different provider needs fresh credentials, tools and history preparation.
+        // Hand the original claims back through the normal exit path, after tool results.
+        if (!deferUserProducers && input.steeringModelChanged) {
+          const desktop = desktopSteeringModel(messages);
+          if (desktop && (await input.steeringModelChanged(desktop.selection))) {
+            deferUserProducers = true;
+            // Non-user messages still need the running Turn to consume them.
+            stopAfterSteering = messages.every((message) =>
+              isUserSteeringProducer(message.producerId),
+            );
+          }
+        }
         for (const [index, message] of messages.entries()) {
           if (await consumeOne(index, message)) break;
         }

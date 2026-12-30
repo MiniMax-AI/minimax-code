@@ -41,7 +41,11 @@ export class TuiToolProjection {
               existing?.content ?? '',
               existing?.toolPayloadBudget?.contentOriginalBytes,
             )
-          : boundToolText(formatToolValue(toolCall.input));
+          : boundToolText(
+              toolCall.name === 'show_widget'
+                ? formatShowWidgetTextCard(toolCall.input)
+                : formatToolValue(toolCall.input),
+            );
       const detail = mergeToolDetail(
         retainedToolText(existing?.detail ?? '', existing?.toolPayloadBudget?.detailOriginalBytes),
         formatToolResultValue(toolCall.output ?? toolCall.error),
@@ -89,16 +93,14 @@ export class TuiToolProjection {
   }
 
   private placeBeforeQuestion(id: string, turnId: string, timestamp: number): void {
-    const question = this.transcript
-      .snapshot()
-      .find((cell) => cell.kind === 'question' && cell.turnId === turnId);
+    const question = this.transcript.findTurnQuestion(turnId);
     if (question && timestamp < question.createdAtMs) {
       this.transcript.moveBefore(id, question.id);
     }
   }
 }
 
-/** The advisor's model is known only from its result; the call itself takes no input. */
+/** Only the result identifies the advisor model, not the optional question. */
 function resolveToolSummary(toolCall: TuiToolCall): string | undefined {
   return toolCall.advisor?.modelId?.trim() || undefined;
 }
@@ -127,8 +129,20 @@ export function isQuestionnaireTool(name: string): boolean {
   );
 }
 
+/** 终端里不渲染 GenUI 卡片：只显示标题和结论（summary），不显示 HTML 源码。 */
+function formatShowWidgetTextCard(input: unknown): string {
+  const record =
+    input && typeof input === 'object'
+      ? (input as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+  const title = typeof record.title === 'string' ? record.title : '';
+  const summary = typeof record.summary === 'string' ? record.summary : '';
+  return [title, summary].filter(Boolean).join('\n');
+}
+
 function isVisibleTool(name: string): boolean {
   if (isQuestionnaireTool(name)) return false;
+  if (name === 'read_widget_guide') return false;
   return !isTodoWriteTool(name);
 }
 

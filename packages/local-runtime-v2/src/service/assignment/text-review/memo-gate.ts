@@ -118,6 +118,10 @@ export function rememberingAssignmentReviews(gates: AssignmentWriteReviews): {
     cancelReason: of(gates.cancelReason),
     report: of(gates.report),
     verdict: of(gates.verdict),
+    ...(gates.isByokSession ? { isByokSession: gates.isByokSession } : {}),
+    ...(gates.isByokModel ? { isByokModel: gates.isByokModel } : {}),
+    ...(gates.isByokDispatch ? { isByokDispatch: gates.isByokDispatch } : {}),
+    ...(gates.currentRoot ? { currentRoot: gates.currentRoot } : {}),
   };
   // A page refusal can be large. Cache it separately so reads cannot evict refused replies.
   const taskRead = {

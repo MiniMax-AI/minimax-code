@@ -1,9 +1,10 @@
-import { serverOfToolEntry } from './search-index.js';
-import type {
-  ToolAvailabilityNotice,
-  ToolSearchDeviations,
-  ToolSearchWindow,
-  ToolSearchWindowInput,
+import {
+  toolSearchProvenance,
+  type ToolAvailabilityNotice,
+  type ToolSearchDeviations,
+  type ToolSearchProvenance,
+  type ToolSearchWindow,
+  type ToolSearchWindowInput,
 } from './window.js';
 
 /**
@@ -46,8 +47,8 @@ export interface ToolSearchSessionState {
   toldText?: string;
   /** A notice was sent in this Session, or found in its history. */
   everTold: boolean;
-  /** Tools a sent notice announced as added in this window, with their servers; missing ones are unavailable. */
-  readonly addedInWindow: Map<string, string | undefined>;
+  /** Tools a sent notice announced as added in this window, with where they belong; missing ones are unavailable. */
+  readonly addedInWindow: Map<string, ToolSearchProvenance>;
   /** Tools a sent notice announced as changed in this window (kept across forgetting what was told). */
   readonly changedInWindow: Set<string>;
   /** The latest Turn's notice, until a request sends it and after (to re-confirm a retry). */
@@ -68,8 +69,8 @@ interface PendingToolSearchNotice {
   /** The `<tool-availability-update>` text the Turn's user message carries. */
   readonly text: string;
   readonly deviation: ToolSearchDeviations;
-  /** Tools the notice lists as new (outside the window), with their servers. */
-  readonly added: ReadonlyMap<string, string | undefined>;
+  /** Tools the notice lists as new (outside the window), with where they belong. */
+  readonly added: ReadonlyMap<string, ToolSearchProvenance>;
   confirmed: boolean;
 }
 
@@ -151,6 +152,26 @@ function retirePendingNotice(state: ToolSearchSessionState): void {
   state.everTold = true;
 }
 
+/** Peeks the session's state without creating one or moving it in the LRU. */
+export function peekToolSearchSessionState(
+  sessionId: string,
+): ToolSearchSessionState | undefined {
+  return states.get(sessionId);
+}
+
+/** Adopts a restored session state into the process LRU. */
+export function adoptToolSearchSessionState(
+  sessionId: string,
+  restored: ToolSearchSessionState,
+): void {
+  states.delete(sessionId);
+  if (states.size >= MAX_SESSIONS) {
+    const oldest = states.keys().next().value;
+    if (oldest !== undefined) states.delete(oldest);
+  }
+  states.set(sessionId, restored);
+}
+
 /** Drops the session's state; a disposed session starts empty if it ever returns. */
 export function forgetToolSearchSessionState(sessionId: string): void {
   states.delete(sessionId);
@@ -191,7 +212,10 @@ export function commitToolSearchWindow(
         text: notice.text,
         deviation: notice.availability.deviation,
         added: new Map(
-          notice.availability.added.map((entry) => [entry.tool.def.name, serverOfToolEntry(entry)]),
+          notice.availability.added.map((entry) => [
+            entry.tool.def.name,
+            toolSearchProvenance(entry),
+          ]),
         ),
         confirmed: false,
       }
@@ -252,7 +276,7 @@ export function confirmToolSearchAnnouncement(sessionId: string): void {
   state.told = pending.deviation;
   state.toldText = pending.text;
   state.everTold = true;
-  for (const [name, server] of pending.added) state.addedInWindow.set(name, server);
+  for (const [name, provenance] of pending.added) state.addedInWindow.set(name, provenance);
   for (const [name, entry] of pending.deviation) {
     if (entry.status === 'changed') state.changedInWindow.add(name);
   }

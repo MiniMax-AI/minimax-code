@@ -18,15 +18,34 @@ export type WorkingStateCloseReason = (typeof WORKING_STATE_CLOSE_REASONS)[numbe
 /** Who wrote an entry: the front conversation, the compactor, or the user in "近期约定". */
 export type WorkingStateAuthor = 'front' | 'compactor' | 'user';
 /** Who made a change; `system` closes expired entries. */
-export type WorkingStateActor = WorkingStateAuthor | 'system';
+type WorkingStateActor = WorkingStateAuthor | 'system';
+
+/** One recorded ledger change; `operationId` makes a replayed compactor write a no-op. */
+export interface LedgerChange {
+  readonly action: 'add' | 'supersede' | 'close' | 'expire' | 'confirm';
+  readonly actor: WorkingStateActor;
+  readonly nowMs: number;
+  readonly operationId?: string;
+}
 
 /** Closed entries stay in the injected ledger, marked closed, for this long (13.3). */
 export const CLOSED_ENTRY_INJECTION_MS = 7 * 24 * 60 * 60 * 1000;
-/** The global-constraint excerpt appended to a task's execution reminder (13.8). */
-export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 500;
 /**
- * The ledger of a state block without a delivery baseline is cut like the handoff header's,
- * to this many tokens (dogfood fixes spec 8.4).
+ * An active open question or context gap nobody has touched for this long is left out of
+ * what Bunny is given and only counted (13.3); `working_state list` and the settings page
+ * still show it, and the compactor still sees it.
+ */
+export const STALE_OPEN_ENTRY_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The handoff header that opens the current segment: a full block does not repeat it (9.4). */
+export interface WorkingStateHandoff {
+  readonly text: string;
+  readonly atMs: number;
+}
+/** The global + item constraint and correction excerpt appended to a task's execution reminder. */
+export const GLOBAL_CONSTRAINT_EXCERPT_TOKENS = 1_800;
+/**
+ * The minimum ledger budget of a state block without a delivery baseline (dogfood fixes spec 8.4).
  */
 export const FULL_BLOCK_LEDGER_TOKENS = 2_500;
 
@@ -40,7 +59,7 @@ export interface WorkingStateSource {
 export interface WorkingStateEntry {
   readonly id: string;
   readonly kind: WorkingStateKind;
-  /** `global`, or `space:<id>` for a `context_gap`. */
+  /** `global`, or `space:<id>`. */
   readonly scope: string;
   readonly text: string;
   /** `correction` only: the rejected earlier way of doing it. */
@@ -73,10 +92,12 @@ export interface WorkingStateAddInput {
   readonly source?: WorkingStateSource;
 }
 
-/** Replaces an active entry with a new one of the same kind and scope. */
+/** Replaces an active entry with a new one of the same kind (preserving or migrating `scope`). */
 export interface WorkingStateUpdateInput {
   readonly id: string;
   readonly text: string;
+  /** Omitted keeps the active entry's `scope`; `'global'` or `'space:<id>'` moves the replacement. */
+  readonly scope?: string;
   /** `null` clears it; omission keeps the old value. */
   readonly replaces?: string | null;
   readonly expiresAtMs?: number | null;
@@ -173,6 +194,7 @@ export interface WorkingStateDeltaLines {
 export type WorkingStateDb = BunnyDb | BunnyTx;
 
 export interface WorkingStateOptions {
+  readonly onChanged?: (entryId: string, action: LedgerChange['action']) => void;
   /** The Bunny store the ledger lives in. */
   readonly db: BunnyDb;
   /** The shared database: compactor deltas check the source messages they cite there. */

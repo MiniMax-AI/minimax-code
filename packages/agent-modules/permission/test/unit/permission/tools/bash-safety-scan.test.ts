@@ -1,6 +1,43 @@
 import { describe, expect, it } from 'vitest';
 
-import { stripDataHeredocBodies } from '../../../../src/tools/bash-safety-scan.js';
+import {
+  commandHasExecutedHeredocBody,
+  commandHasShellScriptHeredocBody,
+  stripDataHeredocBodies,
+} from '../../../../src/tools/bash-safety-scan.js';
+
+describe('heredoc execution detection', () => {
+  it.each([
+    "bash <<'EOF'",
+    "sh <<'EOF'",
+    "env bash <<'EOF'",
+    "/usr/bin/zsh <<'EOF'",
+    "cat <<'EOF' | sh",
+    "cat <<'EOF' | sudo bash",
+  ])('treats a shell-fed body as both executed code and a shell script: %s', (header) => {
+    expect(commandHasExecutedHeredocBody(header)).toBe(true);
+    expect(commandHasShellScriptHeredocBody(header)).toBe(true);
+  });
+
+  it.each([
+    "python - <<'EOF'",
+    "python3 <<'PY'",
+    "node - <<'EOF'",
+    "ruby <<'RB'",
+    "cat <<'EOF' | python -",
+  ])('treats an interpreter-fed body as executed code but not a shell script: %s', (header) => {
+    expect(commandHasExecutedHeredocBody(header)).toBe(true);
+    expect(commandHasShellScriptHeredocBody(header)).toBe(false);
+  });
+
+  it.each(["cat <<'EOF'", "cat > out.py <<'EOF'", "git commit -F - <<'EOF'"])(
+    'treats a data-only body as neither: %s',
+    (header) => {
+      expect(commandHasExecutedHeredocBody(header)).toBe(false);
+      expect(commandHasShellScriptHeredocBody(header)).toBe(false);
+    },
+  );
+});
 
 describe('stripDataHeredocBodies', () => {
   it('drops a data heredoc body and keeps the next command on its own line', () => {

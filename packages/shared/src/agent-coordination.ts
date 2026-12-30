@@ -47,6 +47,30 @@ export interface AgentCoordinationConfig {
 
 export type AgentCoordinationReminder = 'assignment-snapshot';
 
+/**
+ * Tools a coordinator that declares `blockOperatorTools` never owns: Browser, phone and Computer
+ * Use operation belongs to its delegated work. The tool catalog (harness) and the Skill catalog
+ * (local-runtime-v2) read this one rule, so the two cannot drift apart.
+ */
+export function isOperatorToolName(name: string): boolean {
+  return (
+    name === 'browser' ||
+    name === 'mcp_browser' ||
+    name === 'phone' ||
+    name.startsWith('computer_') ||
+    name.startsWith('mcp__iphone_use__') ||
+    name.startsWith('mcp__android_use__')
+  );
+}
+
+/** The official Browser Use Plugin's host capability, as its Host Binding declares it. */
+export function isBrowserUseHostCapability(capability: {
+  readonly id: string;
+  readonly version: number;
+}): boolean {
+  return capability.id === 'browser.use' && capability.version === 1;
+}
+
 /** Key used for the frozen value inside a Turn's `agent_profile` record. */
 export const AGENT_PROFILE_COORDINATION_KEY = 'coordination';
 

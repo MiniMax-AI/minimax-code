@@ -8,6 +8,7 @@ const MAX_CONTEXT_CHARACTERS = 64 * 1024;
 
 export interface TuiBashFlowOptions {
   readonly transcript: TranscriptStore;
+  readonly dataDir?: string;
   readonly execute?: ExecuteTuiBash;
   readonly onChanged: () => void;
 }
@@ -104,6 +105,7 @@ export class TuiBashFlow {
     try {
       const result = await (this.options.execute ?? executeTuiBash)({
         command: input.command,
+        dataDir: this.options.dataDir,
         cwd,
         signal,
         onOutput: (text) => {

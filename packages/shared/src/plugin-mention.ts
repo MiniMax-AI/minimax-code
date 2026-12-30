@@ -1,3 +1,20 @@
+export {
+  CANVAS_PLUGIN_NAME,
+  CANVAS_HOST_OPERATIONS,
+  CANVAS_LAYER_ACTIONS,
+  isCanvasLayerCommand,
+  type CanvasLayerCommand,
+  isCanvasHostCapability,
+  isCanvasDocumentCapability,
+  isCanvasDocumentAction,
+  type CanvasEditArguments,
+  type CanvasEditCommand,
+  type CanvasStackDirection,
+  type CanvasViewCommand,
+  type CanvasPluginArguments,
+  type CanvasPluginCommand,
+} from './canvas-plugin.js';
+
 /** Durable plugin identity shared by Composer history and Runtime selection. */
 export function buildPluginId(name: string, source: 'official' | 'builtin' | 'local'): string {
   return `${name.trim()}@${source}`;

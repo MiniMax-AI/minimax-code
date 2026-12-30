@@ -2,7 +2,11 @@ import type { ToolDefinition, ToolResult } from '@mavis/agent-core/tools';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 
 import type { BunnyMavisCommandName } from './local-mavis-bunny.js';
-import { BUNNY_MAVIS_COMMAND_SCHEMAS, SPACE_CONTEXT_SUMMARY_MAX } from './local-mavis-bunny.js';
+import {
+  BUNNY_MAVIS_COMMAND_SCHEMAS,
+  bunnyCommandCallerRefusal,
+  SPACE_CONTEXT_SUMMARY_MAX,
+} from './local-mavis-bunny.js';
 import { BUNNY_MAVIS_COMMAND_DOCS, mavisRecoveryInstruction } from './local-mavis-commands.js';
 import { describeProperties } from './local-mavis-schema-docs.js';
 import { zodToJsonSchema } from './local-mavis-ptc.js';
@@ -53,7 +57,8 @@ const SPACE_ID = 'Space ID returned by bunny_task_space_list.';
 const GOAL = 'Space goal, also written to <goal> in context.md.';
 const PROJECTS = 'Associated projects from project_list.';
 /** How a space is named: the same rule the system prompt's <naming> spells out. */
-const NAMING = 'Use a noun phrase naming the subject and, if needed, the kind of work. See <naming>.';
+const NAMING =
+  'Use a noun phrase naming the subject and, if needed, the kind of work. See <naming>.';
 
 /** Every coordinator operation, in the order the coordinator reads them. */
 export const BUNNY_SPACE_TOOL_SPECS: readonly BunnySpaceToolSpec[] = [
@@ -67,7 +72,80 @@ export const BUNNY_SPACE_TOOL_SPECS: readonly BunnySpaceToolSpec[] = [
   {
     name: 'bunny_task_space_update',
     command: 'space update',
-    fields: { space_id: SPACE_ID, name: `Space name after renaming. ${NAMING}`, goal: GOAL, projects: PROJECTS },
+    fields: {
+      space_id: SPACE_ID,
+      name: `Space name after renaming. ${NAMING}`,
+      goal: GOAL,
+      projects: PROJECTS,
+    },
+  },
+  {
+    name: 'bunny_task_space_delete',
+    command: 'space delete',
+    fields: {
+      space_id:
+        'Active space ID to archive in place. Use only when explicitly instructed by the user.',
+    },
+  },
+  {
+    name: 'bunny_task_space_merge',
+    command: 'space merge',
+    fields: {
+      source_space_ids: 'One or more active source space IDs to merge and archive.',
+      target_space_id:
+        'Active target space ID that receives all migrated tasks, linked chats, materials and schedules.',
+      name: `Optional new space name for the target space. ${NAMING}`,
+      goal: 'Optional updated goal for the target space.',
+      projects:
+        'Optional explicit projects override; omit to take the deduplicated union of target and source projects.',
+    },
+  },
+  {
+    name: 'bunny_task_space_split',
+    command: 'space split',
+    fields: {
+      source_space_id: 'Active source space ID to split from.',
+      targets: `One or more new target spaces to create, each naming its own name (${NAMING}) and optional goal, projects, session_ids and import_ids.`,
+      source_name: `Optional updated Space name when retaining the source space. ${NAMING}`,
+      source_goal: 'Optional updated goal when retaining the source space.',
+      delete_source:
+        'When true, archives the source space after migrating allocated items (refused if unfinished tasks remain unallocated). Defaults to false.',
+    },
+  },
+  {
+    name: 'bunny_task_space_move_task',
+    command: 'space move task',
+    fields: {
+      target_space_id: 'Active target space ID to move the dispatched tasks into.',
+      session_ids:
+        'One or more dispatched task session IDs (mvs_...). For ordinary conversations use bunny_task_space_link_session.',
+    },
+  },
+  {
+    name: 'bunny_task_space_link_session',
+    command: 'space link session',
+    fields: {
+      space_id: 'Active target space ID to link or rebind the ordinary conversation to.',
+      session_id: 'Local visible ordinary conversation session ID (mvs_...).',
+    },
+  },
+  {
+    name: 'bunny_task_space_unlink_session',
+    command: 'space unlink session',
+    fields: {
+      session_id: 'Linked ordinary conversation session ID (mvs_...) to unlink.',
+      space_id: 'Optional active space ID to assert current ownership before unlinking.',
+    },
+  },
+  {
+    name: 'bunny_task_space_ledger_read',
+    command: 'space ledger read',
+    fields: {
+      space_id: SPACE_ID,
+      limit: 'Maximum number of ledger entries per page (1-100, default 20).',
+      cursor:
+        'Pagination cursor returned as nextCursor by a previous bunny_task_space_ledger_read call.',
+    },
   },
   {
     name: 'bunny_task_space_context_read',
@@ -98,6 +176,15 @@ export const BUNNY_SPACE_TOOL_SPECS: readonly BunnySpaceToolSpec[] = [
 export const BUNNY_SPACE_TOOL_NAMES: readonly string[] = BUNNY_SPACE_TOOL_SPECS.map(
   (spec) => spec.name,
 );
+
+const NON_COORDINATOR_REFUSAL_BY_TOOL: ReadonlyMap<string, string> = new Map(
+  BUNNY_SPACE_TOOL_SPECS.map((spec) => [spec.name, bunnyCommandCallerRefusal(spec.command)]),
+);
+
+/** Coordinator permission refusal for a Bunny tool, mapped by its command; undefined for non-Bunny tools. */
+export function nonCoordinatorBunnyToolRefusal(toolName: string): string | undefined {
+  return NON_COORDINATOR_REFUSAL_BY_TOOL.get(toolName);
+}
 
 /** The tool that replaced a coordinator operation; undefined for any other command. */
 export function bunnySpaceToolForCommand(command: unknown): BunnySpaceToolSpec | undefined {

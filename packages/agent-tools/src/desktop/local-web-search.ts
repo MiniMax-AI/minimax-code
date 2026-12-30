@@ -5,7 +5,11 @@ import {
   withProgrammaticResult,
 } from '@mavis/agent-core/tools';
 
-import { WebSearchToolDef, type WebSearchInput } from '../shared/web-search.js';
+import {
+  isSearchPayloadError,
+  WebSearchToolDef,
+  type WebSearchInput,
+} from '../shared/web-search.js';
 import type { LocalRuntimeToolContext, LocalWebSearchAdapter } from './types.js';
 import { withDesktopCompletenessReport } from './ptc-result-projection.js';
 
@@ -64,12 +68,7 @@ function wrapLegacyMatrixMcpResult(result: ToolResult): ToolResult {
  * and its `results`, so only an explicit error code with nothing found counts;
  * a payload without a numeric `code` stays a normal result.
  */
-function isSearchPayloadError(payload: unknown): boolean {
-  if (typeof payload !== 'object' || payload === null) return false;
-  const { code, results } = payload as { code?: unknown; results?: unknown };
-  if (typeof code !== 'number' || code < 400) return false;
-  return !Array.isArray(results) || results.length === 0;
-}
+
 
 function wrapLegacyMatrixMcpError(error: unknown): ToolResult {
   const text = `Matrix MCP tool failed: ${error instanceof Error ? error.message : String(error)}`;

@@ -62,6 +62,11 @@ export interface UserStopCascadeDependencies {
    * through its "background work" gate and start a fresh Turn immediately.
    */
   readonly pauseActiveGoal?: (sessionId: string) => Promise<void>;
+  /** Cancels pending self_reminder timers for a stopped root Session (best-effort). */
+  readonly cancelSelfReminders?: (
+    sessionId: string,
+    options?: { readonly createdBeforeMs?: number },
+  ) => Promise<void>;
   /**
    * Reads the user-stop switches from config.yaml. Called once per stop, in
    * `begin`. Defaults to `readConversationStopConfig`: the file at
@@ -112,6 +117,76 @@ interface UserStopCascadeHandle {
 
 export interface UserStopCascade {
   begin(sessionId: string): UserStopCascadeHandle | undefined;
+  hasActiveBackgroundWork(sessionId: string, turnId: string): Promise<boolean>;
+}
+
+/**
+ * Stops in-flight background work owned by a Session that just committed `archived: true`.
+ * Runs detached with the same serialized per-Session cascade and delivery-suppression window
+ * as a user stop, using `reason: 'owner_close'` so archiving never blocks on hung child work.
+ */
+export function stopArchivedSessionBackgroundWork(
+  deps: Pick<UserStopCascadeDependencies, 'host' | 'readStopPolicy'>,
+  sessionId: string,
+): void {
+  const { host } = deps;
+  let window: UserStopWindowHandle | undefined;
+  try {
+    const boundaryMs = host.nowMs();
+    const policy = readUserStopPolicy(deps.readStopPolicy ?? readConversationStopConfig, sessionId);
+    if (!isCascadeDisabledByPolicy(policy)) {
+      window = openUserStopWindow(host, sessionId, boundaryMs);
+    }
+    const scope = settleScope(resolveUserStopScope(host, sessionId), {
+      sessionId,
+      policy,
+      window,
+    });
+    if (!window) {
+      settleInBackground(
+        (async () => {
+          const resolved = await scope;
+          log('user_stop_cascade_completed', {
+            sessionId,
+            targetCount: 0,
+            abortStatus: 'not-running',
+            reason: 'owner_close',
+            disabledByConfig: true,
+            ...(resolved === 'root' ? {} : { scope: resolved }),
+          });
+        })(),
+      );
+      return;
+    }
+    const openedWindow = window;
+    const { settled, queued } = runSerializedUserStop(host, sessionId, () =>
+      completeScopedCascade({
+        deps,
+        sessionId,
+        boundaryMs,
+        window: openedWindow,
+        result: { status: 'not-running' },
+        policy,
+        scope,
+        reason: 'owner_close',
+      }),
+    );
+    if (queued) log('user_stop_cascade_queued', { sessionId, boundaryMs, reason: 'owner_close' });
+    settleInBackground(
+      (async () => {
+        try {
+          await settled;
+        } catch (error) {
+          log('user_stop_cascade_flight_failed', { sessionId, error: errorMessage(error) });
+        } finally {
+          openedWindow.close();
+        }
+      })(),
+    );
+  } catch (error) {
+    window?.close('cancelled');
+    log('user_stop_cascade_begin_failed', { sessionId, error: errorMessage(error) });
+  }
 }
 
 export function createUserStopCascade(deps: UserStopCascadeDependencies): UserStopCascade {
@@ -143,6 +218,41 @@ export function createUserStopCascade(deps: UserStopCascadeDependencies): UserSt
         window?.close('cancelled');
         log('user_stop_cascade_begin_failed', { sessionId, error: errorMessage(error) });
         return undefined;
+      }
+    },
+    hasActiveBackgroundWork: async (sessionId, turnId) => {
+      try {
+        const policy = readUserStopPolicy(
+          deps.readStopPolicy ?? readConversationStopConfig,
+          sessionId,
+        );
+        if (isCascadeDisabledByPolicy(policy)) return false;
+        if ((await resolveUserStopScope(host, sessionId)) !== 'root') return false;
+        const { items } = await host.backgroundTaskService.list({
+          ownerSessionId: sessionId,
+          statuses: ['queued', 'running', 'stopping'],
+          limit: 64,
+        });
+        return items.some((task) => {
+          if (task.ownerSessionId !== sessionId) return false;
+          if (task.kind === 'subagent' && task.metadata?.['executionMode'] === 'foreground')
+            return false;
+          const allowed = task.kind === 'subagent' ? policy.stopSubAgent : policy.stopAsyncBash;
+          if (!allowed) return false;
+          const parentTurnId =
+            typeof task.metadata?.['parentTurnId'] === 'string' &&
+            task.metadata['parentTurnId'].trim().length > 0
+              ? task.metadata['parentTurnId']
+              : undefined;
+          return !parentTurnId || parentTurnId === turnId;
+        });
+      } catch (error) {
+        log('user_stop_cascade_active_check_failed', {
+          sessionId,
+          turnId,
+          error: errorMessage(error),
+        });
+        return false;
       }
     },
   };
@@ -219,9 +329,15 @@ function createCascadeHandle(
         return acceptance;
       }
       log('user_stop_cascade_accepted', { sessionId, how });
-      // `pauseGoal` swallows and logs its own failure, so this never rejects.
+      // Capture the stop boundary before awaiting async scope/Goal pause so a newly admitted
+      // turn cannot have its fresh self_reminder cancelled by a stale stop request.
+      const reminderCutoffMs = boundary?.ms ?? host.nowMs();
+      // `pauseGoal` and `cancelSelfReminders` swallow/log their own failure, so this never rejects.
       acceptance = (async () => {
-        if ((await scope) === 'root') await pauseGoal(deps, sessionId);
+        if ((await scope) === 'root') {
+          await pauseGoal(deps, sessionId);
+          await cancelPendingSelfReminders(deps, sessionId, boundary?.ms ?? reminderCutoffMs);
+        }
       })();
       return acceptance;
     },
@@ -352,6 +468,7 @@ async function completeScopedCascade(input: {
   readonly result: UserStopAbortResult;
   readonly policy: CascadeKindPolicy;
   readonly scope: Promise<UserStopScope>;
+  readonly reason?: 'owner_abort' | 'owner_close';
 }): Promise<void> {
   const scope = await input.scope;
   if (scope !== 'root') {
@@ -359,6 +476,7 @@ async function completeScopedCascade(input: {
       sessionId: input.sessionId,
       targetCount: 0,
       abortStatus: input.result.status,
+      ...(input.reason ? { reason: input.reason } : {}),
       scope,
       ...(input.result.turnId ? { turnId: input.result.turnId } : {}),
     });
@@ -378,6 +496,26 @@ async function pauseGoal(deps: UserStopCascadeDependencies, sessionId: string): 
   }
 }
 
+async function cancelPendingSelfReminders(
+  deps: UserStopCascadeDependencies,
+  sessionId: string,
+  createdBeforeMs?: number,
+): Promise<void> {
+  if (!deps.cancelSelfReminders) return;
+  try {
+    await deps.cancelSelfReminders(
+      sessionId,
+      createdBeforeMs !== undefined ? { createdBeforeMs } : undefined,
+    );
+  } catch (error) {
+    // Best-effort cleanup of pending self_reminder alarms when the user stops a Session.
+    log('user_stop_cascade_self_reminder_cancel_failed', {
+      sessionId,
+      error: errorMessage(error),
+    });
+  }
+}
+
 async function completeCascade(input: {
   readonly deps: UserStopCascadeDependencies;
   readonly sessionId: string;
@@ -386,13 +524,15 @@ async function completeCascade(input: {
   readonly result: UserStopAbortResult;
   /** The switches `begin` read for this stop; applied to the root sweep only. */
   readonly policy: CascadeKindPolicy;
+  readonly reason?: 'owner_abort' | 'owner_close';
 }): Promise<void> {
-  const { deps, sessionId, boundaryMs, window, result, policy } = input;
+  const { deps, sessionId, boundaryMs, window, result, policy, reason = 'owner_abort' } = input;
   let targets: StoppedTaskRecord[] = [];
   log('user_stop_cascade_started', {
     sessionId,
     boundaryMs,
     abortStatus: result.status,
+    reason,
     ...(result.turnId ? { turnId: result.turnId } : {}),
   });
   try {
@@ -400,7 +540,7 @@ async function completeCascade(input: {
       stopSessionBackgroundWork({
         host: deps.host,
         sessionId,
-        reason: 'owner_abort',
+        reason,
         boundaryMs,
         rootPolicy: policy,
         ctx: {

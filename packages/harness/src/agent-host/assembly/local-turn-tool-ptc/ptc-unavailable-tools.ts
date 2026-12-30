@@ -35,6 +35,50 @@ export const PTC_MCP_INVOKE_UNAVAILABLE_MESSAGE = [
   'A tool found through tool_search is called inside run_code under its own name: await tools["<tool_name>"](args).',
 ].join(' ');
 
+/**
+ * What a top-level call of a run_code child reads: the call did not run, where the name does
+ * run, and — for `read` — where the file text is, the mistake the native tool's `output`
+ * caused when a model wrote line numbers back into a file.
+ */
+export function ptcHiddenToolRefusalText(toolName: string): string {
+  return [
+    `${toolName} is not a top-level tool in this turn, so this call did not run.`,
+    toolName === 'bash'
+      ? 'Call it inside run_code instead: await tools.bash({ command: ... }).'
+      : `Call it inside run_code instead: await tools[${JSON.stringify(toolName)}]({ ... }).`,
+    ...(toolName === 'read'
+      ? ['The file text is in r.data.content; r.output carries line numbers.']
+      : []),
+    'Put your next tool calls in one run_code program.',
+  ].join(' ');
+}
+
+/**
+ * The answer to a top-level call of one run_code child. The catalog is the only place that
+ * says which names a Turn offers, so a call to one it omits runs nothing and says so; running
+ * it as the native tool instead made an invalid call succeed, and the successes it left in the
+ * context outweighed any later reminder to use run_code.
+ *
+ * Its schema is the permissive one below, so gateway-typed arguments (a number sent as a
+ * string, an array sent as `{"item": [...]}`) still reach this answer instead of a schema
+ * error, and no argument repair is needed to read it.
+ */
+export function ptcHiddenToolRefusalTool(toolName: string): RuntimeTool {
+  const text = ptcHiddenToolRefusalText(toolName);
+  return refusalTool({
+    name: toolName,
+    event: 'ptc hidden tool refused',
+    result: () => ({
+      tool_name: toolName,
+      text,
+      content: [{ type: 'text', text }],
+      isError: true,
+      // The metric label and the failure log read the bounded code from here.
+      details: { ok: false, errorCode: 'INVALID_ARGUMENT' },
+    }),
+  });
+}
+
 /** The hidden child and the missing-tool answer for an `mcp_invoke` call. */
 export function ptcMcpInvokeRefusalTool(): RuntimeTool {
   const text = PTC_MCP_INVOKE_UNAVAILABLE_MESSAGE;
@@ -77,6 +121,7 @@ function refusalTool(input: {
   readonly result: () => ToolResult;
 }): RuntimeTool {
   return {
+    answersWithoutRunning: true,
     def: {
       name: input.name,
       description: `Refuses a ${input.name} call this turn cannot serve.`,

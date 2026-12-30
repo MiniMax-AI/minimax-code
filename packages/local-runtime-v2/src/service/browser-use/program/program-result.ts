@@ -1,9 +1,18 @@
 import type { ToolResult, ToolResultContent } from '@mavis/agent-core/tools';
-import { BROWSER_PROGRAM_MAX_TIMEOUT_MS } from '@mavis/agent-tools/desktop';
+import {
+  BROWSER_PROGRAM_INPUT_OPS,
+  BROWSER_PROGRAM_MAX_OPS,
+  BROWSER_PROGRAM_MAX_TIMEOUT_MS,
+} from '@mavis/agent-tools/desktop';
 
 import type { BrowserProgramFailure } from './worker-protocol.js';
 
 const MAX_LISTED_WRITES = 30;
+/**
+ * Steps and writes the structured result carries: as many as the page-op
+ * limit allows, so only keyboard and mouse loops (a game) are cut.
+ */
+const MAX_REPORTED_STEPS = BROWSER_PROGRAM_MAX_OPS;
 const MAX_STEP_URL_CHARS = 200;
 const MAX_RETURN_TEXT_BYTES = 64 * 1024;
 
@@ -54,6 +63,13 @@ export interface BrowserProgramStep {
   readonly leaseReturnedTo?: number;
 }
 
+/** Why a program's `state` was not saved: too large (`bytes` over `limitBytes`), or not JSON. */
+export interface BrowserProgramStateNotSaved {
+  readonly reason: string;
+  readonly bytes?: number;
+  readonly limitBytes?: number;
+}
+
 /** What a finished (or stopped) program reports back to the model. */
 export interface BrowserProgramReport {
   readonly ok: boolean;
@@ -67,6 +83,8 @@ export interface BrowserProgramReport {
   readonly refusedOps: number;
   /** The page-operation limit this program ran under. */
   readonly opLimit: number;
+  /** The keyboard and mouse operation limit (BROWSER_PROGRAM_INPUT_OPS). */
+  readonly inputOpLimit: number;
   /** The time limit this program ran under. */
   readonly timeoutMs: number;
   readonly wallMs: number;
@@ -76,6 +94,12 @@ export interface BrowserProgramReport {
   readonly console: string;
   readonly consoleTruncated: boolean;
   readonly stateNote?: string;
+  /** Keys and buttons the program left down, lifted when it ended. */
+  readonly autoReleased?: readonly string[];
+  /** Held input that could not be lifted. */
+  readonly releaseNote?: string;
+  /** The program's `state` was not saved; the next program starts with an empty one. */
+  readonly stateNotSaved?: BrowserProgramStateNotSaved;
   readonly media: readonly ToolResultContent[];
 }
 
@@ -250,8 +274,17 @@ function returnText(valueJson: string | undefined): string {
 
 const NAVIGATION_OPS: Readonly<Record<string, true>> = { goto: true, back: true, reload: true };
 
+/** The held-input limit line, when that limit stopped the program. */
+function inputOpLimitLine(report: BrowserProgramReport): string | undefined {
+  const inputOps = report.steps.filter((step) => BROWSER_PROGRAM_INPUT_OPS[step.op] === true);
+  if (inputOps.length < report.inputOpLimit) return undefined;
+  return `The program reached its limit of ${report.inputOpLimit} input operations (keyboard and mouse down, up, move, wheel): ${report.refusedOps} later call(s) threw BROWSER_OP_LIMIT, so its return value is not used${report.stopNote ? '' : '; what it put in state is kept'}. Split a long play session into several programs that continue from state.`;
+}
+
 /** What a program stopped at its op limit had done, and how to do it in fewer operations. */
 function opLimitLine(report: BrowserProgramReport, writes: number): string {
+  const input = inputOpLimitLine(report);
+  if (input) return input;
   const counts = new Map<string, number>();
   let navigations = 0;
   for (const step of report.steps) {
@@ -289,6 +322,8 @@ const PAGE_WRITE_OPS: Readonly<Record<string, true>> = {
   press: true,
   selectOption: true,
   evaluate: true,
+  keyDown: true,
+  mouseDown: true,
 };
 const UNFINISHED_OUTCOME = 'did not finish, outcome unknown';
 
@@ -346,6 +381,12 @@ function reportLines(
   lines.push(...writesLines(writes, unfinishedWrites, failed, multiTab));
   lines.push(...runNotes(report, writes.length));
   if (report.stateNote) lines.push(report.stateNote);
+  if (report.autoReleased) {
+    lines.push(
+      `Released when the program ended (it was still holding them): ${report.autoReleased.join(', ')}.`,
+    );
+  }
+  if (report.releaseNote) lines.push(report.releaseNote);
   if (report.console) {
     lines.push(
       `console:\n${report.console}${report.consoleTruncated ? '\n[console output cut]' : ''}`,
@@ -441,7 +482,8 @@ export function browserProgramToolResult(report: BrowserProgramReport): ToolResu
         writes: writes.length,
         ...(failure ? { failure } : {}),
         ...(report.unfinishedOps.length > 0 ? { unfinishedOps: report.unfinishedOps } : {}),
-        steps: report.steps,
+        steps: report.steps.slice(0, MAX_REPORTED_STEPS),
+        ...omitted('stepsOmitted', report.steps.length),
       },
     },
     // What a run_code caller reads as `r.data`: the program's return value
@@ -453,7 +495,7 @@ export function browserProgramToolResult(report: BrowserProgramReport): ToolResu
         ...value,
         ops: report.steps.length,
         writes: [
-          ...writes.map((step) => ({
+          ...writes.slice(0, MAX_REPORTED_STEPS).map((step) => ({
             op: step.op,
             ...(step.target ? { target: step.target } : {}),
             ...(step.tabId === undefined ? {} : { tabId: step.tabId }),
@@ -461,11 +503,27 @@ export function browserProgramToolResult(report: BrowserProgramReport): ToolResu
           })),
           ...unfinishedWrites.map((op) => ({ op, outcome: UNFINISHED_OUTCOME })),
         ],
+        ...omitted('writesOmitted', writes.length),
         ...(failure ? { failure: { ...failure, message: failureLine(report) } } : {}),
-        ...(report.stopNote ? { stopNote: report.stopNote } : {}),
-        ...(report.stateNote ? { stateNote: report.stateNote } : {}),
+        ...programNotes(report),
       },
     },
+  };
+}
+
+/** `{ [key]: n }` for the entries past MAX_REPORTED_STEPS (a long play loop), else nothing. */
+function omitted(key: string, count: number): Record<string, number> {
+  return count > MAX_REPORTED_STEPS ? { [key]: count - MAX_REPORTED_STEPS } : {};
+}
+
+/** The notes a run_code caller reads beside the value: stop, state and input release. */
+function programNotes(report: BrowserProgramReport): Record<string, unknown> {
+  return {
+    ...(report.stopNote ? { stopNote: report.stopNote } : {}),
+    ...(report.stateNote ? { stateNote: report.stateNote } : {}),
+    ...(report.stateNotSaved ? { stateNotSaved: report.stateNotSaved } : {}),
+    ...(report.autoReleased ? { autoReleased: report.autoReleased } : {}),
+    ...(report.releaseNote ? { releaseNote: report.releaseNote } : {}),
   };
 }
 

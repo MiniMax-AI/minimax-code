@@ -28,9 +28,8 @@ type LocalCompactorConstructorArgs = ConstructorParameters<typeof LocalContextCo
 function localCompactor(
   checkpointState: LocalCompactorConstructorArgs[0] = undefined,
   logger: LocalCompactorConstructorArgs[1] = undefined,
-  promptSnapshots: LocalCompactorConstructorArgs[2] = undefined,
 ) {
-  return new LocalContextCompactor(checkpointState, logger, promptSnapshots);
+  return new LocalContextCompactor(checkpointState, logger);
 }
 
 describe('SideChat manual checkpoint', () => {
@@ -58,7 +57,7 @@ describe('SideChat manual checkpoint', () => {
     const reminder = vi.fn((sessionId: string, timestamp: number) =>
       sessionId === 'side' && active ? createSideChatModeMessage(timestamp) : undefined,
     );
-    const compactor = new LocalContextCompactor(undefined, undefined, undefined, {
+    const compactor = new LocalContextCompactor(undefined, undefined, {
       reminder,
       projectRequestMessages: (input) => input.filter((message) => !isSideChatModeMessage(message)),
     });

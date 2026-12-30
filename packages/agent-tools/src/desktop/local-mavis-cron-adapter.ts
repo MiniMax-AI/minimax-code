@@ -7,6 +7,7 @@ import {
 
 import type {
   LocalMavisCronAdapter,
+  LocalMavisCronExecutionConfig,
   LocalMavisCronCreationSessionTarget,
   LocalMavisCronRun,
   LocalMavisCronSessionTarget,
@@ -43,7 +44,7 @@ interface CronSessionTarget {
   readonly sessionId?: string;
 }
 
-interface CronDefinition {
+interface CronDefinition extends LocalMavisCronExecutionConfig {
   readonly cronId: string;
   readonly name: string;
   readonly agentName: string;
@@ -109,7 +110,7 @@ export interface CronV2GeneratedClient {
     options?: CronClientCallOptions,
   ): Promise<{ definition: CronDefinition }>;
   createCronDefinition(
-    request: {
+    request: LocalMavisCronExecutionConfig & {
       name: string;
       agentName: string;
       schedule: CronSchedule;
@@ -122,8 +123,9 @@ export interface CronV2GeneratedClient {
     options?: CronClientCallOptions,
   ): Promise<{ definition: CronDefinition }>;
   updateCronDefinition(
-    request: {
+    request: LocalMavisCronExecutionConfig & {
       cronId: string;
+      name?: string;
       schedule?: CronSchedule;
       prompt?: string;
       enabled?: boolean;
@@ -255,6 +257,7 @@ export function createLocalMavisCronAdapter(
       const resp = await client.createCronDefinition(
         {
           name: req.cronName,
+          ...executionConfig(req),
           agentName: req.agentName,
           schedule: recurringSchedule(req.schedule, req.timezone),
           prompt: req.prompt,
@@ -281,6 +284,7 @@ export function createLocalMavisCronAdapter(
         {
           name,
           agentName,
+          ...executionConfig(req),
           schedule: recurringSchedule(everyToCronExpression(req.every), req.timezone),
           prompt: appendQuietOnSkipPromptSuffix(req.prompt, req.quietOnSkip ?? true),
           sessionTarget: { mode: CronSessionTargetMode.SessionId, sessionId: req.sessionId },
@@ -308,6 +312,7 @@ export function createLocalMavisCronAdapter(
       const resp = await client.createCronDefinition(
         {
           name: req.cronName?.trim() || onceName(),
+          ...executionConfig(req),
           agentName: req.agentName,
           schedule: { kind: CronScheduleKind.Once, runAtMs },
           prompt: req.prompt,
@@ -322,7 +327,10 @@ export function createLocalMavisCronAdapter(
         agentName: definition.agentName,
         cronName: definition.name,
         runAtMs: definition.schedule.runAtMs ?? runAtMs,
-        ...(definition.sessionTarget.mode === CronSessionTargetMode.SessionId
+        // A once task created with a dedicated conversation has no real target
+        // until its first run, so the top-level id is only present once bound.
+        ...(definition.sessionTarget.mode === CronSessionTargetMode.SessionId &&
+        definition.sessionTarget.sessionId?.trim()
           ? { sessionId: requireSessionTargetId(definition.sessionTarget) }
           : {}),
         task: toCronTask(definition),
@@ -336,6 +344,8 @@ export function createLocalMavisCronAdapter(
       const resp = await client.updateCronDefinition(
         {
           cronId: req.cronId,
+          ...(req.cronName === undefined ? {} : { name: req.cronName }),
+          ...executionConfig(req),
           ...(req.schedule === undefined
             ? {}
             : { schedule: recurringSchedule(req.schedule, req.timezone) }),
@@ -502,6 +512,7 @@ function toCronTask(definition: CronDefinition): LocalMavisCronTask {
   const once = definition.schedule.kind === CronScheduleKind.Once;
   return {
     cronId: definition.cronId,
+    ...executionConfig(definition),
     cronName: definition.name,
     agentName: definition.agentName,
     scheduleType: once ? 'once' : 'cron',
@@ -514,15 +525,30 @@ function toCronTask(definition: CronDefinition): LocalMavisCronTask {
       : { timezone: definition.schedule.timezone }),
     enabled: definition.enabled,
     prompt: definition.prompt,
-    session:
-      definition.sessionTarget.mode === CronSessionTargetMode.New
-        ? { mode: 'new' }
-        : { mode: 'sessionId', sessionId: requireSessionTargetId(definition.sessionTarget) },
+    session: toCronSessionTarget(definition.sessionTarget),
     ...(definition.project ? { project: definition.project } : {}),
     ...(definition.model ? { model: definition.model } : {}),
     ...(definition.nextRunAt === undefined ? {} : { nextRun: definition.nextRunAt }),
     status: definitionStatus(definition),
   };
+}
+
+function executionConfig(input: LocalMavisCronExecutionConfig): LocalMavisCronExecutionConfig {
+  return {
+    ...(input.project === undefined ? {} : { project: input.project }),
+    ...(input.model === undefined ? {} : { model: input.model }),
+  };
+}
+
+/**
+ * 读取路径忠实映射定义。`sessionId` 模式在首次执行绑定前没有真实 ID，
+ * 此时按 pending 形态返回；绑定后自然带回真实 ID。自提醒等必须拿到真实 ID
+ * 的写入路径继续使用 `requireSessionTargetId()`。
+ */
+function toCronSessionTarget(target: CronSessionTarget): LocalMavisCronCreationSessionTarget {
+  if (target.mode === CronSessionTargetMode.New) return { mode: 'new' };
+  const sessionId = target.sessionId?.trim();
+  return { mode: 'sessionId', ...(sessionId ? { sessionId } : {}) };
 }
 
 function requireSessionTargetId(target: CronSessionTarget): string {

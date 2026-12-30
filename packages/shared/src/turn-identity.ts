@@ -1,4 +1,5 @@
 export const INTERNAL_TURN_ID_PREFIX = 'mavis-internal:';
+export const COMPACT_PLUGIN_PREPARATION_TURN_ID_PREFIX = 'mavis-pp:';
 
 const LEGACY_SERVER_OWNED_TURN_ID_PREFIXES = [
   'plan-enter:',
@@ -14,6 +15,7 @@ export function createInternalTurnId(scope: string, id: string): string {
 export function isServerOwnedTurnId(value: string): boolean {
   return (
     value.startsWith(INTERNAL_TURN_ID_PREFIX) ||
+    value.startsWith(COMPACT_PLUGIN_PREPARATION_TURN_ID_PREFIX) ||
     LEGACY_SERVER_OWNED_TURN_ID_PREFIXES.some((prefix) => value.startsWith(prefix))
   );
 }

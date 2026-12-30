@@ -33,7 +33,7 @@
  * literal first word and the command falls through to TAIL ask.
  */
 
-import { shellTokenize, shellTokenizeWithMetadata } from './shell-tokenize.js';
+import { shellTokenize, shellTokenizeWithMetadata, type ShellToken } from './shell-tokenize.js';
 
 /**
  * Strip transparent command-wrapper prefixes from a token array so the
@@ -574,6 +574,59 @@ export function readBashInlineScript(
     rawScript: rest,
     dynamic: payloadMeta.pathSyntax?.dynamic === true,
   };
+}
+
+/**
+ * Shared POSIX shell startup option scanner used by both `pureReadFirstWord`
+ * (`bash ./local.sh`) and `extractBashPathIntents` execute-path extraction.
+ * Returns the first script-file operand after shell startup flags, or `undefined`
+ * when the invocation carries inline/stdin flags (`-c`, `-s`, `--command`) or
+ * no clean script operand.
+ */
+export function locatePosixShellScriptOperand(
+  tokens: readonly (string | ShellToken)[],
+): string | undefined {
+  let index = 0;
+  while (index < tokens.length) {
+    const entry = tokens[index];
+    const token = typeof entry === 'string' ? entry : (entry?.value ?? '');
+    if (!token) {
+      index += 1;
+      continue;
+    }
+    if (token === '--') {
+      index += 1;
+      break;
+    }
+    if (
+      token === '--command' ||
+      token.startsWith('--command=') ||
+      /^-[A-Za-z0-9]*[cs]/u.test(token)
+    ) {
+      return undefined;
+    }
+    if (/^(?:-[^-]*[oO]|\+[oO]|--rcfile|--init-file)$/u.test(token)) {
+      index += 2;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const scriptEntry = tokens[index];
+  if (!scriptEntry) return undefined;
+  if (
+    typeof scriptEntry !== 'string' &&
+    (scriptEntry.pathSyntax?.dynamic === true || scriptEntry.pathSyntax?.glob === true)
+  ) {
+    return undefined;
+  }
+  const script = typeof scriptEntry === 'string' ? scriptEntry : scriptEntry.value;
+  if (!script || script.trim().length === 0 || /[;|&$`<>]/.test(script)) return undefined;
+  if (typeof scriptEntry === 'string' && /[*?[\]]/.test(script)) return undefined;
+  return script;
 }
 
 /**

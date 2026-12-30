@@ -17,6 +17,15 @@ export function pausesQueueOnAbort(reason: unknown): boolean {
   return source === 'user_stop' || source === 'session_leave';
 }
 
+/**
+ * Only an explicit Stop (`user_stop`, not `session_leave` such as TUI `/clear`
+ * or switching away) allows a user message typed after the Stop timestamp to
+ * bypass the old Turn's delayed `user-stop` settlement pause.
+ */
+export function allowsPostStopQueueResumeOnAbort(reason: unknown): boolean {
+  return normalizeAbortSource(reason) === 'user_stop';
+}
+
 /** The abort reason a Goal pause or clear stops its own running Goal Turn with. */
 export const THREAD_GOAL_PAUSED_ABORT_REASON = 'thread-goal-paused';
 

@@ -2,14 +2,22 @@ import type {
   bunnyAssignmentTaskEvents as assignmentTaskEvents,
   bunnyAssignmentTasks as assignmentTasks,
 } from '../../../../infra/db/schema/bunny-store.js';
+import { taskExecutor } from '../../../../infra/db/bunny-task-executor.js';
 import type {
   AssignmentCompletionReason,
   AssignmentOriginChannel,
+  AssignmentRestartRetries,
   AssignmentReviewError,
+  AssignmentDispatchState,
   AssignmentReviewRetries,
   SessionAssignment,
 } from './contract.js';
-import { REVIEW_STOPPED, VERDICT_REVIEW_GAVE_UP } from '../../../coordinator-text/index.js';
+import {
+  REVIEW_STOPPED,
+  REVIEW_STOPPED_EN,
+  VERDICT_REVIEW_GAVE_UP_STOPPED_EN,
+  VERDICT_REVIEW_GAVE_UP_STOPPED_ZH,
+} from '../../../coordinator-text/index.js';
 import {
   readVerdictFacts,
   verdictFactsOf,
@@ -21,6 +29,18 @@ type AssignmentTaskInsert = typeof assignmentTasks.$inferInsert;
 export type AssignmentTaskEventRow = typeof assignmentTaskEvents.$inferSelect;
 
 const VIA = ['create', 'send'] as const;
+const DISPATCH_STATES: ReadonlySet<string> = new Set([
+  'queued',
+  'dispatching',
+  'dispatched',
+  'dispatch_failed',
+  'close_pending',
+]);
+
+function readDispatchState(value: string | null): AssignmentDispatchState | null {
+  if (!value || !DISPATCH_STATES.has(value)) return null;
+  return value as AssignmentDispatchState;
+}
 const COMPLETION_STATES = ['completed', 'cancelled', 'taken_over'] as const;
 const COMPLETION_ACTORS = ['assigner', 'user'] as const;
 const COMPLETION_REASONS: readonly AssignmentCompletionReason[] = [
@@ -60,12 +80,16 @@ export interface AssignmentTaskDetails extends AssignmentVerdictFacts {
   readonly completionAutomatic?: true;
   readonly completionReReviewed?: true;
   readonly completionArtifacts?: string[];
+  readonly executorTurn?: NonNullable<SessionAssignment['completion']>['executorTurn'];
   /** Present (possibly empty) once the closure recorded artifact roles. */
   readonly completionDeliverables?: string[];
   readonly completionEvidence?: string[];
   readonly completionDeliverablesNamed?: true;
   readonly successorSessionId?: string;
   readonly reviewError?: AssignmentReviewError;
+  readonly steeredReviewRetries?: AssignmentReviewRetries;
+  readonly restartRetries?: AssignmentRestartRetries;
+  readonly pendingStartMode?: 'continuation';
 }
 
 export function assignmentTaskId(sessionId: string): string {
@@ -84,17 +108,35 @@ export function decodeAssignmentTask(
     assignedAt: row.assignedAtMs,
     via: requireMember(row.via, VIA, `${where}.via`),
     depth: row.depth,
+    ...(row.executorKind === taskExecutor.external
+      ? {
+          external: {
+            pluginId: required(row.executorPluginId, `${where}.executor_plugin_id`),
+            label: required(row.executorLabel, `${where}.executor_label`),
+          },
+        }
+      : {}),
     ...present('goal', row.goal),
     ...present('doneWhen', row.doneWhen),
     ...present('userWords', row.userWords),
     ...present('originChannel', readOriginChannel(row.originChannel)),
     ...present('review', decodeReview(row, where)),
     ...present('completion', decodeCompletion(row, where, facts.details)),
-    ...present('pendingStart', decodePendingStart(row, where)),
+    ...present('pendingStart', decodePendingStart(row, where, facts.details)),
     ...present('requestId', row.requestId),
     ...present('requestAssignerSessionId', row.requestAssignerSessionId),
     ...present('lastReportedKey', row.lastReportedKey),
+    ...present(
+      'executorRuntimeId',
+      row.executorRuntimeId && row.executorRuntimeId !== 'local' ? row.executorRuntimeId : null,
+    ),
+    ...present('executorId', row.executorId),
+    ...present('dispatchState', readDispatchState(row.dispatchState)),
+    ...present('executorViewJson', row.executorViewJson),
+    ...present('pendingRemoteDispatchJson', row.pendingRemoteDispatchJson),
     ...present('reviewRetries', facts.reviewRetries),
+    ...present('steeredReviewRetries', facts.details?.steeredReviewRetries),
+    ...present('restartRetries', facts.details?.restartRetries),
     ...present('reviewError', facts.details?.reviewError),
     ...present('assignerWasRoot', row.assignerWasRoot),
     ...present('reviewTask', facts.details?.reviewTask),
@@ -139,6 +181,7 @@ function decodeCompletion(
       `${where}.completion_by`,
     ),
     at: required(row.completionAtMs, `${where}.completion_at_ms`),
+    ...(details?.executorTurn ? { executorTurn: details.executorTurn } : {}),
     ...(details?.completionReason ? { reason: details.completionReason } : {}),
     ...(details?.completionAutomatic ? { automatic: true as const } : {}),
     ...(details?.completionReReviewed ? { reReviewed: true as const } : {}),
@@ -163,12 +206,24 @@ function completionRoles(details: AssignmentTaskDetails) {
 function decodePendingStart(
   row: AssignmentTaskRow,
   where: string,
+  details?: AssignmentTaskDetails,
 ): SessionAssignment['pendingStart'] {
-  if (row.pendingStartContent === null) return undefined;
-  const attachments = readPaths(row.pendingStartAttachments);
+  const external = row.executorKind === taskExecutor.external;
+  const content = external ? row.externalStart?.content : row.pendingStartContent;
+  if (content == null) return undefined;
+  const attachments = readPaths(
+    external ? row.externalStart?.attachments : row.pendingStartAttachments,
+  );
   return {
-    content: row.pendingStartContent,
-    queuedAt: required(row.pendingStartQueuedAtMs, `${where}.pending_start_queued_at_ms`),
+    ...(external
+      ? { dispatchId: required(row.pendingDispatchId, `${where}.pending_dispatch_id`) }
+      : {}),
+    content,
+    queuedAt: required(
+      external ? (row.externalStart?.queuedAt ?? null) : row.pendingStartQueuedAtMs,
+      `${where}.pending_start_queued_at_ms`,
+    ),
+    ...(details?.pendingStartMode === 'continuation' ? { mode: 'continuation' as const } : {}),
     ...(attachments.length ? { attachments } : {}),
   };
 }
@@ -195,6 +250,7 @@ export function encodeAssignmentTask(assignment: SessionAssignment): AssignmentC
     depth: assignment.depth,
     reportBack: assignment.reportBack,
     assignedAtMs: assignment.assignedAt,
+    ...encodeExecutor(assignment),
     goal: assignment.goal ?? null,
     doneWhen: assignment.doneWhen ? [...assignment.doneWhen] : null,
     userWords: assignment.userWords ?? null,
@@ -202,12 +258,38 @@ export function encodeAssignmentTask(assignment: SessionAssignment): AssignmentC
     requestId: assignment.requestId ?? null,
     requestAssignerSessionId: assignment.requestAssignerSessionId ?? null,
     lastReportedKey: assignment.lastReportedKey ?? null,
+    ...encodeRemoteColumns(assignment),
     ...encodeGroups(assignment),
   };
 }
 
 /** Grouped facts are stored whole or not at all, matching the table checks. */
-function encodeGroups({ pendingStart, completion, review }: SessionAssignment) {
+function encodeRemoteColumns(assignment: SessionAssignment) {
+  return {
+    executorRuntimeId: assignment.executorRuntimeId ?? 'local',
+    executorId: assignment.executorId ?? null,
+    dispatchState: assignment.dispatchState ?? null,
+    executorViewJson: assignment.executorViewJson ?? null,
+    pendingRemoteDispatchJson: assignment.pendingRemoteDispatchJson ?? null,
+  };
+}
+
+function encodeExecutor(assignment: SessionAssignment) {
+  const pending = assignment.external ? assignment.pendingStart : undefined;
+  if (pending && !pending.dispatchId) throw new Error('External task requires a dispatch id');
+  return {
+    executorKind: assignment.external ? taskExecutor.external : taskExecutor.builtIn,
+    executorPluginId: assignment.external?.pluginId ?? null,
+    executorLabel: assignment.external?.label ?? null,
+    pendingDispatchId: pending?.dispatchId ?? null,
+    externalStart: pending
+      ? { content: pending.content, queuedAt: pending.queuedAt, attachments: pending.attachments }
+      : null,
+  } as const;
+}
+
+function encodeGroups({ external, pendingStart: start, completion, review }: SessionAssignment) {
+  const pendingStart = external ? undefined : start;
   return {
     pendingStartContent: pendingStart?.content ?? null,
     pendingStartQueuedAtMs: pendingStart?.queuedAt ?? null,
@@ -274,6 +356,9 @@ export function taskDetails(assignment: SessionAssignment | undefined): Assignme
     ...(automatic ? { completionAutomatic: true as const } : {}),
     ...(reReviewed ? { completionReReviewed: true as const } : {}),
     ...(artifacts?.length ? { completionArtifacts: [...artifacts] } : {}),
+    ...(assignment?.completion?.executorTurn
+      ? { executorTurn: assignment.completion.executorTurn }
+      : {}),
     ...roleDetails(assignment?.completion),
     ...(successor ? { successorSessionId: successor } : {}),
     ...(reviewError
@@ -283,10 +368,27 @@ export function taskDetails(assignment: SessionAssignment | undefined): Assignme
             reason: reviewError.reason,
             at: reviewError.at,
             ...(reviewError.stopped ? { stopped: true as const } : {}),
+            ...(reviewError.deliveryUnverified ? { deliveryUnverified: true as const } : {}),
           },
         }
       : {}),
+    ...retryAndStartDetails(assignment),
     ...verdictFactsOf(assignment),
+  };
+}
+
+function retryAndStartDetails(assignment: SessionAssignment | undefined) {
+  const steered = assignment?.steeredReviewRetries;
+  const restart = assignment?.restartRetries;
+  const mode = assignment?.pendingStart?.mode;
+  return {
+    ...(steered
+      ? { steeredReviewRetries: { reportKey: steered.reportKey, count: steered.count } }
+      : {}),
+    ...(restart
+      ? { restartRetries: { assignedAt: restart.assignedAt, count: restart.count } }
+      : {}),
+    ...(mode === 'continuation' ? { pendingStartMode: 'continuation' as const } : {}),
   };
 }
 
@@ -327,11 +429,33 @@ function readDetails(value: unknown): AssignmentTaskDetails | undefined {
     ...(automatic === true ? { completionAutomatic: true as const } : {}),
     ...(reReviewed === true ? { completionReReviewed: true as const } : {}),
     ...(artifacts?.length ? { completionArtifacts: artifacts } : {}),
+    ...readExecutorTurn(Reflect.get(value, 'executorTurn')),
     ...readRoleDetails(value),
     ...(typeof successor === 'string' && successor ? { successorSessionId: successor } : {}),
     ...(reviewError === undefined ? {} : { reviewError: readReviewError(reviewError) }),
+    ...readRestartDetails(value),
     ...readVerdictFacts(value),
   };
+}
+
+function readRestartDetails(value: object) {
+  const steeredReviewRetries = readRetries(Reflect.get(value, 'steeredReviewRetries'));
+  const restartRetries: unknown = Reflect.get(value, 'restartRetries');
+  const pendingStartMode: unknown = Reflect.get(value, 'pendingStartMode');
+  return {
+    ...(steeredReviewRetries ? { steeredReviewRetries } : {}),
+    ...(restartRetries === undefined ? {} : { restartRetries: readRestartRetries(restartRetries) }),
+    ...(pendingStartMode === 'continuation' ? { pendingStartMode: 'continuation' as const } : {}),
+  };
+}
+
+function readExecutorTurn(value: unknown) {
+  if (!value || typeof value !== 'object') return {};
+  const at: unknown = Reflect.get(value, 'at');
+  const id: unknown = Reflect.get(value, 'id');
+  return isCount(at)
+    ? { executorTurn: { at, ...(typeof id === 'string' && id ? { id } : {}) } }
+    : {};
 }
 
 function readRoleDetails(value: object) {
@@ -364,6 +488,22 @@ function readArtifacts(value: unknown): string[] | undefined {
   return value as string[];
 }
 
+function readRestartRetries(value: unknown): AssignmentRestartRetries {
+  const field = (key: string): unknown =>
+    typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
+  const assignedAt = field('assignedAt');
+  const count = field('count');
+  if (
+    typeof assignedAt !== 'number' ||
+    !Number.isFinite(assignedAt) ||
+    typeof count !== 'number' ||
+    !Number.isInteger(count) ||
+    count < 0
+  )
+    throw new Error('task.details_set.restartRetries is malformed');
+  return { assignedAt, count };
+}
+
 function readReviewError(value: unknown): AssignmentReviewError {
   const field = (key: string): unknown =>
     typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined;
@@ -378,6 +518,7 @@ function readReviewError(value: unknown): AssignmentReviewError {
     reason,
     at,
     ...(stopped === true || stoppedHeadline(reason) ? { stopped: true as const } : {}),
+    ...(field('deliveryUnverified') === true ? { deliveryUnverified: true as const } : {}),
   };
 }
 
@@ -398,7 +539,12 @@ function readReviewError(value: unknown): AssignmentReviewError {
  */
 function stoppedHeadline(reason: string): boolean {
   const headline = reason.split('\n', 1)[0] ?? '';
-  return headline.startsWith(REVIEW_STOPPED) || headline.startsWith(VERDICT_REVIEW_GAVE_UP.stopped);
+  return (
+    headline.startsWith(REVIEW_STOPPED) ||
+    headline.startsWith(REVIEW_STOPPED_EN) ||
+    headline.startsWith(VERDICT_REVIEW_GAVE_UP_STOPPED_ZH) ||
+    headline.startsWith(VERDICT_REVIEW_GAVE_UP_STOPPED_EN)
+  );
 }
 
 export function sameReviewRetries(

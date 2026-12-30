@@ -24,6 +24,7 @@ const DISPOSE_FAILURE_MESSAGE_MAX_CHARS = 200;
 
 export interface BrowserProgramRuntimeInput {
   readonly code: string;
+  readonly argJson?: string;
   readonly initialStateJson?: string;
   readonly maxHeapBytes: number;
   /** Unix ms; the interrupt handler stops guest JavaScript after it. */
@@ -293,6 +294,11 @@ class BrowserProgramSandbox {
     });
     context.setProp(context.global, '__programConsole', consoleCallback);
     consoleCallback.dispose();
+    if (input.argJson !== undefined) {
+      const arg = context.newString(input.argJson);
+      context.setProp(context.global, '__programArg', arg);
+      arg.dispose();
+    }
     if (input.initialStateJson !== undefined) {
       const initial = context.newString(input.initialStateJson);
       context.setProp(context.global, '__programInitialState', initial);
@@ -333,7 +339,23 @@ class BrowserProgramSandbox {
     this.root = evaluated.value;
     const settled = context.resolvePromise(this.root);
     this.pump();
-    const outcome = await Promise.race([settled, this.interruption]);
+    // The QuickJS interrupt handler only runs while guest bytecode executes; an idle sleep or op wait wakes here.
+    const deadlineTimer = setTimeout(
+      () => {
+        if (!this.ended && !this.interrupted) {
+          this.interrupted = true;
+          this.notifyInterrupted?.();
+        }
+      },
+      Math.max(0, this.input.deadlineAt - Date.now()),
+    );
+    deadlineTimer.unref?.();
+    let outcome: Awaited<typeof settled> | undefined;
+    try {
+      outcome = await Promise.race([settled, this.interruption]);
+    } finally {
+      clearTimeout(deadlineTimer);
+    }
     if (!outcome || this.interrupted) return { ok: false, error: TIMEOUT_FAILURE };
     if ('error' in outcome && outcome.error) {
       const raw = context.dump(outcome.error);

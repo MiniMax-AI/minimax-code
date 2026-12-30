@@ -128,6 +128,95 @@ export function createMcpInvokeTool<TCtx extends ToolExecutionContext = ToolExec
 }
 
 /** Resolves the real target for Host policy without exposing the hidden registry to the model. */
+export interface UnwrappedMcpInvokeCall {
+  readonly toolName: string;
+  readonly args: unknown;
+  readonly argsText: string;
+}
+
+/**
+ * Unwraps a historical or live `mcp_invoke` call into its named target tool and
+ * decoded arguments without requiring the Turn's live gateway instance.
+ */
+export interface UnwrapMcpInvokeOptions {
+  /** Accept historical `toolName` / trimmed selectors for display-only attribution. */
+  readonly lenient?: boolean;
+}
+
+function parseInvokeRecord(rawArgs: unknown): Record<string, unknown> | undefined {
+  if (isRecord(rawArgs)) return rawArgs;
+  if (typeof rawArgs !== 'string') return undefined;
+  try {
+    const parsed: unknown = JSON.parse(rawArgs || '{}');
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readStrictSelector(
+  input: McpInvokeInput,
+): { readonly selectorKind: 'tool_name' | 'tool_ref'; readonly selector: string } | undefined {
+  const hasToolName = typeof input.tool_name === 'string' && input.tool_name.length > 0;
+  const hasToolRef = typeof input.tool_ref === 'string' && input.tool_ref.length > 0;
+  if (hasToolName === hasToolRef) return undefined;
+  return hasToolName
+    ? { selectorKind: 'tool_name', selector: input.tool_name as string }
+    : { selectorKind: 'tool_ref', selector: input.tool_ref as string };
+}
+
+/** Historical fallback used only by display-only Bunny attribution (`options.lenient === true`). */
+function unwrapLenientMcpInvokeRecord(
+  record: Record<string, unknown>,
+  fallback: UnwrappedMcpInvokeCall,
+): UnwrappedMcpInvokeCall {
+  const candidate =
+    typeof record.tool_name === 'string'
+      ? record.tool_name.trim()
+      : typeof record.toolName === 'string'
+        ? record.toolName.trim()
+        : '';
+  if (!candidate) return fallback;
+  const raw = record.arguments_json ?? record.arguments;
+  if (typeof raw === 'string') {
+    try {
+      return { toolName: candidate, args: JSON.parse(raw), argsText: raw };
+    } catch {
+      return { toolName: candidate, args: undefined, argsText: raw };
+    }
+  }
+  if (raw !== undefined) {
+    return { toolName: candidate, args: raw, argsText: JSON.stringify(raw) };
+  }
+  return { toolName: candidate, args: {}, argsText: '' };
+}
+
+export function unwrapMcpInvokeCall(
+  toolName: string,
+  rawArgs: unknown,
+  options?: UnwrapMcpInvokeOptions,
+): UnwrappedMcpInvokeCall {
+  const fallbackText =
+    typeof rawArgs === 'string' ? rawArgs : rawArgs ? JSON.stringify(rawArgs) : '';
+  const fallback: UnwrappedMcpInvokeCall = { toolName, args: rawArgs, argsText: fallbackText };
+  if (toolName !== 'mcp_invoke') return fallback;
+  const record = parseInvokeRecord(rawArgs);
+  if (!record) return fallback;
+  if (options?.lenient === true) return unwrapLenientMcpInvokeRecord(record, fallback);
+  const selected = readStrictSelector(record as McpInvokeInput);
+  if (!selected || selected.selectorKind !== 'tool_name') return fallback;
+  const decoded = decodeArguments(record as McpInvokeInput, 'tool_name');
+  if (decoded.kind === 'error') return fallback;
+  const hasExplicitArgs =
+    Object.prototype.hasOwnProperty.call(record, 'arguments') ||
+    Object.prototype.hasOwnProperty.call(record, 'arguments_json');
+  return {
+    toolName: selected.selector,
+    args: decoded.arguments,
+    argsText: hasExplicitArgs ? JSON.stringify(decoded.arguments) : '',
+  };
+}
+
 export function resolveMcpInvokeTarget(
   tool: RuntimeTool,
   input: unknown,
@@ -200,13 +289,13 @@ function resolveTarget(
   registry: ReadonlyMap<string, RuntimeTool>,
   referenceRegistry: ReadonlyMap<string, McpInvokeReferenceTarget>,
 ): McpInvokeTargetResolution {
-  const hasToolName = typeof input.tool_name === 'string' && input.tool_name.length > 0;
-  const hasToolRef = typeof input.tool_ref === 'string' && input.tool_ref.length > 0;
-  if (hasToolName === hasToolRef) {
+  const selected = readStrictSelector(input);
+  if (!selected) {
     return { kind: 'error', message: 'Pass exactly one of tool_name or tool_ref.' };
   }
-  const selectorKind = hasToolName ? 'tool_name' : 'tool_ref';
-  const selector = (hasToolName ? input.tool_name : input.tool_ref) as string;
+  const { selectorKind, selector } = selected;
+  const hasToolName = selectorKind === 'tool_name';
+  const hasToolRef = selectorKind === 'tool_ref';
   const reference = hasToolRef ? referenceRegistry.get(selector) : undefined;
   const target = hasToolName ? registry.get(selector) : reference?.tool;
   if (!target) {

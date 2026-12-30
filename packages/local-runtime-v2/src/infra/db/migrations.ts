@@ -71,6 +71,12 @@ import { migration as m0072 } from './migrations/session/migration-0072-drop-tur
 import { migration as m0073 } from './migrations/miniapp/migration-0073-add-miniapp-creation-status-observed.js';
 
 import { migration as m0074 } from './migrations/session/migration-0074-task-suggestions.js';
+import { migration as m0077 } from './migrations/session/migration-0077-index-file-api-uploads-cache-key.js';
+import { migration as m0078 } from './migrations/session/migration-0078-index-sidebar-project-list.js';
+import { migration as m0079 } from './migrations/session/migration-0079-external-harness.js';
+import { migration as m0080 } from './migrations/session/migration-0080-external-wait-rounds.js';
+import { migration as m0081 } from './migrations/session/migration-0081-trim-external-harness.js';
+import { migration as m0082 } from './migrations/session/migration-0082-external-assistant-label.js';
 
 export const ALL_MIGRATIONS: readonly MigrationEntry[] = [
   m0001,
@@ -142,4 +148,10 @@ export const ALL_MIGRATIONS: readonly MigrationEntry[] = [
   m0074,
   m0075,
   m0076,
+  m0077,
+  m0078,
+  m0079,
+  m0080,
+  m0081,
+  m0082,
 ];

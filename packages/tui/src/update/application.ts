@@ -163,6 +163,7 @@ export class McodeUpdateApplication {
         dependencies.detectInstallSource ??
         (() =>
           detectMcodeInstallSource({
+            installRoot: this.entryFile ?? process.argv[1] ?? '',
             platform,
             prefixInstall: () => this.prefixInstall,
           })),
@@ -217,10 +218,10 @@ export class McodeUpdateApplication {
 
   async inspect(): Promise<McodeUpdatePlan> {
     const source = await this.dependencies.detectInstallSource();
-    if (source === 'unsupported') {
+    if (source === 'unsupported' || source === 'managed-installer') {
       return {
         kind: 'manual',
-        source,
+        source: 'unsupported',
         currentVersion: this.currentVersion,
         command: buildMcodePackageManagerCommand(
           'npm-global',

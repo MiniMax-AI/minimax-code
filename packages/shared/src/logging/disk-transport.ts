@@ -1,28 +1,24 @@
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 /**
- * Options for {@link createDiskLogTransport}. The transport writes UTF-8 log
- * text to a rotating file inside `dir`, and enforces both a hard retention
- * cutoff and a total-bytes budget so the on-disk footprint stays bounded on
- * long-running user machines.
+ * {@link createDiskLogTransport} 的配置。transport 把 UTF-8 日志文本写进 `dir` 下按小时切分的文件，
+ * 同时限制保留时间和总大小，长期运行的用户机器上占用的磁盘有上限。
  *
- * Design mirrors the Electron main-process file logger
- * (`apps/electron/main/utils/logger.ts`) — same fire-and-forget append via a
- * per-file promise chain, same "retention sweep is best-effort" invariant —
- * but with two policy differences:
+ * 每一行在 `write()` 返回前就写进了文件：当前文件一直开着，每行直接写，之后进程崩溃、
+ * 内存溢出或被强制结束，这一行也已经在文件里（整机断电时还在系统缓存里的内容除外）。
+ * 当前文件开着时被删掉或换掉，距离上次核对超过 1 秒的那次写入会发现，重新建文件接着写。
+ * 过期清理在后台跑，不挡写入。
  *
- * 1. **Rotation cadence is per hour, not per day.** Local-runtime and CLI
- *    embedded runtimes produce >100k lines per active hour on a busy dev
- *    machine; a per-day file makes tail/grep painful and forces the upload
- *    bundle to pick either the whole day or nothing. Per-hour aligns with
- *    the existing `runtime-\d{10}\.log` (YYYYMMDDHH) pattern that the
- *    Electron feedback bundle and CLI diagnostics command already scan.
- * 2. **A total-bytes cap is enforced.** The Electron logger relies purely on
- *    the 7-day age cutoff. That's fine for a UI process that logs O(1MB/day),
- *    but the local runtime can burst well past 512MB in a single busy day
- *    (SSE turns, MCP chatter, ND audit). Without a total cap, one bad day
- *    would evict nothing until the next daily sweep.
+ * 和 Electron 主进程的文件日志（`apps/electron/main/utils/logger.ts`）相比，还有两点不同：
+ *
+ * 1. **按小时切分，不按天。** 本地 runtime 和 CLI 内嵌的 runtime 忙的时候每小时能写十万行以上，
+ *    按天一个文件不好 tail/grep，日志包也只能整天带或者不带。按小时也和反馈日志包、CLI 诊断命令
+ *    已经在扫的 `runtime-\d{10}\.log`（YYYYMMDDHH）对得上。
+ * 2. **限制总大小。** Electron 日志只按 7 天过期清理，对一天 1MB 左右的界面进程够用；本地 runtime
+ *    忙的时候一天就能超过 512MB（SSE 回合、MCP 往来、ND 审计），没有总量上限的话，
+ *    一个忙的日子在下一次每日清理之前什么都删不掉。
  */
 export interface DiskLogTransportOptions {
   /**
@@ -68,46 +64,33 @@ export interface DiskLogTransportOptions {
    */
   retentionMs?: number;
   /**
-   * Clock hook — the transport calls this exactly once per {@link write}
-   * (to compute the current hour bucket) and once per sweep (to compute the
-   * retention cutoff). Tests inject a mutable clock to exercise rotation
-   * without waiting for real time. Defaults to `Date.now`.
+   * 时钟。每次 {@link DiskLogTransport.write} 调一次（算当前小时，判断要不要核对开着的文件），
+   * 每次清理调一次（算过期时间）。测试传可控的时钟，不用真的等时间过去。默认 `Date.now`。
    */
   now?: () => number;
   /**
-   * Error sink for background IO failures. The transport intentionally does
-   * not throw from {@link DiskLogTransport.write} — losing a log line is
-   * preferable to breaking the caller — so all disk failures (mkdir,
-   * appendFile, unlink) route here. Defaults to a no-op.
+   * 磁盘出错时的回调。{@link DiskLogTransport.write} 不会抛错，打日志不能把调用方弄坏，
+   * 所有磁盘错误（mkdir、打开、写入、关闭、删除）都交到这里。默认什么都不做。
    */
   onError?: (err: Error) => void;
 }
 
 /**
- * Handle returned by {@link createDiskLogTransport}. The caller owns the
- * lifecycle: it must call {@link close} on shutdown, and can call
- * {@link flush} before uploading logs to ensure pending writes have landed.
+ * {@link createDiskLogTransport} 返回的句柄。调用方负责在退出时调用 {@link close}。
  */
 export interface DiskLogTransport {
   /**
-   * Enqueue a chunk of text for asynchronous append. Non-blocking; the
-   * caller can invoke this from a synchronous pino/pino-pretty stream
-   * callback without introducing back-pressure into the logging path.
-   *
-   * All writes to the same transport are serialised through a single
-   * promise chain, so lines appear in the order they were submitted.
+   * 把一段文本追加到当前文件，返回前就已经写进文件（交给了操作系统）。同一个 transport 的写入
+   * 按调用顺序落盘。返回这段文本有没有写进文件：写失败时错误交给 `onError`，不抛给调用方；
+   * {@link close} 之后的写入直接丢掉，也返回 false。
    */
-  write(text: string): void;
+  write(text: string): boolean;
   /**
-   * Wait until every previously-submitted {@link write} has finished. Safe
-   * to call from a feedback-upload code path before the bundle zip is
-   * sealed.
+   * 写入都是当场完成的，没有排队的写入要等，直接返回。保留它是给上传日志前先调一下的老调用方。
    */
   flush(): Promise<void>;
   /**
-   * Flush pending writes, run one final retention sweep, and stop accepting
-   * new writes. Idempotent. After `close()` resolves any subsequent
-   * {@link write} is silently dropped.
+   * 关掉当前文件，等后台清理跑完再清理一次，之后不再接受写入。可以重复调用。
    */
   close(): Promise<void>;
   /**
@@ -121,12 +104,18 @@ export interface DiskLogTransport {
 const DEFAULT_MAX_BYTES_PER_FILE = 50 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/** 开着的日志文件距离上次核对超过这么久（毫秒），下一次写之前按路径再核对一次。按会话的日志文件也用它。 */
+export const OPEN_FILE_CHECK_INTERVAL_MS = 1000;
 
 interface RotationState {
   hourKey: string | null;
   partIndex: number;
   currentPath: string | null;
   currentSize: number;
+  /** 当前文件打开着的文件描述符；还没打开或已经关掉时为 null。 */
+  fd: number | null;
+  /** 上次确认 {@link fd} 还是 {@link currentPath} 上那个文件的时间（`now()` 的值）。 */
+  checkedAt: number;
 }
 
 /**
@@ -160,9 +149,10 @@ export function createDiskLogTransport(opts: DiskLogTransportOptions): DiskLogTr
     partIndex: 0,
     currentPath: null,
     currentSize: 0,
+    fd: null,
+    checkedAt: 0,
   };
 
-  let writeChain: Promise<void> = Promise.resolve();
   let dirEnsured = false;
   let closed = false;
   let sweepInFlight = false;
@@ -171,19 +161,43 @@ export function createDiskLogTransport(opts: DiskLogTransportOptions): DiskLogTr
   const filenameFor = (hourKey: string, part: number): string =>
     part === 0 ? `${prefix}-${hourKey}.log` : `${prefix}-${hourKey}.${part}.log`;
 
-  const ensureDir = async (): Promise<void> => {
+  const ensureDir = (): void => {
     if (dirEnsured) return;
-    await fsp.mkdir(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
     dirEnsured = true;
   };
 
-  const rotateFor = async (byteLen: number): Promise<boolean> => {
-    const hourKey = formatHourKey(now());
+  // 关掉当前文件：换小时、写满换下一个分片、写失败和 close() 时调用。
+  const closeFile = (): void => {
+    const fd = state.fd;
+    if (fd === null) return;
+    state.fd = null;
+    try {
+      fs.closeSync(fd);
+    } catch (err) {
+      onError(err as Error);
+    }
+  };
+
+  // 以追加方式打开文件。日志目录在运行中被删掉时，重建一次再打开。
+  const openFile = (filePath: string): number => {
+    try {
+      return fs.openSync(filePath, 'a');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      fs.mkdirSync(dir, { recursive: true });
+      return fs.openSync(filePath, 'a');
+    }
+  };
+
+  const rotateFor = (byteLen: number, at: number): boolean => {
+    const hourKey = formatHourKey(at);
     if (hourKey !== state.hourKey) {
+      closeFile();
       state.hourKey = hourKey;
       state.partIndex = 0;
       state.currentPath = path.join(dir, filenameFor(hourKey, 0));
-      state.currentSize = await statSizeOr0(state.currentPath);
+      state.currentSize = fileSizeOr0(state.currentPath);
       scheduleSweep();
     }
     // Roll to `.N.log` inside the same hour bucket if the write would push
@@ -192,47 +206,13 @@ export function createDiskLogTransport(opts: DiskLogTransportOptions): DiskLogTr
     // infinite roll loop.
     let rolledIntraHour = false;
     while (state.currentSize > 0 && state.currentSize + byteLen > maxBytesPerFile) {
+      closeFile();
       state.partIndex += 1;
       state.currentPath = path.join(dir, filenameFor(state.hourKey, state.partIndex));
-      state.currentSize = await statSizeOr0(state.currentPath);
+      state.currentSize = fileSizeOr0(state.currentPath);
       rolledIntraHour = true;
     }
     return rolledIntraHour;
-  };
-
-  const doWrite = async (text: string): Promise<void> => {
-    // Do NOT short-circuit on `closed` here — writes that were enqueued
-    // before `close()` swapped the flag must still land, otherwise the
-    // close+await pattern would silently drop the last few lines.
-    const buf = Buffer.from(text, 'utf8');
-    try {
-      await ensureDir();
-    } catch (err) {
-      onError(err as Error);
-      return;
-    }
-    let rolledIntraHour = false;
-    try {
-      rolledIntraHour = await rotateFor(buf.byteLength);
-    } catch (err) {
-      onError(err as Error);
-      return;
-    }
-    if (!state.currentPath) return;
-    try {
-      await fsp.appendFile(state.currentPath, buf);
-      state.currentSize += buf.byteLength;
-      // Intra-hour rollover is exactly the case where a single hour is on
-      // track to blow past `maxTotalBytes` — a busy hour can produce many
-      // `.N.log` shards before the natural hour-boundary sweep. Kick the
-      // sweep after the new shard is written so the total-bytes cap sees the
-      // shard that caused the rollover. (Codex Review P2 on MR !3981.)
-      if (rolledIntraHour) {
-        scheduleSweep();
-      }
-    } catch (err) {
-      onError(err as Error);
-    }
   };
 
   const scheduleSweep = (): void => {
@@ -241,9 +221,7 @@ export function createDiskLogTransport(opts: DiskLogTransportOptions): DiskLogTr
       return;
     }
     sweepInFlight = true;
-    // Detach from the write chain so a slow sweep never delays a log line.
-    // Uses queueMicrotask so tests that await flush() also see the sweep
-    // complete synchronously via close()'s runFinalSweep step.
+    // 清理放到后台跑，慢的清理不会拖住任何一行日志。它从不删最新的文件，也就不会删到正在写的文件。
     void Promise.resolve()
       .then(() => runRetentionSweep({ dir, prefix, maxTotalBytes, retentionMs, now, onError }))
       .catch((err) => onError(err as Error))
@@ -256,30 +234,52 @@ export function createDiskLogTransport(opts: DiskLogTransportOptions): DiskLogTr
       });
   };
 
-  const write = (text: string): void => {
-    if (closed) return;
-    writeChain = writeChain
-      .then(() => doWrite(text))
-      .catch((err) => {
-        onError(err as Error);
-      });
+  const write = (text: string): boolean => {
+    if (closed) return false;
+    const buf = Buffer.from(text, 'utf8');
+    const at = now();
+    try {
+      ensureDir();
+      const rolledIntraHour = rotateFor(buf.byteLength, at);
+      if (!state.currentPath) return false;
+      // 距离上次核对超过 1 秒时，按路径核对开着的文件；被删掉或换掉了就关掉，下面重新打开（会新建文件）。
+      if (state.fd !== null && at - state.checkedAt > OPEN_FILE_CHECK_INTERVAL_MS) {
+        state.checkedAt = at;
+        if (!fdMatchesPath(state.fd, state.currentPath)) {
+          closeFile();
+          state.currentSize = fileSizeOr0(state.currentPath);
+        }
+      }
+      if (state.fd === null) {
+        state.fd = openFile(state.currentPath);
+        state.checkedAt = at;
+      }
+      writeFully(state.fd, buf);
+      state.currentSize += buf.byteLength;
+      // Intra-hour rollover is exactly the case where a single hour is on
+      // track to blow past `maxTotalBytes` — a busy hour can produce many
+      // `.N.log` shards before the natural hour-boundary sweep. Kick the
+      // sweep after the new shard is written so the total-bytes cap sees the
+      // shard that caused the rollover. (Codex Review P2 on MR !3981.)
+      if (rolledIntraHour) {
+        scheduleSweep();
+      }
+      return true;
+    } catch (err) {
+      // 写失败时关掉文件，下一次写入重新打开：打不开的原因（比如文件位置被目录占着）消失后就能接着写。
+      // 文件开着时被删掉或换掉不会让写入失败，靠上面写之前的核对发现。
+      closeFile();
+      onError(err as Error);
+      return false;
+    }
   };
 
-  const flush = async (): Promise<void> => {
-    // Snapshot the chain locally so writes issued during the await don't
-    // extend the flush indefinitely.
-    const pending = writeChain;
-    await pending;
-  };
+  const flush = async (): Promise<void> => {};
 
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    try {
-      await writeChain;
-    } catch {
-      // errors already routed via onError inside the chain
-    }
+    closeFile();
     // Wait for any in-flight background sweep before running the final one,
     // so the final result is deterministic for tests.
     await waitFor(() => !sweepInFlight);
@@ -313,12 +313,37 @@ export function formatHourKey(epochMs: number): string {
   return `${y}${m}${day}${hh}`;
 }
 
-async function statSizeOr0(p: string): Promise<number> {
+function fileSizeOr0(p: string): number {
   try {
-    const stat = await fsp.stat(p);
+    const stat = fs.statSync(p);
     return stat.isFile() ? stat.size : 0;
   } catch {
     return 0;
+  }
+}
+
+/**
+ * `fd` 是不是还是 `filePath` 上的那个文件。文件开着时被删掉或换掉（用户手动删日志、共用数据目录的另一个
+ * 进程清理），往旧的 fd 写不会出错，行会写进已经删掉的文件，所以写之前隔一阵按路径核对一次。按路径查不到
+ * （ENOENT，或者 Windows 上删除还没完成时的 EPERM 等）也算不是。按会话的日志文件也用它，不在包外导出。
+ */
+export function fdMatchesPath(fd: number, filePath: string): boolean {
+  try {
+    const onDisk = fs.statSync(filePath);
+    const open = fs.fstatSync(fd);
+    return onDisk.ino === open.ino && onDisk.dev === open.dev;
+  } catch {
+    return false;
+  }
+}
+
+/** 把整段内容写进文件；一次没写完就接着写剩下的。按会话的日志文件也用它，不在包外导出。 */
+export function writeFully(fd: number, buf: Buffer): void {
+  let offset = 0;
+  while (offset < buf.byteLength) {
+    const written = fs.writeSync(fd, buf, offset, buf.byteLength - offset);
+    if (written <= 0) throw new Error('disk log write made no progress');
+    offset += written;
   }
 }
 

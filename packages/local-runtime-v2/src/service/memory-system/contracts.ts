@@ -1160,6 +1160,8 @@ export interface InitializeMemorySystemOptions {
   readonly nowMs?: () => number;
   /** 后台失败上报，best-effort；本地详细日志独立记录失败。 */
   readonly reportFailure?: (error: unknown) => void;
+  /** 可选：当前模型/供应商配置指纹，供配置熔断器在配置修复后自动解除熔断。 */
+  readonly modelConfigFingerprint?: (kind: 'capture' | 'consolidation') => string;
   /** 正式版上线的一次性处理（rollout.ts）；仅 Runtime 入口装配，缺失时不执行。 */
   readonly rollout?: MemoryRolloutOptions;
 }

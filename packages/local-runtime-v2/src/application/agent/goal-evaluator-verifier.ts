@@ -22,6 +22,7 @@ import {
 import { GOAL_CONFIG_DEFAULTS, resolveModelCallRoute } from '@mavis/config';
 import { isContextOverflow, streamSimple, type AssistantMessage } from '@earendil-works/pi-ai';
 import { ThinkingLevel } from '@mavis/protocol';
+import { classifyLLMErrorToCode, LLM_ERROR_CODES } from '@mavis/shared/llm-error-classifier';
 
 import {
   parseSourceQualifiedModelKey,
@@ -323,11 +324,28 @@ async function requestEvaluatorModel(
   return response.result();
 }
 
+function isEvaluatorQuotaExhaustedError(error: unknown): boolean {
+  const classified = classifyLLMErrorToCode(error);
+  return (
+    classified?.status_code === LLM_ERROR_CODES.USAGE_LIMIT_EXCEEDED ||
+    classified?.status_code === LLM_ERROR_CODES.LLM_CREDITS_EXHAUSTED
+  );
+}
+
 function classifyEvaluatorCallError(signal: AbortSignal, error: unknown): Error {
   // The adapter owns the distinction between its parent AbortSignal and its
   // private timeout signal. Preserve an untyped abort so it can classify it.
   if (signal.aborted) return abortReason(signal, error);
   if (error instanceof EvaluatorModelCallError) return error;
+  if (isEvaluatorQuotaExhaustedError(error)) {
+    return new EvaluatorModelCallError(
+      'provider_quota',
+      error instanceof Error ? error.message : 'Evaluator model hit usage limit.',
+      null,
+      true,
+      { cause: error },
+    );
+  }
   if (isExplicitInputTooLargeError(error)) {
     return new EvaluatorModelCallError(
       'input_too_large',
@@ -346,6 +364,37 @@ function classifyEvaluatorCallError(signal: AbortSignal, error: unknown): Error 
   );
 }
 
+function throwIfEvaluatorFinalMessageFailed(
+  final: AssistantMessage,
+  tokens: number | null,
+  incomplete: boolean,
+): void {
+  if (final.stopReason === 'aborted') {
+    throw new EvaluatorModelCallError(
+      'aborted',
+      final.errorMessage ?? 'Evaluator model request was aborted.',
+      tokens,
+      incomplete,
+    );
+  }
+  if (final.stopReason === 'error' && isEvaluatorQuotaExhaustedError(final.errorMessage)) {
+    throw new EvaluatorModelCallError(
+      'provider_quota',
+      final.errorMessage ?? 'Evaluator model hit usage limit.',
+      tokens,
+      incomplete,
+    );
+  }
+  if (final.stopReason === 'error' || final.stopReason === 'toolUse') {
+    throw new EvaluatorModelCallError(
+      'api_error',
+      final.errorMessage ?? `Evaluator model stopped with ${final.stopReason}.`,
+      tokens,
+      incomplete,
+    );
+  }
+}
+
 function evaluateFinalMessage(
   final: AssistantMessage,
   contextWindow: number,
@@ -362,22 +411,7 @@ function evaluateFinalMessage(
     );
   }
   if (signal.aborted) throw abortReason(signal, final.errorMessage);
-  if (final.stopReason === 'aborted') {
-    throw new EvaluatorModelCallError(
-      'aborted',
-      final.errorMessage ?? 'Evaluator model request was aborted.',
-      tokens,
-      usage.incomplete,
-    );
-  }
-  if (final.stopReason === 'error' || final.stopReason === 'toolUse') {
-    throw new EvaluatorModelCallError(
-      'api_error',
-      final.errorMessage ?? `Evaluator model stopped with ${final.stopReason}.`,
-      tokens,
-      usage.incomplete,
-    );
-  }
+  throwIfEvaluatorFinalMessageFailed(final, tokens, usage.incomplete);
   return {
     text: final.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join(''),
     tokens,

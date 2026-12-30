@@ -122,3 +122,24 @@ export interface SkillRegistryWatcher {
 export interface SkillRegistryWatchOptions {
   onChange: (root: SkillSourceRoot) => void | Promise<void>;
 }
+
+export interface SkillRegistryOptions {
+  /**
+   * Canonical builtin skill names (matched case- and NFKC-insensitively) that are
+   * globally reserved for `builtin` roots: no non-builtin source may override or
+   * claim them, even when no `builtin` root currently provides an entry for them.
+   */
+  lockedBuiltinNames?: Iterable<string>;
+  /**
+   * Shipped builtin skill names reserved against untrusted repository sources
+   * (`project` and `workspace`), even when the corresponding `builtin` root is not
+   * mounted in the current scope (e.g. non-primary subagent or region filter).
+   */
+  reservedBuiltinNames?: Iterable<string>;
+  /**
+   * Prevent untrusted repository sources (`project` and `workspace`) from
+   * overriding any skill name present in a `builtin` root or `reservedBuiltinNames`.
+   * Defaults to `true`.
+   */
+  disallowWorkspaceBuiltinOverride?: boolean;
+}

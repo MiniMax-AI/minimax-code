@@ -428,9 +428,9 @@ describe('configIssueMessage', () => {
       'Invalid mcp.headers "…"',
     );
     // Unquoted credentials go through the shared redaction vocabulary.
-    const syntheticQueryToken = ['abcdef', '123456'].join('');
+    const queryToken = `synthetic_${'0'.repeat(8)}`;
     expect(
-      configIssueMessage(new Error(`Invalid sandbox entry https://x.io/v1?api_key=${syntheticQueryToken}`)),
-    ).not.toContain(syntheticQueryToken);
+      configIssueMessage(new Error(`Invalid sandbox entry https://x.io/v1?api_key=${queryToken}`)),
+    ).not.toContain(queryToken);
   });
 });

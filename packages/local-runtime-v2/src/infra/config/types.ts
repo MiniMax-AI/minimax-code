@@ -82,6 +82,7 @@ export interface LocalRuntimeConfig {
   minimaxModelSource?: 'token_plan' | 'minimax_api_key';
   defaultModel?: string;
   defaultModelVariant?: string;
+  offline?: boolean;
   permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'off';
   /** Permission policy rollout; omitted local views inherit the config default. */
   permission?: Partial<Config['permission']>;
@@ -89,6 +90,9 @@ export interface LocalRuntimeConfig {
   skipParentDeathGuard?: Config['skipParentDeathGuard'];
   /** Test-only startup recovery fault; ignored by production builds. */
   startupRecoveryFault?: Config['startupRecoveryFault'];
+  /** Test-only Bunny inbox and outbox faults (verify-archon G3); ignored by production builds. */
+  bunnyInboxFault?: Config['bunnyInboxFault'];
+  bunnyOutboxFault?: Config['bunnyOutboxFault'];
   dataDir: string;
   /**
    * Directory that startup seeds bundled builtin skills into. Defaults to
@@ -102,6 +106,8 @@ export interface LocalRuntimeConfig {
   ptcSurfaceDefault?: boolean;
   agents?: Config['agents'];
   skills?: Config['skills'];
+  /** Desktop Task child execution concurrency, resolved once at runtime startup. */
+  subagent?: Partial<Config['subagent']>;
   asr?: Partial<AsrConfig>;
   contentReview?: Config['contentReview'];
   review?: Config['review'];
@@ -111,14 +117,21 @@ export interface LocalRuntimeConfig {
   /** Read-only projection. Sandbox writes use the dedicated transaction endpoint. */
   sandbox?: Config['sandbox'];
   askUser?: Config['askUser'];
-  promptConfig?: Config['promptConfig'];
+  /** "数据用于优化体验" 开关；缺省视图继承 config 默认值(开启)。 */
+  dataContribution?: Config['dataContribution'];
   runawayGuard?: Config['runawayGuard'];
   promptSuggestion?: Config['promptSuggestion'];
+  quotaAutoResume?: Config['quotaAutoResume'];
+  mergeRequests?: Config['mergeRequests'];
+  productionParity?: Config['productionParity'];
+  miniAppSuggestion?: Config['miniAppSuggestion'];
   nextStepBox?: Config['nextStepBox'];
+  genUi?: Config['genUi'];
   /** Settings > Storage smart cleanup switch; absent means on. */
   smartCleanup?: Config['smartCleanup'];
 
   advisor?: Config['advisor'];
+  bunny?: Config['bunny'];
   pluginRecommendation?: Config['pluginRecommendation'];
   toolResultCompaction?: Config['toolResultCompaction'];
   /** Retention periods for post-ready storage cleanup; invalid values skip their policy. */
@@ -147,6 +160,7 @@ export interface LocalRuntimeConfig {
   memory?: {
     legacyRecallDisabledAgents?: Record<string, boolean>;
     enabled?: boolean;
+    v2_enabled?: boolean;
     proactive?: boolean;
     /** V2 接管后，旧记忆退出运行期；个人资料由用户手动维护。 */
     v2?: { enabled?: boolean; writeEnabled?: boolean; recallEnabled?: boolean };

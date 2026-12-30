@@ -55,7 +55,7 @@ export function evaluateLocalPermissionCheck(
  * live in `buildLocalPolicyDenyReason` so bypass mode can let the
  * engine's allow-list / cloud gateway decide.
  */
-function buildLocalBypassImmuneDenyReason(
+export function buildLocalBypassImmuneDenyReason(
   toolName: string,
   input: Record<string, unknown>,
   workspaceDir?: string,
@@ -108,6 +108,14 @@ export function buildLocalPolicyDenyReason(
     return (
       'Local permission check requires approval: website_deploy publishes files to a public endpoint ' +
       'on this device network context.'
+    );
+  }
+  // Deleting a site is permanent and cannot be undone, so it asks the same way
+  // publishing does. Unpublish and republish stay reversible and do not.
+  if (toolName === 'website_lifecycle' && input.action === 'delete') {
+    return (
+      'Local permission check requires approval: website_lifecycle delete removes a published ' +
+      'website permanently.'
     );
   }
   const values = collectPermissionPathOrCommandStrings(toolName, input);
@@ -214,6 +222,23 @@ function unwrapCommand(tokens: string[]): string[] {
   return tokens.slice(cursor);
 }
 
+/**
+ * The attachment paths `sendIMMsg` would hand to the host. A notification can
+ * carry files the reply path never touches, so they go through the same
+ * sensitive-path scan every other file argument does.
+ */
+function sendImMsgAttachmentPaths(input: Record<string, unknown>): string[] {
+  const files = input.files;
+  if (!Array.isArray(files)) return [];
+  const paths: string[] = [];
+  for (const entry of files) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const entryPath = (entry as Record<string, unknown>).path;
+    if (typeof entryPath === 'string' && entryPath.trim().length > 0) paths.push(entryPath);
+  }
+  return paths;
+}
+
 function collectPermissionPathOrCommandStrings(
   toolName: string,
   input: Record<string, unknown>,
@@ -224,6 +249,7 @@ function collectPermissionPathOrCommandStrings(
     input.file_path,
     toolName === 'grep' ? undefined : input.pattern,
     toolName.startsWith('space_') ? input.local_path : undefined,
+    ...(toolName === 'sendIMMsg' ? sendImMsgAttachmentPaths(input) : []),
   ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
   if (toolName === 'bash') {
     const command = readPermissionCommand(input);

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import { BuiltinAgentCatalog, canonicalBuiltinName } from '../../builtin/catalog.js';
 import { parseExplicitNameOrStable } from '../../domain/names.js';
@@ -16,9 +17,12 @@ import type {
 } from '../../contracts.js';
 import {
   AgentConfigError,
+  parseCanonicalAgentMarkdownSource,
   serializeCanonicalAgentConfig,
   type CanonicalAgentConfig,
 } from '../../storage/canonical-agent-config.js';
+import { removeCanonicalFrontmatterField } from '../../storage/canonical-agent-patch.js';
+import { AGENT_MODEL_MODE_FOLLOW } from '../../storage/agent-model-mode.js';
 import {
   BuiltinAgentConfigModelOnlyError,
   AgentConfigInstanceConflictError,
@@ -241,10 +245,11 @@ export abstract class AgentConfigDocuments {
     await this.withConfigDocumentWriteLock(meta, async () => {
       const current = await this.readConfigDocumentForMeta(meta, scope.exactOwnerName);
       const builtin = this.isBuiltin(meta);
-      await this.validateConfigDocumentWrite({ meta, current, request: input });
+      const request = withLegacyFollowResidualCleared(current, input);
+      await this.validateConfigDocumentWrite({ meta, current, request });
       await replaceAgentConfigDocument({
         repository: this.options.repository,
-        request: input,
+        request,
         current,
         storageName: builtin ? canonicalBuiltinName(meta.name) : meta.name,
         builtin,
@@ -443,6 +448,70 @@ async function replaceAgentConfigDocument(input: {
   } catch (error) {
     throw asConfigDocumentWriteError(error);
   }
+}
+
+/** Model-tier fields an older Desktop rewrites when it only changes the Agent model. */
+const LEGACY_MODEL_TIER_FIELDS = ['model', 'effort', 'modelMode'] as const;
+const LEGACY_MODEL_TIER_MAVIS_FIELDS = ['contextWindow', 'maxOutputTokens'] as const;
+
+/**
+ * Compatibility for a Desktop that predates the Follow tier.
+ *
+ * Such a client patches only `model` and keeps every key it does not know, so
+ * against a Runtime that already stored `modelMode: follow` its write names
+ * both tiers and would be rejected as invalid — the user could not save at all.
+ * When the stored document is Follow-only and the incoming one adds a model
+ * while leaving that same `modelMode` behind, the residual key is dropped so
+ * the model the user picked is what gets stored.
+ *
+ * The exception stays narrow on purpose: nothing outside the model group an
+ * older Desktop owns may differ, so a new client, a hand-written document or a
+ * create that names both tiers still fails closed.
+ */
+function withLegacyFollowResidualCleared(
+  current: AgentConfigDocument,
+  request: AgentConfigPutInput,
+): AgentConfigPutInput {
+  let currentFrontmatter: Record<string, unknown>;
+  let incomingFrontmatter: Record<string, unknown>;
+  try {
+    currentFrontmatter = parseCanonicalAgentMarkdownSource(current.content).frontmatter;
+    incomingFrontmatter = parseCanonicalAgentMarkdownSource(request.content).frontmatter;
+  } catch {
+    // An unreadable document keeps its normal rejection path.
+    return request;
+  }
+  if (!isLegacyFollowResidual(currentFrontmatter, incomingFrontmatter)) return request;
+  const content = removeCanonicalFrontmatterField(request.content, 'modelMode');
+  return content === undefined ? request : { ...request, content };
+}
+
+function isLegacyFollowResidual(
+  current: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+): boolean {
+  // Stored: Follow owns the whole tier, so no model may be present.
+  if (current.modelMode !== AGENT_MODEL_MODE_FOLLOW || current.model !== undefined) return false;
+  // Incoming: a model was picked and the untouched Follow key came along with it.
+  if (incoming.modelMode !== AGENT_MODEL_MODE_FOLLOW) return false;
+  if (typeof incoming.model !== 'string' || incoming.model.trim().length === 0) return false;
+  return isDeepStrictEqual(
+    withoutLegacyModelTierFields(current),
+    withoutLegacyModelTierFields(incoming),
+  );
+}
+
+function withoutLegacyModelTierFields(source: Record<string, unknown>): Record<string, unknown> {
+  const rest = { ...source };
+  for (const field of LEGACY_MODEL_TIER_FIELDS) delete rest[field];
+  const mavis = rest['x-mavis'];
+  if (mavis && typeof mavis === 'object' && !Array.isArray(mavis)) {
+    const remaining = { ...(mavis as Record<string, unknown>) };
+    for (const field of LEGACY_MODEL_TIER_MAVIS_FIELDS) delete remaining[field];
+    if (Object.keys(remaining).length === 0) delete rest['x-mavis'];
+    else rest['x-mavis'] = remaining;
+  }
+  return rest;
 }
 
 async function buildBuiltinBaselineDocument(

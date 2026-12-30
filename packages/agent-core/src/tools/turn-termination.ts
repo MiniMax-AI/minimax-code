@@ -37,6 +37,12 @@ export function isTurnTerminatingToolResultDetails(details: unknown): boolean {
   return details[TURN_TERMINATING_TOOL_RESULT_DETAIL] === true;
 }
 
+/** True when tool-result details pause the Turn waiting for a user decision. */
+export function isWaitingForUserToolResultDetails(details: unknown): boolean {
+  if (!isRecord(details)) return false;
+  return details.waiting_for_user === true;
+}
+
 /**
  * True when an assistant message's tool batch ended its Turn on purpose: the
  * message called at least one tool, and either every call has a result
@@ -68,9 +74,7 @@ export function isTurnClosedByTerminatingTools(
   const terminating = (result: Record<string, unknown> | undefined) =>
     isTurnTerminatingToolResultDetails(result?.details);
   // A result that stopped the run closes the batch only when nothing in it waits for the user.
-  const waits = results.some(
-    (result) => isRecord(result?.details) && result.details.waiting_for_user === true,
-  );
+  const waits = results.some((result) => isWaitingForUserToolResultDetails(result?.details));
   return (
     callIds.length > 0 &&
     (results.every(terminating) ||

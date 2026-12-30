@@ -25,7 +25,7 @@ import {
   type SegmentSizeTokens,
 } from '../trace.js';
 import type { SegmentBackgroundCompaction } from './background.js';
-import type { SegmentCoordinatorCore, TurnStartInput } from './core.js';
+import type { ActiveSegmentFootprint, SegmentCoordinatorCore, TurnStartInput } from './core.js';
 
 interface CommittedSegment {
   readonly generated: GeneratedRebuild;
@@ -143,14 +143,16 @@ export class SegmentCommits {
     readonly active: readonly SegmentRecord[];
     readonly route: Pick<SegmentCompactionRoute, 'model' | 'maxTokens'>;
     readonly snapshot: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'> | undefined;
+    /** Active segment's main-request snapshot when `snapshot` already reflects a newly assembled prefix. */
+    readonly activeSnapshot?: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'>;
     readonly background: boolean;
     readonly external?: ExternalStateWrite;
     /** Synchronous rebuilds must get under the hard line; background ones under 80% of S. */
     readonly limit?: number;
     /** Tokens the request adds after the commit; over the hard line defers the commit. */
     readonly expectedExtraTokens?: number;
-    /** Size of the history the result replaces, when `active` is not that history. */
-    readonly currentTokens?: number;
+    /** Pre-measured footprint of the active history being replaced when `active` is an intermediate base. */
+    readonly activeBefore?: ActiveSegmentFootprint;
     /**
      * Commit a background result that is over 80% of the soft line only by its tail and
      * smaller than the current history (dogfood fixes spec 8.5); Turn start only.
@@ -159,11 +161,15 @@ export class SegmentCommits {
   }): Promise<PreparedCommit> {
     const { sessionId, generated, route, snapshot } = input;
     const budget = this.core.budget(route, snapshot);
-    const before = this.core.footprint(
-      route.model,
-      input.active.map((record) => record.message),
-      snapshot,
-    );
+    const before =
+      input.activeBefore ??
+      this.core.activeFootprint(
+        route.model,
+        input.active.map((record) => record.message),
+        input.activeSnapshot ?? snapshot,
+        sessionId,
+      );
+    const currentTokens = before.trigger.inputTokens;
     const build = (nowMs: number) =>
       buildCommitCandidate({
         ports: this.core.ports,
@@ -172,13 +178,12 @@ export class SegmentCommits {
         active: input.active,
         budget,
         counter: this.core.counter,
-        tokensBefore: before.inputTokens,
+        tokensBefore: currentTokens,
         nowMs,
         formatTime: (ms) => this.core.formatTime(ms),
         ...(input.turnId === undefined ? {} : { runningTurnId: input.turnId }),
       });
     const nowMs = this.core.now();
-    const currentTokens = input.currentTokens ?? before.inputTokens;
     let candidate = await build(nowMs);
     let growth = input.external ? 0 : externalGrowth(candidate, generated, budget.shares);
     // Checked as it will be committed: with the header grown by the delta not written yet.
@@ -234,7 +239,7 @@ export class SegmentCommits {
           summary: candidate.prefix.header.summary,
           messages: candidate.messages,
           messagesBefore: input.active.length,
-          before,
+          before: before.local,
           after,
           segment: {
             sourceIndexes: candidate.sourceIndexes,

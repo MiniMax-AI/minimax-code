@@ -4,6 +4,7 @@ import type { AppDb } from '../../../infra/db/client.js';
 import { agents } from '../../../infra/db/schema/agents.js';
 import type { AgentStoreInsert } from '../contracts.js';
 import { AgentFiles, type PreparedCustomAgentAvatar } from './agent-files.js';
+import { isAgentModelMode, namesBothModelTiers, type AgentModelMode } from './agent-model-mode.js';
 import {
   AgentConfigError,
   type CanonicalAgentConfig,
@@ -125,16 +126,36 @@ function canonicalInitialDefinitionFields(
   input: NonNullable<AgentStoreInsert['initialDefinition']>,
 ): Pick<
   CanonicalAgentConfig,
-  'model' | 'effort' | 'tools' | 'disallowedTools' | 'mcpServers' | 'skills'
+  'model' | 'effort' | 'modelMode' | 'tools' | 'disallowedTools' | 'mcpServers' | 'skills'
 > {
+  const modelMode = initialDefinitionModelMode(input);
   return {
     ...(input.model === undefined ? {} : { model: input.model }),
     ...(input.effort === undefined ? {} : { effort: input.effort }),
+    ...(modelMode === undefined ? {} : { modelMode }),
     ...(input.tools === undefined ? {} : { tools: [...input.tools] }),
     ...(input.disallowedTools === undefined ? {} : { disallowedTools: [...input.disallowedTools] }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: [...input.mcpServers] }),
     ...(input.skills === undefined ? {} : { skills: [...input.skills] }),
   };
+}
+
+/** Fail-closed tier read: only `"follow"`, and never alongside a model. */
+function initialDefinitionModelMode(
+  input: NonNullable<AgentStoreInsert['initialDefinition']>,
+): AgentModelMode | undefined {
+  const modelMode = input.modelMode;
+  if (modelMode !== undefined && !isAgentModelMode(modelMode)) {
+    throw new AgentConfigError('AGENT_CONFIG_INVALID', 'modelMode', 'modelMode must be "follow".');
+  }
+  if (namesBothModelTiers(input.model, modelMode)) {
+    throw new AgentConfigError(
+      'AGENT_CONFIG_INVALID',
+      'modelMode',
+      'model and modelMode cannot both be set.',
+    );
+  }
+  return modelMode;
 }
 
 function canonicalMavisForInitialDefinition(

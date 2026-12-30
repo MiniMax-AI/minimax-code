@@ -3,6 +3,7 @@ import type {
   HistoryArchive,
   HistoryArchiveEntry,
   HistoryLineageCodec,
+  ScannedHistoryArchive,
 } from './history-lineage.js';
 import type { TurnTailRules } from './turn-tail-mutation.js';
 
@@ -80,6 +81,11 @@ export interface CanonicalHistorySink<TEntry extends HistoryArchiveEntry = Histo
    */
   listArchives(sessionId: string): Promise<readonly TEntry[]>;
   readArchive(sessionId: string, entry: TEntry): Promise<readonly CanonicalHistoryRecord[]>;
+  /**
+   * Optional streaming summary scan for lineage verification and message indexing,
+   * avoiding materializing full snapshot record bodies when slicing is not needed.
+   */
+  scanArchive?(sessionId: string, entry: TEntry): Promise<ScannedHistoryArchive>;
   /**
    * Appends after `expectedRevision`; a moved head rejects with
    * `HistoryMutationError('revision-conflict')` and writes nothing.

@@ -1,6 +1,7 @@
-import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { win32 } from 'node:path';
+import { Worker, type WorkerOptions } from 'node:worker_threads';
+import { scheduleOffThreadWindowsProcessTreeKill } from '../../infra/process/windows-trash-probe-worker.js';
 import type {
   AgentShellCandidate,
   AgentShellDetector,
@@ -23,6 +24,215 @@ interface DetectorOptions {
  * probe that times out must not turn a healthy shell into a failed command.
  */
 const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_MAX_BUFFER = 64 * 1024;
+/**
+ * Headroom above the worker's own execFile timeout so an ordinary hung child
+ * is terminated inside the worker first; the main-thread guard only steps in
+ * when synchronous CreateProcessW blocks the worker's event loop.
+ */
+const PROBE_WORKER_GUARD_GRACE_MS = 1_000;
+
+const SHELL_PROBE_WORKER_SOURCE = [
+  "'use strict';",
+  "const { execFile, spawn } = require('node:child_process');",
+  "const { win32 } = require('node:path');",
+  "const { parentPort, workerData } = require('node:worker_threads');",
+  'const abortView = workerData.abortBuffer ? new Int32Array(workerData.abortBuffer) : null;',
+  'const isAborted = () => abortView !== null && Atomics.load(abortView, 0) !== 0;',
+  'function killTree(pid) {',
+  '  if (!pid || pid <= 0) return;',
+  "  const root = workerData.env.SystemRoot || workerData.env.windir || 'C:\\\\Windows';",
+  "  const taskkill = win32.join(root, 'System32', 'taskkill.exe');",
+  '  try {',
+  "    const killer = spawn(taskkill, ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore', windowsHide: true });",
+  "    killer.on('error', () => {});",
+  '    killer.unref();',
+  '  } catch {}',
+  '}',
+  'if (!isAborted()) {',
+  '  const child = execFile(',
+  '    workerData.file,',
+  '    workerData.args,',
+  '    {',
+  '      windowsHide: true,',
+  '      timeout: workerData.timeoutMs,',
+  '      maxBuffer: workerData.maxBuffer,',
+  "      encoding: 'utf8',",
+  '      env: workerData.env,',
+  '    },',
+  '    (error, stdout) => {',
+  '      if (isAborted()) return;',
+  '      if (!error) {',
+  '        parentPort?.postMessage({ ok: true, stdout });',
+  '        return;',
+  '      }',
+  '      parentPort?.postMessage({',
+  '        ok: false,',
+  '        message: error.message,',
+  "        code: typeof error.code === 'string' || typeof error.code === 'number' ? error.code : undefined,",
+  '        killed: Boolean(error.killed),',
+  "        signal: typeof error.signal === 'string' ? error.signal : undefined,",
+  '      });',
+  '    },',
+  '  );',
+  '  if (child.pid) parentPort?.postMessage({ kind: "pid", pid: child.pid });',
+  '  if (isAborted()) {',
+  '    killTree(child.pid);',
+  '    try { child.kill(); } catch {}',
+  '  }',
+  '}',
+].join('\n');
+
+function cloneableEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const cloned: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === 'string') cloned[key] = value;
+  }
+  return cloned;
+}
+
+type ShellProbeWorkerMessage =
+  | { readonly kind: 'pid'; readonly pid: number }
+  | { readonly ok: true; readonly stdout: string }
+  | {
+      readonly ok: false;
+      readonly message?: string;
+      readonly code?: string | number;
+      readonly killed?: boolean;
+      readonly signal?: string;
+    };
+
+/**
+ * Run process probes on a worker thread's libuv loop. On Windows, uv_spawn
+ * calls CreateProcessW synchronously on the calling thread; keeping it off the
+ * Runtime main thread prevents slow AV / AppExecLink process creation from
+ * starving health heartbeats and triggering a watchdog recycle.
+ *
+ * @internal Custom workerSource / guardMs are for focused unit tests.
+ */
+export function createOffThreadShellProbeRunner(options?: {
+  readonly environment?: NodeJS.ProcessEnv;
+  readonly timeoutMs?: number;
+  readonly guardGraceMs?: number;
+  readonly workerSource?: string;
+  readonly treeKillWorkerSource?: string;
+  readonly createWorker?: (source: string, workerOptions: WorkerOptions) => Worker;
+  readonly extraWorkerData?: Record<string, unknown>;
+}): (file: string, args: readonly string[]) => Promise<string> {
+  const timeoutMs = options?.timeoutMs ?? PROBE_TIMEOUT_MS;
+  const guardGraceMs = options?.guardGraceMs ?? PROBE_WORKER_GUARD_GRACE_MS;
+  const workerSource = options?.workerSource ?? SHELL_PROBE_WORKER_SOURCE;
+  return (file, args) =>
+    new Promise<string>((resolve, reject) => {
+      // Snapshot live environment per probe call so runtime PATH updates are observed.
+      const env = cloneableEnv(options?.environment ?? process.env);
+      const abortBuffer = new SharedArrayBuffer(4);
+      const abortSignal = new Int32Array(abortBuffer);
+      let settled = false;
+      let childPid: number | undefined;
+      let worker: Worker;
+      const makeWorker = options?.createWorker ?? ((src, opts) => new Worker(src, opts));
+      try {
+        worker = makeWorker(workerSource, {
+          eval: true,
+          // Never inherit parent `--input-type=module` / `--import` / `--inspect-brk` flags.
+          execArgv: [],
+          workerData: {
+            file,
+            args: [...args],
+            env,
+            timeoutMs,
+            maxBuffer: PROBE_MAX_BUFFER,
+            abortBuffer,
+            ...options?.extraWorkerData,
+          },
+        });
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      const terminateQuietly = async (): Promise<void> => {
+        try {
+          await worker.terminate();
+        } catch {
+          // Worker may have already exited.
+        }
+      };
+      const detachTerminate = () => {
+        queueMicrotask(terminateQuietly as () => void);
+      };
+      const finish = (outcome: () => void, terminateWorker: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guardTimer);
+        if (terminateWorker) detachTerminate();
+        outcome();
+      };
+      const guardTimer = setTimeout(() => {
+        Atomics.store(abortSignal, 0, 1);
+        const knownPid = childPid;
+        finish(
+          () =>
+            reject(
+              Object.assign(new Error('Shell probe timed out'), {
+                code: 'ETIMEDOUT',
+                killed: true,
+              }),
+            ),
+          knownPid !== undefined,
+        );
+        if (knownPid !== undefined) {
+          scheduleOffThreadWindowsProcessTreeKill(
+            knownPid,
+            options?.treeKillWorkerSource,
+            options?.createWorker,
+          );
+        } else {
+          worker.unref();
+        }
+      }, timeoutMs + guardGraceMs);
+      guardTimer.unref?.();
+
+      worker.on('message', (message: ShellProbeWorkerMessage) => {
+        if ('kind' in message) {
+          childPid = message.pid;
+          if (settled) {
+            detachTerminate();
+            scheduleOffThreadWindowsProcessTreeKill(
+              message.pid,
+              options?.treeKillWorkerSource,
+              options?.createWorker,
+            );
+          }
+          return;
+        }
+        if (message.ok) {
+          finish(() => resolve(message.stdout), true);
+          return;
+        }
+        const failure = Object.assign(new Error(message.message ?? 'Shell probe failed'), {
+          ...(message.code !== undefined ? { code: message.code } : {}),
+          ...(message.killed ? { killed: true } : {}),
+          ...(message.signal !== undefined ? { signal: message.signal } : {}),
+        });
+        finish(() => reject(failure), true);
+      });
+      worker.once('error', (error) => {
+        finish(() => reject(error), true);
+      });
+      worker.once('exit', (code) => {
+        finish(
+          () =>
+            reject(
+              Object.assign(new Error(`Shell probe worker exited (${code})`), {
+                code: 'EWORKEREXIT',
+              }),
+            ),
+          false,
+        );
+      });
+    });
+}
 
 async function statFingerprint(path: string): Promise<string | undefined> {
   try {
@@ -54,23 +264,7 @@ function probeFailureReason(error: unknown): string {
 /** Fixed probes only. User commands never enter discovery or version detection. */
 export function createWindowsShellDetector(options: DetectorOptions = {}): AgentShellDetector {
   const env = options.environment ?? process.env;
-  const run =
-    options.run ??
-    ((file, args) =>
-      new Promise<string>((resolve, reject) => {
-        execFile(
-          file,
-          [...args],
-          {
-            windowsHide: true,
-            timeout: PROBE_TIMEOUT_MS,
-            maxBuffer: 64 * 1024,
-            encoding: 'utf8',
-            env,
-          },
-          (error, stdout) => (error ? reject(error) : resolve(stdout)),
-        );
-      }));
+  const run = options.run ?? createOffThreadShellProbeRunner({ environment: env });
   const fingerprint = options.fingerprint ?? statFingerprint;
   const root = env.SystemRoot ?? env.windir ?? 'C:\\Windows';
   const where = async (name: string): Promise<string[]> => {

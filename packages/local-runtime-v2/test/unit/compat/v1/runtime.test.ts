@@ -99,17 +99,6 @@ describe("v1 runtime compatibility", () => {
     mocked.applyCollision.mockReset();
   });
 
-  it.each([true, false])(
-    "passes resolved prompt autoUpdate=%s into service compatibility",
-    (autoUpdate) => {
-      const services = createCompatibility().createServiceCompatibility(
-        createdHost({ configGetter: () => ({ promptConfig: { autoUpdate } }) }),
-        { dataDir: "/tmp/runtime" } as CreateLocalRuntimeHostOptions,
-      );
-      expect(services.promptConfig).toEqual({ autoUpdate });
-    },
-  );
-
   it("revokes an escaped storage callback without closing a later cached connection", async () => {
     const laterCachedConnection = { closed: false };
     mocked.closeAgentDb.mockImplementation(() => {

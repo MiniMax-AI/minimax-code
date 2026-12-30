@@ -56,8 +56,8 @@ These are the four authoritative discovery roots:
 
 | Runtime region | MiniMax Code product/workflow/Agent/extension docs | Open Platform account/model/API/billing docs  |
 | -------------- | -------------------------------------------------- | --------------------------------------------- |
-| `cn`           | `https://agent.minimax.cn/docs/llms.txt`           | `https://platform.minimax.cn/docs/llms.txt` |
-| `en`           | `https://agent.minimax.io/docs/llms.txt`           | `https://platform.minimax.io/docs/llms.txt`   |
+| `cn`           | `https://code.minimax.cn/docs/llms.txt`           | `https://platform.minimax.cn/docs/llms.txt` |
+| `en`           | `https://code.minimax.io/docs/llms.txt`           | `https://platform.minimax.io/docs/llms.txt`   |
 
 Select the column by the question domain:
 
@@ -67,8 +67,8 @@ Select the column by the question domain:
   Open Platform index; use the current-region MiniMax Code index too when the question concerns Code
   product-surface behavior or in-app entitlement.
 - Current Desktop version and download links → current-region changelog:
-  - `region: cn` → `https://agent.minimax.cn/docs/changelog.md`
-  - `region: en` → `https://agent.minimax.io/docs/changelog.md`
+  - `region: cn` → `https://code.minimax.cn/docs/changelog.md`
+  - `region: en` → `https://code.minimax.io/docs/changelog.md`
 
 The current-region Desktop changelog is the authoritative source for a user's latest-version or
 download question: read the newest Desktop entry, extract its version/date, and use the platform

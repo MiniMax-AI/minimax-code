@@ -5,6 +5,7 @@ import {
   type MatrixAuthRequiredReason,
   type MatrixGatewayBackend,
 } from '../cloud/matrix-tools/types.js';
+import type { AccountHoldMarker } from '../account-hold.js';
 import {
   getDesktopMatrixEndpoint,
   isManagedMatrixBaseUrl,
@@ -22,6 +23,12 @@ const LOCAL_GATEWAY_PREFIX = '/mavis/api/v1/mcp/';
 
 export interface DesktopMatrixAuthContext {
   readonly accessToken?: string;
+  /**
+   * Account-hold marker overlaid on the login by the local-runtime account-hold
+   * service. Read-only here: the gateway client only needs to know that platform
+   * requests must not leave the device while it is valid.
+   */
+  readonly accountHold?: AccountHoldMarker;
 }
 
 interface MatrixFetchDispatcherOptions {
@@ -71,18 +78,26 @@ export interface DesktopGatewayRequest {
 export type DesktopMatrixExecutor = MatrixExecutor;
 
 export class DesktopGatewayHttpError extends Error {
+  readonly errorCode?: string;
+  readonly serverMessage?: string;
+  readonly responsePreview: string;
+
   constructor(
     readonly pathname: string,
     readonly statusCode: number,
-    readonly errorCode?: string,
-    /** First 500 characters of the response body. */
-    readonly responsePreview = '',
+    errorCode?: string,
+    responseText = '',
     /** Whose credential the request carried, so a 401 names the right one. */
     readonly backend?: MatrixGatewayBackend,
   ) {
     // Preserve the pre-existing error text for every non-WebSearch caller.
-    super(`Matrix backend ${pathname} HTTP ${statusCode}: ${responsePreview}`);
+    const preview = responseText.slice(0, 500);
+    super(`Matrix backend ${pathname} HTTP ${statusCode}: ${preview}`);
     this.name = 'DesktopGatewayHttpError';
+    this.responsePreview = preview;
+    const body = parseGatewayErrorBody(responseText);
+    this.errorCode = errorCode ?? readGatewayErrorCode(body);
+    this.serverMessage = readGatewayErrorMessage(body);
   }
 }
 
@@ -91,10 +106,22 @@ export class DesktopGatewayHttpError extends Error {
  * MatrixAuthRequiredError, so generic Matrix callers keep their auth-required handling.
  */
 export class DesktopMatrixAuthError extends MatrixAuthRequiredError {
-  constructor(message: string, reason: MatrixAuthRequiredReason = 'managed_login') {
+  constructor(
+    message: string,
+    reason: MatrixAuthRequiredReason = 'managed_login',
+    /** Hold end (Unix ms) when `reason` is `account_on_hold`; drives the tool-result text. */
+    readonly accountHoldEndAt?: number,
+  ) {
     // Keeps the MatrixAuthRequiredError name so separately bundled readers still match it.
     super(reason, message);
   }
+}
+
+/** Reads the hold end carried by a {@link DesktopMatrixAuthError}, across bundles. */
+export function readMatrixAccountHoldEndAt(err: unknown): number | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const endAt = (err as { accountHoldEndAt?: unknown }).accountHoldEndAt;
+  return typeof endAt === 'number' && Number.isFinite(endAt) ? endAt : undefined;
 }
 
 export class DesktopMatrixClient implements MatrixExecutor {
@@ -199,8 +226,8 @@ export class DesktopMatrixClient implements MatrixExecutor {
         throw new DesktopGatewayHttpError(
           pathname,
           res.status,
-          readGatewayErrorCode(text),
-          text.slice(0, 500),
+          undefined,
+          text,
           this.managedEndpoint ? 'managed' : 'custom',
         );
       }
@@ -299,14 +326,35 @@ function buildQueryString(query: DesktopGatewayQuery | undefined): string {
   return serialized ? `?${serialized}` : '';
 }
 
-function readGatewayErrorCode(text: string): string | undefined {
-  if (!text) return undefined;
+function parseGatewayErrorBody(text: string): Record<string, unknown> | undefined {
   try {
-    const parsed = JSON.parse(text) as { error_code?: unknown };
-    return typeof parsed.error_code === 'string' ? parsed.error_code : undefined;
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
   } catch {
     return undefined;
   }
+}
+
+function readGatewayErrorCode(body: Record<string, unknown> | undefined): string | undefined {
+  // biz-gateway writes `errorCode`; older Matrix routes write `error_code`.
+  for (const value of [body?.errorCode, body?.error_code]) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return undefined;
+}
+
+export function readGatewayErrorMessage(
+  body: Record<string, unknown> | undefined,
+): string | undefined {
+  const base = body?.base_resp as { status_code?: unknown; status_msg?: unknown } | undefined;
+  const statusMessage = Number(base?.status_code) === 0 ? undefined : base?.status_msg;
+  for (const value of [body?.error, body?.message, statusMessage]) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
 }
 
 export function toLocalGatewayPath(pathname: string): string {

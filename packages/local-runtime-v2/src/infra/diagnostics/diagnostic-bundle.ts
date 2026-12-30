@@ -44,6 +44,12 @@ export interface DiagnosticSourceDescription {
   label: string;
   privacy: ObservabilityPrivacyClass;
   uploadDefault: ObservabilityUploadDefault;
+  /**
+   * `prefix`: the artifacts depend on every earlier one (an incremental
+   * chain), so once one does not fit the byte cap, it and all that follow are
+   * dropped instead of letting a smaller later file in on its own.
+   */
+  truncation?: 'prefix';
 }
 
 export interface DiagnosticArtifactSource {
@@ -65,6 +71,7 @@ export interface DiagnosticBundleManifestSource {
   label: string;
   privacy: ObservabilityPrivacyClass;
   uploadDefault: ObservabilityUploadDefault;
+  truncation?: 'prefix';
   fileCount: number;
   bytes: number;
   skipped?: string;
@@ -316,10 +323,18 @@ export class StaticDiagnosticArtifactSource implements DiagnosticArtifactSource 
   private readonly label: string;
   private readonly artifacts: DiagnosticArtifact[];
 
-  constructor(id: string, label: string, artifacts: DiagnosticArtifact[]) {
+  private readonly truncation: DiagnosticSourceDescription['truncation'];
+
+  constructor(
+    id: string,
+    label: string,
+    artifacts: DiagnosticArtifact[],
+    options: Pick<DiagnosticSourceDescription, 'truncation'> = {},
+  ) {
     this.id = id;
     this.label = label;
     this.artifacts = artifacts;
+    this.truncation = options.truncation;
   }
 
   describe(): DiagnosticSourceDescription {
@@ -335,12 +350,53 @@ export class StaticDiagnosticArtifactSource implements DiagnosticArtifactSource 
     } else if (this.artifacts.some((artifact) => artifact.uploadDefault === 'exclude')) {
       uploadDefault = 'exclude';
     }
-    return { label: this.label, privacy, uploadDefault };
+    return {
+      label: this.label,
+      privacy,
+      uploadDefault,
+      ...(this.truncation ? { truncation: this.truncation } : {}),
+    };
   }
 
   async collect(): Promise<DiagnosticArtifact[]> {
     return this.artifacts;
   }
+}
+
+/** Applies the shared file and byte caps to one source's artifacts, in order. */
+function admitArtifacts(
+  collected: readonly DiagnosticArtifact[],
+  description: DiagnosticSourceDescription,
+  budget: {
+    readonly fileCount: number;
+    totalBytes: number;
+    readonly limits: DiagnosticBundleLimits;
+  },
+  skippedArtifacts: Array<{ name: string; reason: string }>,
+): { accepted: DiagnosticArtifact[]; skipped?: string } {
+  const accepted: DiagnosticArtifact[] = [];
+  let skipped: string | undefined;
+  // Once a prefix-truncated source drops one artifact, the rest are dropped too.
+  let cut = false;
+  for (const artifact of collected) {
+    if (modelAccessPrivatePath(artifact.path ?? artifact.name)) {
+      skippedArtifacts.push({ name: artifact.name, reason: 'private_model_access_credential' });
+      continue;
+    }
+    if (budget.fileCount + accepted.length + 1 > budget.limits.maxFiles) {
+      skipped = 'diagnostic_bundle_too_many_files';
+      break;
+    }
+    if (cut || budget.totalBytes + artifact.bytes > budget.limits.maxBytes) {
+      skipped = 'diagnostic_bundle_too_large';
+      skippedArtifacts.push({ name: artifact.name, reason: skipped });
+      cut = description.truncation === 'prefix';
+      continue;
+    }
+    accepted.push(artifact);
+    budget.totalBytes += artifact.bytes;
+  }
+  return { accepted, ...(skipped ? { skipped } : {}) };
 }
 
 function resolveBundleLimits(limits?: Partial<DiagnosticBundleLimits>): DiagnosticBundleLimits {
@@ -392,35 +448,19 @@ export async function collectDiagnosticBundle(input: {
   for (const source of input.sources) {
     const description = source.describe();
     const { collected, failure } = await collectSource(source, collectInput);
-    let skipped = failure;
-
-    const accepted: DiagnosticArtifact[] = [];
-    for (const artifact of collected) {
-      if (modelAccessPrivatePath(artifact.path ?? artifact.name)) {
-        skippedArtifacts.push({ name: artifact.name, reason: 'private_model_access_credential' });
-        continue;
-      }
-      if (artifacts.length + accepted.length + 1 > limits.maxFiles) {
-        skipped = 'diagnostic_bundle_too_many_files';
-        break;
-      }
-      if (totalBytes + artifact.bytes > limits.maxBytes) {
-        skipped = 'diagnostic_bundle_too_large';
-        skippedArtifacts.push({ name: artifact.name, reason: skipped });
-        continue;
-      }
-      accepted.push(artifact);
-      totalBytes += artifact.bytes;
-    }
+    const budget = { fileCount: artifacts.length, totalBytes, limits };
+    const { accepted, skipped } = admitArtifacts(collected, description, budget, skippedArtifacts);
     artifacts.push(...accepted);
+    totalBytes = budget.totalBytes;
     manifestSources.push({
       id: source.id,
       label: description.label,
       privacy: description.privacy,
       uploadDefault: description.uploadDefault,
+      ...(description.truncation ? { truncation: description.truncation } : {}),
       fileCount: accepted.length,
       bytes: accepted.reduce((sum, artifact) => sum + artifact.bytes, 0),
-      ...(skipped ? { skipped } : {}),
+      ...((skipped ?? failure) ? { skipped: skipped ?? failure } : {}),
     });
   }
 

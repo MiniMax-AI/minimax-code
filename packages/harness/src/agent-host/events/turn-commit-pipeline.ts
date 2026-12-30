@@ -1,6 +1,8 @@
 import {
+  RUNTIME_EVENT_SCHEMA,
   RuntimeEventStatus,
   RuntimeEventType,
+  RuntimeStopReasonType,
   type RuntimeEvent,
 } from '@mavis/agent-core/protocol';
 
@@ -28,6 +30,7 @@ import type {
   AgentHostScopedTurnControl,
   AgentHostTurnOutcome,
 } from '../runner/contracts.js';
+import type { TurnSafetyWithdrawal } from '../runner/gateway/safety-withdrawal.js';
 import { buildHostFailedEvent } from './host-failed-event.js';
 import {
   UnmadeSegmentRebuildError,
@@ -95,10 +98,17 @@ interface TurnCommitPipelineDependencies {
     readonly messageIds: readonly UserMessageId[];
   };
   readonly isRuntimeErrorRetryable: (errorCode: number | undefined) => boolean;
+  /** Host-owned product error code for a terminal failure; absent writes no `payload.error`. */
+  readonly terminalProtocolError?: (
+    error: unknown,
+    message: string,
+  ) => import('@mavis/agent-core/protocol').RuntimeProtocolError | undefined;
   /** Handed beside each non-terminal frame to best-effort observers. */
   readonly observedContent?: AgentTurnObservedContent;
   /** Stores each assistant message under the aligned Display id Pi streamed it under. */
   readonly alignAssistantMessageIds?: boolean;
+  /** Invoked when a durable replacement (e.g. compaction) replaces committed messages mid-turn. */
+  readonly onHistoryReplaced?: (messages: CanonicalHistorySnapshot['messages']) => void;
 }
 
 /**
@@ -107,6 +117,7 @@ interface TurnCommitPipelineDependencies {
  * when to drain, reconcile, run turn-end handlers, and commit the terminal.
  */
 export class TurnCommitPipeline {
+  private readonly dependencies: Omit<TurnCommitPipelineDependencies, 'initialHistory'>;
   private readonly lane = new OrderedAgentEventLane();
   private readonly terminal: TerminalEventBuffer;
   private readonly committedHistoryState: TurnCommittedHistoryState;
@@ -116,9 +127,13 @@ export class TurnCommitPipeline {
   private fallbackHistoryOperationSequence = 0;
   private deliveredEvents = 0;
 
-  constructor(private readonly dependencies: TurnCommitPipelineDependencies) {
-    this.terminal = new TerminalEventBuffer(dependencies.isRuntimeErrorRetryable);
-    this.committedHistoryState = new TurnCommittedHistoryState(dependencies.initialHistory);
+  constructor({ initialHistory, ...dependencies }: TurnCommitPipelineDependencies) {
+    this.dependencies = dependencies;
+    this.terminal = new TerminalEventBuffer(
+      dependencies.isRuntimeErrorRetryable,
+      dependencies.terminalProtocolError,
+    );
+    this.committedHistoryState = new TurnCommittedHistoryState(initialHistory);
     this.userMessageIdentities = new CanonicalUserMessageIdentityLane(
       dependencies.primaryUserMessageId,
       dependencies.primaryUserMessageBatch,
@@ -223,8 +238,11 @@ export class TurnCommitPipeline {
     return this.terminal.require(outcome);
   }
 
-  resolveOutcome(reconcile?: HistoryReconcileIntent): AgentHostTurnOutcome {
-    return this.terminal.outcome(reconcile);
+  resolveOutcome(
+    reconcile?: HistoryReconcileIntent,
+    safetyWithdrawal?: TurnSafetyWithdrawal,
+  ): AgentHostTurnOutcome {
+    return this.terminal.outcome(reconcile, safetyWithdrawal);
   }
 
   failedEvent(error: unknown): RuntimeEvent {
@@ -335,6 +353,9 @@ export class TurnCommitPipeline {
       try {
         await this.commitAndHandleHistory(prepared.change, (commit) => {
           this.committedHistoryState.record(commit);
+          if (prepared.change.reason === 'replaceMessages') {
+            this.dependencies.onHistoryReplaced?.(this.committedHistoryState.currentMessages);
+          }
         });
       } catch (error) {
         if (!(error instanceof UnmadeSegmentRebuildError)) throw error;
@@ -389,15 +410,80 @@ export class TurnCommitPipeline {
 
   private async deliverTerminal(event: RuntimeEvent, outcome: AgentHostTurnOutcome): Promise<void> {
     // An aborted Turn's lease signal carries why it stopped, such as the runtime shutting down.
-    const result = await this.dependencies.events.handleRuntimeEvent(
-      this.dependencies.context,
-      event,
-      ...(outcome.status === 'aborted' ? [this.dependencies.lease.signal] : []),
-    );
+    let result: AgentEventResult;
+    if (outcome.status === 'aborted') {
+      result = await this.dependencies.events.handleRuntimeEvent(
+        this.dependencies.context,
+        event,
+        this.dependencies.lease.signal,
+      );
+    } else if (outcome.status === 'completed' && outcome.safetyWithdrawal) {
+      result = await this.dependencies.events.handleRuntimeEvent(
+        this.dependencies.context,
+        event,
+        undefined,
+        { safetyWithdrawal: outcome.safetyWithdrawal },
+      );
+    } else {
+      result = await this.dependencies.events.handleRuntimeEvent(this.dependencies.context, event);
+    }
     const confirmation = new TerminalConfirmation();
     confirmation.observe(event, result);
     confirmation.confirm(outcome);
   }
+}
+
+async function commitHostAbnormalTerminal(input: {
+  readonly context: AgentEventContext;
+  readonly control: AgentHostScopedTurnControl;
+  readonly event: RuntimeEvent;
+  readonly outcome: Extract<AgentHostTurnOutcome, { readonly status: 'aborted' | 'failed' }>;
+  readonly events: AgentEventDelivery;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const sealResult = await capture(() => input.control.sealAbnormalTerminal());
+  const deliveryResult = await capture(async () => {
+    const result = input.signal
+      ? await input.events.handleRuntimeEvent(input.context, input.event, input.signal)
+      : await input.events.handleRuntimeEvent(input.context, input.event);
+    const confirmation = new TerminalConfirmation();
+    confirmation.observe(input.event, result);
+    confirmation.confirm(input.outcome);
+  });
+  const failures = compactFailures([sealResult, deliveryResult]);
+  if (failures.length > 0) throwFailures(failures, 'Agent terminal finalization failed.');
+}
+
+export async function commitHostAbortedTerminal(input: {
+  readonly context: AgentEventContext;
+  readonly control: AgentHostScopedTurnControl;
+  readonly signal: AbortSignal;
+  readonly events: AgentEventDelivery;
+}): Promise<Extract<AgentHostTurnOutcome, { readonly status: 'aborted' }>> {
+  const reason =
+    typeof input.signal.reason === 'string' && input.signal.reason
+      ? input.signal.reason
+      : undefined;
+  const event: RuntimeEvent = {
+    schema: RUNTIME_EVENT_SCHEMA,
+    event_id: `agent-host-aborted:${input.context.turnId}`,
+    session_id: input.context.sessionId,
+    turn_id: input.context.turnId,
+    type: RuntimeEventType.SESSION_STATUS,
+    payload: {
+      status: RuntimeEventStatus.ABORTED,
+      stop_reason: {
+        type: RuntimeStopReasonType.ABORT,
+        message: reason ?? 'aborted',
+      },
+    },
+  };
+  const outcome: Extract<AgentHostTurnOutcome, { readonly status: 'aborted' }> = {
+    status: 'aborted',
+    ...(reason ? { reason } : {}),
+  };
+  await commitHostAbnormalTerminal({ ...input, event, outcome });
+  return outcome;
 }
 
 export async function commitHostFailedTerminal(input: {
@@ -406,15 +492,10 @@ export async function commitHostFailedTerminal(input: {
   readonly event: RuntimeEvent;
   readonly events: AgentEventDelivery;
 }): Promise<void> {
-  const sealResult = await capture(() => input.control.sealAbnormalTerminal());
-  const deliveryResult = await capture(async () => {
-    const result = await input.events.handleRuntimeEvent(input.context, input.event);
-    const confirmation = new TerminalConfirmation();
-    confirmation.observe(input.event, result);
-    confirmation.confirm({ status: 'failed', error: undefined });
+  await commitHostAbnormalTerminal({
+    ...input,
+    outcome: { status: 'failed', error: undefined },
   });
-  const failures = compactFailures([sealResult, deliveryResult]);
-  if (failures.length > 0) throwFailures(failures, 'Agent terminal finalization failed.');
 }
 
 interface LaneOperation {
@@ -492,6 +573,10 @@ class TerminalEventBuffer {
 
   constructor(
     private readonly isRuntimeErrorRetryable: (errorCode: number | undefined) => boolean,
+    private readonly terminalProtocolError?: (
+      error: unknown,
+      message: string,
+    ) => import('@mavis/agent-core/protocol').RuntimeProtocolError | undefined,
   ) {}
 
   claim(outcome: AgentHostTurnOutcome['status']): void {
@@ -524,11 +609,18 @@ class TerminalEventBuffer {
     return this.staged.event;
   }
 
-  outcome(reconcile?: HistoryReconcileIntent): AgentHostTurnOutcome {
+  outcome(
+    reconcile?: HistoryReconcileIntent,
+    safetyWithdrawal?: TurnSafetyWithdrawal,
+  ): AgentHostTurnOutcome {
     if (!this.staged) throw new LocalRuntimeTerminalIdentityError('missing');
     switch (this.staged.outcome) {
       case 'completed':
-        return { status: 'completed', ...(reconcile ? { historyReconcile: reconcile } : {}) };
+        return {
+          status: 'completed',
+          ...(reconcile ? { historyReconcile: reconcile } : {}),
+          ...(safetyWithdrawal ? { safetyWithdrawal } : {}),
+        };
       case 'aborted': {
         const reason = terminalMessage(this.staged.event);
         return {
@@ -552,7 +644,7 @@ class TerminalEventBuffer {
   failedEvent(context: AgentEventContext, error: unknown): RuntimeEvent {
     return this.staged?.outcome === 'failed'
       ? this.staged.event
-      : buildHostFailedEvent(context, error);
+      : buildHostFailedEvent(context, error, this.terminalProtocolError);
   }
 }
 

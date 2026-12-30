@@ -25,7 +25,7 @@ type SettleTurnInput = Parameters<TurnRepository['settle']>[0];
  */
 export type PendingSettlement = Pick<
   SettleTurnInput,
-  'sessionId' | 'turnId' | 'leaseId' | 'queuePauseCause'
+  'sessionId' | 'turnId' | 'leaseId' | 'queuePauseCause' | 'queuePauseCutoffAtMs'
 >;
 
 export function pendingSettlementOf(input: SettleTurnInput): PendingSettlement {
@@ -34,6 +34,9 @@ export function pendingSettlementOf(input: SettleTurnInput): PendingSettlement {
     turnId: input.turnId,
     leaseId: input.leaseId,
     ...(input.queuePauseCause ? { queuePauseCause: input.queuePauseCause } : {}),
+    ...(input.queuePauseCutoffAtMs !== undefined
+      ? { queuePauseCutoffAtMs: input.queuePauseCutoffAtMs }
+      : {}),
   };
 }
 
@@ -46,6 +49,32 @@ export function samePendingSettlement(
     left.turnId === right.turnId &&
     left.leaseId === right.leaseId
   );
+}
+
+export function settlePriorityFenceInTransaction(
+  tx: Transaction,
+  priorityFence: TurnRepositoryOptions['priorityFence'],
+  input: Pick<SettleTurnInput, 'sessionId' | 'turnId' | 'queuePauseCause' | 'queuePauseCutoffAtMs'>,
+  completedAtMs: number,
+): { readonly facts: readonly QueueCommittedFact[]; readonly wakeQueue: boolean } {
+  const facts = priorityFence.settledInTransaction(tx, {
+    sessionId: input.sessionId,
+    triggerTurnId: input.turnId,
+    ...(input.queuePauseCause ? { cause: input.queuePauseCause } : {}),
+    ...(input.queuePauseCutoffAtMs !== undefined
+      ? { pauseCutoffAtMs: input.queuePauseCutoffAtMs }
+      : {}),
+    pausedAtMs: completedAtMs,
+  });
+  const wakeQueue =
+    input.queuePauseCause === 'user-stop' &&
+    input.queuePauseCutoffAtMs !== undefined &&
+    priorityFence.hasRunnableAfterStopInTransaction?.(tx, {
+      sessionId: input.sessionId,
+      afterCreatedAtMs: input.queuePauseCutoffAtMs,
+      nowMs: completedAtMs,
+    }) === true;
+  return { facts, wakeQueue };
 }
 
 /**
@@ -62,20 +91,13 @@ export function recoverAdmissionPendingSettlementInTransaction(
 ): {
   readonly terminalFact?: TurnRecoveryTerminalFact;
   readonly queueFacts: readonly QueueCommittedFact[];
+  readonly wakeQueue: boolean;
 } {
   const terminalFact = recoverPendingSettlementInTransaction(tx, pending, completedAtMs);
-  if (!terminalFact) return { queueFacts: [] };
-  return {
-    terminalFact,
-    queueFacts: pending.queuePauseCause
-      ? priorityFence.settledInTransaction(tx, {
-          sessionId: pending.sessionId,
-          triggerTurnId: pending.turnId,
-          cause: pending.queuePauseCause,
-          pausedAtMs: completedAtMs,
-        })
-      : [],
-  };
+  if (!terminalFact) return { queueFacts: [], wakeQueue: false };
+  if (!pending.queuePauseCause) return { terminalFact, queueFacts: [], wakeQueue: false };
+  const fence = settlePriorityFenceInTransaction(tx, priorityFence, pending, completedAtMs);
+  return { terminalFact, queueFacts: fence.facts, wakeQueue: fence.wakeQueue };
 }
 
 export function recoverPendingSettlementInTransaction(

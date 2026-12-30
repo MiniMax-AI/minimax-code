@@ -1551,6 +1551,7 @@ export function createTuiAcpAgent(options: CreateTuiAcpAgentOptions): acp.AgentA
                 : {}),
               workspace: active.session.workspaceDir ?? process.cwd(),
               version: options.version,
+              allowAmbientExecutionDeadline: true,
               ...(submittedModeIntent ? { clientIntent: submittedModeIntent } : {}),
             },
             coordinator: active.coordinator,

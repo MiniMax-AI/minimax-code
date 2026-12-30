@@ -31,6 +31,8 @@ import {
 } from '@mavis/agent-tools/send-to-user';
 import { RuntimeEventType, type IRuntimeEvent } from '@mavis/protocol';
 
+import { sendToUserCalls, type SendToUserCallFact } from './send-to-user-call-ledger.js';
+
 const DELIVERY_SEPARATOR = '\n\n';
 const deliveryBoundaries = new WeakSet<IRuntimeEvent>();
 
@@ -173,11 +175,12 @@ export class SendToUserDisplayProjectionWriter implements PiEventWriter {
     message: AgentMessage,
   ): IRuntimeEvent | IRuntimeEvent[] {
     if (!isAssistantReplyMessage(message)) return event;
-    const delivered = deliveredContents(
+    const shown = deliveredContents(
       message.tool_calls ?? [],
       (call) => call.tool_call_status !== ToolCallStatus.Failed,
     );
-    const { primary, rest } = splitDeliveryRows(delivered);
+    const { primary, rest } = splitDeliveryRows(shown.map(({ delivery }) => delivery));
+    noteCalls(event, callFacts(shown, message.msg_id));
     const first = projectMessage(
       event,
       primary.length
@@ -225,10 +228,11 @@ export class SendToUserDisplayProjectionWriter implements PiEventWriter {
         agent_message_chunk: projected,
       });
     }
-    const delivered = deliveredContents(
+    const shown = deliveredContents(
       calls,
       (call) => call.tool_call_status === ToolCallStatus.Start,
     );
+    const delivered = shown.map(({ delivery }) => delivery);
     const projected: AgentMessageChunk = { ...chunk };
     const kept = calls.filter((call) => !isSendToUserCall(call));
     if (kept.length > 0) projected.tool_calls = kept;
@@ -244,16 +248,23 @@ export class SendToUserDisplayProjectionWriter implements PiEventWriter {
       agent_message_chunk: projected,
     });
     if (delivered.length > 0) deliveryBoundaries.add(next);
+    noteChunkCalls(next, chunk.msg_id, shown, text !== '');
     return next;
   }
 
   private appendDelivered(chunk: AgentMessageChunk, delivered: readonly Delivery[]): string {
     if (!delivered.length || this.batchedMessages.has(chunk.msg_id)) return '';
-    const { primary, rest } = splitDeliveryRows(delivered, this.streamedMessageIds.has(chunk.msg_id));
-    if (rest.length || delivered.some(part => part.messages)) this.batchedMessages.add(chunk.msg_id);
+    const { primary, rest } = splitDeliveryRows(
+      delivered,
+      this.streamedMessageIds.has(chunk.msg_id),
+    );
+    if (rest.length || delivered.some((part) => part.messages))
+      this.batchedMessages.add(chunk.msg_id);
     const prefix = this.streamedMessageIds.has(chunk.msg_id) ? DELIVERY_SEPARATOR : '';
     this.streamedMessageIds.add(chunk.msg_id);
-    return primary.length ? prefix + primary.map((part) => part.content).join(DELIVERY_SEPARATOR) : '';
+    return primary.length
+      ? prefix + primary.map((part) => part.content).join(DELIVERY_SEPARATOR)
+      : '';
   }
 }
 
@@ -286,6 +297,43 @@ function isSendToUserCall(call: ToolCall): boolean {
 
 type Delivery = SendToUserDelivery;
 
+/** A delivering send_to_user call and what it delivers. */
+interface ShownCall {
+  readonly call: ToolCall;
+  readonly delivery: Delivery;
+}
+
+/** Notes, under the projected event, the calls whose text it shows (spec 6.1). */
+function noteCalls(event: IRuntimeEvent, facts: readonly SendToUserCallFact[]): void {
+  if (facts.length && event.session_id)
+    sendToUserCalls.note(event.session_id, event.event_id, facts);
+}
+
+/** A call is shown by the chunk that carries its text; a batched one by the settled message. */
+function noteChunkCalls(
+  event: IRuntimeEvent,
+  messageId: string,
+  shown: readonly ShownCall[],
+  showsText: boolean,
+): void {
+  if (showsText) noteCalls(event, callFacts(shown, messageId));
+}
+
+/** The shown calls that carry an ID, each with every message it delivers. */
+function callFacts(shown: readonly ShownCall[], messageId: string): SendToUserCallFact[] {
+  return shown.flatMap(({ call, delivery }) =>
+    call.tool_call_id
+      ? [
+          {
+            toolCallId: call.tool_call_id,
+            messageId,
+            messages: delivery.messages ?? [delivery.content],
+          },
+        ]
+      : [],
+  );
+}
+
 function splitDeliveryRows(deliveries: readonly Delivery[], hasPrimary = false) {
   const primary: Delivery[] = [];
   const rest: string[] = [];
@@ -306,14 +354,15 @@ function splitDeliveryRows(deliveries: readonly Delivery[], hasPrimary = false) 
   return { primary, rest };
 }
 
+/** The delivering send_to_user calls among `calls` that `include` takes, in order. */
 function deliveredContents(
   calls: readonly ToolCall[],
   include: (call: ToolCall) => boolean,
-): Delivery[] {
+): ShownCall[] {
   return calls.flatMap((call) => {
     if (!isSendToUserCall(call) || !include(call)) return [];
     const delivery = readDelivery(call.tool_call_args);
-    return delivery ? [delivery] : [];
+    return delivery ? [{ call, delivery }] : [];
   });
 }
 

@@ -2,11 +2,10 @@ import { watch, type FSWatcher, type Stats } from 'node:fs';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 
-import type {
-  WorkspaceGitChangeKind,
-  WorkspaceGitWatchCallbacks,
-  WorkspaceGitWatchHandle,
-} from './snapshot-manager.js';
+import { createLinuxWorkspaceGitWatcher } from './linux-watcher.js';
+
+import type { WorkspaceGitChangeKind, WorkspaceGitWatchHandle } from './snapshot-manager.js';
+import type { WorkspaceGitWatcherOptions } from './snapshot-support.js';
 
 const DEFAULT_QUIET_WINDOW_MS = 120;
 const DEFAULT_MAX_WAIT_MS = 800;
@@ -29,16 +28,8 @@ const REPOSITORY_ROOT_FILES = new Set([
 ]);
 const REPOSITORY_STATE_PREFIXES = ['refs/', 'rebase-apply/', 'rebase-merge/', 'sequencer/'];
 
-export interface WorkspaceGitWatcherOptions {
-  workspace: string;
-  callbacks: WorkspaceGitWatchCallbacks;
-  /** Returns true only when every path in this batch is ignored by Git. */
-  classifyIgnored: (paths: string[]) => Promise<boolean>;
-  quietWindowMs?: number;
-  maxWaitMs?: number;
-}
-
 export interface WorkspaceGitWatcherDependencies {
+  platform?: NodeJS.Platform;
   watchDirectory?: (
     directory: string,
     recursive: boolean,
@@ -64,6 +55,9 @@ export async function createWorkspaceGitWatcher(
   options: WorkspaceGitWatcherOptions,
   dependencies: WorkspaceGitWatcherDependencies = {},
 ): Promise<WorkspaceGitWatchHandle> {
+  if ((dependencies.platform ?? process.platform) === 'linux') {
+    return createLinuxWorkspaceGitWatcher(options);
+  }
   const workspace = await realpath(options.workspace);
   const watchDirectory =
     dependencies.watchDirectory ??

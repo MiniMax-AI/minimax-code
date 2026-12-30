@@ -669,6 +669,7 @@ interface Layout {
 	baseline: number;
 }
 
+const MAX_LATEX_PARSE_DEPTH = 64;
 const LAYOUT_MARKER_START = "\u{f0000}";
 const LAYOUT_MARKER_END = "\u{f0001}";
 const LAYOUT_MARKER_PATTERN = /\u{f0000}(\d+)\u{f0001}/gu;
@@ -798,17 +799,22 @@ class LatexParser {
 	private readonly source: string;
 	private readonly layoutNodes: LayoutNode[];
 	private readonly display: boolean;
+	private depth: number;
 	private position = 0;
 	private supported = true;
 	private stackFractions = true;
 
-	constructor(source: string, layoutNodes: LayoutNode[], display: boolean) {
+	constructor(source: string, layoutNodes: LayoutNode[], display: boolean, depth = 0) {
 		this.source = source;
 		this.layoutNodes = layoutNodes;
 		this.display = display;
+		this.depth = depth;
 	}
 
 	render(): string | undefined {
+		if (this.depth > MAX_LATEX_PARSE_DEPTH) {
+			return undefined;
+		}
 		const rendered = this.parseSequence();
 		if (!this.supported || this.position !== this.source.length) {
 			return undefined;
@@ -831,8 +837,14 @@ class LatexParser {
 			}
 
 			if (character === "{") {
+				if (this.depth >= MAX_LATEX_PARSE_DEPTH) {
+					this.supported = false;
+					return result;
+				}
 				this.position++;
+				this.depth++;
 				result += this.parseSequence("}");
+				this.depth--;
 				continue;
 			}
 
@@ -1160,11 +1172,25 @@ class LatexParser {
 			return "";
 		}
 		if (this.source[this.position] === "{") {
+			if (this.depth >= MAX_LATEX_PARSE_DEPTH) {
+				this.supported = false;
+				return "";
+			}
 			this.position++;
-			return this.parseSequence("}");
+			this.depth++;
+			const result = this.parseSequence("}");
+			this.depth--;
+			return result;
 		}
 		if (this.source[this.position] === "\\") {
-			return this.parseCommand();
+			if (this.depth >= MAX_LATEX_PARSE_DEPTH) {
+				this.supported = false;
+				return "";
+			}
+			this.depth++;
+			const result = this.parseCommand();
+			this.depth--;
+			return result;
 		}
 		const value = this.source[this.position] ?? "";
 		this.position++;
@@ -1341,7 +1367,16 @@ class LatexParser {
 	}
 
 	private renderNested(source: string, stackFractions = true): string {
-		const rendered = new LatexParser(source, this.layoutNodes, this.display && stackFractions).render();
+		if (this.depth >= MAX_LATEX_PARSE_DEPTH) {
+			this.supported = false;
+			return source;
+		}
+		const rendered = new LatexParser(
+			source,
+			this.layoutNodes,
+			this.display && stackFractions,
+			this.depth + 1,
+		).render();
 		if (rendered === undefined) {
 			this.supported = false;
 			return source;

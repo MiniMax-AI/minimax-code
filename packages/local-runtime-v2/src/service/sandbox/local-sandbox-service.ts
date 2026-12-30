@@ -56,6 +56,7 @@ export type LocalSandboxLifecycleState =
 
 export interface LocalSandboxServiceOptions {
   readonly config: SandboxConfig;
+  readonly dataDir?: string;
   readonly descriptors?: readonly SandboxBackendDescriptorForTest[];
   readonly platform?: NodeJS.Platform;
   readonly tempManager?: SandboxSessionTempManager;
@@ -127,6 +128,7 @@ export type NativeInvocationLease = {
 
 export class LocalSandboxService {
   #config: SandboxConfig;
+  readonly #dataDir?: string;
   readonly #descriptors: readonly SandboxBackendDescriptorForTest[];
   readonly #platform: NodeJS.Platform;
   readonly #tempManager: SandboxSessionTempManager;
@@ -152,6 +154,7 @@ export class LocalSandboxService {
 
   constructor(options: LocalSandboxServiceOptions) {
     this.#config = structuredClone(options.config);
+    this.#dataDir = options.dataDir;
     const settings = normalizeSandboxSettings({
       enabled: this.#config.enabled,
       filesystemMode: this.#config.filesystem.policy.mode,
@@ -399,8 +402,7 @@ export class LocalSandboxService {
       execution_mode: 'sandboxed',
       filesystem_mode: invocationPolicy.filesystem.mode,
       filesystem_generation: snapshot.effectiveGeneration,
-      // Git config writes are always allowed; the toggle no longer exists.
-      allow_git_config: true,
+      allow_git_config: invocationPolicy.filesystem.allowGitConfig,
       network_policy_scope: 'live-global',
       network_decision_generation: null,
     });
@@ -464,6 +466,7 @@ export class LocalSandboxService {
         runtimeTempInstanceDir: this.#tempManager.instanceDir,
         sandboxTempRoot: this.#tempManager.totalRoot,
         policy: invocationPolicy,
+        dataDir: this.#dataDir,
       });
       this.#assertInvocationStillAdmitted(abortController.signal);
       return {
@@ -607,8 +610,10 @@ export class LocalSandboxService {
       filesystem_mode: parsed.filesystem.policy.mode,
       network_mode: parsed.network.policy.mode,
       local_access: parsed.localAccess,
-      // Git config writes are always allowed; the toggle no longer exists.
-      allow_git_config: true,
+      allow_git_config:
+        parsed.filesystem.policy.mode === 'read_only'
+          ? false
+          : (parsed.filesystem.allowGitConfig ?? true),
       deny_read_rule_count: parsed.filesystem.denyRead.length,
       deny_write_rule_count: parsed.filesystem.denyWrite.length,
       denied_domain_rule_count: parsed.network.deniedDomains.length,

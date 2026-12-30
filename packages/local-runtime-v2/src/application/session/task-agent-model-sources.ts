@@ -4,7 +4,7 @@ import {
   type ConversationTaskModelSelection,
   type ConversationTaskToolEntry,
 } from '@mavis/conversation-contract';
-import { type AgentExecutionProfile } from '../../service/agent/index.js';
+import { AGENT_MODEL_MODE_FOLLOW, type AgentExecutionProfile } from '../../service/agent/index.js';
 import {
   subagentSubstitutionSource,
   type SubagentModelRuleDecisionSink,
@@ -119,6 +119,7 @@ function taskModelSources(
     rules: input.subagentModelRules,
     decisionSink: input.decisionSink,
     targetSource,
+    targetAgentFollowsParent: input.profile.configSelection?.modelMode === AGENT_MODEL_MODE_FOLLOW,
     task,
     parent,
     resolveParentRunModel: () => parentRunModel(input, parent),

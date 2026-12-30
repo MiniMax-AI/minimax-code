@@ -63,6 +63,13 @@ export const BUNNY_MAVIS_COMMANDS = [
   'space get',
   'space create',
   'space update',
+  'space delete',
+  'space merge',
+  'space split',
+  'space move task',
+  'space link session',
+  'space unlink session',
+  'space ledger read',
   'space context read',
   'space context write',
   'task model list',
@@ -81,12 +88,13 @@ export const BUNNY_MAVIS_COMMAND_DOCS: Readonly<
 > = {
   'space list': {
     args: [],
-    summary: 'List spaces with ID, name, goal, associated projects and active task count. No arguments.',
+    summary:
+      'List spaces with ID, name, goal, associated projects and active task count. No arguments.',
   },
   'space get': {
     args: ['space_id'],
     summary:
-      'Read a space by its required space_id. Returns its goal, projects, directory, context.md summary, active tasks and recent assets.',
+      'Read a space by its required space_id. Returns its goal, projects, directory, context.md summary, active tasks, recent assets and the latest 10 action ledger entries.',
   },
   'space create': {
     args: ['name', 'goal?', 'projects? (string[])'],
@@ -97,6 +105,47 @@ export const BUNNY_MAVIS_COMMAND_DOCS: Readonly<
     args: ['space_id', 'name?', 'goal?', 'projects? (string[])'],
     summary:
       'Update only the name, goal or projects for the given space_id. The goal also updates <goal> in context.md. Use bunny_task_space_context_write for agreements, decisions and next steps; instructions, decisions and next_steps are retired arguments.',
+  },
+  'space delete': {
+    args: ['space_id'],
+    summary:
+      'Archive an active space in place after explicit user instruction, hiding it from active spaces. Stops and cancels any unfinished dispatched tasks in that space while keeping linked ordinary conversations intact and retaining underlying files on disk.',
+  },
+  'space merge': {
+    args: [
+      'source_space_ids (string[])',
+      'target_space_id',
+      'name?',
+      'goal?',
+      'projects? (string[])',
+    ],
+    summary:
+      'Merge one or more active source spaces into an active target space after explicit user instruction. Migrates dispatched tasks with their deliverables, linked ordinary sessions, imported materials and space schedules, then archives the source spaces.',
+  },
+  'space split': {
+    args: ['source_space_id', 'targets', 'source_name?', 'source_goal?', 'delete_source?'],
+    summary:
+      'Split an active source space into one or more newly created target spaces, moving designated dispatched tasks, linked ordinary sessions and imported materials. Retains the source space by default unless delete_source is true, which archives the source space.',
+  },
+  'space move task': {
+    args: ['target_space_id', 'session_ids (string[])'],
+    summary:
+      'Move one or more dispatched task sessions and their associated deliverables or task directories into an active target space. Tasks running in a space-owned physical directory must finish or stop before moving.',
+  },
+  'space link session': {
+    args: ['space_id', 'session_id'],
+    summary:
+      'Link or rebind a local visible ordinary conversation session to an active space so its deliverables appear under that space while preserving its ordinary conversation identity.',
+  },
+  'space unlink session': {
+    args: ['session_id', 'space_id?'],
+    summary:
+      'Unlink an ordinary conversation session from its space without deleting or archiving the conversation or its global artifacts.',
+  },
+  'space ledger read': {
+    args: ['space_id', 'limit?', 'cursor?'],
+    summary:
+      'Read the append-only action ledger of an active space in reverse chronological order with optional limit and cursor pagination.',
   },
   'space context read': {
     args: ['space_id'],
@@ -111,12 +160,12 @@ export const BUNNY_MAVIS_COMMAND_DOCS: Readonly<
   'task model list': {
     args: [],
     summary:
-      'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId and modelId. If the catalog is unavailable, models is empty. No arguments.',
+      'Read current and available task models from settings. If no model was set, current is absent. Each models entry includes name, providerId, modelId, and efforts when the model offers selectable thinking efforts. If the catalog is unavailable, models is empty. No arguments.',
   },
   'task model set': {
     args: ['model'],
     summary:
-      'Set the task model after the user selects one. Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
+      'Set the global default task model in settings only when the user explicitly asks to change the default task model (use assignment_create’s model for a per-task override). Pass their selection or custom entry verbatim in model. Returns {model, confirmed} after reading back settings. An exact name, model ID or provider/model match is required. Nothing is saved on BUNNY_TASK_MODEL_NOT_FOUND, BUNNY_TASK_MODEL_AMBIGUOUS or BUNNY_TASK_MODEL_CATALOG_UNAVAILABLE.',
   },
 };
 
@@ -291,6 +340,12 @@ const LOCAL_MAVIS_MUTATION_COMMANDS = new Set([
   // The coordinator's own tool now, but the rule is the same: a cut response
   // never replays a write that already landed.
   'space context write',
+  'space delete',
+  'space merge',
+  'space split',
+  'space move task',
+  'space link session',
+  'space unlink session',
 ]);
 
 /**

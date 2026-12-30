@@ -119,13 +119,13 @@ describe('config state lock', () => {
 
   it('never removes a guard that a reclaimer took over from it', () => {
     holdBy('4242 token');
-    const rm = fs.rmSync;
-    vi.spyOn(fs, 'rmSync').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+    const unlink = fs.unlinkSync;
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(((target: fs.PathLike) => {
       // While this process holds the guard to reclaim the dead holder's lock, it
       // is suspended past the guard's age limit and another process takes over.
       if (target === paths.lockPath) fs.writeFileSync(paths.guardPath, '4343 reclaimer');
-      return (rm as (...args: unknown[]) => unknown)(target, ...rest);
-    }) as typeof fs.rmSync);
+      return unlink(target);
+    }) as typeof fs.unlinkSync);
     withStateLockSync(paths, () => {}, dead);
     vi.restoreAllMocks();
     expect(fs.readFileSync(paths.guardPath, 'utf8')).toBe('4343 reclaimer');
@@ -136,5 +136,33 @@ describe('config state lock', () => {
     fs.writeFileSync(paths.guardPath, '');
     expect(withStateLockSync(paths, () => {}, dead)).toBe(false);
     expect(fs.readFileSync(paths.lockPath, 'utf8')).toBe('4242 token');
+  });
+
+  it('reclaims and releases locks on non-ASCII paths even when fs.rmSync silently no-ops', () => {
+    const nonAsciiDir = `${paths.lockPath}-中文目录`;
+    fs.mkdirSync(nonAsciiDir, { recursive: true });
+    const cnPaths = {
+      lockPath: `${nonAsciiDir}/.config-state.json.lock`,
+      guardPath: `${nonAsciiDir}/.config-state.json.lock.reclaim`,
+    };
+    fs.writeFileSync(cnPaths.lockPath, '4242 dead-token');
+    vi.spyOn(fs, 'rmSync').mockImplementation(() => {
+      // Simulate Windows Node 24 silent no-op on non-ASCII paths.
+    });
+
+    let ran = false;
+    expect(
+      withStateLockSync(
+        cnPaths,
+        () => {
+          ran = true;
+        },
+        dead,
+      ),
+    ).toBe(true);
+    vi.restoreAllMocks();
+    expect(ran).toBe(true);
+    expect(fs.existsSync(cnPaths.lockPath)).toBe(false);
+    expect(fs.existsSync(cnPaths.guardPath)).toBe(false);
   });
 });

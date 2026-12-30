@@ -69,17 +69,11 @@ function buildResponsesCounterRequest(
 }
 
 /** @internal Exported only for focused tests. */
-function trimTrailingSlashes(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
-  return value.slice(0, end);
-}
-
 export function buildResponsesInputTokensUrl(
   baseUrl: string,
   options: { stripMessagesCompatibilityPrefix?: boolean } = {},
 ): string {
-  const trimmed = trimTrailingSlashes(baseUrl.trim());
+  const trimmed = baseUrl.trim().replace(/\/+$/u, '');
   if (!trimmed) return '/v1/responses/input_tokens';
   try {
     const url = new URL(trimmed);
@@ -102,7 +96,7 @@ function buildResponsesInputTokensPath(
   pathname: string,
   options: { stripMessagesCompatibilityPrefix?: boolean },
 ): string {
-  const currentPath = trimTrailingSlashes(pathname);
+  const currentPath = pathname.replace(/\/+$/u, '');
   if (currentPath.endsWith('/responses/input_tokens')) return currentPath;
   let root = stripEndpointSuffix(currentPath);
   if (options.stripMessagesCompatibilityPrefix) root = stripMessagesCompatibilityPrefix(root);

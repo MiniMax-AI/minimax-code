@@ -1,5 +1,12 @@
 import { formatPluginId, LOCAL_PLUGIN_MARKETPLACE } from '@mavis/shared';
-import { buildPluginId, parsePluginMentions } from '@mavis/shared/plugin-mention';
+import { isBrowserUseHostCapability } from '@mavis/shared/agent-coordination';
+import {
+  buildPluginId,
+  CANVAS_PLUGIN_NAME,
+  isCanvasHostCapability,
+  isCanvasDocumentCapability,
+  parsePluginMentions,
+} from '@mavis/shared/plugin-mention';
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 import {
@@ -40,6 +47,7 @@ import {
   type IPluginCapabilityProvenance,
 } from '@mavis/protocol';
 
+import { PLUGIN_AGENTS_BASELINE_HEADING } from './host-capability/plugin-agent-turn-roster.js';
 import type { AgentHostUserInput } from '../preparation/contracts.js';
 import type { AgentHostMcpRuleSubject } from '../runner/contracts.js';
 import {
@@ -177,8 +185,16 @@ export interface MergeAgentHostTurnCapabilitiesInput {
    * reminder then says to hand it on instead of calling it unavailable.
    */
   readonly computerUseGrantable?: boolean;
+  /**
+   * A trusted coordinator profile that blocks operator tools (Bunny): its own Turns never own
+   * Browser tools, so a Browser Use Plugin reference is answered with the delegation line instead
+   * of a capability list or the generic unavailable text. Its tasks have the Browser by default.
+   */
+  readonly operatorToolsBlocked?: boolean;
   /** PTC Turn: only the tool_search and @Plugin reminder wording change; disclosure is the same. */
   readonly ptc?: boolean;
+  /** PTC Turn: `r.data` declarations for trusted native on-demand tools in `tool_search`. */
+  readonly ptcDataTypes?: Readonly<Record<string, string>>;
   /** `false`: no `<plugin-agents>` roster this Turn (a development prompt override). */
   readonly pluginAgentRoster?: boolean;
   /** Host metrics sink; counts namespace searches issued through tool_search. */
@@ -197,6 +213,15 @@ export interface MergedAgentHostTurnCapabilities {
   readonly tools: readonly RuntimeTool[];
   readonly plan: McpDisclosurePlan;
   readonly reminder?: string;
+  /**
+   * This Turn's `<plugin-agents>` roster, the same string `reminder` carries
+   * when there is one: a Turn without `userText` returns before `reminder` is
+   * built, so `reminder` is `undefined` there while this field still names the
+   * subagents this Turn can call. The executor reads it to move the roster out
+   * of the per-Turn prefix and into the window's static first message; a Turn
+   * without Plugin subagents carries none.
+   */
+  readonly pluginAgentRoster?: string;
   /**
    * Attribution wrapper of each tool it decorated, keyed by the undecorated
    * object. Catalog trust is by object identity, so a caller holding the
@@ -261,6 +286,35 @@ export function findTrustedHostCapabilityPlugin(input: {
   );
 }
 
+/** Restrict execution on unsupported surfaces while preserving installed Skill discovery. */
+export type CanvasTurnAccess = 'none' | 'read' | 'background-read' | 'document' | 'interactive';
+export function filterCanvasHostBindings(
+  capabilities: AgentHostTurnCapabilityView | undefined,
+  access: CanvasTurnAccess,
+): AgentHostTurnCapabilityView | undefined {
+  const bindings = capabilities?.hostBindings;
+  if (!capabilities || !bindings) return capabilities;
+  const retained = bindings.filter(
+    (binding) =>
+      !isCanvasHostCapability(binding.hostCapability.id) ||
+      (binding.pluginName === CANVAS_PLUGIN_NAME &&
+        binding.hostCapability.version === 1 &&
+        (access === 'interactive' ||
+          ((access === 'read' || access === 'background-read') &&
+            binding.hostCapability.id === 'canvas.read') ||
+          (access === 'document' && isCanvasDocumentCapability(binding.hostCapability.id)))),
+  );
+  if (
+    (access === 'document' || access === 'background-read') &&
+    retained.some((binding) => isCanvasHostCapability(binding.hostCapability.id))
+  ) {
+    return { ...capabilities, hostBindings: retained, canvasDocumentOnly: true };
+  }
+  return retained.length === bindings.length
+    ? capabilities
+    : { ...capabilities, hostBindings: retained };
+}
+
 /** Applies the v1 final-catalog precedence and explicit @Plugin reminder semantics in v2. */
 export function mergeAgentHostTurnCapabilities(
   input: MergeAgentHostTurnCapabilitiesInput,
@@ -290,10 +344,15 @@ export function mergeAgentHostTurnCapabilities(
       return wrapper && wrapper !== tool ? [[tool, wrapper] as const] : [];
     }),
   );
+  const roster =
+    input.pluginAgentRoster === false
+      ? undefined
+      : renderPluginAgentRoster(capabilities.agents, merged.tools);
   const attributed = {
     ...merged,
     tools: attributedTools,
     ...(wrappers.size > 0 ? { attributed: wrappers } : {}),
+    ...(roster ? { pluginAgentRoster: roster } : {}),
   };
   if (input.userText === undefined) return attributed;
   const inventory = buildCapabilityInventory({
@@ -315,12 +374,19 @@ export function mergeAgentHostTurnCapabilities(
         )
       : [],
   );
+  // A coordinator that blocks operator tools never owns Browser tools itself, while every task
+  // it dispatches has them by default: the reference is answered with that, not with a refusal.
+  const operatorDelegable = operatorDelegablePluginIds(
+    capabilities,
+    input.operatorToolsBlocked === true,
+  );
   const unavailable = [
     ...new Set(parsePluginMentions(input.userText).map((mention) => mention.pluginId)),
   ].filter(
     (id) =>
       !delegable.has(id) &&
-      (hostCapabilityUnavailable.has(id) ||
+      (operatorDelegable.has(id) ||
+        hostCapabilityUnavailable.has(id) ||
         !inventory.some(
           (plugin) =>
             plugin.pluginId === id &&
@@ -338,15 +404,16 @@ export function mergeAgentHostTurnCapabilities(
         [{ content: input.userText }],
         input.userText,
         inventory.filter(
-          (plugin) => !plugin.pluginId || !hostCapabilityUnavailable.has(plugin.pluginId),
+          (plugin) =>
+            !plugin.pluginId ||
+            (!hostCapabilityUnavailable.has(plugin.pluginId) &&
+              !operatorDelegable.has(plugin.pluginId)),
         ),
       ),
       unavailable,
-      pluginReminderOptions(input, unavailableHostCapabilities),
+      pluginReminderOptions(input, unavailableHostCapabilities, [...operatorDelegable]),
     ),
-    input.pluginAgentRoster === false
-      ? undefined
-      : renderPluginAgentRoster(capabilities.agents, merged.tools),
+    roster,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -360,6 +427,7 @@ export function mergeAgentHostTurnCapabilities(
 function pluginReminderOptions(
   input: Pick<MergeAgentHostTurnCapabilitiesInput, 'ptc' | 'computerUseGrantable'>,
   unavailableHostCapabilities: readonly string[],
+  operatorDelegable: readonly string[],
 ): NonNullable<Parameters<typeof buildPluginReferenceReminder>[2]> {
   const hostCapabilityIds = unavailableHostCapabilities.length > 0;
   return {
@@ -370,7 +438,31 @@ function pluginReminderOptions(
     ...(hostCapabilityIds && input.computerUseGrantable === true
       ? { hostCapabilityDelegablePluginIds: unavailableHostCapabilities }
       : {}),
+    ...(operatorDelegable.length > 0 ? { operatorDelegablePluginIds: operatorDelegable } : {}),
   };
+}
+
+/**
+ * Plugin ids whose Host Binding is Browser Use, for a Session that blocks operator tools: the
+ * browser tools are not in this Turn's catalog and never will be here, while the tasks this
+ * Session dispatches have them by default and need no grant.
+ */
+function operatorDelegablePluginIds(
+  capabilities: AgentHostTurnCapabilityView,
+  operatorToolsBlocked: boolean,
+): ReadonlySet<string> {
+  if (!operatorToolsBlocked) return new Set();
+  const names = new Set(
+    (capabilities.hostBindings ?? [])
+      .filter((binding) => isBrowserUseHostCapability(binding.hostCapability))
+      .map((binding) => normalizedName(binding.pluginName)),
+  );
+  if (names.size === 0) return new Set();
+  return new Set(
+    capabilities.plugins
+      .filter((plugin) => names.has(normalizedName(plugin.name)))
+      .map((plugin) => turnPluginId(plugin)),
+  );
 }
 
 /**
@@ -426,12 +518,9 @@ export function renderPluginAgentRoster(
   const lines = [...agents]
     .sort((left, right) => (left.scopedName < right.scopedName ? -1 : 1))
     .map((agent) => `- \`${agent.scopedName}\`: ${rosterDescription(agent.description)}`);
-  return [
-    '<plugin-agents>',
-    'Enabled Plugin subagents. To delegate, call `task` with `agent_name` set to the scoped name.',
-    ...lines,
-    '</plugin-agents>',
-  ].join('\n');
+  return ['<plugin-agents>', PLUGIN_AGENTS_BASELINE_HEADING, ...lines, '</plugin-agents>'].join(
+    '\n',
+  );
 }
 
 function rosterDescription(description: string): string {
@@ -643,7 +732,11 @@ function mergeTools(
     // mcp_invoke. Their definitions stay `loading: 'on_demand'`, so the Skill
     // gate and the appended unlock block are unchanged.
     ...(input.ptc
-      ? { ptc: true, inlineOnDemandToolNames: PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES }
+      ? {
+          ptc: true,
+          inlineOnDemandToolNames: PTC_TOP_LEVEL_NAMESPACED_TOOL_NAMES,
+          ...(input.ptcDataTypes ? { ptcDataTypes: input.ptcDataTypes } : {}),
+        }
       : {}),
     ...toolSearchObservations(input),
   });

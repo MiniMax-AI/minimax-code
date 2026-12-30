@@ -365,6 +365,11 @@ export interface SegmentCompactionPorts {
   readonly emergencyFiles?: EmergencyFiles;
   /** Absent: no failure is recovered by an emergency rebuild. */
   readonly classifyFailure?: EmergencyFailureClassifier;
+  /**
+   * 准备失败后不试任何修复的判定。账号封控落在这里：重做准备只会再撞一次。
+   * Absent: every preparation failure goes through the repairs as before.
+   */
+  readonly isUnrepairablePreparationFailure?: (error: unknown) => boolean;
   /** Absent: a history the Turn cannot read fails it, as it does today. */
   readonly historyRepair?: HistoryRepairPort;
   readonly configRepair?: CoordinatorConfigRepairPort;

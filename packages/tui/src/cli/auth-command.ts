@@ -6,16 +6,22 @@ import {
   type TuiExternalTargetOpener,
 } from '../host/open-external.js';
 import { prepareTuiDataDir } from '../runtime/data-dir.js';
-import type { MavisRegion } from '@mavis/config';
+import { getRuntimeRegion, type MavisRegion } from '@mavis/config';
+
+/** Only the human-facing login command asks the managed backend for an appeal notice. */
+export interface LoginAccountHoldCheck {
+  readonly lane?: string;
+}
 
 interface TuiAuthCommandApplication {
   login: McodeAuthApplication['login'];
+  readAccountHoldNotice: McodeAuthApplication['readAccountHoldNotice'];
   logout: McodeAuthApplication['logout'];
 }
 
 export interface RunTuiAuthCommandOptions {
   readonly region?: MavisRegion;
-  readonly lane?: string;
+  readonly accountHoldCheck?: LoginAccountHoldCheck;
   readonly createApplication?: (region?: MavisRegion) => TuiAuthCommandApplication;
   readonly writeError?: (value: string) => void;
   readonly prepareDataDir?: typeof prepareTuiDataDir;
@@ -42,7 +48,10 @@ export async function runTuiLogin(options: RunTuiAuthCommandOptions = {}): Promi
       writeError("Couldn't open the default browser. Open the authorization URL above manually.\n");
     });
   });
-  return result.message;
+  const notice = options.accountHoldCheck
+    ? await application.readAccountHoldNotice(options.accountHoldCheck.lane)
+    : undefined;
+  return notice ? `${result.message}\n${notice}` : result.message;
 }
 
 export async function runTuiLogout(options: RunTuiAuthCommandOptions = {}): Promise<string> {
@@ -74,6 +83,6 @@ async function createAuthApplication(
 ): Promise<McodeAuthApplication> {
   return createDefaultMcodeAuthApplication({
     dataDir: await prepareDataDirFn(),
-    ...(region ? { region } : {}),
+    region: region ?? getRuntimeRegion(),
   });
 }

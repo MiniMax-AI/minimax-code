@@ -39,10 +39,10 @@ export interface MigrationDatabase {
  * scripts (`scripts/session-storage-real-data-rehearsal.mjs`), the schema
  * snapshot generator, and focused tests that need exact-throw semantics.
  */
-export function runMigrations(
+export function runMigrations<T extends MigrationEntry = MigrationEntry>(
   rawDb: MigrationDatabase,
-  migrations: readonly MigrationEntry[],
-  options: MigrationHistoryOptions = {},
+  migrations: readonly T[],
+  options: RunMigrationsOptions<T> = {},
 ): void {
   validateMigrationEntries(migrations);
   const historyTable = resolveHistoryTable(options);
@@ -69,6 +69,7 @@ export function runMigrations(
       rawDb
         .prepare(`INSERT INTO ${historyTable} (version, applied_at_ms) VALUES (?, ?)`)
         .run(migration.version, Date.now());
+      options.onMigrationApplied?.(rawDb, migration);
       rawDb.exec('COMMIT');
       applied.add(migration.version);
     } catch (err) {
@@ -84,6 +85,13 @@ const DEFAULT_MIGRATION_HISTORY_TABLE = 'local_runtime_v2_schema_migrations';
 export interface MigrationHistoryOptions {
   /** 迁移历史表名，只允许 `[a-z_][a-z0-9_]*`；默认是大库的历史表。 */
   readonly historyTable?: string;
+}
+
+export interface RunMigrationsOptions<
+  T extends MigrationEntry = MigrationEntry,
+> extends MigrationHistoryOptions {
+  /** 在单条迁移事务提交前同步执行的钩子（与迁移 DDL 和版本记录同事务提交）。 */
+  readonly onMigrationApplied?: (database: MigrationDatabase, migration: T) => void;
 }
 
 function resolveHistoryTable(options: MigrationHistoryOptions): string {

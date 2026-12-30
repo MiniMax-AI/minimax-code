@@ -1,4 +1,4 @@
-import { sanitizeTerminalText } from '../../rendering/terminal-text.js';
+import { sanitizeTerminalText } from '../../../terminal-text.js';
 import type { TuiRuntimeEvent } from '../../../types/runtime-events.js';
 
 /** One validated next-message suggestion, bound to the Turn that produced it. */

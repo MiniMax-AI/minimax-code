@@ -22,6 +22,12 @@ export interface CommittedQueueServiceOptions {
   readonly facts: QueueCommittedFactSink;
 }
 
+/** What one enqueue's own commit decided, told before the enqueue returns. */
+export interface QueueEnqueueDecision {
+  /** Its clientRequestId replayed an item already in the Queue: the commit wrote no new item. */
+  readonly replayed: boolean;
+}
+
 export interface QueueCancellationResult extends QueueItem {
   readonly removedAtMs: number;
 }
@@ -39,7 +45,11 @@ export interface CommittedQueueCapability {
   findByClientRequestId(sessionId: string, clientRequestId: string): Promise<QueueItem | undefined>;
   /** Exact lookup includes claimed items so in-flight state is distinguishable from absence. */
   get(sessionId: string, itemId: string): Promise<QueueItem | undefined>;
-  enqueue(input: QueueEnqueueInput): Promise<QueueEnqueueResult | undefined>;
+  /** `decided` hears what this enqueue's own commit decided, when it admitted an item. */
+  enqueue(
+    input: QueueEnqueueInput,
+    decided?: (decision: QueueEnqueueDecision) => void,
+  ): Promise<QueueEnqueueResult | undefined>;
   /**
    * All-or-nothing multi-item admission in one transaction, optionally writing
    * the Session pause in that same transaction. Rejects without persisting
@@ -96,8 +106,22 @@ export class CommittedQueueService implements CommittedQueueCapability {
     return this.consume(this.options.queue.get(sessionId, itemId));
   }
 
-  enqueue(input: QueueEnqueueInput): Promise<QueueEnqueueResult | undefined> {
-    return this.consume(this.options.queue.enqueue(input));
+  async enqueue(
+    input: QueueEnqueueInput,
+    decided?: (decision: QueueEnqueueDecision) => void,
+  ): Promise<QueueEnqueueResult | undefined> {
+    const result = await this.options.queue.enqueue(input);
+    this.options.facts.handle(result.facts);
+    const value = result.value;
+    // The repository records an item's enqueue only in the commit that wrote it; replaying an
+    // item already queued under the same clientRequestId records none (queue README).
+    if (value)
+      decided?.({
+        replayed: !result.facts.some(
+          (fact) => fact.kind === 'enqueued' && fact.itemId === value.item.itemId,
+        ),
+      });
+    return value;
   }
 
   enqueueBatch(input: QueueEnqueueBatchInput): Promise<readonly QueueEnqueueResult[]> {

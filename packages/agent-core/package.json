@@ -36,10 +36,6 @@
     "./bash-subprocess-env": {
       "types": "./src/bash-subprocess-env.ts",
       "import": "./dist/bash-subprocess-env.js"
-    },
-    "./prompt-read": {
-      "types": "./src/prompt-read.ts",
-      "import": "./dist/prompt-read.js"
     }
   },
   "typesVersions": {
@@ -61,9 +57,6 @@
       ],
       "tools": [
         "src/tools/index.ts"
-      ],
-      "prompt-read": [
-        "src/prompt-read.ts"
       ]
     }
   },

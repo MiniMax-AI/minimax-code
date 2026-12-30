@@ -63,9 +63,14 @@ interface LocalRuntimeProductHostOptions extends V1LocalRuntimeProductHostOption
    */
   readonly promptSuggestionSurface?: boolean;
   readonly partialStreamRecoverySurface?: boolean;
+  readonly mergeRequestSurface?: boolean;
+  readonly workspaceEvalTurnCaptures?: boolean;
+  readonly diagnosticUploadsEnabled?: boolean;
+  readonly internalDefaultMarketplaceSources?: readonly string[];
+  readonly subscribeBunnyPolicyChanges?: (listener: () => void) => () => void;
+  readonly buildIdentity?: { readonly isInternalBuild?: boolean; readonly isInsideBuild?: boolean; readonly buildEnv?: string };
   readonly bunnyBuildVariant?: { readonly internalBuild?: boolean; readonly insideBuild?: boolean };
   getToolResultCompactionConfig?: () => ToolResultCompactionConfig | undefined;
-  promptConfigKey?: Uint8Array;
   /** Selects a complete package-local mode template and freezes prompt assets for this process. */
   promptMode?: 'tui' | 'coding' | 'work';
   /** Launch-scoped main-Agent prompt overrides; held in process memory and never persisted. */
@@ -101,9 +106,15 @@ interface CreateLocalRuntimeHostOptions extends V1CreateLocalRuntimeHostOptions 
    * still applies. Internal builds are always ungated.
    */
   readonly promptSuggestionUngated?: boolean;
+  readonly partialStreamRecoverySurface?: boolean;
+  readonly mergeRequestSurface?: boolean;
+  readonly workspaceEvalTurnCaptures?: boolean;
+  readonly diagnosticUploadsEnabled?: boolean;
+  readonly internalDefaultMarketplaceSources?: readonly string[];
+  readonly subscribeBunnyPolicyChanges?: (listener: () => void) => () => void;
+  readonly buildIdentity?: { readonly isInternalBuild?: boolean; readonly isInsideBuild?: boolean; readonly buildEnv?: string };
   readonly bunnyBuildVariant?: { readonly internalBuild?: boolean; readonly insideBuild?: boolean };
   getToolResultCompactionConfig?: () => ToolResultCompactionConfig | undefined;
-  promptConfigKey?: Uint8Array;
   /** Selects a complete package-local mode template and freezes prompt assets for this process. */
   promptMode?: 'tui' | 'coding' | 'work';
   /** Launch-scoped main-Agent prompt overrides; held in process memory and never persisted. */
@@ -114,6 +125,8 @@ interface CreateLocalRuntimeHostOptions extends V1CreateLocalRuntimeHostOptions 
 interface CreatedLocalRuntimeHost extends V1CreatedLocalRuntimeHost {
   application?: LocalRuntimeApplication;
   cliService?: import('./cli-service.js').CliService;
+  readonly startupStageTimings?: Readonly<Record<string, number>>;
+  readonly startPostReadyWork?: () => void;
 }
 
 export type {

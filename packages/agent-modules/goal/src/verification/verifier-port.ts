@@ -51,6 +51,12 @@ export interface VerificationAttempt {
   /** Transient, bounded image evidence loaded from durable Goal resources. */
   readonly objectiveImages?: readonly { readonly data: string; readonly mimeType: string }[];
   readonly objectiveDigest: string;
+  /**
+   * Prior `not_met` missing items recorded for the same objective digest,
+   * supplied as untrusted reference data so the verifier re-checks each
+   * outstanding gap directly instead of rephrasing from scratch.
+   */
+  readonly previousMissing?: readonly string[];
   readonly turnId: string;
   readonly transcriptWindow: TranscriptWindow;
   readonly evidence: VerificationEvidence;
@@ -108,6 +114,7 @@ export interface VerificationResult {
 
 export type VerificationDispatchFailureCode =
   | 'route_unavailable'
+  | 'provider_quota'
   | 'timeout'
   | 'api_error'
   | 'schema_error'
@@ -132,6 +139,26 @@ export class VerificationDispatchError extends Error {
     super(message, options);
     this.traceRef = options?.traceRef;
   }
+}
+
+export const MAX_VERIFICATION_GAP_ITEMS = 10;
+export const MAX_VERIFICATION_GAP_ITEM_CHARS = 500;
+
+/**
+ * Shared normalization and cap enforcement for `previousMissing` across both
+ * the readonly subagent and tool-less evaluator backends.
+ */
+export function normalizePreviousVerificationGaps(values: readonly string[] | undefined): string[] {
+  if (!values?.length) return [];
+  return values
+    .map((item) => item.trim().replace(/\s+/gu, ' '))
+    .filter((item) => item.length > 0)
+    .slice(0, MAX_VERIFICATION_GAP_ITEMS)
+    .map((item) =>
+      item.length <= MAX_VERIFICATION_GAP_ITEM_CHARS
+        ? item
+        : `${item.slice(0, MAX_VERIFICATION_GAP_ITEM_CHARS - 1)}…`,
+    );
 }
 
 /** The only replaceable Goal verification seam. Adapters receive no Goal write authority. */

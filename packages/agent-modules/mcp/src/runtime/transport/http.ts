@@ -8,16 +8,17 @@
  * identity) via `requestInit` and optionally thread the host fetch through
  * the SDK transport for proxy / enterprise-CA aware environments.
  *
- * With an OAuth authorizer, or when configured headers must not follow cross-origin
- * redirects, requests go through the authorized fetch layer instead: it owns redirects and
- * injects headers / Bearer tokens only on hops to the MCP origin. The SDK `authProvider` is
- * never used.
+ * With an OAuth authorizer, private-network / SSRF enforcement, or when configured headers must
+ * not follow cross-origin redirects, requests go through the authorized fetch layer instead: it
+ * owns redirects, validates destinations on every hop, and injects headers / Bearer tokens only
+ * on hops to the MCP origin. The SDK `authProvider` is never used.
  */
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { McpAuthRequiredListener, McpRequestAuthorizer } from '../auth.js';
 import type { HttpTransportConfig, SseTransportConfig } from '../types.js';
+import { limitMcpFetch } from './message-limits.js';
 import { createAuthorizedFetch } from './authorized-fetch.js';
 import {
   createStandaloneSseLimitedFetch,
@@ -45,7 +46,10 @@ export function createHttpTransport(
     config.type === 'http' && options?.standaloneSseLimiter
       ? createStandaloneSseLimitedFetch(options.fetchImpl ?? fetch, options.standaloneSseLimiter)
       : options?.fetchImpl;
-  const useAuthorizedFetch = options?.authorizer !== undefined || config.protectHeadersOnRedirect;
+  const useAuthorizedFetch =
+    options?.authorizer !== undefined ||
+    Boolean(config.protectHeadersOnRedirect) ||
+    config.privateNetworkPolicy !== undefined;
   const transportOptions = useAuthorizedFetch
     ? {
         fetch: createAuthorizedFetch({
@@ -54,12 +58,16 @@ export function createHttpTransport(
           ...(headers ? { originHeaders: headers } : {}),
           ...(options?.authorizer ? { authorizer: options.authorizer } : {}),
           ...(options?.onAuthRequired ? { onAuthRequired: options.onAuthRequired } : {}),
+          ...(config.privateNetworkPolicy
+            ? { privateNetworkPolicy: config.privateNetworkPolicy }
+            : {}),
         }),
       }
     : {
         ...(headers ? { requestInit: { headers } } : {}),
-        ...(effectiveFetch ? { fetch: effectiveFetch } : {}),
+        fetch: effectiveFetch ?? fetch,
       };
+  transportOptions.fetch = limitMcpFetch(transportOptions.fetch);
   if (config.type === 'sse') {
     return new SSEClientTransport(url, transportOptions);
   }

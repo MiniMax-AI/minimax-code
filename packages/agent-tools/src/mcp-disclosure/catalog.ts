@@ -7,7 +7,7 @@ import {
 } from '../shared/builtin-tool-namespaces.js';
 import { mcpServerOfToolName, serverOfToolEntry } from './search-index.js';
 import type { McpToolEntry } from './types.js';
-import type { ToolAvailabilityNotice } from './window.js';
+import type { ToolAvailabilityNotice, ToolSearchGroup } from './window.js';
 
 /** Default size of the deferred-tool catalog, in estimated tokens. */
 export const DEFAULT_CATALOG_BUDGET_TOKENS = 2_000;
@@ -87,7 +87,8 @@ export function renderDeferredToolCatalog(
  * states the complete current deviation and replaces every earlier notice, so
  * one that left the history or was never sent cannot leave a stale one in
  * charge. New tools are listed like catalog lines, and unavailable tools one
- * line per gone server, then by name, both within the catalog budget.
+ * line per gone group (server, Plugin Skill or Computer Use), then by name,
+ * both within the catalog budget. A group that is wholly back reads as one line too.
  */
 export function renderToolAvailabilityNotice(
   notice: ToolAvailabilityNotice,
@@ -120,7 +121,7 @@ export function renderToolAvailabilityNotice(
         ]
       : []),
     ...(availableAgain.length > 0
-      ? ['Available again as your tool list or catalog shows them:', ...names(availableAgain)]
+      ? ['Available again as your tool list or catalog shows them:', ...availableAgainLines(notice)]
       : []),
     ...(reverted.length > 0
       ? [
@@ -148,20 +149,52 @@ export function renderToolAvailabilityNotice(
   return [...head, ...addedLines, ...tail].join('\n');
 }
 
+/** One line standing for a whole group of tools. */
+function groupLine(group: ToolSearchGroup, count: number): string {
+  if (group.kind === 'server') return `- all ${count} tools of server ${quote(group.name)}`;
+  if (group.kind === 'skill') return `- all ${count} tools of Plugin Skill ${quote(group.name)}`;
+  return `- all ${count} computer_* tools`;
+}
+
+/** Servers first, then Plugin Skills, then Computer Use; by name within a kind. */
+function byGroup(
+  [a]: [ToolSearchGroup, readonly string[]],
+  [b]: [ToolSearchGroup, readonly string[]],
+): number {
+  const rank = (group: ToolSearchGroup): number =>
+    group.kind === 'server' ? 0 : group.kind === 'skill' ? 1 : 2;
+  const name = (group: ToolSearchGroup): string => (group.kind === 'computer' ? '' : group.name);
+  return rank(a) - rank(b) || name(a).localeCompare(name(b));
+}
+
+/** One line per group that is wholly back, then the other names. */
+function availableAgainLines({
+  availableAgain,
+  availableAgainGroups,
+}: ToolAvailabilityNotice): string[] {
+  const collapsed = new Set([...availableAgainGroups.values()].flat());
+  return [
+    ...[...availableAgainGroups]
+      .sort(byGroup)
+      .map(([group, names]) => groupLine(group, names.length)),
+    ...availableAgain.filter((name) => !collapsed.has(name)).map((name) => `- ${quote(name)}`),
+  ];
+}
+
 /**
- * One line per server with no tool left, then the other names until the budget
+ * One line per group with no tool left, then the other names until the budget
  * (less `fixed`) is spent, then how many went unnamed: a call to one of those
  * still fails with "not available in this session right now".
  */
 function unavailableLines(
-  { unavailable, unavailableServers }: ToolAvailabilityNotice,
+  { unavailable, unavailableGroups }: ToolAvailabilityNotice,
   fixed: readonly string[],
   options: DeferredToolCatalogOptions,
 ): string[] {
-  const collapsed = new Set([...unavailableServers.values()].flat());
-  const lines = [...unavailableServers]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([server, names]) => `- all ${names.length} tools of server ${quote(server)}`);
+  const collapsed = new Set([...unavailableGroups.values()].flat());
+  const lines = [...unavailableGroups]
+    .sort(byGroup)
+    .map(([group, names]) => groupLine(group, names.length));
   const budget = options.budgetTokens ?? DEFAULT_CATALOG_BUDGET_TOKENS;
   let used = estimateTokens([...fixed, ...lines].join('\n'));
   let omitted = 0;
@@ -199,11 +232,24 @@ function budgetedGroups(
   fixed: readonly string[],
   options: DeferredToolCatalogOptions,
 ): string[] {
-  const groups = groupEntries(entries);
+  const skillCounts = new Map<string, number>();
+  const ordinary = entries.filter(({ tool }) => {
+    const skills = tool.def.discoverySkills;
+    if (!skills?.length) return true;
+    for (const name of new Set(skills)) skillCounts.set(name, (skillCounts.get(name) ?? 0) + 1);
+    return false;
+  });
+  const pluginLines = [...skillCounts]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(
+      ([name, count]) =>
+        `- ${name.includes(':') ? 'Plugin Skill' : 'Skill'} ${quote(name)} (${count} tools). Load this Skill for its tool names and parameters.`,
+    );
+  const groups = groupEntries(ordinary);
   const budget = options.budgetTokens ?? DEFAULT_CATALOG_BUDGET_TOKENS;
   const section = namespaceSection(groups, options.disabledSkillNames);
   let used =
-    estimateTokens(fixed.join('\n')) +
+    estimateTokens([...fixed, ...pluginLines].join('\n')) +
     (section.length > 0 ? estimateTokens(section.join('\n')) : 0);
   for (const [group, items] of groups) {
     if (isSkillBound(group)) continue;
@@ -250,7 +296,7 @@ function budgetedGroups(
     const sorted = [...items].sort((a, b) => a.name.localeCompare(b.name));
     for (const item of sorted) body.push(item.line);
   }
-  return body;
+  return [...body, ...pluginLines];
 }
 
 /** Size cap for definitions carried across a compaction. */

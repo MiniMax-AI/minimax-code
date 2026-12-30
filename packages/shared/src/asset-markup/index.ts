@@ -9,3 +9,5 @@ export * from './markdown-protected.js';
 export * from './deliver-assets.js';
 export * from './message-assets.js';
 export * from './artifact-role.js';
+
+export { MarkdownProtectedText } from './markdown-protected.js';

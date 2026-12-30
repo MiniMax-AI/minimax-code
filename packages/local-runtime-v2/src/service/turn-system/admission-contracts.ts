@@ -86,6 +86,13 @@ export interface TurnClientRequestBinding {
   readonly turnId: string;
 }
 
+export interface FindTurnClientRequestBindingsInput {
+  readonly sessionId: string;
+  readonly clientRequestIds: readonly string[];
+  readonly clientRequestIdPrefix?: string;
+  readonly completedOnly?: boolean;
+}
+
 export interface TurnSessionAdmissionCapability {
   rejectionInTransaction(
     db: AppDb,

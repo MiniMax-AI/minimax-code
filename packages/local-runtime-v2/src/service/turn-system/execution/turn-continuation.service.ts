@@ -37,39 +37,60 @@ interface ContinuationDecision {
   readonly continuedFromTurnId?: string;
 }
 
+type ActiveHistorySnapshot = Awaited<
+  ReturnType<TurnContinuationServiceOptions['history']['inspectActive']>
+>;
+
+function createSessionScopedHistoryReader(
+  sessionId: string,
+  history: TurnContinuationServiceOptions['history'],
+): (targetSessionId: string) => Promise<ActiveHistorySnapshot> {
+  let cached: Promise<ActiveHistorySnapshot> | undefined;
+  return (targetSessionId: string) => {
+    if (targetSessionId !== sessionId) return history.inspectActive(targetSessionId);
+    cached ??= history.inspectActive(targetSessionId);
+    return cached;
+  };
+}
+
+function findLatestUserTurnId(snapshot: ActiveHistorySnapshot): string | undefined {
+  for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
+    const message = snapshot.messages[index];
+    if (isUserRoleRecord(message)) return snapshot.turnIdVector?.[index];
+  }
+  return undefined;
+}
+
+function isUserRoleRecord(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && Reflect.get(value, 'role') === 'user';
+}
+
 export function createTurnContinuationService(
   options: TurnContinuationServiceOptions,
 ): TurnContinuationService {
-  const history = { inspect: (sessionId: string) => options.history.inspectActive(sessionId) };
-  const decide = async (sessionId: string): Promise<ContinuationDecision> => {
+  const decide = async (
+    sessionId: string,
+    includeProvenance: boolean,
+  ): Promise<ContinuationDecision> => {
     if (options.execution.activeTurnId(sessionId)) {
       return { state: 'running', previousTurnFailed: false };
     }
+    const readHistory = createSessionScopedHistoryReader(sessionId, options.history);
     const terminal = await options.previousTurn.readTerminal(sessionId);
     const failedTurnId = terminal?.outcome === 'failed' ? terminal.turnId : undefined;
     const inspection = await options.harness.inspectContinuation({
       sessionId,
-      history,
+      history: { inspect: readHistory },
       ...(failedTurnId !== undefined ? { failedTurnId } : {}),
     });
     const previousTurnFailed = failedTurnId !== undefined;
     logWaitDecision(options.logger, { sessionId, terminal, previousTurnFailed, inspection });
+    if (!includeProvenance || inspection.state !== 'available') {
+      return { state: inspection.state, previousTurnFailed };
+    }
     // Keep the source of the input being resumed, never the last IM chat used
     // by this Session. Repeated retries may have no new user message.
-    const snapshot = await options.history.inspectActive(sessionId);
-    let continuedFromTurnId: string | undefined;
-    for (let index = snapshot.messages.length - 1; index >= 0; index -= 1) {
-      const message = snapshot.messages[index];
-      if (
-        typeof message === 'object' &&
-        message !== null &&
-        'role' in message &&
-        message.role === 'user'
-      ) {
-        continuedFromTurnId = snapshot.turnIdVector?.[index];
-        break;
-      }
-    }
+    const continuedFromTurnId = findLatestUserTurnId(await readHistory(sessionId));
     return {
       state: inspection.state,
       previousTurnFailed,
@@ -78,10 +99,10 @@ export function createTurnContinuationService(
   };
 
   return {
-    inspect: async (sessionId) => ({ state: (await decide(sessionId)).state }),
+    inspect: async (sessionId) => ({ state: (await decide(sessionId, false)).state }),
     continueTurn: async (input) => {
       if (input.signal?.aborted) return { accepted: false, reason: 'unavailable' };
-      const decision = await decide(input.sessionId);
+      const decision = await decide(input.sessionId, true);
       if (input.signal?.aborted) return { accepted: false, reason: 'unavailable' };
       if (decision.state === 'running') return { accepted: false, reason: 'active-turn' };
       if (decision.state !== 'available') {

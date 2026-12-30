@@ -13,6 +13,7 @@ import type {
 import { isInputSafetyDecision, type InputSafetyDecision } from './runner/input-safety.js';
 import { parsePeerSessionOrigin } from './contracts.js';
 import { captureSemanticSnapshot } from './history/semantic-identity.js';
+import { normalizeGenUiInput, renderGenUiReminder } from './preparation/gen-ui-input.js';
 
 const USER_MESSAGE_ID_RE = /^msg-user-v1-[A-Za-z0-9_-]+$/u;
 
@@ -66,6 +67,7 @@ export class AgentHostUserInputValidationError extends TypeError {
 
 const MESSAGE_FIELDS = [
   'computerUse',
+  'genUi',
   'text',
   'attachments',
   'origin',
@@ -112,6 +114,7 @@ const REQUEST_FIELDS = [
   'requiresInputReview',
   'clientRequestId',
   'userMessageId',
+  'queuedClientRequestId',
   'provenance',
   'queueItemIds',
   'clientIntent',
@@ -169,6 +172,7 @@ export function captureAgentHostExecutionRequest(
     ...(requiresInputReview !== undefined ? { requiresInputReview } : {}),
     provenance,
     ...clientRequestId,
+    ...optionalNonEmptyString(snapshot, 'queuedClientRequestId', 'invalid-request'),
     ...(userMessageId !== undefined ? { userMessageId } : {}),
     ...(queueItemIds ? { queueItemIds } : {}),
     ...clientIntent,
@@ -496,12 +500,20 @@ function snapshotMessage(
   const channelContext = snapshotChannelContext(input.channelContext);
   return {
     text: input.text,
+    ...snapshotGenUi(input.genUi),
     ...(computerUse ? { computerUse: structuredClone(computerUse) as { enable: boolean } } : {}),
     ...(attachments ? { attachments } : {}),
     ...(origin ? { origin } : {}),
     ...(quotedMessage ? { quotedMessage } : {}),
     ...(channelContext ? { channelContext } : {}),
   };
+}
+
+function snapshotGenUi(value: unknown): Pick<AgentHostQueuedUserInput, 'genUi'> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new AgentHostUserInputValidationError('invalid-structure');
+  const genUi = normalizeGenUiInput(value);
+  return genUi ? { genUi } : {};
 }
 
 function snapshotAttachments(value: unknown): readonly AgentHostInputAttachment[] | undefined {
@@ -782,5 +794,7 @@ function renderMessage(message: AgentHostQueuedUserInput, source: string): strin
         message.text,
       ].join('\n')
     : message.text;
-  return source === 'cron' ? `[System CronTask]\n${content}` : content;
+  const reminder = renderGenUiReminder(message.genUi);
+  const withReminder = reminder ? `${content}\n\n${reminder}` : content;
+  return source === 'cron' ? `[System CronTask]\n${withReminder}` : withReminder;
 }

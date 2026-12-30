@@ -25,12 +25,14 @@ export {
   type CurrentHistoryLineage,
 } from './history/canonical/archive-plan.js';
 export {
+  createIncrementalHistoryHasher,
   sameJson,
   semanticHistoryRevision,
   withoutHistoryArtifact,
   type CanonicalHistoryRecord,
   type HistoryArtifactProducer,
   type HistoryGenerationMarker,
+  type IncrementalHistoryHasher,
 } from './history/canonical/canonical-record.js';
 export {
   planCompactionRecords,
@@ -46,6 +48,8 @@ export {
   storedHistoryGeneration,
 } from './history/canonical/generation-marker.js';
 export {
+  createHistoryArchiveScanner,
+  externalUserOccurrence,
   HistoryLineageError,
   historyMutationErrorOf,
   indexHistoryLineage,
@@ -53,8 +57,10 @@ export {
   locateIndexedHistoryMessage,
   pointerNames,
   resolveHistoryLineage,
+  type ExternalUserOccurrence,
   type HistoryArchive,
   type HistoryArchiveEntry,
+  type HistoryArchiveScanner,
   type HistoryLineage,
   type HistoryLineageCodec,
   type HistoryLineageErrorCode,
@@ -65,6 +71,7 @@ export {
   type IndexedHistoryLineage,
   type IndexedHistoryLineageLink,
   type IndexedHistoryMessageLocation,
+  type ScannedHistoryArchive,
 } from './history/canonical/history-lineage.js';
 export {
   assertAppendIdentityBoundary,

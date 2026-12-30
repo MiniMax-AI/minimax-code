@@ -11,43 +11,152 @@ import {
   overridesGenericReminders,
   readTrustedAgentProfileCoordination,
 } from '@mavis/shared/agent-coordination';
-import { decideAskUserReminders, type AskUserReminderPolicy } from '@mavis/system-reminder';
+import {
+  buildAskUserGuidanceBlock,
+  decideAskUserReminders,
+  type AskUserReminderPolicy,
+} from '@mavis/system-reminder';
 
+import { isStaticWindowFrozenWithout } from '../../execution/model-hooks/static-first-user-message.js';
 import type { LocalTurnExecutionInput } from '../../runner/contracts.js';
 
-/*
- * AskUser Turn-start reminders (<ask-user-policy>, <ask-user-guidance>).
- * Moved out of assembly/local-turn-execution-preparation.ts unchanged: this
- * decision needs @mavis/config and @mavis/system-reminder, which only the
- * concrete preparation adapters may import (agent-host-orchestration-core-
- * self-contained); the orchestration core calls it through a relative import.
- */
-
-/**
- * Raw facts for the AskUser policy reminder. The questionnaire tool must decide
- * sync/async from the same facts at call time: Plan = the Session's
- * `interactionMode === 'plan'` (projected by TurnPreflight into
- * `assemblyContext.plan`), Goal = the thread-goal store row for the Session with
- * `status === 'active'`.
- */
 export interface LocalTurnAskUserPolicySource {
   /** Raw `askUser` config slice, read at every Turn start so settings apply next Turn. */
   readonly readConfig: () => unknown;
   readonly isGoalActive: (sessionId: string) => Promise<boolean>;
 }
 
-/**
- * Decides the `<ask-user-policy>` declaration and `<ask-user-guidance>` block
- * for this Turn from history instead of a Turn counter: the in-memory counter
- * survives compaction but resets on restart or eviction, which would both
- * suppress needed re-injection and duplicate existing blocks.
- */
-export async function resolveAskUserReminder(
+export async function resolveTurnAskUserReminders(
+  execution: LocalTurnExecutionInput,
+  source: LocalTurnAskUserPolicySource | undefined,
+  logger: PiTurnRunnerLogger | undefined,
+  options?: { readonly useStaticFirstMessage?: boolean },
+): Promise<{ readonly staticReminder?: string; readonly dynamicReminder?: string }> {
+  if (options?.useStaticFirstMessage !== true) {
+    const reminder = await resolveLegacyAskUserReminder(execution, source, logger);
+    return reminder ? { dynamicReminder: reminder } : {};
+  }
+  const eligible = checkStaticAskUserEligibility(execution, source, logger);
+  if (!eligible) return {};
+  return resolveSplitAskUserReminders(execution, eligible, logger);
+}
+
+function checkStaticAskUserEligibility(
+  execution: LocalTurnExecutionInput,
+  source: LocalTurnAskUserPolicySource | undefined,
+  logger: PiTurnRunnerLogger | undefined,
+): LocalTurnAskUserPolicySource | undefined {
+  const coordination = readTrustedAgentProfileCoordination(
+    execution.preparation.agentConfig.agent_profile,
+  );
+  if (overridesGenericReminders(coordination)) return undefined;
+  const hasAskUserTool = execution.assembly?.tools.some((tool) => tool.def.name === 'ask_user');
+  if (source && hasAskUserTool) return source;
+  const fields = { session_id: execution.lease.sessionId, turn_id: execution.lease.turnId };
+  const reason = !source ? 'no-policy-source' : 'no-ask-user-tool';
+  logAskUserReminder(logger, 'debug', { ...fields, reason }, 'ask_user reminders skipped');
+  return undefined;
+}
+
+async function resolveSplitAskUserReminders(
+  execution: LocalTurnExecutionInput,
+  source: LocalTurnAskUserPolicySource,
+  logger: PiTurnRunnerLogger | undefined,
+): Promise<{ readonly staticReminder?: string; readonly dynamicReminder?: string }> {
+  const fields = { session_id: execution.lease.sessionId, turn_id: execution.lease.turnId };
+  const managedProvider = execution.preparation.llm.managedProvider === true;
+  const guidanceBlock = buildAskUserGuidanceBlock();
+  const staticReminder = managedProvider
+    ? ['<system-reminder>', guidanceBlock, '</system-reminder>'].join('\n')
+    : undefined;
+  if (execution.request.executionMode === 'continuation') {
+    logAskUserReminder(
+      logger,
+      'debug',
+      { ...fields, reason: 'continuation-turn' },
+      'ask_user reminders skipped',
+    );
+    return staticReminder ? { staticReminder } : {};
+  }
+  const model = execution.preparation.llm.model;
+  const modelKey = `${model.provider}/${model.id}`;
+  const historyMessages = (execution.runnerHistory ?? execution.history)?.messages ?? [];
+  const guidanceActuallyInStaticPrefix =
+    staticReminder !== undefined &&
+    !isStaticWindowFrozenWithout({
+      sessionId: execution.lease.sessionId,
+      messages: historyMessages,
+      modelKey,
+      needle: guidanceBlock,
+    });
+  const dynamicReminder = await evaluateSplitDynamicAskUserPolicy({
+    execution,
+    source,
+    logger,
+    fields,
+    managedProvider,
+    hasStaticGuidance: guidanceActuallyInStaticPrefix,
+  });
+  return {
+    ...(staticReminder ? { staticReminder } : {}),
+    ...(dynamicReminder ? { dynamicReminder } : {}),
+  };
+}
+
+async function evaluateSplitDynamicAskUserPolicy(params: {
+  readonly execution: LocalTurnExecutionInput;
+  readonly source: LocalTurnAskUserPolicySource;
+  readonly logger: PiTurnRunnerLogger | undefined;
+  readonly fields: Record<string, unknown>;
+  readonly managedProvider: boolean;
+  readonly hasStaticGuidance: boolean;
+}): Promise<string | undefined> {
+  const config = parseAskUserConfig({
+    askUser: safeReadAskUserConfig(params.source, params.logger, params.fields),
+  });
+  const planActive = params.execution.assemblyContext.plan?.active === true;
+  const goalActive = planActive
+    ? false
+    : await safeIsGoalActive(params.source, params.execution, params.logger);
+  const context = resolveAskUserPolicyContext({ planActive, goalActive });
+  const decision = decideAskUserReminders({
+    effectivePolicy: reminderPolicy(context, resolveEffectiveAskUserPolicy(config, context)),
+    hasAskUserTool: true,
+    managedProvider: params.managedProvider,
+    historyTexts: runtimeOwnedUserTexts(params.execution),
+    guidanceInStaticPrefix: params.hasStaticGuidance,
+  });
+  const guidanceInjected = params.hasStaticGuidance || decision.guidance.injected;
+  const message =
+    decision.reminder || guidanceInjected
+      ? 'ask_user reminders injected'
+      : 'ask_user reminders not injected';
+  logAskUserReminder(
+    params.logger,
+    'info',
+    {
+      ...params.fields,
+      ask_user_context: context,
+      effective_policy: decision.policy.effective,
+      declared_policy: decision.policy.declared ?? null,
+      policy_injected: decision.policy.injected,
+      policy_reason: decision.policy.reason,
+      managed_provider: params.managedProvider,
+      guidance_injected: guidanceInjected,
+      guidance_reason: params.hasStaticGuidance
+        ? 'in-static-first-message'
+        : decision.guidance.reason,
+    },
+    message,
+  );
+  return decision.reminder;
+}
+
+async function resolveLegacyAskUserReminder(
   execution: LocalTurnExecutionInput,
   source: LocalTurnAskUserPolicySource | undefined,
   logger: PiTurnRunnerLogger | undefined,
 ): Promise<string | undefined> {
-  // A coordinator that declares its own reminder set owns user-question policy too.
   const coordination = readTrustedAgentProfileCoordination(
     execution.preparation.agentConfig.agent_profile,
   );
@@ -55,8 +164,6 @@ export async function resolveAskUserReminder(
   const fields = { session_id: execution.lease.sessionId, turn_id: execution.lease.turnId };
   const hasAskUserTool = execution.assembly?.tools.some((tool) => tool.def.name === 'ask_user');
   if (!source || !hasAskUserTool || execution.request.executionMode === 'continuation') {
-    // Continuation resumes without a new user message, so a prefix would never
-    // reach history; the next prompted Turn re-evaluates from history instead.
     let reason = 'continuation-turn';
     if (!source) reason = 'no-policy-source';
     else if (!hasAskUserTool) reason = 'no-ask-user-tool';
@@ -93,11 +200,6 @@ export async function resolveAskUserReminder(
   return decision.reminder;
 }
 
-/**
- * In a Goal, skip waits up to 60 s and then selects the recommended options
- * (the ask_user call decides the same from the same facts), so it gets its own
- * declaration instead of the "never waits" skip text.
- */
 function reminderPolicy(
   context: AskUserPolicyContext,
   policy: AskUserPolicy,
@@ -105,8 +207,6 @@ function reminderPolicy(
   return context === 'goal' && policy === 'skip' ? 'goal-skip' : policy;
 }
 
-// A broken config read must not fail the Turn; it falls back to the default
-// policies, the same ones the ask_user call falls back to.
 function safeReadAskUserConfig(
   source: LocalTurnAskUserPolicySource,
   logger: PiTurnRunnerLogger | undefined,
@@ -125,8 +225,6 @@ function safeReadAskUserConfig(
   }
 }
 
-// Goal lookup failure degrades to the default policy for this Turn only; the
-// next Turn retries and injects a correction if the Goal policy differs.
 async function safeIsGoalActive(
   source: LocalTurnAskUserPolicySource,
   execution: LocalTurnExecutionInput,
@@ -150,13 +248,6 @@ async function safeIsGoalActive(
   }
 }
 
-/**
- * Text of earlier user messages that the runtime (not the user) wrote. When a
- * message records where the genuine user query starts, only the prefix before it
- * is scanned, so a user pasting a reminder block verbatim cannot suppress a
- * declaration. Messages without that range are scanned whole; detection still
- * requires the complete runtime-rendered block.
- */
 function runtimeOwnedUserTexts(execution: LocalTurnExecutionInput): string[] {
   return (execution.runnerHistory ?? execution.history).messages.flatMap((message) => {
     if (Reflect.get(message, 'role') !== 'user') return [];

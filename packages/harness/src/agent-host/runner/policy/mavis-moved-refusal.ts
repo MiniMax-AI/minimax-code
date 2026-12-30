@@ -3,10 +3,13 @@ import {
   mavisCoordinatorRefusal,
   mavisToolMovedMessage,
   mavisToolMovedRefusalTool,
+  nonCoordinatorBunnyToolRefusal,
 } from '@mavis/agent-tools/namespaced-tools';
 import type { PiTurnRunnerOptions } from '@mavis/agent-core/pi-turn-runner';
 import type { RuntimeTool } from '@mavis/agent-core/tools';
-import type { AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
+import { isCoordinatorAgent, type AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
+
+export { nonCoordinatorBunnyToolRefusal };
 
 type MavisMovedMetrics = PiTurnRunnerOptions['metricsClient'];
 
@@ -44,7 +47,9 @@ export function legacyMavisToolRefusal(
  * legacy `mavis` call already gets.
  */
 export function runCodeMavisRefusalTool(
-  metrics: { counter(name: string, value: number, labels?: Record<string, string>): void } | undefined,
+  metrics:
+    | { counter(name: string, value: number, labels?: Record<string, string>): void }
+    | undefined,
   coordination?: AgentCoordinationConfig,
 ): RuntimeTool {
   return mavisToolMovedRefusalTool(LocalMavisToolDef, metrics, coordination);
@@ -70,6 +75,10 @@ export function mcpInvokeMavisRefusal(
   coordination?: AgentCoordinationConfig,
 ): string | undefined {
   const input = recordValue(gatewayInput);
+  if (!isCoordinatorAgent(coordination) && typeof input.tool_name === 'string') {
+    const bunnyRefusal = nonCoordinatorBunnyToolRefusal(input.tool_name);
+    if (bunnyRefusal) return bunnyRefusal;
+  }
   if (input.tool_name !== LocalMavisToolDef.name) return undefined;
   const command = recordValue(input.arguments).command;
   return mavisCoordinatorRefusal(command, coordination) ?? mavisToolMovedMessage(command);

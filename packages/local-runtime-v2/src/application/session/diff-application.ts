@@ -1,30 +1,30 @@
 import type {
-  GetSessionDiffInput as GetSessionDiffReq,
-  GetSessionDiffResult as GetSessionDiffResp,
-  GetTurnDiffInput as GetTurnDiffReq,
-  GetTurnDiffResult as GetTurnDiffResp,
-  ReapplyTurnDiffInput as ReapplyTurnDiffReq,
-  ReapplyTurnDiffResult as ReapplyTurnDiffResp,
-  RevertTurnDiffInput as RevertTurnDiffReq,
-  RevertTurnDiffResult as RevertTurnDiffResp,
+  GetSessionDiffReq,
+  GetSessionDiffResp,
+  GetTurnDiffReq,
+  GetTurnDiffResp,
+  ReapplyTurnDiffReq,
+  ReapplyTurnDiffResp,
+  RevertTurnDiffReq,
+  RevertTurnDiffResp,
   TurnDiffView,
-} from "@mavis/protocol/local";
+} from '@mavis/protocol/local';
 
-import type { V1SessionCompatibility } from "../../compat/v1/session.js";
+import type { V1SessionCompatibility } from './session-host-capabilities.js';
 import {
   SessionDiffServiceError,
   type SessionDiffService,
   type SessionDiffTarget,
-} from "../../service/session-system/index.js";
-import type { ApplicationContext } from "../context.js";
-import { AppError } from "../errors.js";
+} from '../../service/session-system/index.js';
+import type { ApplicationContext } from '../context.js';
+import { AppError } from '../errors.js';
 
-type DiffCapability = V1SessionCompatibility["diff"]["capability"];
-type DiffMutationResult = Awaited<ReturnType<DiffCapability["mutateTurnDiff"]>>;
-type DiffMutationBody = DiffMutationResult["body"];
+type DiffCapability = V1SessionCompatibility['diff']['capability'];
+type DiffMutationResult = Awaited<ReturnType<DiffCapability['mutateTurnDiff']>>;
+type DiffMutationBody = DiffMutationResult['body'];
 
 export interface SessionDiffApplicationOptions {
-  readonly service: Pick<SessionDiffService, "requireTarget">;
+  readonly service: Pick<SessionDiffService, 'requireTarget'>;
   readonly capability: DiffCapability;
 }
 
@@ -42,21 +42,12 @@ export class SessionDiffApplication {
     _context: ApplicationContext,
     req: GetSessionDiffReq,
   ): Promise<GetSessionDiffResp> {
-    return this.options.capability.getSessionDiff(
-      await this.requireTarget(req.id),
-      req.messageId,
-    );
+    return this.options.capability.getSessionDiff(await this.requireTarget(req.id), req.messageId);
   }
 
-  async getTurnDiff(
-    _context: ApplicationContext,
-    req: GetTurnDiffReq,
-  ): Promise<GetTurnDiffResp> {
+  async getTurnDiff(_context: ApplicationContext, req: GetTurnDiffReq): Promise<GetTurnDiffResp> {
     await this.requireTarget(req.id);
-    return this.options.capability.getTurnDiff(
-      req.id,
-      selectorFromRequest(req),
-    );
+    return this.options.capability.getTurnDiff(req.id, selectorFromRequest(req));
   }
 
   async revertTurnDiff(
@@ -66,7 +57,7 @@ export class SessionDiffApplication {
     await this.requireTarget(req.id);
     const result = await this.options.capability.mutateTurnDiff(
       req.id,
-      "revert",
+      'revert',
       selectorFromRequest(req),
     );
     assertMutationSucceeded(result);
@@ -84,7 +75,7 @@ export class SessionDiffApplication {
     await this.requireTarget(req.id);
     const result = await this.options.capability.mutateTurnDiff(
       req.id,
-      "reapply",
+      'reapply',
       selectorFromRequest(req),
     );
     assertMutationSucceeded(result);
@@ -98,10 +89,8 @@ export class SessionDiffApplication {
     } catch (error) {
       if (!(error instanceof SessionDiffServiceError)) throw error;
       throw new AppError(
-        error.reason === "session-not-found" ? 404 : 409,
-        error.reason === "session-not-found"
-          ? "SESSION_NOT_FOUND"
-          : "OPENCODE_DIFF_UNAVAILABLE",
+        error.reason === 'session-not-found' ? 404 : 409,
+        error.reason === 'session-not-found' ? 'SESSION_NOT_FOUND' : 'OPENCODE_DIFF_UNAVAILABLE',
         error.message,
       );
     }
@@ -110,9 +99,7 @@ export class SessionDiffApplication {
 
 function selectorFromRequest(input: SessionDiffSelector): SessionDiffSelector {
   return {
-    ...(input.assistantMessageId
-      ? { assistantMessageId: input.assistantMessageId }
-      : {}),
+    ...(input.assistantMessageId ? { assistantMessageId: input.assistantMessageId } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.changeSetId ? { changeSetId: input.changeSetId } : {}),
   };
@@ -124,21 +111,21 @@ function assertMutationSucceeded(
   if (result.status === 200) return;
   throw new AppError(
     result.status,
-    result.status === 404 ? "TURN_DIFF_NOT_FOUND" : "TURN_DIFF_CONFLICT",
-    result.body.error ?? "Turn diff mutation failed",
+    result.status === 404 ? 'TURN_DIFF_NOT_FOUND' : 'TURN_DIFF_CONFLICT',
+    result.body.error ?? 'Turn diff mutation failed',
   );
 }
 
 function toTurnDiffView(body: DiffMutationBody): TurnDiffView | undefined {
   const view: TurnDiffView = {
-    ...whenDefined("fileChanges", body.fileChanges),
-    ...whenDefined("sourceMessageId", body.sourceMessageId),
-    ...whenDefined("changeSetId", body.changeSetId),
-    ...whenDefined("status", body.status),
-    ...whenDefined("revertedAt", body.revertedAt),
-    ...whenDefined("undoable", body.undoable),
-    ...whenDefined("canUndo", body.canUndo),
-    ...whenDefined("canReapply", body.canReapply),
+    ...whenDefined('fileChanges', body.fileChanges),
+    ...whenDefined('sourceMessageId', body.sourceMessageId),
+    ...whenDefined('changeSetId', body.changeSetId),
+    ...whenDefined('status', body.status),
+    ...whenDefined('revertedAt', body.revertedAt),
+    ...whenDefined('undoable', body.undoable),
+    ...whenDefined('canUndo', body.canUndo),
+    ...whenDefined('canReapply', body.canReapply),
   };
   if (
     (view.fileChanges?.length ?? 0) === 0 &&

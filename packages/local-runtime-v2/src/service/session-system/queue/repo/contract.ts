@@ -15,7 +15,12 @@ export type QueueMessageSource =
   | 'greeting'
   | 'channel:wechat'
   | 'channel:feishu'
+  | 'channel:qq'
   | 'channel:telegram'
+  | 'channel:wecom'
+  | 'channel:dingtalk'
+  | 'channel:slack'
+  | 'channel:discord'
   /** Mini App Agent `run({ whenBusy })` follow-ups; not user-editable in the composer queue. */
   | 'miniapp';
 
@@ -65,10 +70,20 @@ export interface QueueMessageInput {
   readonly quotedMessage?: { readonly text: string; readonly senderName?: string };
   readonly channelContext?: QueueChannelContext;
   /**
+   * 新版 GenUI 附加信息：入队时冻结的 widget 状态快照与发布请求。只进模型输入，
+   * 不进队列预览和显示正文；结构由 harness 的 normalizeGenUiInput 在出队时再校验。
+   */
+  readonly genUi?: object;
+  /**
    * A paired phone sent it over Remote Control. Kept on the queued row so the Turn it starts is
    * still unattended (see queueRoutingProvenance); an edit replaces it with the editor's message.
    */
   readonly remoteControl?: boolean;
+  /**
+   * Nobody at this computer is attending the queued input (e.g. an automatic questionnaire
+   * timeout). Kept on the queued row and restored into Turn provenance on dispatch.
+   */
+  readonly unattended?: boolean;
 }
 
 /** Durable provenance for a model group resolved by the Channel Agent boundary. */

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { readProviderDefaultFlashModel } from '@mavis/config';
+import { readProviderDefaultFlashModel, type ModelContextWindowOptionBadge } from '@mavis/config';
 import type { LocalModelConfig, LocalProviderConfig } from '../../infra/config/types.js';
 
 type RefreshReason = 'network' | 'http' | 'invalid' | 'write';
@@ -251,6 +251,16 @@ function parseModel(rawValue: unknown, diagnose: (field: string) => void): Local
       contextOptions,
     ),
   );
+  const contextOptionBadges = optional('context_window_option_badges', () =>
+    parseContextWindowOptionBadges(
+      aliasValue(
+        raw.context_window_option_badges,
+        raw.contextWindowOptionBadges,
+        'context_option_badges',
+      ),
+      contextOptions,
+    ),
+  );
   const hint = optional('hint', () => {
     if (raw.hint === undefined) return undefined;
     return requireNonEmptyString(raw.hint, 'hint');
@@ -292,6 +302,7 @@ function parseModel(rawValue: unknown, diagnose: (field: string) => void): Local
   if (thinkingConfig) model.thinking_config = thinkingConfig as LocalModelConfig['thinking_config'];
   if (contextOptions) model.contextWindowOptions = contextOptions;
   if (contextOptionHints) model.contextWindowOptionHints = contextOptionHints;
+  applyContextWindowOptionBadges(model, contextOptionBadges);
   applyModelHint(model, hint);
   applyAdvisorRecommended(model, advisorRecommended);
   if (Object.keys(thinking).length) model.thinking = thinking;
@@ -309,6 +320,14 @@ function applyModelHint(
   hint: string | undefined,
 ): void {
   if (hint) model.hint = hint;
+}
+
+/** 官方下发的上下文窗口标签；没下发或校验不过时模型上不留这个字段。 */
+function applyContextWindowOptionBadges(
+  model: LocalModelConfig & Record<string, unknown>,
+  badges: Record<string, ModelContextWindowOptionBadge> | undefined,
+): void {
+  if (badges) model.contextWindowOptionBadges = badges;
 }
 
 /** The official advisor recommendation; an absent or rejected one leaves the model without it. */
@@ -329,6 +348,8 @@ function cloneModelWithoutParsedFields(
     'contextWindowOptions',
     'context_window_option_hints',
     'contextWindowOptionHints',
+    'context_window_option_badges',
+    'contextWindowOptionBadges',
     'effort_options',
     'default_effort',
     'hint',
@@ -402,6 +423,74 @@ function parseContextWindowOptionHints(
     }
   }
   return Object.fromEntries(entries) as Record<string, 'higher_usage'>;
+}
+
+/**
+ * 解析官方目录下发的上下文窗口选项标签。key 必须是该模型已有的窗口档位，label 至少有一条非空文案；
+ * 结构不对时整个字段作废（由调用方记诊断）。style 不认识的条目只跳过该条，留给以后新增样式。
+ */
+function parseContextWindowOptionBadges(
+  value: unknown,
+  options: number[] | undefined,
+): Record<string, ModelContextWindowOptionBadge> | undefined {
+  if (value === undefined) return undefined;
+  const entries = Object.entries(requireRecord(value, 'context_option_badges'));
+  if (!options || entries.length === 0) throw new Error('context_option_badges');
+  const badges: Record<string, ModelContextWindowOptionBadge> = {};
+  for (const [key, rawBadge] of entries) {
+    requireOfferedContextOption(key, options);
+    const badge = parseContextWindowOptionBadge(rawBadge);
+    if (badge) badges[key] = badge;
+  }
+  // 全部条目都因样式不认识被跳过时，记一条字段诊断并返回 undefined，方便排查服务端格式错配。
+  if (Object.keys(badges).length === 0) throw new Error('context_option_badges');
+  return badges;
+}
+
+function requireHttpUrl(raw: string): string {
+  const parsed = new URL(raw);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('context_option_badges');
+  }
+  return raw;
+}
+
+/** key 必须是十进制的正整数档位，并且是该模型提供的窗口选项。 */
+function requireOfferedContextOption(key: string, options: number[]): void {
+  const option = Number(key);
+  if (!Number.isSafeInteger(option) || option <= 0 || String(option) !== key) {
+    throw new Error('context_option_badges');
+  }
+  if (!options.includes(option)) throw new Error('context_option_badges');
+}
+
+function parseLocalizedTextMap(raw: unknown): Record<string, string> {
+  const map = Object.fromEntries(
+    Object.entries(requireRecord(raw, 'context_option_badges')).map(([locale, text]) => [
+      locale,
+      requireNonEmptyString(text, 'context_option_badges').trim(),
+    ]),
+  );
+  if (Object.keys(map).length === 0) throw new Error('context_option_badges');
+  return map;
+}
+
+/** 解析一条标签；结构不对时抛错，style 不认识时返回 undefined 让调用方跳过。 */
+function parseContextWindowOptionBadge(value: unknown): ModelContextWindowOptionBadge | undefined {
+  const badge = requireRecord(value, 'context_option_badges');
+  const label = parseLocalizedTextMap(badge.label);
+  const tooltip = badge.tooltip === undefined ? undefined : parseLocalizedTextMap(badge.tooltip);
+  const link =
+    badge.link === undefined
+      ? undefined
+      : requireHttpUrl(requireNonEmptyString(badge.link, 'context_option_badges').trim());
+  if (badge.style !== 'outline' && badge.style !== 'filled') return undefined;
+  return {
+    label,
+    style: badge.style,
+    ...(link ? { link } : {}),
+    ...(tooltip ? { tooltip } : {}),
+  };
 }
 
 function parsePositiveIntegerOptions(value: unknown): number[] | undefined {

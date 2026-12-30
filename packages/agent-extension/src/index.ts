@@ -89,7 +89,7 @@ export {
 } from './plan-mode.js';
 export {
   MiniAppLifecycleError,
-  createMiniAppControlExtension,
+  createMiniAppTool,
   type MiniAppActionContext,
   type MiniAppTargetResult,
   type MiniAppBusyReason,
@@ -112,3 +112,27 @@ export {
   type MiniAppTargetActionContext,
   MINIAPP_TOOL_DEFINITION,
 } from './miniapp.js';
+export {
+  createPptPreviewExtension,
+  type PptPreviewExtensionOptions,
+  type PptPreviewPort,
+} from './ppt-preview.js';
+export {
+  buildConnectorWorkspaceScopeKey,
+  buildProposedPermissionRules,
+  evaluateComputeEnvToolPermission,
+  inferComputeEnvHomeDir,
+  inferComputeEnvPlatform,
+  isClientSignedConnectorRule,
+  isComputeEnvPermissionEnabled,
+  matchesSignedConnectorAllowRules,
+  normalizeComputeEnvPermissionMode,
+  parsePersistedConnectorRules,
+  stampPersistedRuleClientSigned,
+  type ComputeEnvClassifyRequest,
+  type ComputeEnvPermissionCheckInput,
+  type ConnectorPermissionBinding,
+  type ConnectorPermissionVerdict,
+  type PersistedConnectorPermissionRule,
+  type ProposedConnectorPermissionRule,
+} from './connector-permission.js';

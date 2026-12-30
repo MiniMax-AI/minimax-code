@@ -6,14 +6,15 @@ import {
   isBunnyMemoryEnabledInConfig,
   type MemoryConfig,
 } from '@mavis/config';
-import type { PromptSnapshotSource } from '@mavis/agent-runtime';
+import { resolveSegmentRebuildShares } from '@mavis/context-manager';
+import { resolveSegmentContextBudget } from '@mavis/shared/segment-context-budget';
 import type { GlobalEvent } from '@mavis/shared/global-events';
+import { createSqliteBunnyAlertActionStore } from '../../service/bunny/index.js';
 import {
-  readPromptWithBuiltinFallback,
   renderBunnyHelperAgentSections,
   renderBunnyMemorySections,
+  resolveBuiltinPromptAssetsDir,
 } from '../../service/agent/index.js';
-import { resolveBuiltinPromptAssetsDir } from '../../service/prompt-config/index.js';
 import {
   createGlobalMemoryModelCompletion,
   type CoordinatorTurnExtension,
@@ -22,7 +23,10 @@ import {
   type TurnSystemOwner,
 } from '../../service/turn-system/index.js';
 import {
+  computeMemoryModelConfigFingerprint,
+  extractProviderKeyFromModelName,
   MemoryExecutionLedger,
+  MemoryModelConfigCircuitBreaker,
   MemorySubscriptionQuota,
   MemoryV2ModelGateway,
   resolveMemoryV2Config,
@@ -40,13 +44,20 @@ import {
   createBunnyRememberTool,
   createConversationSearchTools,
   bindBunnyMemoryTriggers,
+  BunnyIdleUpkeepCoordinator,
+  type BunnyProactiveBriefService,
+  type BunnyProactiveScanService,
   BunnySpaceTidyService,
+  createBunnyProactiveIdleJobStore,
+  readBunnyProactiveLastUserActiveAtMs,
+  type ProactiveDevQuotaOverride,
   recordingBunnyTraceSink,
   createBunnyTaskTelemetry,
   createBunnyStoreSearchSpaceLinks,
   storedMediaDescriptions,
   memoryFailure,
   memoryModelFailure,
+  upkeepModelFailure,
   type BunnyMemoryWrite,
   type BunnyStateTraceSink,
   type BunnyTelemetry,
@@ -55,18 +66,30 @@ import {
   createBunnyReadStates,
 } from '../../service/bunny/index.js';
 import {
-  clearWorkingStateLedger,
+  FULL_BLOCK_LEDGER_TOKENS,
   initializeWorkingState,
 } from '../../service/working-state/index.js';
 import { SAFETY_SCENE, type ContentSafetyService } from '../../service/content-safety/index.js';
 import { initializeBunnyWriteReview } from '../../service/write-review/index.js';
-import { clearDeliveryBaselines } from '../../service/assignment/index.js';
 import {
   createComputerUseTaskGrantStore,
   type ComputerUseSelectionResolver,
 } from '../../service/computer-use/index.js';
 
 import { composeBunnyOwners } from './bunny-composition.js';
+import {
+  buildBunnyDebugService,
+  composeBunnyProactiveFromOwners,
+  createExecutorSkillOption,
+  createProactiveResetHooks,
+  composeProactiveBriefAndDevControls,
+  composeProactiveScanService,
+  resolveSessionModelLimits,
+} from './bunny-proactive-composition.js';
+import {
+  createSessionSystemByokChecker,
+  isUnmanagedModelSelection,
+} from './session-title-policy.js';
 import {
   isBunnyMainConversation,
   type LateBunnyState,
@@ -76,6 +99,13 @@ import { createBunnyCompactionFeatures, readHandoffHeader } from './bunny-compac
 import { gateBunnyCommunication } from './bunny-enabled-gate.js';
 import { createTaskModelCheck } from './bunny-task-model-check.js';
 import type { LocalRuntimeConfig } from '../../service/model-system/index.js';
+import {
+  createBriefModelCompleters,
+  createDefaultModelQuotaChecker,
+  executeLegacyMemoryToolLoop,
+  executeTidyToolLoop,
+  reportingUpkeepFailures,
+} from './bunny-background-model.js';
 import type { WorkspaceFileService } from '../../service/workspace/index.js';
 import { startupRecoveryControls } from './runtime-services-lifecycle.js';
 import {
@@ -83,7 +113,6 @@ import {
   type CoordinatorSessionJudge,
 } from './coordinator-turn-scope.js';
 
-/** A task grant reuses the explicit-selection store: one record, one set of gates. */
 function computerUseGrants(facts: ComputerUseSelectionResolver | undefined): {
   computerUseGrants?: { save(sessionId: string): Promise<boolean> };
 } {
@@ -91,17 +120,8 @@ function computerUseGrants(facts: ComputerUseSelectionResolver | undefined): {
   return store ? { computerUseGrants: store } : {};
 }
 
-/**
- * The ledger's pre-write review. A stored entry is replayed into every later turn's prompt, so
- * it is reviewed while the caller can still reword it. Without a safety service every write
- * fails open and is recorded, rather than the gate silently disappearing.
- */
 type ReviewTelemetry = { failure(input: { scope: 'ledger'; error: unknown }): void } | undefined;
 
-/**
- * A Bunny write review under one scene. Its errors are counted under the ledger's failure scope,
- * as every Bunny write review's are.
- */
 function bunnyWriteReview(
   input: { readonly safety?: ContentSafetyService },
   telemetry: ReviewTelemetry,
@@ -110,24 +130,22 @@ function bunnyWriteReview(
   return initializeBunnyWriteReview({
     ...(input.safety ? { review: input.safety } : {}),
     scene,
-    // Without telemetry the gate's default warn logs the error name, so a review error is never silent.
     ...(telemetry
       ? { warn: (error: unknown) => telemetry.failure({ scope: 'ledger', error }) }
       : {}),
-    // onDegraded is left to the gate's default: a `bunny.write_review.degraded` warn line
-    // with reason, scene and length (never the text), so a fail-open write is never silent.
   });
 }
 
-/**
- * Each task field reviewed under its own scene whichever entry writes it, so the review judges it
- * as what it is. The four dispatch fields share the dispatch scene, as the safety scenes list
- * them, so they share one gate and a dispatch goes for review as one request. A field that gets a
- * scene of its own gets a gate of its own, and is then reviewed apart.
- */
 function taskWriteReviews(
   input: { readonly safety?: ContentSafetyService },
   telemetry: ReviewTelemetry,
+  byok?: {
+    readonly isByokSession?: (sessionId?: string) => Promise<boolean>;
+    readonly isByokModel?: (selection?: {
+      readonly providerId?: string;
+      readonly modelId?: string;
+    }) => boolean;
+  },
 ) {
   const dispatch = bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskDispatch);
   return {
@@ -139,6 +157,62 @@ function taskWriteReviews(
     cancelReason: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskCancelReason),
     report: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyTaskReport),
     verdict: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyReviewConclusion),
+    ...(byok?.isByokSession ? { isByokSession: byok.isByokSession } : {}),
+    ...(byok?.isByokModel ? { isByokModel: byok.isByokModel } : {}),
+  };
+}
+
+function createFullLedgerBudgetResolver(params: {
+  readonly sessions: Parameters<typeof composeBunnyOwners>[1]['repositories']['sessions'];
+  readonly preparation: Parameters<typeof initializeRuntimeBunnyMemory>[0]['preparation'];
+  readonly runtimeConfig: () => LocalRuntimeConfig;
+}): (sessionId: string) => Promise<number> {
+  return async (sessionId) => {
+    const session = await params.sessions.get(sessionId);
+    const config = params.runtimeConfig();
+    const limits = await resolveSessionModelLimits(params.preparation, sessionId, session, config);
+    if (!limits.contextWindow || limits.contextWindow <= 0) return FULL_BLOCK_LEDGER_TOKENS;
+    const foreground = resolveSegmentContextBudget({
+      contextWindow: limits.contextWindow,
+      ...(limits.maxOutputTokens && limits.maxOutputTokens > 0
+        ? { maxOutputTokens: limits.maxOutputTokens }
+        : {}),
+    });
+    const shares = resolveSegmentRebuildShares(foreground.rebuildBudget);
+    return Math.max(FULL_BLOCK_LEDGER_TOKENS, shares.ledger);
+  };
+}
+
+function buildBunnyStateCompositionPart(input: {
+  readonly state:
+    | Pick<
+        LateBunnyState,
+        'prefixes' | 'traceStore' | 'port' | 'telemetry' | 'memoryReads' | 'segmentRebuilt'
+      >
+    | undefined;
+  readonly conversationSearch: BunnyConversationSearch;
+  readonly getBunnyContextConfig: (() => SegmentContextConfig | undefined) | undefined;
+  readonly runner: { readonly evalReporterFactory?: BunnyStateTraceSink } | undefined;
+  readonly resolveFullLedgerBudgetTokens: (sessionId: string) => Promise<number>;
+}) {
+  const {
+    state,
+    conversationSearch,
+    getBunnyContextConfig,
+    runner,
+    resolveFullLedgerBudgetTokens,
+  } = input;
+  if (!state) return {};
+  return {
+    bunnyState: {
+      prefixes: state.prefixes,
+      conversationSearch,
+      ...(getBunnyContextConfig ? { getBunnyContextConfig } : {}),
+      memoryUnreadable: state.memoryReads.unreadable,
+      emergencyTrace: segmentTraceSink(state, runner),
+      resolveFullLedgerBudgetTokens,
+    },
+    trace: state.traceStore,
   };
 }
 
@@ -146,22 +220,15 @@ export function composeBunnyWithMemory(
   input: Parameters<typeof initializeRuntimeBunnyMemory>[0] & {
     product: {
       preparation: { configBuilder: { config: () => LocalRuntimeConfig } };
-      /** The trajectory Bunny's state injections are recorded in (spec 17.1). */
       runner?: { readonly evalReporterFactory?: BunnyStateTraceSink };
-      /**
-       * Computer Use facts; `resolveComputerUseSelection` is the explicit-selection store a task
-       * grant reuses. Absent, or without it, a dispatch asking for Computer Use is refused.
-       */
       turnRuntimeFacts?: ComputerUseSelectionResolver;
     };
-    /** The models the Bunny settings page offers. */
     listModels?: Parameters<typeof composeBunnyOwners>[2]['listModels'];
-    /** Pre-write content review for the ledger; absent means every ledger write fails open. */
     safety?: ContentSafetyService;
     options: Omit<Parameters<typeof composeBunnyOwners>[0], 'withMemoryLock'> & {
       readonly runtimeOwnerKind?: string;
-      /** The live Bunny remote switches; the emergency rebuild runs under them (spec 13). */
       readonly getBunnyContextConfig?: () => SegmentContextConfig | undefined;
+      readonly bunnyProactiveDevControls?: boolean;
     };
     sessionSystem: Parameters<typeof composeBunnyOwners>[1];
     owners: Parameters<typeof composeBunnyOwners>[2] & {
@@ -169,7 +236,6 @@ export function composeBunnyWithMemory(
       miniAppComposition: { ready(): Promise<void> };
       mcp: { runtime: { onDidChangeServers(listener: () => void): () => void } };
     };
-    /** Bunny's delta block, frozen prefix, trace and telemetry, bound before the Bunny owners exist. */
     bunnyState?: Pick<
       LateBunnyState,
       'prefixes' | 'traceStore' | 'port' | 'telemetry' | 'memoryReads' | 'segmentRebuilt'
@@ -177,69 +243,125 @@ export function composeBunnyWithMemory(
   },
   files: Pick<WorkspaceFileService, 'bindSaveInterceptor'>,
   close: () => Promise<void>,
-  /** Binds the owners that ports created before Bunny read late. */
-  bindLate: (owners: ReturnType<typeof composeBunnyOwners>['services']) => void,
+  bindLate: (
+    owners: ReturnType<typeof composeBunnyOwners>['services'] & {
+      readonly bunnyProactiveBrief?: BunnyProactiveBriefService;
+    },
+  ) => void,
 ) {
   const state = input.bunnyState;
   const telemetry = state?.telemetry;
-  const writeReview = bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyLedgerText);
   const workingState = initializeWorkingState({
     db: input.options.bunnyDb,
     messages: input.options.db,
     nowMs: input.nowMs,
     agentName: BUNNY_AGENT_NAME,
+    onChanged: (id, action) =>
+      bunny.services.extensionNotifier?.ledgerUpdated(workingState.service, id, action),
     warn: (error) => telemetry?.failure({ scope: 'ledger', error }),
-    // Reviewed before the row is written: a stored entry is replayed into every later turn's
-    // prompt, and a verdict that only arrived then would leave nobody able to reword it.
-    writeReview,
+    writeReview: bunnyWriteReview(input, telemetry, SAFETY_SCENE.BunnyLedgerText),
   });
-  let spaceTidy: BunnySpaceTidyService | undefined;
+  let idleUpkeep: BunnyIdleUpkeepCoordinator | undefined;
   const memory = initializeRuntimeBunnyMemory(input, files, {
-    // The ledger tool shares remember's main-conversation check and user-message source.
     tools: (source) => (identity) => workingState.tools(source, identity),
     readWorkingState: () => workingState.service.renderEvidence(),
-    // The daily idle window tidies space summaries right after memory upkeep.
     afterLint: {
-      run: async () => spaceTidy?.run(),
-      stop: () => spaceTidy?.stop(),
+      run: async () => idleUpkeep?.run(),
+      stop: () => idleUpkeep?.stop(),
     },
-    // Spec 8.4: the user editing or deleting memory in settings refreshes the next Turn's prompt.
     ...(state
       ? { memoryEdited: () => state.prefixes.memoryEdited(), memoryRead: state.memoryReads.read }
       : {}),
     ...(telemetry ? { telemetry } : {}),
   });
-  spaceTidy = new BunnySpaceTidyService({
+  const warnUpkeep = (error: unknown) => telemetry?.failure({ scope: 'upkeep', error });
+  const spaceTidy = new BunnySpaceTidyService({
     spaces: spaceTidySpaces(input.sessionSystem.artifactCatalog.library),
     model: { run: (work) => memory.runBackgroundModel({ ...work, kind: 'tidy' }) },
     readPrompt: () => memory.readPrompt('space-tidy.md'),
     nowMs: input.nowMs,
-    warn: (error) => telemetry?.failure({ scope: 'memory', error: memoryFailure(error) }),
+    warn: warnUpkeep,
   });
-  const modelConfig = input.product.preparation.configBuilder.config;
+  const modelConfig = (): LocalRuntimeConfig & ReturnType<MemoryOptions['config']> =>
+    input.product.preparation.configBuilder.config() as LocalRuntimeConfig &
+      ReturnType<MemoryOptions['config']>;
+  const executorSkills = createExecutorSkillOption(
+    {
+      configBuilder: input.product.preparation.configBuilder,
+      compatibility: input.options.compatibility,
+    },
+    input.options.agentService.defaultExecutionAgentName,
+  );
+  const resolveModelLimits = async (id: string) =>
+    resolveSessionModelLimits(
+      input.preparation,
+      id,
+      await input.sessionSystem.repositories.sessions.get(id),
+      modelConfig(),
+    );
+  const isBunnyEnabled = () => isBunnyEnabledInConfig(modelConfig());
+  let lateStateView: Pick<typeof bunny.services.stateView, 'read'> | undefined;
+  const proactiveScan: BunnyProactiveScanService = composeProactiveScanService({
+    db: input.options.db,
+    bunnyDb: input.options.bunnyDb,
+    dataDir: input.options.dataDir,
+    nowMs: input.nowMs,
+    isBunnyEnabled,
+    getActiveMainSessionId: () => memory.conversationSearch.currentMainSessionId(),
+    library: input.sessionSystem.artifactCatalog.library,
+    cronService: input.owners.cron?.service,
+    readStateView: () => lateStateView,
+    listAvailableSkills: executorSkills.listAvailableSkills,
+    resolveModelLimits,
+    readPrompt: (name) => memory.readPrompt(name),
+    completeScanModel: (work) => memory.completeProactiveScanModel(work),
+    warn: warnUpkeep,
+  });
+  idleUpkeep = new BunnyIdleUpkeepCoordinator({
+    spaceTidy,
+    proactiveScan,
+    checkQuotaAllowed: () => memory.checkDefaultModelQuotaAllowed(),
+  });
+  const isByokSession = createSessionSystemByokChecker({
+    config: modelConfig,
+    getSessionSystem: () => input.sessionSystem,
+    rootAgents: [BUNNY_AGENT_NAME],
+  });
+  const resolveFullLedgerBudgetTokens = createFullLedgerBudgetResolver({
+    sessions: input.sessionSystem.repositories.sessions,
+    preparation: input.preparation,
+    runtimeConfig: modelConfig,
+  });
+  const { runtimeConversation } = input.owners;
+  const gatedConversation = gateBunnyCommunication(runtimeConversation, isBunnyEnabled);
+  let lateProactiveBrief: BunnyProactiveBriefService | undefined;
   const bunny = composeBunnyOwners(
     {
       ...input.options,
-      // Reset and restore replace the memory directory; a restored memory over the limit is evicted.
+      ...executorSkills,
+      conversationSearch: memory.conversationSearch,
       withMemoryLock: (run) => memory.service.store.withReplacement(run),
+      onHighWaterSpaceContext: (spaceId) => spaceTidy.scheduleHighWaterTidy(spaceId),
+      proactiveResetHooks: createProactiveResetHooks(
+        () => proactiveScan,
+        () => lateProactiveBrief,
+      ),
+      briefRefresh: {
+        model: { complete: (work) => memory.completeBackgroundModel(work) },
+        readPrompt: () => memory.readPrompt('space-brief-refresh.md'),
+      },
       workingState: workingState.service,
-      // Task records and reports are reviewed too, whatever model the Session runs.
-      writeReview: taskWriteReviews(input, telemetry),
-      ...(state
-        ? {
-            bunnyState: {
-              prefixes: state.prefixes,
-              conversationSearch: memory.conversationSearch,
-              ...(input.options.getBunnyContextConfig
-                ? { getBunnyContextConfig: input.options.getBunnyContextConfig }
-                : {}),
-              memoryUnreadable: state.memoryReads.unreadable,
-              // A part a Turn left out is traced where the coordinator's handlings are (12.1).
-              emergencyTrace: segmentTraceSink(state, input.product.runner),
-            },
-            trace: state.traceStore,
-          }
-        : {}),
+      writeReview: taskWriteReviews(input, telemetry, {
+        isByokSession,
+        isByokModel: (selection) => isUnmanagedModelSelection(modelConfig(), selection),
+      }),
+      ...buildBunnyStateCompositionPart({
+        state,
+        conversationSearch: memory.conversationSearch,
+        getBunnyContextConfig: input.options.getBunnyContextConfig,
+        runner: input.product.runner,
+        resolveFullLedgerBudgetTokens,
+      }),
       ...(telemetry ? { telemetry } : {}),
       handoffHeader: (sessionId) =>
         readHandoffHeader(input.sessionSystem.canonicalHistory, sessionId),
@@ -248,21 +370,61 @@ export function composeBunnyWithMemory(
     input.sessionSystem,
     {
       ...input.owners,
-      // The Bunny beta switch holds task reports and handoff notices for Bunny.
-      runtimeConversation: gateBunnyCommunication(input.owners.runtimeConversation, () =>
-        isBunnyEnabledInConfig(modelConfig()),
-      ),
+      runtimeConversation: gatedConversation,
+      rawRuntimeConversation: runtimeConversation,
+      isBunnyEnabled,
       modelConfig,
       taskModelCheck: createTaskModelCheck({ config: modelConfig, resolver: input.preparation }),
       ...(input.listModels ? { listModels: input.listModels } : {}),
     },
     input.nowMs,
   );
-  bindLate(bunny.services);
-  // Spec 8.3: the user's MCP changes refresh Bunny's frozen tools next Turn.
-  if (state)
+  lateStateView = bunny.services.stateView;
+  const { proactiveBrief, proactiveDevControls, disposeImSpy } = composeBunnyProactiveFromOwners({
+    options: input.options,
+    sessionSystem: input.sessionSystem,
+    nowMs: input.nowMs,
+    bunnyServices: bunny.services,
+    memory,
+    gatedConversation,
+    modelConfig,
+    resolveModelLimits,
+    automation: {
+      cronService: input.owners.cron?.service,
+      listAvailableSkills: executorSkills.listAvailableSkills,
+      dataDir: input.options.dataDir,
+    },
+    warn: warnUpkeep,
+  });
+  lateProactiveBrief = proactiveBrief;
+  bindLate({ ...bunny.services, bunnyProactiveBrief: proactiveBrief });
+  if (state) {
     input.owners.mcp.runtime.onDidChangeServers(() => state.prefixes.toolSettingsChanged());
-  // Everything Bunny's Turns read from the Bunny owners, bound in one go.
+  }
+  wireBunnyCoordinatorExtension({ input, memory, workingState, bunny, state });
+  return assembleBunnyWithMemoryResult({
+    input,
+    bunny,
+    memory,
+    workingState,
+    proactiveBrief,
+    proactiveScan,
+    idleUpkeep,
+    proactiveDevControls,
+    disposeImSpy,
+    state,
+    close,
+  });
+}
+
+function wireBunnyCoordinatorExtension(ctx: {
+  readonly input: Parameters<typeof composeBunnyWithMemory>[0];
+  readonly memory: ReturnType<typeof initializeRuntimeBunnyMemory>;
+  readonly workingState: ReturnType<typeof initializeWorkingState>;
+  readonly bunny: ReturnType<typeof composeBunnyOwners>;
+  readonly state: Parameters<typeof composeBunnyWithMemory>[0]['bunnyState'];
+}): void {
+  const { input, memory, workingState, bunny, state } = ctx;
   input.owners.turnSystem.bindCoordinatorExtension({
     memoryTools: memory.memoryTools,
     memoryPrompt: memory.memoryPrompt,
@@ -275,14 +437,46 @@ export function composeBunnyWithMemory(
       conversationSearch: memory.conversationSearch,
       nowMs: input.nowMs,
       isMainConversation: (sessionId) => isBunnyMainConversation(input.sessionSystem, sessionId),
+      ...(bunny.services.bunnyState?.cachedBackgroundDetails
+        ? { cachedBackgroundDetails: bunny.services.bunnyState.cachedBackgroundDetails }
+        : {}),
     }),
     ...lateTurnStateParts(state, input.product.runner),
   });
+}
+
+function assembleBunnyWithMemoryResult(ctx: {
+  readonly input: Parameters<typeof composeBunnyWithMemory>[0];
+  readonly bunny: ReturnType<typeof composeBunnyOwners>;
+  readonly memory: ReturnType<typeof initializeRuntimeBunnyMemory>;
+  readonly workingState: ReturnType<typeof initializeWorkingState>;
+  readonly proactiveBrief: BunnyProactiveBriefService;
+  readonly proactiveScan: BunnyProactiveScanService;
+  readonly idleUpkeep: BunnyIdleUpkeepCoordinator;
+  readonly proactiveDevControls: ReturnType<
+    typeof composeProactiveBriefAndDevControls
+  >['proactiveDevControls'];
+  readonly disposeImSpy: () => void;
+  readonly state: Parameters<typeof composeBunnyWithMemory>[0]['bunnyState'];
+  readonly close: () => Promise<void>;
+}) {
+  const {
+    input,
+    bunny,
+    memory,
+    workingState,
+    proactiveBrief,
+    proactiveScan,
+    idleUpkeep,
+    proactiveDevControls,
+    disposeImSpy,
+    state,
+    close,
+  } = ctx;
   const lifecycle = bunny.lifecycle(
     memory.readyOwners(input.owners.miniAppComposition.ready),
     close,
   );
-  const cron = input.owners.cron;
   return {
     services: {
       ...bunny.services,
@@ -291,9 +485,17 @@ export function composeBunnyWithMemory(
         input.options.runtimeOwnerKind,
         input.options.bunnyStore,
       ),
+      bunnyAlertStore: createSqliteBunnyAlertActionStore(input.options.bunnyStore),
       bunnyMemory: memory.service,
+      bunnyProactiveBrief: proactiveBrief,
+      bunnyProactiveScan: proactiveScan,
+      bunnyIdleUpkeep: idleUpkeep,
+      bunnyProactiveDevControls: proactiveDevControls,
       workingState: workingState.service,
       bunnyMessageReactions: createBunnyMessageReactions({
+        ...(bunny.services.extensionNotifier
+          ? { onChanged: bunny.services.extensionNotifier.reactionUpdated }
+          : {}),
         db: input.options.bunnyDb,
         nowMs: input.nowMs,
         isMainConversation: (sessionId) => isBunnyMainConversation(input.sessionSystem, sessionId),
@@ -301,6 +503,16 @@ export function composeBunnyWithMemory(
       bunnyReadStates: createBunnyReadStates({ db: input.options.bunnyDb, nowMs: input.nowMs }),
       bunnyConversationSearch: memory.conversationSearch,
       ...(state ? { bunnyTrace: state.traceStore } : {}),
+      bunnyDebug: buildBunnyDebugService({
+        db: input.options.db,
+        bunnyDb: input.options.bunnyDb,
+        dataDir: input.options.dataDir,
+        inspection: input.owners.turnSystem.inspection,
+        cron: input.owners.cron,
+        memory,
+        assignmentTasks: input.sessionSystem.repositories.assignmentTasks,
+        nowMs: input.nowMs,
+      }),
     },
     ready: lifecycle.ready,
     recoverAssignments: bunny.recoverAssignments,
@@ -308,19 +520,20 @@ export function composeBunnyWithMemory(
       memory.recovery(
         owner,
         async () => {
+          disposeImSpy();
+          proactiveBrief.close();
           workingState.service.stop();
           await lifecycle.close();
         },
-        // A store that holds nothing has no ledger entry to expire.
         () => {
           if (input.options.bunnyStore.hasData()) workingState.service.start();
+          proactiveBrief.armDailyTimer();
         },
         beginClose,
       ),
   };
 }
 
-/** Bunny's Turn state and the trace segment compaction reports to, once the late state exists. */
 function lateTurnStateParts(
   state: Pick<LateBunnyState, 'port' | 'traceStore' | 'telemetry' | 'segmentRebuilt'> | undefined,
   runner: { readonly evalReporterFactory?: BunnyStateTraceSink } | undefined,
@@ -333,11 +546,6 @@ function lateTurnStateParts(
   };
 }
 
-/**
- * The trace segment compaction and the emergency rebuild report to: recorded for Developer
- * Tools, then projected to Session Clio (spec 17.1); the telemetry also reports each
- * compaction's result.
- */
 function segmentTraceSink(
   state: Pick<LateBunnyState, 'traceStore' | 'telemetry'>,
   runner: { readonly evalReporterFactory?: BunnyStateTraceSink } | undefined,
@@ -361,29 +569,19 @@ export function initializeRuntimeBunnyMemory(
     };
     product: {
       preparation: { configBuilder: { config: MemoryOptions['config'] } };
-      promptSnapshots?: PromptSnapshotSource;
     };
     preparation: MemoryOptions['preparation'];
     nowMs: () => number;
   },
   files: Pick<WorkspaceFileService, 'bindSaveInterceptor'>,
   extras: {
-    /** Further Bunny product tools that read the main conversation through the memory source. */
     readonly tools?: (
       source: BunnyMemorySessionSource,
     ) => NonNullable<CoordinatorTurnExtension['memoryTools']>;
-    /** The working-state ledger the memory recorder reads as evidence (13.7). */
     readonly readWorkingState?: () => string;
-    /** The user saved a Bunny memory file in settings. */
     readonly memoryEdited?: () => void;
-    /** Memory and search failures, and memory writes. */
     readonly telemetry?: Pick<BunnyTelemetry, 'failure' | 'memoryWritten' | 'searched'>;
-    /** Whether memory could be read for a Session's system prompt (emergency rebuild spec 7.1). */
     readonly memoryRead?: (sessionId: string, readable: boolean) => void;
-    /**
-     * Upkeep run in the daily idle window after memory: the space context tidy, which needs the
-     * Bunny owners that are built after this function returns.
-     */
     readonly afterLint?: { run(): Promise<unknown>; stop(): void };
   } = {},
 ) {
@@ -402,13 +600,11 @@ export function initializeRuntimeBunnyMemory(
     ...input.options,
     preparation: input.preparation,
     config: input.product.preparation.configBuilder.config,
-    promptSnapshots: input.product.promptSnapshots,
     quota: input.options.compatibility.sessionHandoff.cloud,
     nowMs: input.nowMs,
-    // A known kind of memory failure is counted under its own code (spec 3.10).
     warn: (error) => telemetry?.failure({ scope: 'memory', error: memoryFailure(error) }),
+    warnUpkeep: (error) => telemetry?.failure({ scope: 'upkeep', error }),
     memoryWritten,
-    // The consolidator checks notes against the main conversation's original text.
     search: {
       mainSessionId: () => conversationSearch.currentMainSessionId(),
       search: (sessionId, args) => conversationSearch.search(sessionId, args, { inTurn: false }),
@@ -416,8 +612,6 @@ export function initializeRuntimeBunnyMemory(
     },
   });
   const extra = extras.tools?.(memory.service.source);
-  // `remember` follows the memory switch (see `memory.tools`); the history tools and the
-  // working-state ledger are not memory and stay either way.
   const memoryTools: NonNullable<CoordinatorTurnExtension['memoryTools']> = (identity) => [
     ...memory.tools(identity),
     ...createConversationSearchTools(conversationSearch, identity, (tool, ms, turn) =>
@@ -446,17 +640,16 @@ export function initializeRuntimeBunnyMemory(
   return {
     service: memory.service,
     conversationSearch,
-    /** The background model, for the space tidy's own runs outside any Turn. */
     runBackgroundModel: memory.runBackgroundModel,
-    /** A Bunny prompt asset, read with the builtin fallback the memory prompts use. */
+    completeBackgroundModel: memory.completeBackgroundModel,
+    completeProactiveScanModel: memory.completeProactiveScanModel,
+    checkDefaultModelQuotaAllowed: memory.checkDefaultModelQuotaAllowed,
+    getDevQuotaOverride: memory.getDevQuotaOverride,
+    setDevQuotaOverride: memory.setDevQuotaOverride,
+    armIdleTimer: () => memory.start(),
+    triggerIdleUpkeep: () => extras.afterLint?.run(),
     readPrompt: memory.readPrompt,
-    /** remember, conversation search and the extra tools, for Bunny's Turns. */
     memoryTools,
-    /**
-     * The `<bunny-memory>` block that closes Bunny's system prompt; whether memory could be read
-     * for it is recorded per Session (emergency rebuild spec 7.1). Off, the block is empty and the
-     * existing file is left alone.
-     */
     memoryPrompt: async ({ sessionId }: { readonly sessionId: string }) => {
       if (!isBunnyMemoryEnabledInConfig(input.product.preparation.configBuilder.config()))
         return '';
@@ -469,12 +662,9 @@ export function initializeRuntimeBunnyMemory(
     },
     readyOwners: (ready: () => Promise<void>) => async () => {
       await ready();
-      // A user who never entered Bunny gets no memory directory and no background upkeep;
-      // the first Bunny main-conversation event prepares memory (see the triggers). Off, nothing
-      // is prepared: no directory is created and no stored idle timer is armed.
       if (
         conversationSearch.hasMainConversation() &&
-        isBunnyMemoryEnabledInConfig(input.product.preparation.configBuilder.config())
+        isBunnyEnabledInConfig(input.product.preparation.configBuilder.config())
       )
         await memory.ready();
     },
@@ -497,10 +687,8 @@ export function initializeRuntimeBunnyMemory(
         ...recovery,
         startStartupRecovery: () => {
           if (input.options.recoverPersistedState !== false) {
-            // Memory's own upkeep starts only while it is on; conversation backfill serves Bunny's
-            // Turns either way.
             if (conversationSearch.hasMainConversation()) {
-              if (isBunnyMemoryEnabledInConfig(input.product.preparation.configBuilder.config()))
+              if (isBunnyEnabledInConfig(input.product.preparation.configBuilder.config()))
                 memory.start();
               conversationSearch.startBackfill();
             }
@@ -513,11 +701,6 @@ export function initializeRuntimeBunnyMemory(
   };
 }
 
-/**
- * The space summaries the tidy reads and its one checked write, over the artifact catalog's
- * library: `readContext` is the same read `mavis space context read` does, and `tidyContext`
- * the same serialized write, with the replaced summary moved to the archive.
- */
 function spaceTidySpaces(library: {
   summary(): { readonly spaces: readonly { readonly id: string; readonly name: string }[] };
   readContext(id: string): {
@@ -548,7 +731,6 @@ function spaceTidySpaces(library: {
   };
 }
 
-/** Whether a failed save was of a memory file; a path that cannot be resolved is not. */
 async function isMemoryFile(memoryRoot: string, path: string): Promise<boolean> {
   try {
     return (await memoryRelativePath(memoryRoot, path)) !== undefined;
@@ -557,7 +739,6 @@ async function isMemoryFile(memoryRoot: string, path: string): Promise<boolean> 
   }
 }
 
-/** A capture or lint run as a memory write: done, held back, or failed for the model. */
 function memoryRunOutcome(result: {
   status: string;
   reason?: string;
@@ -566,11 +747,12 @@ function memoryRunOutcome(result: {
   return result.reason === 'model-unavailable' ? 'failed' : 'skipped';
 }
 
-function retryTime(error: unknown): number {
-  return typeof error === 'object' && error !== null && 'retryAtMs' in error
-    ? Number(error.retryAtMs)
-    : 0;
-}
+type ToolLoopInput = {
+  readonly prompt: string;
+  readonly briefing: string;
+  readonly tools: readonly MemoryAgentToolDefinition[];
+  readonly signal: AbortSignal;
+};
 
 function initializeBunnyMemory(options: {
   db: ConstructorParameters<typeof BunnyMemorySessionSource>[0];
@@ -578,36 +760,42 @@ function initializeBunnyMemory(options: {
   dataDir: string;
   scheduler?: Parameters<typeof bindBunnyMemoryTriggers>[0]['scheduler'];
   eventBus: { subscribe(observer: { next(event: GlobalEvent): void }): () => void };
-  /** The triggers hear only of the Sessions that may be a coordinator's own. */
   mayCoordinate?: CoordinatorSessionJudge;
-  preparation: Pick<ProductionAgentPreparation, 'resolveModel'>;
+  preparation: Pick<ProductionAgentPreparation, 'resolveModel'> &
+    Partial<Pick<ProductionAgentPreparation, 'modelAccessBindingState'>>;
   config: () => {
     memory?: Partial<Omit<MemoryConfig, 'v2'>> & { v2?: Partial<MemoryConfig['v2']> };
     defaultModel?: string;
+    minimaxModelSource?: string;
+    provider?: unknown;
+    minimax_api?: unknown;
+    custom_provider?: unknown;
     bunny?: { enabled?: boolean; memory?: { enabled?: boolean }; helperAgents?: boolean };
   };
-  promptSnapshots?: PromptSnapshotSource;
   quota?: Omit<MemorySubscriptionQuotaOptions, 'nowMs'>;
   nowMs: () => number;
   warn: (error: unknown) => void;
-  /** A remember call, or a capture or lint model run, finished. */
+  /** Failures of the background upkeep models: space brief refresh, space tidy, proactive scan. */
+  warnUpkeep: (error: unknown) => void;
   memoryWritten: (write: BunnyMemoryWrite) => void;
   readWorkingState?: () => string;
   search?: ConstructorParameters<typeof BunnyMemoryService>[0]['search'];
-  /** Upkeep run in the daily idle window after memory: the space context tidy. */
   afterLint?: { run(): Promise<unknown>; stop(): void };
 }) {
-  const readPrompt = async (name: string) => {
-    const key = `bunny/${name}`;
-    const builtin = await readFile(join(await resolveBuiltinPromptAssetsDir(), key), 'utf8');
-    return readPromptWithBuiltinFallback({ source: options.promptSnapshots, key, builtin });
-  };
+  const readPrompt = async (name: string) =>
+    readFile(join(await resolveBuiltinPromptAssetsDir(), 'bunny', name), 'utf8');
   const execution = new MemoryExecutionLedger(options.db, options.nowMs);
+  const defaultModelName = () => options.config().defaultModel ?? 'minimax/MiniMax-M3';
   const completion = createGlobalMemoryModelCompletion({
     preparation: options.preparation,
-    defaultModelName: () => options.config().defaultModel ?? 'minimax/MiniMax-M3',
+    defaultModelName,
     nowMs: options.nowMs,
     modelCalls: execution.modelCalls,
+  });
+  const backgroundCompletion = createGlobalMemoryModelCompletion({
+    preparation: options.preparation,
+    defaultModelName,
+    nowMs: options.nowMs,
   });
   const config = () =>
     resolveMemoryV2Config({
@@ -618,6 +806,14 @@ function initializeBunnyMemory(options: {
   const quota = options.quota
     ? new MemorySubscriptionQuota({ ...options.quota, nowMs: options.nowMs })
     : undefined;
+  let devQuotaOverride: ProactiveDevQuotaOverride | null = null;
+  const readEffectiveQuota = async (
+    modelName: string,
+    readOptions?: { readonly bypassCache?: boolean },
+  ) => {
+    if (devQuotaOverride !== null) return devQuotaOverride;
+    return quota ? quota.read(modelName, readOptions) : undefined;
+  };
   const gateway = new MemoryV2ModelGateway({
     config,
     completion,
@@ -625,6 +821,46 @@ function initializeBunnyMemory(options: {
       readPrompt(kind === 'consolidation' ? 'memory-lint.md' : 'memory-capture.md'),
     readSubscriptionQuota: quota ? (name) => quota.read(name) : undefined,
   });
+  const isBunnyEnabled = () => isBunnyEnabledInConfig(options.config());
+  const isMemoryEnabled = () => isBunnyMemoryEnabledInConfig(options.config());
+  const warnMemoryModel = (error: unknown) => options.warn(memoryModelFailure(error));
+  const warnUpkeepModel = (error: unknown) => options.warnUpkeep(upkeepModelFailure(error));
+  const modelFingerprint = (modelName: string | undefined) => {
+    const rawConfig = options.config();
+    const effectiveModel = modelName ?? rawConfig.defaultModel;
+    const providerKey = extractProviderKeyFromModelName(effectiveModel);
+    return computeMemoryModelConfigFingerprint({
+      modelName: effectiveModel,
+      runtimeConfig: rawConfig,
+      extensionBindingState: providerKey
+        ? options.preparation.modelAccessBindingState?.(providerKey)
+        : undefined,
+    });
+  };
+
+  const runBackgroundModel = async (
+    input: ToolLoopInput & { readonly kind: 'capture' | 'lint' | 'tidy' },
+  ): ReturnType<MemoryModel['run']> => {
+    if (input.kind === 'tidy') {
+      return executeTidyToolLoop({
+        isBunnyEnabled,
+        defaultModelName,
+        backgroundCompletion,
+        readQuota: readEffectiveQuota,
+        warn: warnUpkeepModel,
+        input,
+      });
+    }
+    return executeLegacyMemoryToolLoop({
+      kind: input.kind,
+      gateway,
+      completion,
+      config,
+      warn: warnMemoryModel,
+      input,
+    });
+  };
+
   const service = new BunnyMemoryService({
     store: new BunnyMemoryFileStore(options.dataDir, options.nowMs, options.warn),
     source: new BunnyMemorySessionSource(options.db, options.bunnyDb, options.nowMs),
@@ -634,17 +870,15 @@ function initializeBunnyMemory(options: {
     nowMs: options.nowMs,
     warn: options.warn,
     readPrompt,
-    // The lint model reads the methods Bunny follows now, helper paragraphs included or not.
     readMethods: async () =>
       renderBunnyMemorySections(
         renderBunnyHelperAgentSections(
           await readPrompt('system-prompt.md'),
           isBunnyHelperAgentsEnabledInConfig(options.config()),
         ),
-        isBunnyMemoryEnabledInConfig(options.config()),
+        isMemoryEnabled(),
       ),
-    // Off, no capture or lint runs, whoever asks: the idle timer, startup or developer replay.
-    enabled: () => isBunnyMemoryEnabledInConfig(options.config()),
+    enabled: isMemoryEnabled,
     model: {
       async run(input) {
         const result = await runBackgroundModel(input);
@@ -653,58 +887,18 @@ function initializeBunnyMemory(options: {
       },
     },
   });
-  /**
-   * A background model run outside any Turn, under the memory pipeline's quota guard, model
-   * choice and reporting: memory capture and lint, and the space context tidy.
-   */
-  async function runBackgroundModel(input: {
-    readonly kind: 'capture' | 'lint' | 'tidy';
-    readonly prompt: string;
-    readonly briefing: string;
-    readonly tools: readonly MemoryAgentToolDefinition[];
-    readonly signal: AbortSignal;
-  }): ReturnType<MemoryModel['run']> {
-    const kind = input.kind === 'capture' ? 'capture' : 'consolidation';
-    const quotaState = await gateway.readQuota(kind);
-    if (
-      quotaState.status === 'available' &&
-      [quotaState.fiveHour, quotaState.weekly].some(
-        (value) => typeof value === 'number' && value < 20,
-      )
-    )
-      return { status: 'skipped', reason: 'quota-below-20-percent' };
-    const reasoningEffort = input.kind === 'capture' ? ('low' as const) : ('medium' as const);
-    const selected = kind === 'capture' ? config().captureModel : config().consolidationModel;
-    try {
-      const model = await completion.resolveModel({
-        kind,
-        reasoningEffort,
-        modelName: selected,
-      });
-      const result = await completion.runToolLoop({
-        kind,
-        reasoningEffort,
-        modelName: model.modelName,
-        systemPrompt: input.prompt,
-        briefing: input.briefing,
-        tools: input.tools,
-        maxTurns: 32,
-        maxOutputTokens: model.maxOutputTokens,
-        signal: input.signal,
-      });
-      if (result.status !== 'completed') throw new Error(result.status);
-      return { status: 'ok' };
-    } catch (error) {
-      // The memory service backs off from this result; the failure is told by its kind.
-      options.warn(memoryModelFailure(error));
-      const retryAtMs = retryTime(error);
-      return {
-        status: 'skipped',
-        reason: 'model-unavailable',
-        ...(retryAtMs ? { retryAtMs } : {}),
-      };
-    }
-  }
+
+  const scanConfigBreaker = new MemoryModelConfigCircuitBreaker();
+  const checkDefaultModelQuotaAllowed = createDefaultModelQuotaChecker({
+    isBunnyEnabled,
+    defaultModelName,
+    modelFingerprint,
+    configBreaker: scanConfigBreaker,
+    backgroundCompletion,
+    readQuota: readEffectiveQuota,
+    warn: warnUpkeepModel,
+  });
+
   const lifecycle = bindBunnyMemoryTriggers({
     service,
     scheduler: options.scheduler,
@@ -714,17 +908,39 @@ function initializeBunnyMemory(options: {
       options.mayCoordinate ?? (() => true),
     ),
     warn: options.warn,
-    enabled: () => isBunnyMemoryEnabledInConfig(options.config()),
-    ...(options.afterLint ? { afterLint: options.afterLint } : {}),
+    enabled: isBunnyEnabled,
+    memoryEnabled: isMemoryEnabled,
+    idleJobIdStore: createBunnyProactiveIdleJobStore(options.bunnyDb),
+    lastUserActivityAtMs: () => readBunnyProactiveLastUserActiveAtMs(options.bunnyDb),
+    ...(options.afterLint
+      ? { afterLint: reportingUpkeepFailures(options.afterLint, options.warnUpkeep) }
+      : {}),
+  });
+  const { completeBackgroundModel, completeProactiveScanModel } = createBriefModelCompleters({
+    isBunnyEnabled,
+    selectBackgroundModelName: () =>
+      config().consolidationModel?.trim() || config().captureModel?.trim() || defaultModelName(),
+    defaultModelName,
+    modelFingerprint,
+    scanConfigBreaker,
+    backgroundCompletion,
+    readQuota: readEffectiveQuota,
+    warn: warnUpkeepModel,
   });
   return {
     service,
     ...lifecycle,
-    /** The background model under the memory pipeline's quota guard, for the space tidy too. */
     runBackgroundModel,
+    completeBackgroundModel,
+    completeProactiveScanModel,
+    checkDefaultModelQuotaAllowed,
+    getDevQuotaOverride: () => devQuotaOverride,
+    setDevQuotaOverride: (override: ProactiveDevQuotaOverride | null) => {
+      devQuotaOverride = override;
+    },
     readPrompt,
     tools: (input: { sessionId: string; turnId: string; agentName: string }) =>
-      input.agentName === BUNNY_AGENT_NAME && isBunnyMemoryEnabledInConfig(options.config())
+      input.agentName === BUNNY_AGENT_NAME && isMemoryEnabled()
         ? [createBunnyRememberTool(service, input, options.memoryWritten)]
         : [],
   };

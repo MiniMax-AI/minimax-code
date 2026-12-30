@@ -1,5 +1,5 @@
 export const OPENROUTER_ATTRIBUTION_HEADERS = {
-  'HTTP-Referer': 'https://agent.minimax.io/',
+  'HTTP-Referer': 'https://code.minimax.io/',
   'X-OpenRouter-Title': 'MiniMax Code',
   'X-OpenRouter-Categories': 'cli-agent',
 } as const;

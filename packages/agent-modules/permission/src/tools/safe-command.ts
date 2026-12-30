@@ -17,6 +17,7 @@
  */
 
 import { parseShellLcPlainCommands } from './bash-ast.js';
+import { extractUniqPositionalOperands } from './bash-write-target.js';
 
 /** Basename of an executable path, used as the whitelist lookup key. */
 function executableNameLookupKey(raw: string): string | undefined {
@@ -48,7 +49,6 @@ const ALWAYS_SAFE_COMMANDS = new Set<string>([
   'tr',
   'true',
   'uname',
-  'uniq',
   'wc',
   'which',
   'whoami',
@@ -75,6 +75,8 @@ export function isSafeToCallWithExec(command: readonly string[]): boolean {
       return isSafeMcodeTools(command);
     case 'sed':
       return isSafeSed(command);
+    case 'uniq':
+      return isSafeUniq(command);
     default:
       return false;
   }
@@ -225,7 +227,19 @@ function isSafeFind(command: readonly string[]): boolean {
     '-fprint0',
     '-fprintf',
   ]);
-  return !command.some((arg) => UNSAFE_FIND_OPTIONS.has(arg));
+  for (let i = 1; i < command.length; i++) {
+    const arg = command[i]!;
+    if (UNSAFE_FIND_OPTIONS.has(arg)) return false;
+    // Do not auto-approve directory enumeration targeting credential stores.
+    if (/(?:^|[\\/])\.(?:ssh|aws|gnupg)(?:$|[\\/])/i.test(arg)) return false;
+  }
+  return true;
+}
+
+function isSafeUniq(command: readonly string[]): boolean {
+  // `uniq [OPTION]... [INPUT [OUTPUT]]` — a second positional argument writes
+  // directly to OUTPUT without shell redirection.
+  return extractUniqPositionalOperands(command.slice(1)).length <= 1;
 }
 
 function isSafeRipgrep(command: readonly string[]): boolean {

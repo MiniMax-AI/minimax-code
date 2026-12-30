@@ -15,7 +15,11 @@ import {
 } from './errors.js';
 import { callAtLocator, callProgramPage } from './locator-resolver.js';
 import type { ProgramPageRequest, ProgramPageResponse } from './page-script.js';
-import { describeProgramLocator, type ProgramLocator } from './types.js';
+import {
+  describeProgramLocator,
+  formatProgramLocatorExpression,
+  type ProgramLocator,
+} from './types.js';
 
 const NARROWING_STEPS: ReadonlySet<string> = new Set(['css', 'nth', 'filter']);
 const MAX_BLOCKER_TAG_CHARS = 24;
@@ -150,14 +154,46 @@ export async function retryUntilOk(
     throw locatorNotFound(target, timeoutMs, candidates?.map(programCandidateFromSelector));
   }
   const reason = last.reason as ProgramNotActionableReason;
-  throw notActionable(
-    target,
-    reason,
-    timeoutMs,
-    await withBlockerControls(state, notActionableFacts(last), reason, (explain) =>
-      callAtLocator(state, locator, explain),
-    ),
+  const facts = await withBlockerControls(state, notActionableFacts(last), reason, (explain) =>
+    callAtLocator(state, locator, explain),
   );
+  const visible = reason === 'hidden' ? await visibleAlternatives(state, locator) : undefined;
+  throw notActionable(target, reason, timeoutMs, {
+    ...facts,
+    ...(visible ? { visibleMatches: visible.count } : {}),
+    ...(visible?.locator ? { visibleLocator: visible.locator } : {}),
+  });
+}
+
+/**
+ * For a hidden target picked with nth(), first() or last(): how many of the
+ * elements it was picked from are visible, and when exactly one is, the
+ * locator that names it alone. Pages keep hidden copies of what they show
+ * (Magento's sticky grid header repeats every column header and checkbox),
+ * and the first match is often the hidden one (bench: 68 of 110
+ * NOT_ACTIONABLE were "inside a collapsed container"). The pick is never
+ * redirected: nth() keeps its meaning, the error only names the alternative.
+ * Best effort: undefined when unknown or none is visible.
+ */
+async function visibleAlternatives(
+  state: BrowserSessionState,
+  locator: ProgramLocator,
+): Promise<{ count: number; locator?: string } | undefined> {
+  if (locator.chain[locator.chain.length - 1]?.by !== 'nth') return undefined;
+  const visible: ProgramLocator = {
+    ...locator,
+    chain: [...locator.chain.slice(0, -1), { by: 'filter', visible: true }],
+  };
+  try {
+    const response = await callAtLocator(state, visible, { kind: 'count' });
+    const count = typeof response.count === 'number' ? response.count : 0;
+    if (count === 0) return undefined;
+    const executable = count === 1 ? formatProgramLocatorExpression(visible) : undefined;
+    return executable ? { count, locator: executable } : { count };
+  } catch (error) {
+    if (isBrowserOperationInterruption(error)) throw error;
+    return undefined;
+  }
 }
 
 /**

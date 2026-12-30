@@ -124,6 +124,9 @@ function parseRequestBody(
       case 'openai-responses':
       case 'openai-codex-responses':
         return projectResponsesContext(parsed);
+      case 'google-generative-ai':
+      case 'google-vertex':
+        return projectGeminiContext(parsed);
       default:
         return undefined;
     }
@@ -155,6 +158,19 @@ function projectResponsesContext(parsed: JsonObject): ComparableContext | undefi
       { name: 'instructions', value: parsed.instructions },
     ],
     sequence: { name: 'input', value: parsed.input },
+  };
+}
+
+/** Gemini reads tools and the system instruction ahead of the conversation contents. */
+function projectGeminiContext(parsed: JsonObject): ComparableContext | undefined {
+  if (!Array.isArray(parsed.contents)) return undefined;
+  return {
+    root: parsed,
+    stable: [
+      { name: 'tools', value: parsed.tools },
+      { name: 'systemInstruction', value: parsed.systemInstruction },
+    ],
+    sequence: { name: 'contents', value: parsed.contents },
   };
 }
 

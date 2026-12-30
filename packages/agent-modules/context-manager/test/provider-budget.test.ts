@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   isValidCompactionTriggerSetting,
+  resolveSegmentCompactionBudget,
   resolveCompactionTokenBudget,
   resolveConfiguredCompactionTrigger,
   resolveDynamicMaxTokens,
@@ -185,4 +186,49 @@ describe('isValidCompactionTriggerSetting', () => {
       expect(isValidCompactionTriggerSetting(value)).toBe(false);
     },
   );
+});
+
+describe('resolveSegmentCompactionBudget', () => {
+  it.each([
+    // < 10K test window: raw floor percentages (55/12/12/8/8/5), no 2,500 floor applied.
+    ['8k-tiny', 64_000, 16_000, 5_760, { recentTurns: 3_168, summary: 691, ledger: 691, userWords: 460, spaces: 460, status: 288 }],
+    // 128K window (E = 100K, B = 12K >= 10K): summary & ledger each floored to 2,500, shortfall deducted from recentTurns.
+    ['128k', 128_000, 28_000, 12_000, { recentTurns: 4_480, summary: 2_500, ledger: 2_500, userWords: 960, spaces: 960, status: 600 }],
+    // 200K window (E = 170K, B = 20,400): summary & ledger raw 2,448 -> floored to 2,500 (-104 from recentTurns).
+    ['200k', 200_000, 30_000, 20_400, { recentTurns: 11_116, summary: 2_500, ledger: 2_500, userWords: 1_632, spaces: 1_632, status: 1_020 }],
+    // 400K window (E = 368K, B = 44,160): pure 55/12/12/8/8/5 split, summary 5,299 within [2,500, 15,000].
+    ['400k', 400_000, 32_000, 44_160, { recentTurns: 24_288, summary: 5_299, ledger: 5_299, userWords: 3_532, spaces: 3_532, status: 2_208 }],
+    // 512K window (E = 480K, B = 57,600).
+    ['512k', 512_000, 32_000, 57_600, { recentTurns: 31_680, summary: 6_912, ledger: 6_912, userWords: 4_608, spaces: 4_608, status: 2_880 }],
+    // 1M window (E = 968K, B = 116,160): summary 13,939 <= 15,000.
+    ['1M', 1_000_000, 32_000, 116_160, { recentTurns: 63_888, summary: 13_939, ledger: 13_939, userWords: 9_292, spaces: 9_292, status: 5_808 }],
+    // E = 1,250,000 (B = 150,000): raw summary 18,000 capped at 15,000, +3,000 transferred to recentTurns (82,500 -> 85,500).
+    ['1.28M-cap', 1_282_000, 32_000, 150_000, { recentTurns: 85_500, summary: 15_000, ledger: 18_000, userWords: 12_000, spaces: 12_000, status: 7_500 }],
+  ] as const)(
+    'splits B with floor and 15K summary cap for %s',
+    (_case, contextWindow, maxOutput, rebuild, expectedShares) => {
+      const budget = resolveSegmentCompactionBudget({
+        contextWindow,
+        configuredMaxOutputTokens: maxOutput,
+        foreground: { effectiveWindow: 1, softLine: 2, rebuildBudget: rebuild, segmentGrowth: 3 },
+      });
+      expect(budget.shares).toEqual(expectedShares);
+      const parts = Object.values(budget.shares).reduce((sum, value) => sum + value, 0);
+      expect(parts).toBeLessThanOrEqual(budget.rebuildBudget);
+      expect(budget).toMatchObject({ effectiveWindow: 1, softLine: 2, segmentGrowth: 3 });
+    },
+  );
+
+  it('keeps the default hard line and input limit and ignores the global trigger setting', () => {
+    const budget = resolveSegmentCompactionBudget({
+      contextWindow: 200_000,
+      configuredMaxOutputTokens: 32_000,
+      foreground: { effectiveWindow: 168_000, softLine: 100_800, rebuildBudget: 20_160, segmentGrowth: 58_140 },
+    });
+    expect(budget.hardLine).toBe(
+      resolveCompactionTokenBudget({ contextWindow: 200_000, configuredMaxOutputTokens: 32_000 })
+        .automaticTriggerAt,
+    );
+    expect(budget.providerInputLimit).toBe(181_568);
+  });
 });

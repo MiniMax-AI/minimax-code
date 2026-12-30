@@ -1,34 +1,43 @@
+import type { AppDb } from '../../../../infra/db/client.js';
 import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
-import { and, asc, eq, gt, gte, inArray, isNotNull, like, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, like, isNull, or, sql } from 'drizzle-orm';
 
 import type { BunnyDb, BunnyTx } from '../../../../infra/db/bunny-store.js';
-import type { AppDb } from '../../../../infra/db/client.js';
 // Short local names for the task graph tables.
 import {
   bunnyAssignmentTaskEvents as assignmentTaskEvents,
   bunnyAssignmentTasks as assignmentTasks,
+  bunnySpaces,
   bunnySpaceSessions,
 } from '../../../../infra/db/schema/bunny-store.js';
+import {
+  externalDispatches,
+  externalHarnessBindings,
+  canWait,
+  submittedDispatch,
+} from '../../../../infra/db/schema/external-harness.js';
 import { messageRows } from '../../../../infra/db/schema/messages.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
-import { tokenUsage } from '../../../../infra/db/schema/usage.js';
+import { attachmentDisplayName } from '../../../../infra/file/assets-store.js';
 import { logger as defaultLogger } from '../../../../infra/logging/logger.js';
-import { readAssignerBySession, readBunnyAssignedSessionIds } from './assigned-by-bunny.js';
 import {
-  PROJECTED_EVENT_TYPES,
+  readAssignerBySession,
+  readBunnyAssignedSessionIds,
+  readDeletedSpaceTaskSessionIds,
+} from './assigned-by-bunny.js';
+import {
   REVIEW_REDELIVERED,
   REVIEW_RETRIES_SET,
   TASK_DETAILS_SET,
   assignmentTaskId,
   decodeAssignmentTask,
   encodeAssignmentTask,
-  projectTaskFacts,
   sameReviewRetries,
   sameTaskDetails,
   taskDetails,
   type AssignmentTaskRow,
-  type ProjectedTaskFacts,
 } from './codec.js';
+import { isRemoteAssignment } from './contract.js';
 import type {
   AssignedSessionTask,
   AssignmentClosure,
@@ -46,22 +55,25 @@ import type {
   AssignmentTaskListOptions,
   AssignmentTaskRepository,
   AssignmentTaskRepositoryOptions,
+  BunnySessionRequestAttribution,
+  RemoteAssignmentStatePatch,
   SessionAssignment,
 } from './contract.js';
 import {
-  REVIEW_FINISHED,
-  TASK_ROUND_ENDED,
-  diffTaskEvents,
-  type TaskCloseStats,
-  type TaskTransitionKind,
-} from './events.js';
+  closeStats,
+  hasAssignmentOrigin,
+  taskTokenSnapshot,
+  userMessageCount,
+  type TaskTokenSnapshot,
+} from './drizzle/close-stats.js';
+import { chunks } from './drizzle/chunks.js';
+import { decodeRows, readFacts, readOne, selectTask } from './drizzle/fact-projection.js';
+import { listPredicates } from './drizzle/list-predicates.js';
+import { REVIEW_FINISHED, diffTaskEvents, type TaskTransitionKind } from './events.js';
 import type { AssignmentTaskIndex } from './ownership.js';
 import { SKIP, assignmentTransitions as T, type AssignmentTransition } from './transitions.js';
 import type { AssignmentVerdict } from './verdict.js';
 
-const EVENT_CHUNK = 500;
-/** Assigner Session ids per `IN` list, so a wide closure stays under the bound-parameter ceiling. */
-const ASSIGNER_CHUNK = 500;
 /** How often an index the store never gave may be read again. */
 const INDEX_RETRY_INTERVAL_MS = 30_000;
 
@@ -71,6 +83,10 @@ type BunnyDbOrTx = BunnyDb | BunnyTx;
 interface TransitionExtra {
   readonly note?: AssignmentTaskEventNote;
   readonly link?: { readonly spaceId: string };
+  /** True when the task executes on an SSH host and has no local Session row. */
+  readonly remote?: boolean;
+  readonly inTransaction?: (tx: BunnyTx) => void;
+  readonly prepareRemoteDispatchInTx?: (tx: BunnyTx) => string;
 }
 
 export function createAssignmentTaskRepository(
@@ -167,7 +183,99 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
 
   async get(sessionId: string): Promise<SessionAssignment | undefined> {
     if (this.storeEmpty()) return undefined;
-    return readOne(this.options.db, sessionId);
+    const assignment = readOne(this.options.db, sessionId);
+    if (!assignment?.external) return assignment;
+    return withExternalState(this.options.sessions, [{ sessionId, assignment }])[0]?.assignment;
+  }
+
+  resolveBunnySessionAttribution(sessionId: string): BunnySessionRequestAttribution {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return {};
+    const visited = new Set<string>();
+    let current: string | undefined = trimmed;
+    const canReadTasks = !this.storeEmpty();
+    while (current && !visited.has(current) && visited.size < 32) {
+      visited.add(current);
+      const step = this.inspectAttributionStep(current, canReadTasks);
+      if (step.attribution) return step.attribution;
+      current = step.nextSessionId;
+    }
+    return {};
+  }
+
+  private inspectAttributionStep(
+    sessionId: string,
+    canReadTasks: boolean,
+  ): { attribution?: BunnySessionRequestAttribution; nextSessionId?: string } {
+    const assigned = canReadTasks ? this.readAssignedBunnyTask(sessionId) : undefined;
+    if (assigned) return { attribution: assigned };
+    const session = this.readSessionLineage(sessionId);
+    if (!session) return {};
+    if (session.agentName === BUNNY_AGENT_NAME && session.sessionType === 'root') {
+      return { attribution: { bunnyMainSessionId: session.sessionId } };
+    }
+    return { nextSessionId: session.parentSessionId ?? undefined };
+  }
+
+  private readAssignedBunnyTask(taskSessionId: string): BunnySessionRequestAttribution | undefined {
+    try {
+      const row = this.options.db
+        .select({
+          assignerAgentName: assignmentTasks.assignerAgentName,
+          assignerSessionId: assignmentTasks.assignerSessionId,
+        })
+        .from(assignmentTasks)
+        .where(eq(assignmentTasks.sessionId, taskSessionId))
+        .get();
+      if (row?.assignerAgentName !== BUNNY_AGENT_NAME) return undefined;
+      const original = row.assignerSessionId.trim();
+      const owner = original ? this.readSessionLineage(original) : undefined;
+      // New chat archives the Bunny root, not its unfinished assignment sessions.
+      const bunnyMainSessionId =
+        original && !owner?.archived ? original : (this.readActiveBunnyRootId() ?? original);
+      return {
+        taskSessionId,
+        ...(bunnyMainSessionId ? { bunnyMainSessionId } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readSessionLineage(sessionId: string) {
+    try {
+      return this.options.sessions
+        .select({
+          sessionId: sessions.sessionId,
+          parentSessionId: sessions.parentSessionId,
+          archived: sessions.archived,
+          agentName: sessions.agentName,
+          sessionType: sessions.sessionType,
+        })
+        .from(sessions)
+        .where(eq(sessions.sessionId, sessionId))
+        .get();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readActiveBunnyRootId(): string | undefined {
+    try {
+      return this.options.sessions
+        .select({ sessionId: sessions.sessionId })
+        .from(sessions)
+        .where(
+          and(
+            eq(sessions.agentName, BUNNY_AGENT_NAME),
+            eq(sessions.sessionType, 'root'),
+            eq(sessions.archived, 0),
+          ),
+        )
+        .get()?.sessionId;
+    } catch {
+      return undefined;
+    }
   }
 
   async getMany(sessionIds: readonly string[]): Promise<ReadonlyMap<string, SessionAssignment>> {
@@ -180,7 +288,10 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
         .all(),
     );
     return new Map(
-      decodeRows(this.options.db, rows).map((task) => [task.sessionId, task.assignment]),
+      withExternalState(this.options.sessions, decodeRows(this.options.db, rows)).map((task) => [
+        task.sessionId,
+        task.assignment,
+      ]),
     );
   }
 
@@ -191,20 +302,56 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
    */
   async list(options: AssignmentTaskListOptions = {}): Promise<AssignedSessionTask[]> {
     if (this.storeEmpty()) return [];
+    const deletedSessions =
+      options.includeDeletedSpaces === true
+        ? undefined
+        : readDeletedSpaceTaskSessionIds(this.options.db);
     const rows = this.options.db
       .select()
       .from(assignmentTasks)
       .where(and(...listPredicates(options)))
-      .all();
+      .all()
+      .filter((row) => !deletedSessions?.has(row.sessionId));
     const order = this.sessionOrder(
       rows.map((row) => row.sessionId),
       options.archived,
     );
     const kept = rows
-      .filter((row) => order.has(row.sessionId))
+      .filter((row) => {
+        if (isRemoteAssignment(row)) {
+          return matchesRemoteArchivedFilter(row.executorViewJson, options.archived);
+        }
+        return order.has(row.sessionId);
+      })
       // The order Session listing uses, so recovery and report batches keep their sequence.
-      .sort((a, b) => compareSessions(order.get(a.sessionId)!, order.get(b.sessionId)!));
-    return decodeRows(this.options.db, kept);
+      .sort((a, b) => {
+        const orderA = order.get(a.sessionId);
+        const orderB = order.get(b.sessionId);
+        if (orderA && orderB) return compareSessions(orderA, orderB);
+        return b.updatedAtMs - a.updatedAtMs;
+      });
+    return withExternalState(this.options.sessions, decodeRows(this.options.db, kept));
+  }
+
+  externalBindings(ids: readonly string[]) {
+    const b = externalHarnessBindings;
+    const bindings = chunks([...ids]).flatMap((batch) =>
+      this.options.sessions
+        .select({ sessionId: b.sessionId, pluginId: b.pluginId, label: b.label })
+        .from(b)
+        .where(inArray(b.sessionId, batch))
+        .all(),
+    );
+    const state = externalState(
+      this.options.sessions,
+      bindings.map((row) => row.sessionId),
+    );
+    return new Map(
+      bindings.map(({ sessionId, pluginId, label }) => [
+        sessionId,
+        { pluginId, label: label ?? pluginId, ...state.get(sessionId) },
+      ]),
+    );
   }
 
   async open(
@@ -212,7 +359,10 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     assignment: SessionAssignment,
     note?: AssignmentTaskEventNote,
   ): Promise<SessionAssignment> {
-    const opened = this.transition(sessionId, 'open', T.open(sessionId, assignment), { note });
+    const opened = this.transition(sessionId, 'open', T.open(sessionId, assignment), {
+      note,
+      remote: isRemoteAssignment(assignment),
+    });
     if (!opened) throw new Error(`Assignment target was deleted: ${sessionId}`);
     return opened;
   }
@@ -221,11 +371,15 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     sessionId: string,
     assignment: SessionAssignment,
     spaceId: string,
-    note?: AssignmentTaskEventNote,
+    note?: Parameters<AssignmentTaskRepository['openInSpace']>[3],
   ): Promise<SessionAssignment> {
+    const { inTransaction, prepareRemoteDispatchInTx, ...eventNote } = note ?? {};
     const opened = this.transition(sessionId, 'open', T.open(sessionId, assignment), {
-      note,
+      ...(note ? { note: eventNote } : {}),
       link: { spaceId },
+      remote: isRemoteAssignment(assignment),
+      ...(inTransaction ? { inTransaction } : {}),
+      ...(prepareRemoteDispatchInTx ? { prepareRemoteDispatchInTx } : {}),
     });
     if (!opened) throw new Error(`Assignment target was deleted: ${sessionId}`);
     return opened;
@@ -254,8 +408,36 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     return this.transition(sessionId, 'close', T.close(completion));
   }
 
+  async updateRemoteState(
+    sessionId: string,
+    patch: RemoteAssignmentStatePatch,
+  ): Promise<SessionAssignment | undefined> {
+    if (this.storeEmpty()) return undefined;
+    const row = selectTask(this.options.db, sessionId);
+    if (!row) return undefined;
+    const now = this.nowMs();
+    const nextUpdated = Math.max(row.updatedAtMs, now);
+    this.options.db
+      .update(assignmentTasks)
+      .set({
+        ...(patch.executorId !== undefined ? { executorId: patch.executorId } : {}),
+        ...(patch.dispatchState !== undefined ? { dispatchState: patch.dispatchState } : {}),
+        ...(patch.executorViewJson !== undefined
+          ? { executorViewJson: patch.executorViewJson }
+          : {}),
+        ...(patch.pendingRemoteDispatchJson !== undefined
+          ? { pendingRemoteDispatchJson: patch.pendingRemoteDispatchJson }
+          : {}),
+        revision: row.revision + 1,
+        updatedAtMs: nextUpdated,
+      })
+      .where(eq(assignmentTasks.sessionId, sessionId))
+      .run();
+    return readOne(this.options.db, sessionId);
+  }
+
   async reopen(sessionId: string, startedAt: number, turnId?: string): Promise<boolean> {
-    return this.applied(sessionId, 'reopen', T.reopen(startedAt), turnId ? { turnId } : {});
+    return this.applied(sessionId, 'reopen', T.reopen(startedAt, turnId), turnId ? { turnId } : {});
   }
 
   async clearPendingStart(
@@ -263,6 +445,20 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     note?: AssignmentTaskEventNote,
   ): Promise<SessionAssignment | undefined> {
     return this.transition(sessionId, 'clearPendingStart', T.clearPendingStart(), { note });
+  }
+
+  async recordRestartRetry(
+    sessionId: string,
+    expected: AssignmentIdentity,
+    input: {
+      readonly restartRetries: NonNullable<SessionAssignment['restartRetries']>;
+      readonly pendingStart?: SessionAssignment['pendingStart'];
+    },
+  ): Promise<boolean> {
+    return (
+      this.transition(sessionId, 'recordRestartRetry', T.recordRestartRetry(expected, input)) !==
+      undefined
+    );
   }
 
   async recordReport(
@@ -313,7 +509,6 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
   }
 
   async appendEvent(sessionId: string, event: AssignmentTaskEventAppend): Promise<boolean> {
-    if (this.storeEmpty()) return false;
     const row = selectTask(this.options.db, sessionId);
     if (!row) return false;
     const append = (db: BunnyDbOrTx) => {
@@ -420,11 +615,20 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
 
   bunnyCreatedSessionIds(): string[] {
     if (this.storeEmpty()) return [];
-    // A follow-up rewrites the assignment's via to 'send'. Its opening event retains the creator.
+    // A follow-up rewrites the assignment's via to 'send'. Its opening event retains the creator;
+    // joining solely on `e.seq = (SELECT MIN(e2.seq) ...)` forces SQLite to scan the compact tasks
+    // table, resolve the first event seq from covering index `idx_assignment_task_events_task`,
+    // and fetch that single row by INTEGER PRIMARY KEY instead of full-scanning the event log.
     return this.options.db
       .select({ id: assignmentTasks.sessionId })
       .from(assignmentTasks)
-      .innerJoin(assignmentTaskEvents, eq(assignmentTaskEvents.taskId, assignmentTasks.taskId))
+      .innerJoin(
+        assignmentTaskEvents,
+        eq(
+          assignmentTaskEvents.seq,
+          sql`(SELECT MIN(e2.seq) FROM ${assignmentTaskEvents} AS e2 WHERE e2.task_id = ${assignmentTasks.taskId})`,
+        ),
+      )
       .where(
         and(
           eq(assignmentTaskEvents.type, 'task.opened'),
@@ -461,6 +665,7 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     return this.options.db
       .select({ sessionId: assignmentTasks.sessionId })
       .from(assignmentTasks)
+      .where(eq(assignmentTasks.executorRuntimeId, 'local'))
       .all()
       .map((row) => row.sessionId);
   }
@@ -519,19 +724,23 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     sessionId: string,
     kind: TaskTransitionKind,
     apply: AssignmentTransition,
-    { note = {}, link }: TransitionExtra = {},
+    { note = {}, link, remote, inTransaction, prepareRemoteDispatchInTx }: TransitionExtra = {},
   ): { ran: boolean; next: SessionAssignment | undefined } {
     const skipped = { ran: false, next: undefined };
-    if (kind !== 'open' && kind !== 'restore' && this.storeEmpty()) return skipped;
-    if (!this.sessionExists(sessionId)) return skipped;
+    const existingRemote = isRemoteTransitionTarget(this.options, sessionId, remote);
+    if (!existingRemote && !this.sessionExists(sessionId)) return skipped;
     const nowMs = this.nowMs();
     const written = this.options.db.transaction(
       (tx) => {
         const row = selectTask(tx, sessionId);
         const current = row ? decodeAssignmentTask(row, readFacts(tx, row.taskId)) : undefined;
-        const next = apply(current);
+        let next = apply(current);
         if (next === SKIP) return undefined;
         if (next) {
+          next = captureRemoteCompletion(current, next);
+          if (prepareRemoteDispatchInTx) {
+            next = { ...next, pendingRemoteDispatchJson: prepareRemoteDispatchInTx(tx) };
+          }
           const history = writeTask(tx, {
             sessionId,
             row,
@@ -542,10 +751,22 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
             note,
             userMessages: (openedAtMs) =>
               userMessageCount(this.options.sessions, { sessionId, openedAtMs }),
-            totalTokens: (openedAtMs) =>
-              taskTokenTotal(this.options.sessions, { sessionId, openedAtMs }),
+            tokens: (openedAtMs, afterCursor) =>
+              taskTokenSnapshot(this.options.sessions, {
+                sessionId,
+                openedAtMs,
+                ...(afterCursor === undefined ? {} : { afterCursor }),
+              }),
           });
-          if (link) linkSpace(tx, sessionId, link.spaceId, nowMs);
+          if (link) {
+            linkSpace(tx, {
+              sessionId,
+              spaceId: link.spaceId,
+              nowMs,
+              isSpaceAcceptingTasks: this.options.isSpaceAcceptingTasks,
+            });
+          }
+          inTransaction?.(tx);
           this.historyWritten(tx, history);
         } else if (row)
           tx.delete(assignmentTasks).where(eq(assignmentTasks.taskId, row.taskId)).run();
@@ -557,7 +778,8 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
     if (!written) return skipped;
     if (written.next) this.assigners.set(sessionId, written.next.assignerAgentName);
     else this.assigners.delete(sessionId);
-    if (this.touchSession(sessionId, nowMs) === 0) {
+    const nextIsRemote = existingRemote || isRemoteAssignment(written.next);
+    if (!nextIsRemote && this.touchSession(sessionId, nowMs) === 0) {
       if (written.next) this.compensate(sessionId, link !== undefined);
       return skipped;
     }
@@ -631,6 +853,45 @@ class DrizzleAssignmentTaskRepository implements AssignmentTaskRepository, Assig
   }
 }
 
+// 在结案事务中取当时的轮次，避免派单端重启或后续轮询覆盖比较基准。
+function captureRemoteCompletion(
+  current: SessionAssignment | undefined,
+  next: SessionAssignment,
+): SessionAssignment {
+  const completion = next.completion;
+  if (!isRemoteAssignment(next) || completion?.state !== 'completed' || current?.completion)
+    return next;
+  const executorTurn = current?.executorViewJson
+    ? readExecutorBoundary(current.executorViewJson)
+    : undefined;
+  // The process may exit after this transaction but before notifying the executor.
+  return {
+    ...next,
+    ...(next.dispatchState === 'dispatched' || next.dispatchState === 'dispatching'
+      ? { dispatchState: 'close_pending' as const }
+      : {}),
+    completion: executorTurn ? { ...completion, executorTurn } : completion,
+  };
+}
+
+function readExecutorBoundary(json: string) {
+  try {
+    const view = JSON.parse(json) as {
+      turnEndedAt?: number;
+      turnStartedAt?: number;
+      turnAcceptedAtFloor?: number;
+      activeTurnId?: string;
+      lastCompletedTurn?: { turnId: string };
+    };
+    const at = view.turnEndedAt ?? view.turnAcceptedAtFloor ?? view.turnStartedAt;
+    if (!at || at < 0 || !Number.isSafeInteger(at)) return undefined;
+    const id = view.lastCompletedTurn?.turnId ?? view.activeTurnId;
+    return { at, ...(typeof id === 'string' && id ? { id } : {}) };
+  } catch {
+    return undefined;
+  }
+}
+
 interface SessionOrder {
   readonly sessionId: string;
   readonly updatedAtMs: number;
@@ -638,6 +899,23 @@ interface SessionOrder {
 }
 
 /** `updated_at_ms DESC, created_at_ms DESC, session_id ASC`, with SQLite's NULL-last DESC. */
+function matchesRemoteArchivedFilter(
+  executorViewJson: string | null,
+  archivedFilter: boolean | undefined,
+): boolean {
+  if (archivedFilter === undefined) return true;
+  let archived = false;
+  if (executorViewJson) {
+    try {
+      const parsed = JSON.parse(executorViewJson) as { archived?: unknown };
+      if (parsed.archived === true) archived = true;
+    } catch {
+      // Unparseable view snapshot keeps non-archived default.
+    }
+  }
+  return archived === archivedFilter;
+}
+
 function compareSessions(a: SessionOrder, b: SessionOrder): number {
   return (
     b.updatedAtMs - a.updatedAtMs ||
@@ -651,14 +929,102 @@ function compareIds(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-function chunks<T>(values: readonly T[]): T[][] {
-  const result: T[][] = [];
-  for (let index = 0; index < values.length; index += EVENT_CHUNK)
-    result.push(values.slice(index, index + EVENT_CHUNK));
-  return result;
+/** 批量读取主库最新请求，仅有外部任务时查。历史名称留在 Bunny 库。 */
+function withExternalState(db: AppDb, tasks: AssignedSessionTask[]): AssignedSessionTask[] {
+  const ids = tasks.filter((t) => t.assignment.external).map((t) => t.sessionId);
+  if (!ids.length) return tasks;
+  const state = externalState(db, ids);
+  return tasks.map((task) => {
+    const { assignment } = task;
+    const value = state.get(task.sessionId);
+    if (!assignment.external || !value) return task;
+    return {
+      ...task,
+      assignment: { ...assignment, external: { ...assignment.external, ...value } },
+    };
+  });
 }
 
-function linkSpace(tx: BunnyTx, sessionId: string, spaceId: string, nowMs: number): void {
+function externalState(db: AppDb, ids: string[]) {
+  const state = new Map<
+    string,
+    { phase: string; attachmentNames: string[]; canWait: boolean; perRequest: boolean }
+  >();
+  const d = externalDispatches;
+  for (const chunk of chunks(ids)) {
+    const latest = db
+      .select({
+        sessionId: d.sessionId,
+        phase: d.phase,
+        turnId: d.turnId,
+        attachments: d.attachments,
+        capabilities: externalHarnessBindings.capabilities,
+        rank: sql<number>`row_number() over (partition by ${d.sessionId} order by ${d.updatedAtMs} desc, ${d}.rowid desc)`.as(
+          'rank',
+        ),
+      })
+      .from(d)
+      .innerJoin(externalHarnessBindings, eq(d.sessionId, externalHarnessBindings.sessionId))
+      // 按次确认目标的任务，发送前取消后仍能继续等上一次的结果。
+      .where(
+        and(
+          inArray(d.sessionId, chunk),
+          or(
+            isNull(externalHarnessBindings.targetRef),
+            submittedDispatch(),
+            eq(d.phase, 'pre_submit'),
+          ),
+        ),
+      )
+      .as('dispatches');
+    const rows = db
+      .select({
+        sessionId: latest.sessionId,
+        phase: latest.phase,
+        turnId: latest.turnId,
+        attachments: latest.attachments,
+        capabilities: latest.capabilities,
+      })
+      .from(latest)
+      .where(eq(latest.rank, 1))
+      .all();
+    for (const { sessionId, phase, turnId, attachments, capabilities } of rows) {
+      // 发送前就已拒绝的附件不能出现在外发清单里。派发记录仍保留原始请求。
+      const refused = phase === 'failed' && !turnId;
+      state.set(sessionId, {
+        phase,
+        canWait: canWait({ capabilities }, { phase, turnId }),
+        perRequest: capabilities.includes('per_request'),
+        attachmentNames: refused ? [] : attachments.map(attachmentDisplayName),
+      });
+    }
+  }
+  return state;
+}
+
+function linkSpace(
+  tx: BunnyTx,
+  input: {
+    readonly sessionId: string;
+    readonly spaceId: string;
+    readonly nowMs: number;
+    readonly isSpaceAcceptingTasks?: (spaceId: string) => boolean;
+  },
+): void {
+  const { sessionId, spaceId, nowMs, isSpaceAcceptingTasks } = input;
+  const spaceRow = tx
+    .select({ id: bunnySpaces.id, deletedAtMs: bunnySpaces.deletedAtMs })
+    .from(bunnySpaces)
+    .where(eq(bunnySpaces.id, spaceId))
+    .get();
+  if (
+    (spaceRow && spaceRow.deletedAtMs !== null) ||
+    (spaceRow && isSpaceAcceptingTasks && !isSpaceAcceptingTasks(spaceId))
+  ) {
+    throw Object.assign(new Error(`Space not found: ${spaceId}`), {
+      code: 'ASSIGNMENT_INVALID_SPACE',
+    });
+  }
   tx.insert(bunnySpaceSessions)
     .values({ sessionId, spaceId, createdAtMs: nowMs })
     .onConflictDoUpdate({ target: bunnySpaceSessions.sessionId, set: { spaceId } })
@@ -680,8 +1046,8 @@ interface TaskWrite {
    * it opens no shared-database transaction inside the Bunny store's.
    */
   readonly userMessages: (openedAtMs: number) => number;
-  /** The task session's input + output tokens since it opened, from the shared database. */
-  readonly totalTokens: (openedAtMs: number) => number;
+  /** The task session's four-category token snapshot and post-cursor delta from the shared database. */
+  readonly tokens: (openedAtMs: number, afterCursor?: number) => TaskTokenSnapshot;
 }
 
 /** Writes the task row and its history; returns the history events it wrote. */
@@ -743,110 +1109,19 @@ function writeTask(db: BunnyDbOrTx, write: TaskWrite): AssignmentTaskHistoryWrit
       return closeStats(db, {
         taskId,
         openedAtMs,
-        userMessages: write.userMessages(openedAtMs),
-        totalTokens: write.totalTokens(openedAtMs),
+        ...(isRemoteAssignment(next)
+          ? {}
+          : {
+              readLocal: (afterCursor) => ({
+                userMessages: write.userMessages(openedAtMs),
+                tokens: write.tokens(openedAtMs, afterCursor),
+              }),
+            }),
       });
     },
   });
   for (const event of events) insert(event);
   return written;
-}
-
-/**
- * Rounds and user rounds are counted from the task's own round history in the
- * Bunny store; the user message count comes from the shared database.
- */
-function closeStats(
-  db: BunnyDbOrTx,
-  task: {
-    readonly taskId: string;
-    readonly openedAtMs: number;
-    readonly userMessages: number;
-    readonly totalTokens: number;
-  },
-): TaskCloseStats {
-  const { taskId, openedAtMs, userMessages, totalTokens } = task;
-  const rounds = db
-    .select({ payload: assignmentTaskEvents.payload })
-    .from(assignmentTaskEvents)
-    .where(
-      and(eq(assignmentTaskEvents.taskId, taskId), eq(assignmentTaskEvents.type, TASK_ROUND_ENDED)),
-    )
-    .all();
-  return {
-    rounds: rounds.length,
-    userTurns: rounds.filter(({ payload }) => payload.initiator === 'user').length,
-    userMessages,
-    openedAtMs,
-    totalTokens,
-  };
-}
-
-/**
- * Input + output tokens recorded for the task session since it opened, every round and
- * whoever started it; one indexed aggregate read, made only when the task closes.
- */
-function taskTokenTotal(
-  db: AppDb,
-  task: { readonly sessionId: string; readonly openedAtMs: number },
-): number {
-  const row = db
-    .select({
-      total: sql<number>`coalesce(sum(${tokenUsage.inputTokens} + ${tokenUsage.outputTokens}), 0)`,
-    })
-    .from(tokenUsage)
-    .where(
-      and(eq(tokenUsage.sessionId, task.sessionId), gte(tokenUsage.timestamp, task.openedAtMs)),
-    )
-    .get();
-  return Number(row?.total ?? 0);
-}
-
-/**
- * Messages the person typed into the task session since it opened, including
- * ones merged into a running turn. Messages carrying an assignment origin
- * (the assigner's create/send) and permission replies are not the person's.
- */
-function userMessageCount(
-  db: AppDb,
-  task: { readonly sessionId: string; readonly openedAtMs: number },
-): number {
-  return db
-    .select({ context: messageRows.sourceContextJson })
-    .from(messageRows)
-    .where(
-      and(
-        eq(messageRows.sessionId, task.sessionId),
-        eq(messageRows.role, 'user'),
-        gte(messageRows.createdAtMs, task.openedAtMs),
-        or(
-          inArray(messageRows.source, [...USER_TYPED_SOURCES]),
-          like(messageRows.source, 'channel:%'),
-        ),
-        sql`instr(${messageRows.dataJson}, '<permission-response>') = 0`,
-      ),
-    )
-    .all()
-    .filter(({ context }) => !hasAssignmentOrigin(context)).length;
-}
-
-/** Sources of input typed by the person; agent, cron and system sources are not. */
-const USER_TYPED_SOURCES = new Set([
-  'api',
-  'conversation-mutation',
-  'miniapp',
-  'code_review',
-  'channel',
-]);
-
-function hasAssignmentOrigin(contextJson: string | null): boolean {
-  if (!contextJson) return false;
-  try {
-    const context = JSON.parse(contextJson) as { origin?: { assignment?: unknown } } | null;
-    return Boolean(context?.origin?.assignment);
-  } catch {
-    return false;
-  }
 }
 
 function retryEvent(retries: AssignmentReviewRetries | undefined): {
@@ -861,99 +1136,51 @@ function retryEvent(retries: AssignmentReviewRetries | undefined): {
     : { type: REVIEW_RETRIES_SET, payload: { reviewRetries: null } };
 }
 
-function readOne(db: BunnyDbOrTx, sessionId: string): SessionAssignment | undefined {
-  const row = selectTask(db, sessionId);
-  return row ? decodeAssignmentTask(row, readFacts(db, row.taskId)) : undefined;
-}
-
-function selectTask(db: BunnyDbOrTx, sessionId: string): AssignmentTaskRow | undefined {
-  return db.select().from(assignmentTasks).where(eq(assignmentTasks.sessionId, sessionId)).get();
-}
-
-function readFacts(db: BunnyDbOrTx, taskId: string): ProjectedTaskFacts {
-  return projectTaskFacts(projectedEvents(db, [taskId]));
-}
-
-function projectedEvents(db: BunnyDbOrTx, taskIds: readonly string[]) {
-  const events: { taskId: string; type: string; payload: Record<string, unknown> }[] = [];
-  for (let index = 0; index < taskIds.length; index += EVENT_CHUNK)
-    events.push(
-      ...db
-        .select({
-          taskId: assignmentTaskEvents.taskId,
-          type: assignmentTaskEvents.type,
-          payload: assignmentTaskEvents.payload,
-          seq: assignmentTaskEvents.seq,
-        })
-        .from(assignmentTaskEvents)
-        .where(
-          and(
-            inArray(assignmentTaskEvents.taskId, taskIds.slice(index, index + EVENT_CHUNK)),
-            inArray(assignmentTaskEvents.type, [...PROJECTED_EVENT_TYPES]),
-          ),
-        )
-        .orderBy(asc(assignmentTaskEvents.seq))
-        .all(),
-    );
-  return events;
-}
-
-function decodeRows(db: BunnyDbOrTx, rows: readonly AssignmentTaskRow[]): AssignedSessionTask[] {
-  if (!rows.length) return [];
-  const byTask = new Map<string, { type: string; payload: Record<string, unknown> }[]>();
-  for (const event of projectedEvents(
-    db,
-    rows.map((row) => row.taskId),
-  )) {
-    const list = byTask.get(event.taskId) ?? [];
-    list.push(event);
-    byTask.set(event.taskId, list);
+export function remapTaskCompletionPathsInTx(
+  tx: BunnyTx,
+  sessionId: string,
+  remap: (value: string) => string,
+  nowMs: number,
+): void {
+  const row = selectTask(tx, sessionId);
+  if (!row || row.completionState === null || isRemoteAssignment(row)) return;
+  const details = readFacts(tx, row.taskId).details;
+  if (!details) return;
+  const next = { ...details };
+  let changed = false;
+  for (const key of [
+    'completionArtifacts',
+    'completionDeliverables',
+    'completionEvidence',
+  ] as const) {
+    const paths = details[key];
+    if (!paths) continue;
+    const mapped = paths.map(remap);
+    next[key] = mapped;
+    changed ||= mapped.some((value, index) => value !== paths[index]);
   }
-  return rows.map((row) => ({
-    sessionId: row.sessionId,
-    assignment: decodeAssignmentTask(row, projectTaskFacts(byTask.get(row.taskId) ?? [])),
-  }));
+  if (!changed) return;
+  tx.update(assignmentTasks)
+    .set({ revision: row.revision + 1, updatedAtMs: Math.max(nowMs, row.createdAtMs) })
+    .where(eq(assignmentTasks.taskId, row.taskId))
+    .run();
+  tx.insert(assignmentTaskEvents)
+    .values({
+      taskId: row.taskId,
+      type: TASK_DETAILS_SET,
+      payload: { details: next },
+      createdAtMs: nowMs,
+    })
+    .run();
 }
 
-/** Task-side filters, applied in the Bunny store. */
-function listPredicates(options: AssignmentTaskListOptions): (SQL | undefined)[] {
-  // `archived` is a Session fact, filtered in `sessionOrder`.
-  return [
-    options.assignerAgentName === undefined
-      ? undefined
-      : eq(assignmentTasks.assignerAgentName, options.assignerAgentName),
-    options.assignerSessionId === undefined
-      ? undefined
-      : assignerSessionPredicate(options.assignerSessionId),
-    options.reviewSessionId === undefined
-      ? undefined
-      : eq(assignmentTasks.reviewSessionId, options.reviewSessionId),
-    options.pendingStart ? isNotNull(assignmentTasks.pendingStartQueuedAtMs) : undefined,
-    options.request
-      ? and(
-          eq(assignmentTasks.requestAssignerSessionId, options.request.assignerSessionId),
-          eq(assignmentTasks.requestId, options.request.requestId),
-        )
-      : undefined,
-  ];
-}
-
-/**
- * The assigner Session filter, chunked the way every other id-set read here is:
- * one `IN` list per {@link ASSIGNER_CHUNK} ids keeps the statement under the
- * SQLite bound-parameter ceiling however wide a coordinator's closure grew.
- * No id at all matches nothing, never everything.
- */
-function assignerSessionPredicate(value: string | readonly string[]): SQL {
-  const ids = typeof value === 'string' ? [value] : [...new Set(value)];
-  if (ids.length === 0) return sql`0`;
-  const parts: SQL[] = [];
-  for (let index = 0; index < ids.length; index += ASSIGNER_CHUNK) {
-    parts.push(
-      inArray(assignmentTasks.assignerSessionId, ids.slice(index, index + ASSIGNER_CHUNK)),
-    );
-  }
-  const [first, ...rest] = parts;
-  if (!first) return sql`0`;
-  return rest.length === 0 ? first : (or(first, ...rest) ?? first);
+function isRemoteTransitionTarget(
+  options: AssignmentTaskRepositoryOptions,
+  sessionId: string,
+  explicit?: boolean,
+): boolean {
+  if (explicit === true) return true;
+  return (
+    options.storeHasData?.() !== false && isRemoteAssignment(selectTask(options.db, sessionId))
+  );
 }

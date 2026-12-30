@@ -5,7 +5,10 @@ import {
   type LLMMetricErrorKind,
 } from '@mavis/shared/llm-error-classifier';
 
-import { TASK_ERROR_REASON } from '../../coordinator-text/index.js';
+import {
+  resolveAbnormalTaskRoundFailureReason,
+  TASK_ERROR_REASON,
+} from '../../coordinator-text/index.js';
 
 /** Longest error text shown when the model service did not report the failure. */
 const OTHER_ERROR_CHARS = 200;
@@ -34,6 +37,8 @@ const REASON_BY_KIND: Readonly<Partial<Record<LLMMetricErrorKind, string>>> = {
  * for Bunny) keeps its first line.
  */
 export function taskErrorReason(error: string): string {
+  const abnormal = resolveAbnormalTaskRoundFailureReason(error);
+  if (abnormal) return abnormal;
   if (refusalCooldownMs(error) !== undefined) return TASK_ERROR_REASON.refusalCooldown;
   const { facts } = normalizeLLMError({ errorMessage: error });
   if (facts.signals.has('context_overflow') || facts.signals.has('request_too_large')) {

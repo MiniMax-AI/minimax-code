@@ -24,7 +24,13 @@
 
 import path from 'node:path';
 import type { BashCheckContext } from './bash-context.js';
-import { shellTokenize } from './shell-tokenize.js';
+import {
+  consumeAnsiCEscape,
+  shellTokenize,
+  UNRESOLVABLE_ANSI_C_ESCAPE_SENTINEL,
+} from './shell-tokenize.js';
+import { maskHeredocBodies } from './bash-split.js';
+import { consumeBashExecutionPrefix } from './bash-wrapper-unwrap.js';
 import { pathInAnyWorkingRoot } from './fs-permission.js';
 
 // ---------------------------------------------------------------------------
@@ -207,8 +213,10 @@ const isSafeRedirectTarget = isWriteAuthorizedTarget;
  *
  * Quote-aware: ignores `>` / `<` inside single/double quotes.
  */
-export function commandHasIoRedirect(command: string, ctx?: BashCheckContext): boolean {
+export function commandHasIoRedirect(rawCommand: string, ctx?: BashCheckContext): boolean {
+  const command = maskHeredocBodies(rawCommand);
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -219,8 +227,18 @@ export function commandHasIoRedirect(command: string, ctx?: BashCheckContext): b
       escaped = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && command[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -301,8 +319,10 @@ export function commandHasIoRedirect(command: string, ctx?: BashCheckContext): b
  * write-authorized set. Input redirects (`< file`) read a file and should not
  * be reported as workspace-external writes.
  */
-function commandHasUnauthorizedOutputRedirect(command: string, ctx?: BashCheckContext): boolean {
+function commandHasUnauthorizedOutputRedirect(rawCommand: string, ctx?: BashCheckContext): boolean {
+  const command = maskHeredocBodies(rawCommand);
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -313,8 +333,18 @@ function commandHasUnauthorizedOutputRedirect(command: string, ctx?: BashCheckCo
       escaped = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && command[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -364,6 +394,7 @@ function readRedirectTarget(command: string, start: number): string {
   let i = start;
   let out = '';
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -385,9 +416,27 @@ function readRedirectTarget(command: string, start: number): string {
       i++;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') {
+        const decoded = consumeAnsiCEscape(command, i);
+        if (!decoded) return UNRESOLVABLE_ANSI_C_ESCAPE_SENTINEL;
+        out += decoded.value;
+        i = decoded.nextIndex;
+        continue;
+      }
+      if (ch === "'") inAnsiSingleQuote = false;
+      else out += ch;
+      i++;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
       i++;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && command[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i += 2;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -408,6 +457,780 @@ function readRedirectTarget(command: string, start: number): string {
     i++;
   }
   return out;
+}
+
+/**
+ * Inspect `sed` invocation tokens (`args` after `sed`) for script-level file
+ * write (`w` / `W`) or GNU command execution (`e`) directives, returning both
+ * whether any directive was found and any static write target paths.
+ */
+export interface ParsedSedCommandArgs {
+  readonly inPlace: boolean;
+  readonly scriptFromFlag: boolean;
+  readonly inlineScripts: readonly string[];
+  readonly scriptFiles: readonly string[];
+  readonly inputPositionals: ReadonlyArray<{ readonly value: string; readonly argIndex: number }>;
+}
+
+/**
+ * Shared `sed` option/script/file scanner consumed by `inspectSedScriptSideEffects`,
+ * `evaluateWriteTarget`, and `path-capability.ts`.
+ */
+export function parseSedCommandArgs(
+  args: readonly string[],
+  isRedirectOperator?: (token: string) => boolean,
+): ParsedSedCommandArgs {
+  const inlineScripts: string[] = [];
+  const scriptFiles: string[] = [];
+  const rawPositionals: Array<{ readonly value: string; readonly argIndex: number }> = [];
+  let inPlace = false;
+  let scriptFromFlag = false;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i] ?? '';
+    if (!afterDoubleDash && isRedirectOperator?.(tok)) {
+      i += 1;
+      continue;
+    }
+    if (!afterDoubleDash && tok === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith('-') && tok !== '-') {
+      if (tok === '--in-place' || tok.startsWith('--in-place=')) {
+        inPlace = true;
+        continue;
+      }
+      if (tok === '-e' || tok === '--expression') {
+        if (i + 1 < args.length) inlineScripts.push(args[++i]!);
+        scriptFromFlag = true;
+        continue;
+      }
+      if (tok.startsWith('--expression=')) {
+        inlineScripts.push(tok.slice('--expression='.length));
+        scriptFromFlag = true;
+        continue;
+      }
+      if (tok === '-f' || tok === '--file') {
+        if (i + 1 < args.length) scriptFiles.push(args[++i]!);
+        scriptFromFlag = true;
+        continue;
+      }
+      if (tok.startsWith('--file=')) {
+        scriptFiles.push(tok.slice('--file='.length));
+        scriptFromFlag = true;
+        continue;
+      }
+      if (tok[1] !== '-') {
+        for (let c = 1; c < tok.length; c++) {
+          const opt = tok[c];
+          if (opt === 'i') {
+            inPlace = true;
+            break;
+          }
+          if (opt === 'e') {
+            scriptFromFlag = true;
+            const val = c === tok.length - 1 ? args[++i] : tok.slice(c + 1);
+            if (val !== undefined) inlineScripts.push(val);
+            break;
+          }
+          if (opt === 'f') {
+            scriptFromFlag = true;
+            const val = c === tok.length - 1 ? args[++i] : tok.slice(c + 1);
+            if (val !== undefined) scriptFiles.push(val);
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    rawPositionals.push({ value: tok, argIndex: i });
+  }
+
+  if (!scriptFromFlag && rawPositionals.length > 0) {
+    inlineScripts.push(rawPositionals[0]!.value);
+    return {
+      inPlace,
+      scriptFromFlag,
+      inlineScripts,
+      scriptFiles,
+      inputPositionals: rawPositionals.slice(1),
+    };
+  }
+  return {
+    inPlace,
+    scriptFromFlag,
+    inlineScripts,
+    scriptFiles,
+    inputPositionals: rawPositionals,
+  };
+}
+
+export function inspectSedScriptSideEffects(args: readonly string[]): {
+  readonly hasWrite: boolean;
+  readonly hasExec: boolean;
+  readonly writePaths: readonly string[];
+} {
+  const { inlineScripts } = parseSedCommandArgs(args);
+  let hasWrite = false;
+  let hasExec = false;
+  const writePaths: string[] = [];
+
+  for (const script of inlineScripts) {
+    for (const stmt of splitSedStatements(script)) {
+      const parsed = analyzeSingleSedCommand(stmt);
+      if (parsed.hasWrite) hasWrite = true;
+      if (parsed.hasExec) hasExec = true;
+      if (parsed.writePath) writePaths.push(parsed.writePath);
+    }
+  }
+
+  return { hasWrite, hasExec, writePaths };
+}
+
+export function sedCommandHasWriteOrExec(command: string): boolean {
+  const joined = command.replace(/\\\r?\n/g, ' ');
+  const tokens = shellTokenize(joined.trim());
+  const i = consumeBashExecutionPrefix(tokens);
+  const head = tokens[i];
+  if (!head) return false;
+  const exe = (head[0] === '/' ? (head.split('/').pop() ?? head) : head).toLowerCase();
+  if (exe !== 'sed') return false;
+  const res = inspectSedScriptSideEffects(tokens.slice(i + 1));
+  return res.hasWrite || res.hasExec;
+}
+
+function splitSedStatements(script: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inAddrRegex: string | undefined;
+  let inSubstDelim: string | undefined;
+  let substSeps = 0;
+  let escaped = false;
+
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]!;
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (inSubstDelim !== undefined) {
+      cur += ch;
+      if (ch === inSubstDelim) {
+        substSeps += 1;
+        if (substSeps >= 2) {
+          inSubstDelim = undefined;
+        }
+      }
+      continue;
+    }
+    if (inAddrRegex !== undefined) {
+      cur += ch;
+      if (ch === inAddrRegex) inAddrRegex = undefined;
+      continue;
+    }
+    if (ch === '\n') {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === ';') {
+      // Do not split if the statement is currently inside a `w <path>` / `e <cmd>` filename argument
+      const trimmed = cur.trimStart();
+      if (!isUnfinishedSedFileOrExecCommand(trimmed)) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    // Track address regex `/.../` or `\c...c` and `s/a/b/` so `;` inside them is not split
+    const trimmed = cur.trim();
+    if (trimmed.length === 0 && ch === '/') {
+      inAddrRegex = '/';
+      cur += ch;
+      continue;
+    }
+    if ((trimmed === '' || /[0-9$,!}\s]$/.test(cur)) && ch === 's' && i + 1 < script.length) {
+      const delim = script[i + 1]!;
+      if (!/\s/.test(delim)) {
+        inSubstDelim = delim;
+        substSeps = 0;
+        cur += `s${delim}`;
+        i += 1;
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function isUnfinishedSedFileOrExecCommand(stmt: string): boolean {
+  const body = stripSedAddresses(stmt);
+  return /^[wWe](?:\s|$)/.test(body);
+}
+
+function stripSedAddresses(stmt: string): string {
+  let s = stmt.trimStart();
+  for (let pass = 0; pass < 3; pass++) {
+    s = s.trimStart();
+    if (s.startsWith('{')) {
+      s = s.slice(1);
+      continue;
+    }
+    // Numeric, `$`, `first~step`, `+N`
+    const numMatch = /^(?:\$|\d+(?:~\d+)?|\+\d+)/.exec(s);
+    if (numMatch) {
+      s = s.slice(numMatch[0].length).trimStart();
+    } else if (s.startsWith('/')) {
+      let i = 1;
+      while (i < s.length) {
+        if (s[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (s[i] === '/') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (i < s.length && (s[i] === 'I' || s[i] === 'M')) i += 1;
+      s = s.slice(i).trimStart();
+    } else if (s.startsWith('\\') && s.length >= 2) {
+      const delim = s[1]!;
+      let i = 2;
+      while (i < s.length) {
+        if (s[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (s[i] === delim) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      s = s.slice(i).trimStart();
+    } else {
+      break;
+    }
+    if (s.startsWith(',')) {
+      s = s.slice(1);
+      continue;
+    }
+    while (s.startsWith('!')) s = s.slice(1).trimStart();
+  }
+  while (s.startsWith('!') || s.startsWith('{')) s = s.slice(1).trimStart();
+  return s.trimStart();
+}
+
+function analyzeSingleSedCommand(stmt: string): {
+  hasWrite: boolean;
+  hasExec: boolean;
+  writePath?: string;
+} {
+  const body = stripSedAddresses(stmt);
+  if (!body) return { hasWrite: false, hasExec: false };
+  const cmd = body[0]!;
+  if (cmd === 'w' || cmd === 'W') {
+    const file = body.slice(1).trim();
+    return { hasWrite: true, hasExec: false, ...(file ? { writePath: file } : {}) };
+  }
+  if (cmd === 'e') {
+    return { hasWrite: false, hasExec: true };
+  }
+  if (cmd === 's' && body.length >= 4) {
+    const delim = body[1]!;
+    let seps = 0;
+    let i = 2;
+    while (i < body.length) {
+      if (body[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (body[i] === delim) {
+        seps += 1;
+        if (seps === 2) {
+          i += 1;
+          break;
+        }
+      }
+      i += 1;
+    }
+    if (seps === 2) {
+      const flagsPart = body.slice(i).trim();
+      let hasExec = false;
+      for (let f = 0; f < flagsPart.length; f++) {
+        const fc = flagsPart[f]!;
+        if (fc === 'w' || fc === 'W') {
+          const file = flagsPart.slice(f + 1).trim();
+          return { hasWrite: true, hasExec, ...(file ? { writePath: file } : {}) };
+        }
+        if (fc === 'e') {
+          hasExec = true;
+        }
+        if (/\s/.test(fc)) break;
+      }
+      if (hasExec) return { hasWrite: false, hasExec: true };
+    }
+  }
+  return { hasWrite: false, hasExec: false };
+}
+
+/**
+ * Extract option/positional write destinations for tools in SAFE_BASH_FIRST_WORDS
+ * (`tar`, `unzip`, `sort`, `pandoc`, `uniq`, `pdftotext`).
+ * Returns `{ dangerousExec: true }` when the command carries code-execution flags,
+ * `{ targets: [...] }` when explicit/implicit write targets exist, or `undefined`
+ * when the invocation is read-only / writes only to current working directory.
+ */
+const UNIQ_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  '-f',
+  '-s',
+  '-w',
+  '--skip-fields',
+  '--skip-chars',
+  '--check-chars',
+]);
+
+/** Shared `uniq` positional-operand scanner used by write-target and safe-command gates. */
+export function extractUniqPositionalOperands(rest: readonly string[]): string[] {
+  const positionals: string[] = [];
+  let afterDoubleDash = false;
+  for (let k = 0; k < rest.length; k++) {
+    const t = rest[k]!;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t !== '-') {
+      if (UNIQ_VALUE_OPTIONS.has(t)) k += 1;
+      continue;
+    }
+    positionals.push(t);
+  }
+  return positionals;
+}
+
+const DANGEROUS_GIT_CONFIG_OVERRIDE_RE =
+  /^(?:core\.(?:sshcommand|fsmonitor|pager|editor|askpass|gitproxy|hookspath)|credential\.(?:[^=\s]+\.)?helper|diff\.[^=\s]+\.(?:command|textconv)|filter\.[^=\s]+\.(?:clean|smudge|process)|gpg\.(?:[^=\s]+\.)?program|protocol\.ext\.allow)\s*(?:=|$)|^alias\.[^=\s]+\s*=\s*!/i;
+
+const GIT_GLOBAL_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--attr-source',
+]);
+
+const GIT_SUBCOMMAND_DATA_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
+  '--grep',
+  '--author',
+  '--committer',
+  '--grep-reflog',
+  '-S',
+  '-G',
+  '-L',
+  '-m',
+  '--message',
+  '-F',
+  '--file',
+  '--format',
+  '--pretty',
+  '--date',
+  '--since',
+  '--after',
+  '--until',
+  '--before',
+  '--branches',
+  '--tags',
+  '--remotes',
+  '--glob',
+  '--exclude',
+  '-k',
+  '-n',
+  '--max-count',
+  '--skip',
+  '--encoding',
+  '--notes',
+  '-O',
+  '--find-object',
+  '--trailer',
+]);
+
+/**
+ * Token/argv-aware detection of Git execution flags (`-c <executable-config>`,
+ * `--config-env`, `--upload-pack`, `--receive-pack`, `--exec-path`, `--exec`).
+ * Skips data values of search/message options (`--grep='--exec'`, `-S '--upload-pack'`)
+ * and pathspecs after `--`.
+ */
+export function detectDangerousGitExecutionOption(command: string): string | undefined {
+  const joined = maskHeredocBodies(command).replace(/\\\r?\n/g, ' ');
+  const tokens = shellTokenize(joined.trim());
+  const headIdx = consumeBashExecutionPrefix(tokens);
+  const head = tokens[headIdx];
+  if (!head) return undefined;
+  const exe = (head.split(/[\\/]/).pop() ?? head).replace(/\.exe$/i, '').toLowerCase();
+  if (exe !== 'git') return undefined;
+
+  const isExecHelperOption = (arg: string): boolean =>
+    arg === '--upload-pack' ||
+    arg.startsWith('--upload-pack=') ||
+    arg === '--receive-pack' ||
+    arg.startsWith('--receive-pack=') ||
+    arg === '--exec-path' ||
+    arg.startsWith('--exec-path=') ||
+    arg === '--exec' ||
+    arg.startsWith('--exec=');
+
+  let subcommand: string | undefined;
+  let subIdx = tokens.length;
+  for (let i = headIdx + 1; i < tokens.length; i++) {
+    const arg = tokens[i]!;
+    if (arg === '--') return undefined;
+    if (arg === '--config-env' || arg.startsWith('--config-env=')) {
+      return 'git -c executable config / alias override (arbitrary command execution)';
+    }
+    if (isExecHelperOption(arg)) {
+      return 'git --upload-pack / --receive-pack / --exec (custom helper execution)';
+    }
+    if (arg === '-c') {
+      const cfg = tokens[++i] ?? '';
+      if (DANGEROUS_GIT_CONFIG_OVERRIDE_RE.test(cfg)) {
+        return 'git -c executable config / alias override (arbitrary command execution)';
+      }
+      continue;
+    }
+    if (arg.startsWith('-c') && arg.length > 2 && !arg.startsWith('--')) {
+      if (DANGEROUS_GIT_CONFIG_OVERRIDE_RE.test(arg.slice(2))) {
+        return 'git -c executable config / alias override (arbitrary command execution)';
+      }
+      continue;
+    }
+    if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    subcommand = arg;
+    subIdx = i;
+    break;
+  }
+
+  if (!subcommand) return undefined;
+  const subLower = subcommand.toLowerCase();
+  for (let k = subIdx + 1; k < tokens.length; k++) {
+    const arg = tokens[k]!;
+    if (arg === '--') break;
+    if (GIT_SUBCOMMAND_DATA_OPTIONS_WITH_VALUE.has(arg)) {
+      k += 1;
+      continue;
+    }
+    if (arg === '--config-env' || arg.startsWith('--config-env=')) {
+      return 'git -c executable config / alias override (arbitrary command execution)';
+    }
+    if (isExecHelperOption(arg)) {
+      return 'git --upload-pack / --receive-pack / --exec (custom helper execution)';
+    }
+    if (subLower === 'clone' || subLower === 'init' || subLower === 'submodule') {
+      if (arg === '-c' || arg === '--config') {
+        const cfg = tokens[++k] ?? '';
+        if (DANGEROUS_GIT_CONFIG_OVERRIDE_RE.test(cfg)) {
+          return 'git -c executable config / alias override (arbitrary command execution)';
+        }
+        continue;
+      }
+      if (arg.startsWith('--config=')) {
+        if (DANGEROUS_GIT_CONFIG_OVERRIDE_RE.test(arg.slice('--config='.length))) {
+          return 'git -c executable config / alias override (arbitrary command execution)';
+        }
+        continue;
+      }
+      if (arg.startsWith('-c') && arg.length > 2 && !arg.startsWith('--')) {
+        if (DANGEROUS_GIT_CONFIG_OVERRIDE_RE.test(arg.slice(2))) {
+          return 'git -c executable config / alias override (arbitrary command execution)';
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+const TAR_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
+  '--exclude',
+  '-X',
+  '--exclude-from',
+  '-T',
+  '--files-from',
+  '--strip-components',
+  '--transform',
+  '-s',
+  '--mtime',
+  '--owner',
+  '--group',
+  '--mode',
+  '-b',
+  '--blocking-factor',
+  '-H',
+  '--format',
+  '--newer',
+  '-N',
+  '--after-date',
+  '-L',
+  '--tape-length',
+  '-V',
+  '--label',
+]);
+
+export function extractArchiveAndTransformWriteTargets(
+  exe: string,
+  rest: readonly string[],
+):
+  | {
+      readonly dangerousExec?: boolean;
+      readonly targets: readonly string[];
+      readonly readTargets?: readonly string[];
+    }
+  | undefined {
+  if (exe === 'tar') {
+    const directoryTargets: string[] = [];
+    const positionalReads: string[] = [];
+    let currentDirBase: string | undefined;
+    let sawExtract = false;
+    let sawCreateOrUpdate = false;
+    let sawListOrDiff = false;
+    let archiveTarget: string | undefined;
+    let afterDoubleDash = false;
+    const recordDir = (dir: string): void => {
+      directoryTargets.push(dir);
+      currentDirBase = dir;
+    };
+    const recordPositional = (op: string): void => {
+      if (
+        currentDirBase &&
+        !op.startsWith('/') &&
+        !op.startsWith('~') &&
+        !/^[A-Za-z]:[\\/]/.test(op)
+      ) {
+        positionalReads.push(`${currentDirBase.replace(/\/+$/, '')}/${op}`);
+      } else {
+        positionalReads.push(op);
+      }
+    };
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k]!;
+      if (!afterDoubleDash && t === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (afterDoubleDash) {
+        recordPositional(t);
+        continue;
+      }
+      if (
+        t === '--to-command' ||
+        t.startsWith('--to-command=') ||
+        t === '--checkpoint-action' ||
+        t.startsWith('--checkpoint-action=') ||
+        t === '--use-compress-program' ||
+        t.startsWith('--use-compress-program=') ||
+        t === '--info-script' ||
+        t.startsWith('--info-script=') ||
+        t === '-I'
+      ) {
+        return { dangerousExec: true, targets: [] };
+      }
+      if (t === '-C' || t === '--directory') {
+        if (k + 1 >= rest.length) return { dangerousExec: true, targets: [] };
+        recordDir(rest[++k]!);
+        continue;
+      }
+      if (t.startsWith('--directory=')) {
+        recordDir(t.slice('--directory='.length));
+        continue;
+      }
+      if (t === '--extract' || t === '--get') {
+        sawExtract = true;
+        continue;
+      }
+      if (
+        t === '--create' ||
+        t === '--append' ||
+        t === '--update' ||
+        t === '--catenate' ||
+        t === '--concatenate' ||
+        t === '--delete'
+      ) {
+        sawCreateOrUpdate = true;
+        continue;
+      }
+      if (t === '--list' || t === '--diff' || t === '--compare') {
+        sawListOrDiff = true;
+        continue;
+      }
+      if (t === '-f' || t === '--file') {
+        if (k + 1 < rest.length) archiveTarget = rest[++k]!;
+        continue;
+      }
+      if (t.startsWith('--file=')) {
+        archiveTarget = t.slice('--file='.length);
+        continue;
+      }
+      if (TAR_OPTIONS_WITH_VALUE.has(t)) {
+        k += 1;
+        continue;
+      }
+      // Classic tar bundled options (with leading `-` anywhere, or bare key word at slot 0)
+      const isOldStyleWord = k === 0 && !t.startsWith('-');
+      const isShortCluster =
+        (t.startsWith('-') && !t.startsWith('--') && t.length > 1) || isOldStyleWord;
+      if (isShortCluster) {
+        const flags = t.startsWith('-') ? t.slice(1) : t;
+        for (let c = 0; c < flags.length; c++) {
+          const ch = flags[c]!;
+          if (ch === 'I') return { dangerousExec: true, targets: [] };
+          if (ch === 'x') sawExtract = true;
+          else if (ch === 'c' || ch === 'r' || ch === 'u' || ch === 'A') sawCreateOrUpdate = true;
+          else if (ch === 't' || ch === 'd') sawListOrDiff = true;
+          else if (ch === 'C') {
+            if (isOldStyleWord) {
+              const val = rest[++k];
+              if (!val) return { dangerousExec: true, targets: [] };
+              recordDir(val);
+            } else {
+              const val = c < flags.length - 1 ? flags.slice(c + 1) : rest[++k];
+              if (!val) return { dangerousExec: true, targets: [] };
+              recordDir(val);
+              break;
+            }
+          } else if (ch === 'f') {
+            if (isOldStyleWord) {
+              const val = rest[++k];
+              if (val) archiveTarget = val;
+            } else {
+              const val = c < flags.length - 1 ? flags.slice(c + 1) : rest[++k];
+              if (val) archiveTarget = val;
+              break;
+            }
+          } else if (isOldStyleWord && (ch === 'b' || ch === 'T' || ch === 'X')) {
+            k += 1;
+          }
+        }
+        continue;
+      }
+      if (!t.startsWith('-')) {
+        recordPositional(t);
+      }
+    }
+    const archiveFiles = archiveTarget && archiveTarget !== '-' ? [archiveTarget] : [];
+    if (sawCreateOrUpdate && !sawExtract) {
+      const reads = [...directoryTargets, ...positionalReads];
+      return archiveFiles.length > 0 || reads.length > 0
+        ? { targets: archiveFiles, readTargets: reads }
+        : undefined;
+    }
+    if (sawListOrDiff && !sawExtract && !sawCreateOrUpdate) {
+      const reads = [...archiveFiles, ...directoryTargets];
+      return reads.length > 0 ? { targets: [], readTargets: reads } : undefined;
+    }
+    return directoryTargets.length > 0 || archiveFiles.length > 0
+      ? { targets: directoryTargets, readTargets: archiveFiles }
+      : undefined;
+  }
+
+  if (exe === 'unzip') {
+    const targets: string[] = [];
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k]!;
+      if (t === '--') break;
+      if (t === '-d') {
+        if (k + 1 >= rest.length) return { dangerousExec: true, targets: [] };
+        targets.push(rest[++k]!);
+      } else if (t.startsWith('-d') && t.length > 2 && !t.startsWith('--')) {
+        targets.push(t.slice(2));
+      }
+    }
+    return targets.length > 0 ? { targets } : undefined;
+  }
+
+  if (exe === 'sort' || exe === 'pandoc') {
+    const targets: string[] = [];
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k]!;
+      if (t === '--') break;
+      if (t === '-o' || t === '--output') {
+        if (k + 1 >= rest.length) return { dangerousExec: true, targets: [] };
+        targets.push(rest[++k]!);
+      } else if (t.startsWith('--output=')) {
+        targets.push(t.slice('--output='.length));
+      } else if (t.startsWith('-o') && t.length > 2 && !t.startsWith('--')) {
+        targets.push(t.slice(2));
+      }
+    }
+    return targets.length > 0 ? { targets } : undefined;
+  }
+
+  if (exe === 'uniq') {
+    const positionals = extractUniqPositionalOperands(rest);
+    if (positionals.length >= 2 && positionals[1] !== '-') {
+      return { targets: [positionals[1]!] };
+    }
+    return undefined;
+  }
+
+  if (exe === 'pdftotext') {
+    const ARGS_WITH_VALUE = new Set([
+      '-f',
+      '-l',
+      '-r',
+      '-x',
+      '-y',
+      '-W',
+      '-H',
+      '-fixed',
+      '-linespacing',
+      '-enc',
+      '-eol',
+      '-opw',
+      '-upw',
+    ]);
+    const positionals: string[] = [];
+    let afterDoubleDash = false;
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k]!;
+      if (!afterDoubleDash && t === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && t.startsWith('-') && t !== '-') {
+        if (ARGS_WITH_VALUE.has(t)) k += 1;
+        continue;
+      }
+      positionals.push(t);
+    }
+    if (positionals.length >= 2) {
+      return positionals[1] === '-' ? undefined : { targets: [positionals[1]!] };
+    }
+    if (positionals.length === 1 && positionals[0] !== '-') {
+      // `pdftotext foo.pdf` defaults to writing `foo.txt` beside `foo.pdf`
+      const inputPdf = positionals[0]!;
+      const defaultOut = `${inputPdf.replace(/\.pdf$/i, '')}.txt`;
+      return { targets: [defaultOut] };
+    }
+    return undefined;
+  }
+
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -440,17 +1263,7 @@ export function evaluateWriteTarget(
   const tokens = shellTokenize(joined.trim());
   if (tokens.length === 0) return undefined;
 
-  // Peel env-var prefix and `env [-i] K=V` envelope so the gate fires on
-  // commands like `LANG=C cp src dst`.
-  let i = 0;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i] ?? '')) i++;
-  if (tokens[i] === 'env') {
-    let j = i + 1;
-    if (tokens[j] === '-i') j++;
-    while (j < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[j] ?? '')) j++;
-    if (j < tokens.length) i = j;
-  }
-
+  const i = consumeBashExecutionPrefix(tokens);
   const head = tokens[i];
   if (!head) return undefined;
   // Normalise: strip absolute-path basename from a POSIX shell command
@@ -466,47 +1279,36 @@ export function evaluateWriteTarget(
   const hasDynamic = (t: string): boolean => hasDynamicPathToken(expandToken(t));
 
   if (exe === 'sed') {
-    // Look for an in-place flag (-i, -iSUFFIX, --in-place, --in-place=SUFFIX).
-    let inPlace = false;
-    let k = 0;
-    const args: string[] = [];
-    while (k < rest.length) {
-      const t = rest[k]!;
-      if (t === '-i' || t.startsWith('-i') || t === '--in-place' || t.startsWith('--in-place')) {
-        inPlace = true;
-        k++;
-        continue;
+    const sideEffects = inspectSedScriptSideEffects(rest);
+    if (sideEffects.hasWrite || sideEffects.hasExec) {
+      // Never fast-allow `sed` scripts carrying `w`/`W`/`e` directives.
+      if (sideEffects.hasExec) return undefined;
+      for (const p of sideEffects.writePaths) {
+        if (!hasDynamic(p) && !isWriteAuthorizedTarget(p, ctx)) return 'outside';
       }
-      if (t === '-e' || t === '-f') {
-        // Take the next token as the script / file argument and skip both.
-        if (k + 1 < rest.length) k++;
-        k++;
-        continue;
-      }
-      if (t === '--') {
-        k++;
-        // Everything after `--` is positional.
-        while (k < rest.length) args.push(rest[k++]!);
-        break;
-      }
-      if (t.startsWith('-')) {
-        // Unknown sed flag — be conservative.
-        k++;
-        continue;
-      }
-      args.push(t);
-      k++;
+      return undefined;
     }
-    if (!inPlace) return undefined; // non-`-i` sed handled by SAFE fast-allow.
-    if (args.length < 2) return undefined; // Need at least a script + target.
-    // The first positional is the sed script; everything after is target file(s).
-    const targets = args.slice(1);
-    if (targets.length === 0) return undefined;
-    for (const t of targets) {
+    const parsedSed = parseSedCommandArgs(rest);
+    if (!parsedSed.inPlace || parsedSed.inputPositionals.length === 0) return undefined;
+    for (const { value: t } of parsedSed.inputPositionals) {
       if (hasDynamic(t)) return undefined;
       if (!isWriteAuthorizedTarget(t, ctx)) return 'outside';
     }
+    // When `-f` supplies a script file, defer to `path-capability.ts` so the
+    // script file's read authorization is vetted before upgrading to allow.
+    if (parsedSed.scriptFiles.length > 0) return undefined;
     return 'allow';
+  }
+
+  // `tar` / `unzip` / `sort` / `pandoc` / `uniq` / `pdftotext` belong to
+  // SAFE_BASH_FIRST_WORDS (Step 9), so never return early `'allow'` here at
+  // Step 5b before Step 7 command-substitution checks and Step 9 IO-redirect
+  // checks run; only report `'outside'` for `commandWritesOutsideAuthorizedTarget`.
+  const archiveOrTransform = extractArchiveAndTransformWriteTargets(exe.toLowerCase(), rest);
+  if (archiveOrTransform && !archiveOrTransform.dangerousExec) {
+    for (const t of archiveOrTransform.targets) {
+      if (!hasDynamic(t) && !isWriteAuthorizedTarget(t, ctx)) return 'outside';
+    }
   }
 
   if (exe === 'cp' || exe === 'mv') {
@@ -575,6 +1377,36 @@ export function evaluateWriteTarget(
   }
 
   return undefined;
+}
+
+/**
+ * True when an archive/transform/sed command carries an option- or positional-
+ * driven write destination that was NOT statically proven write-authorized.
+ * Blocks Step 9 `pureReadFastAllow` from waving through `tar -C /outside`,
+ * `unzip -d /outside`, `sort -o /outside`, `uniq in /outside`, `pdftotext in /outside`,
+ * `pandoc -o /outside`, or dynamic `$OUT` targets.
+ */
+export function commandHasUnapprovedOptionWrite(command: string, ctx?: BashCheckContext): boolean {
+  const joined = command.replace(/\\\r?\n/g, ' ');
+  const tokens = shellTokenize(joined.trim());
+  const i = consumeBashExecutionPrefix(tokens);
+  const head = tokens[i];
+  if (!head) return false;
+  const exe = (head[0] === '/' ? (head.split('/').pop() ?? head) : head).toLowerCase();
+  const rest = tokens.slice(i + 1);
+  if (exe === 'sed') {
+    const sideEffects = inspectSedScriptSideEffects(rest);
+    if (sideEffects.hasWrite || sideEffects.hasExec) return true;
+  }
+  const extracted = extractArchiveAndTransformWriteTargets(exe, rest);
+  if (!extracted) return false;
+  if (extracted.dangerousExec) return true;
+  const expandToken = (t: string): string => expandHomeIfKnown(t, ctx?.homeDir);
+  const hasDynamic = (t: string): boolean => hasDynamicPathToken(expandToken(t));
+  for (const t of extracted.targets) {
+    if (hasDynamic(t) || !isWriteAuthorizedTarget(t, ctx)) return true;
+  }
+  return false;
 }
 
 /**

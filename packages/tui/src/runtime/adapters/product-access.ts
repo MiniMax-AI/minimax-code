@@ -1,8 +1,8 @@
-import { isLegacyManagedMinimaxProvider } from "@mavis/config";
+import { isLegacyManagedMinimaxProvider } from '@mavis/config';
 import {
   normalizeTuiPermissionMode,
   type TuiPermissionMode,
-} from "../../application/permission-mode.js";
+} from '../../application/permission-mode.js';
 import type {
   TuiAccountStatus,
   TuiAccountStatusOptions,
@@ -20,14 +20,18 @@ import type {
   TuiMcpAuthTarget,
   TuiMcpServer,
   TuiProjectMcpPreview,
+  TuiProjectMcpServerPreview,
   TuiModel,
   TuiModelSelection,
   TuiRuntimeDiagnostics,
   TuiSessionUsage,
   TuiSessionUsageSummary,
+  TuiSetSkillEnabledInput,
+  TuiSetSkillEnabledResult,
+  TuiSkill,
   TuiSkillList,
-} from "../port.js";
-import type { TuiRuntimeAccessContext } from "./access-context.js";
+} from '../port.js';
+import type { TuiRuntimeAccessContext } from './access-context.js';
 import type {
   McodeCreateProviderInput,
   McodeCodexOAuthStartResult,
@@ -40,12 +44,9 @@ import type {
   McodeSaveProviderCandidateInput,
   McodeSaveProviderCandidateResult,
   McodeUpdateProviderInput,
-} from "../../provider/contract.js";
-import {
-  normalizeAccountStatus,
-  normalizeRuntimeDiagnostics,
-} from "./normalizers.js";
-import { projectTuiContextSnapshot } from "../projections/context-snapshot.js";
+} from '../../provider/contract.js';
+import { normalizeAccountStatus, normalizeRuntimeDiagnostics } from './normalizers.js';
+import { projectTuiContextSnapshot } from '../projections/context-snapshot.js';
 
 export class TuiProductAccess {
   constructor(
@@ -59,7 +60,7 @@ export class TuiProductAccess {
     options?: TuiAccountStatusOptions,
   ): Promise<TuiAccountStatus> {
     return normalizeAccountStatus(
-      await this.context.service("runtime.account").getAccountStatus({
+      await this.context.service('runtime.account').getAccountStatus({
         ...(sessionId ? { sessionId } : {}),
         ...(options?.model
           ? { model: `${options.model.providerId}/${options.model.modelId}` }
@@ -70,30 +71,24 @@ export class TuiProductAccess {
 
   async getRuntimeDiagnostics(): Promise<TuiRuntimeDiagnostics> {
     return normalizeRuntimeDiagnostics(
-      await this.context.service("runtime.diagnostics").getRuntimeDiagnostics(),
+      await this.context.service('runtime.diagnostics').getRuntimeDiagnostics(),
     );
   }
 
-  getInstructionSources(
-    workspaceDir: string,
-  ): Promise<readonly TuiInstructionSource[]> {
-    return this.context
-      .service("runtime.instructions")
-      .getInstructionSources({ workspaceDir });
+  getInstructionSources(workspaceDir: string): Promise<readonly TuiInstructionSource[]> {
+    return this.context.service('runtime.instructions').getInstructionSources({ workspaceDir });
   }
 
   async getPermissionMode(): Promise<TuiPermissionMode | undefined> {
     return normalizeTuiPermissionMode(
-      await this.context.service("config.permission.read").getPermissionMode(),
+      await this.context.service('config.permission.read').getPermissionMode(),
     );
   }
 
   async setPermissionMode(mode: TuiPermissionMode): Promise<TuiPermissionMode> {
     return (
       normalizeTuiPermissionMode(
-        await this.context
-          .service("config.permission.write")
-          .setPermissionMode({ mode }),
+        await this.context.service('config.permission.write').setPermissionMode({ mode }),
       ) ?? mode
     );
   }
@@ -130,17 +125,26 @@ export class TuiProductAccess {
     return this.context.service('config.ptc.write').setPtcEnabled(enabled);
   }
 
+  /** Undefined when this Runtime cannot read the per-Session subagent concurrency limit. */
+  async getSubagentConcurrencyLimit(): Promise<number | undefined> {
+    return this.context.service('config.subagent-concurrency.read').getSubagentConcurrencyLimit();
+  }
+
+  /** Undefined when this Runtime cannot persist the per-Session subagent concurrency limit. */
+  async setSubagentConcurrencyLimit(limit: number): Promise<number | undefined> {
+    return this.context
+      .service('config.subagent-concurrency.write')
+      .setSubagentConcurrencyLimit(limit);
+  }
+
   async listModels(sessionId?: string): Promise<TuiModel[]> {
-    const service = this.context.service("model.list");
+    const service = this.context.service('model.list');
     const request = { ...(sessionId ? { sessionId } : {}) };
     return (await service.listModels(request)).map(projectTuiModelCatalogEntry);
   }
 
-  async selectModel(
-    model: TuiModelSelection,
-    sessionId?: string,
-  ): Promise<boolean> {
-    const service = this.context.service("model.select");
+  async selectModel(model: TuiModelSelection, sessionId?: string): Promise<boolean> {
+    const service = this.context.service('model.select');
     const request = modelRequest(model);
     if (!sessionId) return service.selectModel(request);
 
@@ -149,22 +153,16 @@ export class TuiProductAccess {
     return this.selectSessionModel(model, sessionId);
   }
 
-  setModelFavorite(
-    model: TuiModelSelection,
-    favorite: boolean,
-  ): Promise<boolean> {
-    return this.context.service("model.favorite").setModelFavorite({
+  setModelFavorite(model: TuiModelSelection, favorite: boolean): Promise<boolean> {
+    return this.context.service('model.favorite').setModelFavorite({
       providerId: model.providerId,
       modelId: model.modelId,
       favorite,
     });
   }
 
-  selectSessionModel(
-    model: TuiModelSelection,
-    sessionId: string,
-  ): Promise<boolean> {
-    return this.context.service("model.select").selectModel({
+  selectSessionModel(model: TuiModelSelection, sessionId: string): Promise<boolean> {
+    return this.context.service('model.select').selectModel({
       ...modelRequest(model),
       sessionId,
     });
@@ -194,23 +192,22 @@ export class TuiProductAccess {
 
   async listUserModelProviders(): Promise<readonly McodeRuntimeProviderView[]> {
     const providers = (await this.context
-      .service("provider.list")
+      .service('provider.list')
       .listUserModelProviders()) as unknown as readonly McodeRuntimeProviderView[];
     return providers.filter(
-      (provider) =>
-        !isLegacyManagedMinimaxProvider(provider.providerId, provider.baseUrl),
+      (provider) => !isLegacyManagedMinimaxProvider(provider.providerId, provider.baseUrl),
     );
   }
 
   async listProviderPresets(): Promise<readonly McodeProviderTemplate[]> {
     return (await this.context
-      .service("provider.presets")
+      .service('provider.presets')
       .listProviderPresets()) as readonly McodeProviderTemplate[];
   }
 
   async getCodexOAuthStatus(): Promise<McodeCodexOAuthStatus> {
     return (await this.context
-      .service("provider.codex-oauth.status")
+      .service('provider.codex-oauth.status')
       .getCodexOAuthStatus()) as McodeCodexOAuthStatus;
   }
 
@@ -218,68 +215,54 @@ export class TuiProductAccess {
     options?: McodeCodexOAuthLoginOptions,
   ): Promise<McodeCodexOAuthStartResult> {
     return (await this.context
-      .service("provider.codex-oauth.start")
+      .service('provider.codex-oauth.start')
       .startCodexOAuthLogin(options)) as McodeCodexOAuthStartResult;
   }
 
   async cancelCodexOAuthLogin(loginId: string): Promise<McodeCodexOAuthStatus> {
     return (await this.context
-      .service("provider.codex-oauth.cancel")
+      .service('provider.codex-oauth.cancel')
       .cancelCodexOAuthLogin(loginId)) as McodeCodexOAuthStatus;
   }
 
   async getMiniMaxApiKeyStatus(): Promise<{
     readonly hasApiKey: boolean;
     readonly maskedApiKey?: string;
-    readonly cachedStatus?: McodeProviderTestResult["status"];
+    readonly cachedStatus?: McodeProviderTestResult['status'];
   }> {
-    return (await this.context
-      .service("provider.minimax.status")
-      .getMiniMaxApiKeyStatus()) as {
+    return (await this.context.service('provider.minimax.status').getMiniMaxApiKeyStatus()) as {
       hasApiKey: boolean;
       maskedApiKey?: string;
-      cachedStatus?: McodeProviderTestResult["status"];
+      cachedStatus?: McodeProviderTestResult['status'];
     };
   }
 
   getMiniMaxModelSource(): Promise<McodeMiniMaxModelSource> {
-    return this.context
-      .service("provider.minimax.source")
-      .getMiniMaxModelSource();
+    return this.context.service('provider.minimax.source').getMiniMaxModelSource();
   }
 
-  setMiniMaxModelSource(
-    source: McodeMiniMaxModelSource,
-  ): Promise<McodeMiniMaxModelSource> {
-    return this.context
-      .service("provider.minimax.source")
-      .setMiniMaxModelSource({ source });
+  setMiniMaxModelSource(source: McodeMiniMaxModelSource): Promise<McodeMiniMaxModelSource> {
+    return this.context.service('provider.minimax.source').setMiniMaxModelSource({ source });
   }
 
   async upsertMiniMaxApiKey(input: {
     readonly apiKey: string;
     readonly saveAndUse?: boolean;
   }): Promise<void> {
-    await this.context
-      .service("provider.minimax.upsert")
-      .upsertMiniMaxApiKey(input);
+    await this.context.service('provider.minimax.upsert').upsertMiniMaxApiKey(input);
   }
 
-  async createUserModelProvider(
-    input: McodeCreateProviderInput,
-  ): Promise<void> {
-    await this.context.service("provider.create").createUserModelProvider({
+  async createUserModelProvider(input: McodeCreateProviderInput): Promise<void> {
+    await this.context.service('provider.create').createUserModelProvider({
       ...input,
       models: [...input.models],
     });
   }
 
   discoverUserModelsCandidate(
-    input: import("../../provider/contract.js").McodeDiscoverProviderModelsInput,
+    input: import('../../provider/contract.js').McodeDiscoverProviderModelsInput,
   ) {
-    return this.context
-      .service("provider.discover")
-      .discoverUserModelsCandidate(input);
+    return this.context.service('provider.discover').discoverUserModelsCandidate(input);
   }
 
   async saveUserModelProviderCandidate({
@@ -288,68 +271,48 @@ export class TuiProductAccess {
     skipConnectionTest,
     ...candidate
   }: McodeSaveProviderCandidateInput): Promise<McodeSaveProviderCandidateResult> {
-    return (await this.context
-      .service("provider.save-candidate")
-      .saveUserModelProviderCandidate({
-        candidate: {
-          ...candidate,
-          ...(candidate.models
-            ? { models: candidate.models.map((model) => ({ ...model })) }
-            : {}),
-        },
-        modelId,
-        ...(skipConnectionTest !== undefined ? { skipConnectionTest } : {}),
-        ...(saveAndUse !== undefined ? { saveAndUse } : {}),
-      })) as McodeSaveProviderCandidateResult;
+    return (await this.context.service('provider.save-candidate').saveUserModelProviderCandidate({
+      candidate: {
+        ...candidate,
+        ...(candidate.models ? { models: candidate.models.map((model) => ({ ...model })) } : {}),
+      },
+      modelId,
+      ...(skipConnectionTest !== undefined ? { skipConnectionTest } : {}),
+      ...(saveAndUse !== undefined ? { saveAndUse } : {}),
+    })) as McodeSaveProviderCandidateResult;
   }
 
-  async updateUserModelProvider(
-    input: McodeUpdateProviderInput,
-  ): Promise<void> {
-    await this.context.service("provider.update").updateUserModelProvider({
+  async updateUserModelProvider(input: McodeUpdateProviderInput): Promise<void> {
+    await this.context.service('provider.update').updateUserModelProvider({
       ...input,
       ...(input.models ? { models: [...input.models] } : {}),
     });
   }
 
   async deleteUserModelProvider(providerId: string): Promise<void> {
-    await this.context
-      .service("provider.delete")
-      .deleteUserModelProvider({ providerId });
+    await this.context.service('provider.delete').deleteUserModelProvider({ providerId });
   }
 
-  async testUserModelProvider(
-    providerId: string,
-  ): Promise<McodeProviderTestResult> {
+  async testUserModelProvider(providerId: string): Promise<McodeProviderTestResult> {
     return (await this.context
-      .service("provider.test")
+      .service('provider.test')
       .testUserModelProvider({ providerId })) as McodeProviderTestResult;
   }
 
-  async testUserModel(
-    providerId: string,
-    modelId: string,
-  ): Promise<McodeProviderTestResult> {
+  async testUserModel(providerId: string, modelId: string): Promise<McodeProviderTestResult> {
     return (await this.context
-      .service("provider.test-model")
+      .service('provider.test-model')
       .testUserModel({ providerId, modelId })) as McodeProviderTestResult;
   }
 
   async getSessionUsage(sessionId: string): Promise<TuiSessionUsage> {
-    const response = await this.context
-      .service("session.usage")
-      .getSessionUsage({ id: sessionId });
-    return {
-      summary: response.summary,
-      rows: response.rows,
-    } as TuiSessionUsage;
+    const response = await this.context.service('session.usage').getSessionUsage({ id: sessionId });
+    return { summary: response.summary, rows: response.rows } as TuiSessionUsage;
   }
 
-  async getSessionUsageSummary(
-    sessionId: string,
-  ): Promise<TuiSessionUsageSummary> {
+  async getSessionUsageSummary(sessionId: string): Promise<TuiSessionUsageSummary> {
     return (await this.context
-      .service("session.usage-summary")
+      .service('session.usage-summary')
       .getSessionUsageSummary({ id: sessionId })) as TuiSessionUsageSummary;
   }
 
@@ -370,24 +333,19 @@ export class TuiProductAccess {
       ...(response.tokensBefore !== undefined
         ? { tokensBefore: Number(response.tokensBefore) }
         : {}),
-      ...(response.tokensAfter !== undefined
-        ? { tokensAfter: Number(response.tokensAfter) }
-        : {}),
+      ...(response.tokensAfter !== undefined ? { tokensAfter: Number(response.tokensAfter) } : {}),
     };
   }
 
-  async getContextSnapshot(
-    sessionId: string,
-  ): Promise<TuiContextSnapshotResponse> {
-    const service = this.context.service("session.context-snapshot");
+  async getContextSnapshot(sessionId: string): Promise<TuiContextSnapshotResponse> {
+    const service = this.context.service('session.context-snapshot');
     const [sessionResponse, messagesResponse, models] = await Promise.all([
       service.getSession({ id: sessionId }),
       service.getMessages({ id: sessionId, limit: 80 }),
       service.listModels({ sessionId }) as Promise<readonly TuiModel[]>,
     ]);
     const session = sessionResponse.session;
-    if (!session)
-      throw new Error(`Runtime did not return Session ${sessionId}.`);
+    if (!session) throw new Error(`Runtime did not return Session ${sessionId}.`);
     const selected = models.find((model) => model.selected === true);
     const model =
       selected &&
@@ -403,11 +361,10 @@ export class TuiProductAccess {
   }
 
   async getActiveRun(sessionId: string): Promise<TuiActiveRunSnapshot> {
-    const service = this.context.service("session.active-run");
+    const service = this.context.service('session.active-run');
     const sessionResponse = await service.getSession({ id: sessionId });
     const session = sessionResponse.session;
-    if (!session)
-      throw new Error(`Runtime did not return Session ${sessionId}.`);
+    if (!session) throw new Error(`Runtime did not return Session ${sessionId}.`);
     const started = session.status?.statusType === 1;
     const [activeTurn, permissions, questionnaire] = started
       ? await Promise.all([
@@ -422,25 +379,20 @@ export class TuiProductAccess {
     const decisionBlocked =
       started &&
       (questionnaire.request !== undefined ||
-        (permissions.requests ?? []).some(
-          (request) => request.sessionId === sessionId,
-        ));
+        (permissions.requests ?? []).some((request) => request.sessionId === sessionId));
     const turnId = activeTurn?.turnId;
     const steerable =
-      started &&
-      !decisionBlocked &&
-      activeTurn?.busyReason === "turn" &&
-      activeTurn.locallyOwned;
+      started && !decisionBlocked && activeTurn?.busyReason === 'turn' && activeTurn.locallyOwned;
     return {
       schemaVersion: 1,
       sessionId,
       state: started
         ? decisionBlocked
-          ? "decision-blocked"
-          : "running"
+          ? 'decision-blocked'
+          : 'running'
         : session.status?.statusType === 2 || session.status?.statusType === 3
-          ? "terminal"
-          : "idle",
+          ? 'terminal'
+          : 'idle',
       ...(turnId ? { turnId } : {}),
       actions: { steer: steerable },
       ...(started && activeTurn?.ownedByOtherRuntime ? { runningElsewhere: true as const } : {}),
@@ -452,7 +404,7 @@ export class TuiProductAccess {
     keyword?: string,
     workspaceDir = this.workspaceDir,
   ): Promise<TuiSkillList> {
-    const service = this.context.service("skill.list");
+    const service = this.context.service('skill.list');
     const result = await service.listRuntimeSkills({
       agentName,
       ...(workspaceDir ? { workspaceDir } : {}),
@@ -460,33 +412,97 @@ export class TuiProductAccess {
     });
     const normalizedKeyword = keyword?.trim().toLocaleLowerCase();
     const skills = normalizedKeyword
-      ? (result.skills ?? []).filter((skill) =>
-          `${skill.name} ${skill.displayName ?? ""} ${skill.description ?? ""}`
-            .toLocaleLowerCase()
-            .includes(normalizedKeyword),
-        )
+      ? (result.skills ?? []).filter((skill) => matchesSkillKeyword(skill, normalizedKeyword))
       : (result.skills ?? []);
     return { skills, hasMore: false };
   }
 
-  inspectProjectMcp(
-    sessionId: string,
-  ): Promise<TuiProjectMcpPreview | undefined> {
-    return this.context
-      .service("mcp.project.inspect")
-      .inspectProjectMcp(sessionId);
-  }
-  async listMcpServers(
+  async listManageableSkills(
+    agentName = this.defaultAgentName,
     keyword?: string,
-    sessionId?: string,
-  ): Promise<TuiMcpServer[]> {
-    const request = {
-      ...(keyword ? { keyword } : {}),
-      ...(sessionId ? { sessionId } : {}),
-    };
-    const result = await this.context
-      .service("mcp.list")
-      .listMcpServers(request);
+    workspaceDir = this.workspaceDir,
+  ): Promise<TuiSkillList> {
+    const service = this.context.service('skill.manage.list');
+    const normalizedKeyword = keyword?.trim().toLocaleLowerCase();
+    const standaloneSkills: TuiSkill[] = [];
+    let cursor: string | undefined;
+    let hasMore = false;
+    for (let pageIndex = 0; pageIndex < 10; pageIndex += 1) {
+      const page = await service.listSkills({
+        agentName,
+        ...(workspaceDir ? { workspaceDir } : {}),
+        ...(normalizedKeyword ? { keyword: normalizedKeyword } : {}),
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      });
+      standaloneSkills.push(...(page.skills ?? []));
+      if (!page.hasMore || !page.nextCursor) {
+        hasMore = false;
+        break;
+      }
+      hasMore = true;
+      cursor = page.nextCursor;
+    }
+    const runtimeSkills = await service
+      .listRuntimeSkills({
+        agentName,
+        ...(workspaceDir ? { workspaceDir } : {}),
+        includePluginSkills: true,
+      })
+      .catch(() => ({ skills: [] as TuiSkill[] }));
+    const pluginSkills = (runtimeSkills.skills ?? []).filter(
+      (skill) =>
+        skill.sourceKind === 'plugin' &&
+        (!normalizedKeyword || matchesSkillKeyword(skill, normalizedKeyword)),
+    );
+    return { skills: [...standaloneSkills, ...pluginSkills], hasMore };
+  }
+
+  async setSkillEnabled(input: TuiSetSkillEnabledInput): Promise<TuiSetSkillEnabledResult> {
+    const service = this.context.service('skill.setEnabled');
+    const agentName = input.agentName ?? this.defaultAgentName;
+    const workspaceDir = input.workspaceDir ?? this.workspaceDir;
+    const result = await service.setSkillEnabled(
+      {
+        skillName: input.skillName,
+        ...(input.locationUri ? { locationUri: input.locationUri } : {}),
+        ...(agentName ? { agentName } : {}),
+        ...(workspaceDir ? { workspaceDir } : {}),
+      },
+      input.enabled,
+    );
+    if (!result) {
+      throw new Error(`Skill "${input.skillName}" could not be found.`);
+    }
+    return { ok: true, name: result.name, enabled: result.enabled };
+  }
+
+  inspectProjectMcp(sessionId: string): Promise<TuiProjectMcpPreview | undefined> {
+    return this.context.service('mcp.project.inspect').inspectProjectMcp(sessionId);
+  }
+  inspectProjectMcpWorkspace(workspaceRoot: string): Promise<TuiProjectMcpPreview> {
+    return this.context
+      .service('mcp.project.inspect-workspace')
+      .inspectProjectMcpWorkspace(workspaceRoot);
+  }
+  approveProjectMcp(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+    expectedEntryDigest?: string;
+  }): Promise<TuiProjectMcpServerPreview> {
+    return this.context.service('mcp.project.approve').approveProjectMcp(input);
+  }
+  revokeProjectMcp(input: {
+    serverName: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+  }): Promise<{ revoked: boolean; server?: TuiProjectMcpServerPreview }> {
+    return this.context.service('mcp.project.revoke').revokeProjectMcp(input);
+  }
+  async listMcpServers(keyword?: string, sessionId?: string): Promise<TuiMcpServer[]> {
+    const request = { ...(keyword ? { keyword } : {}), ...(sessionId ? { sessionId } : {}) };
+    const result = await this.context.service('mcp.list').listMcpServers(request);
     return result.servers as TuiMcpServer[];
   }
   async listMcpAuthStates(scope: TuiMcpAuthScope = {}): Promise<TuiMcpAuthStateView[]> {
@@ -522,16 +538,14 @@ function modelRequest(model: TuiModelSelection): {
   modelId: string;
   variant?: string;
   contextLimit?: number;
-  thinking?: TuiModelSelection["thinking"];
+  thinking?: TuiModelSelection['thinking'];
 } {
   const effort = model.thinking?.effort?.trim();
   return {
     providerId: model.providerId,
     modelId: model.modelId,
     ...(model.variant !== undefined ? { variant: model.variant } : {}),
-    ...(model.contextLimit !== undefined
-      ? { contextLimit: model.contextLimit }
-      : {}),
+    ...(model.contextLimit !== undefined ? { contextLimit: model.contextLimit } : {}),
     ...(effort ? { thinking: { effort } } : {}),
   };
 }
@@ -557,9 +571,7 @@ function advisorRequest(selection: TuiAdvisorSelection): {
 
 function projectTuiModelCatalogEntry(input: unknown): TuiModel {
   const model = input as TuiModel & {
-    readonly thinkingConfig?: TuiModel["thinkingConfig"] & {
-      readonly default_value?: string;
-    };
+    readonly thinkingConfig?: TuiModel['thinkingConfig'] & { readonly default_value?: string };
   };
   const thinkingConfig = model.thinkingConfig;
   if (!thinkingConfig) return model;
@@ -575,4 +587,10 @@ function projectTuiModelCatalogEntry(input: unknown): TuiModel {
           : {}),
     },
   };
+}
+
+function matchesSkillKeyword(skill: TuiSkill, normalizedKeyword: string): boolean {
+  return [skill.name, skill.displayName, skill.description, skill.displayDescription].some(
+    (value) => value?.toLocaleLowerCase().includes(normalizedKeyword),
+  );
 }

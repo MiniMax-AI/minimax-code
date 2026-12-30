@@ -1,7 +1,11 @@
 import { mkdir, lstat, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { validateRetractTurnInput } from '@mavis/harness';
+import {
+  historyArtifactCodec,
+  storedHistoryGeneration,
+  validateRetractTurnInput,
+} from '@mavis/harness';
 
 import {
   canonicalActiveHistoryRevision,
@@ -17,7 +21,9 @@ import {
 } from '../canonical-history-materializer.js';
 import {
   assertPlannedLineage,
+  HistoryScannerError,
   scanCanonicalHistoryArtifacts,
+  verifyCompactionParent,
 } from './canonical-history-scanner.js';
 import { removeSupersededHistoryMutationReceipts } from '../../../retention/history-mutation-receipt-retention.js';
 import type { SessionRecord, SessionRepository } from '../../../sessions/repo/contract.js';
@@ -198,7 +204,7 @@ export interface SessionHistoryMutationAdapterOptions {
 export function createSessionHistoryMutationAdapter(
   options: SessionHistoryMutationAdapterOptions,
 ): SessionHistoryMutationCapability {
-  const files = createCanonicalHistoryFileAdapter();
+  const files = createCanonicalHistoryFileAdapter({ reuseDecodedRecords: true });
   const ioLane = options.ioLane ?? createSessionHistoryIoLane();
   const compactionBarrier = createSessionHistoryCompactionBarrier();
   const locations =
@@ -227,7 +233,8 @@ export function createSessionHistoryMutationAdapter(
       ),
     stageUnpersisted: (input) =>
       ioLane.run(input.target.sessionId, () => stageUnpersisted(context, input)),
-    settleTurnTail: (input) => ioLane.run(input.sessionId, () => settleTurnTail(input)),
+    settleTurnTail: (input) =>
+      ioLane.run(input.sessionId, () => settleTurnTailActiveHistory(context, input)),
     retractTurn: (input) => ioLane.run(input.sessionId, () => retractTurn(input)),
     readForUserMessage: (input) => readForUserMessageBoundary(context, read, input),
     stageFork: (input) =>
@@ -262,33 +269,6 @@ export function createSessionHistoryMutationAdapter(
       }),
     resumeRewind: (input) => ioLane.run(input.sessionId, () => resumeStagedRewind(context, input)),
   };
-
-  async function settleTurnTail(
-    input: SettleTurnTailInput,
-  ): Promise<SessionTurnHistoryMutationCommit> {
-    const history = await read(input.sessionId);
-    const plan = planSettleTurnTail(history.active, input);
-    if (plan.status === 'unchanged') {
-      return toTurnHistoryMutationCommit({
-        status: plan.status,
-        generation: history.activeGeneration,
-        active: plan.active,
-        deletedMessageIds: plan.deletedMessageIds,
-      });
-    }
-    const session = await requireSession(options, input.sessionId);
-    const paths = await locations.ensure(session);
-    await files.replaceActive(paths.messages, plan.active);
-    await validatePublished(paths, input.sessionId, history.activeGeneration, false);
-    const committed = await files.readStrict(paths.messages);
-    options.activity?.notify(input.sessionId);
-    return toTurnHistoryMutationCommit({
-      status: 'committed',
-      generation: history.activeGeneration,
-      active: committed,
-      deletedMessageIds: plan.deletedMessageIds,
-    });
-  }
 
   async function retractTurn(input: RetractTurnInput): Promise<SessionTurnHistoryMutationCommit> {
     validateRetractTurnInput(input);
@@ -404,11 +384,42 @@ export function createSessionHistoryMutationAdapter(
   }
 }
 
-async function readHistory(
+async function settleTurnTailActiveHistory(
+  context: MutationAdapterContext,
+  input: SettleTurnTailInput,
+): Promise<SessionTurnHistoryMutationCommit> {
+  const { paths, active, generation } = await readActiveHistory(context, input.sessionId);
+  const plan = planSettleTurnTail(active, input);
+  if (plan.status === 'unchanged') {
+    return toTurnHistoryMutationCommit({
+      status: plan.status,
+      generation,
+      active: plan.active,
+      deletedMessageIds: plan.deletedMessageIds,
+    });
+  }
+  await verifyCompactionParent(
+    { activeRecords: plan.active, snapshotsPath: paths.snapshots },
+    context.files,
+  );
+  await context.files.replaceActive(paths.messages, plan.active);
+  const committed = await context.files.readStrict(paths.messages);
+  context.options.activity?.notify(input.sessionId);
+  return toTurnHistoryMutationCommit({
+    status: 'committed',
+    generation,
+    active: committed,
+    deletedMessageIds: plan.deletedMessageIds,
+  });
+}
+
+async function resolveActiveHistoryFile(
   { files, locations, options }: MutationAdapterContext,
   sessionId: string,
-  cleanupOrphans = true,
-) {
+): Promise<{
+  readonly paths: SessionHistoryPaths;
+  readonly active: readonly CanonicalHistoryEnvelope[] | undefined;
+}> {
   const session = await requireSession(options, sessionId);
   const paths = await locations.ensure(session);
   let active = await files.readTargetStrict(paths.messages);
@@ -425,17 +436,51 @@ async function readHistory(
         nowMs: Date.now,
       });
       active = await files.readActiveStrict(paths.messages);
-    } else {
-      return {
-        activeGeneration: 0,
-        active: [],
-        snapshots: [],
-        revision: canonicalActiveHistoryRevision([]),
-        activeSettled: true,
-      };
     }
   }
-  const scanned = await scan(paths, sessionId, { collectEntries: true });
+  return { paths, active };
+}
+
+async function readActiveHistory(
+  context: MutationAdapterContext,
+  sessionId: string,
+): Promise<{
+  readonly paths: SessionHistoryPaths;
+  readonly active: readonly CanonicalHistoryEnvelope[];
+  readonly generation: number;
+}> {
+  const { paths, active } = await resolveActiveHistoryFile(context, sessionId);
+  if (active === undefined) return { paths, active: [], generation: 0 };
+  const info = await lstat(paths.messages);
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new HistoryScannerError('unsafe-artifact');
+  }
+  const generation = storedHistoryGeneration(active);
+  historyArtifactCodec.parentOf(active, generation, []);
+  return { paths, active, generation };
+}
+
+async function readHistory(
+  context: MutationAdapterContext,
+  sessionId: string,
+  cleanupOrphans = true,
+) {
+  const { paths, active } = await resolveActiveHistoryFile(context, sessionId);
+  if (active === undefined) {
+    return {
+      activeGeneration: 0,
+      active: [],
+      snapshots: [],
+      revision: canonicalActiveHistoryRevision([]),
+      activeSettled: true,
+    };
+  }
+  const scanned = await scan(
+    paths,
+    sessionId,
+    { collectEntries: true, verifiedActive: active },
+    context.files,
+  );
   if (cleanupOrphans) await cleanupOrphansBestEffort(paths, scanned.orphans);
   const snapshots = scanned.catalog.artifacts
     .filter((artifact) => artifact.kind === 'snapshot')
@@ -990,7 +1035,11 @@ async function cleanupOrphansBestEffort(
 function scan(
   paths: SessionHistoryPaths,
   sessionId: string,
-  options?: { readonly collectEntries?: boolean },
+  options?: {
+    readonly collectEntries?: boolean;
+    readonly verifiedActive?: readonly CanonicalHistoryEnvelope[];
+  },
+  files?: ReturnType<typeof createCanonicalHistoryFileAdapter>,
 ) {
   return scanCanonicalHistoryArtifacts(
     {
@@ -998,7 +1047,7 @@ function scan(
       snapshotsPath: paths.snapshots,
       sessionId,
     },
-    undefined,
+    files,
     options,
   );
 }

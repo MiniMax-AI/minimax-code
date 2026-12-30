@@ -61,3 +61,28 @@ export function isLocalSidebarTreeSession(
     (isLocalChildWorkerSession(session) && isLocalTaskWorkerPurpose(session.purpose))
   );
 }
+
+/**
+ * Resolves the model a Turn of this Session would run when no Agent- or
+ * task-level override applies: an explicit Session selection wins, and an
+ * ordinary conversation (`sessionKind` absent or `'conversation'`) falls back
+ * to `defaultModel`. Channel, task, cron and peek Sessions take their model
+ * from the bound Agent or task definition instead of the Session record.
+ */
+export function resolveConversationSessionModel(
+  record: {
+    readonly effectiveModel?: string | null;
+    readonly sessionKind?: string | null;
+  },
+  defaultModel?: string | (() => string | undefined),
+): {
+  readonly modelName?: string;
+  readonly modelSource?: 'session' | 'config-default';
+} {
+  if ((record.sessionKind ?? 'conversation') !== 'conversation') return {};
+  const selected = record.effectiveModel?.trim();
+  if (selected) return { modelName: selected, modelSource: 'session' };
+  const rawDefault = typeof defaultModel === 'function' ? defaultModel() : defaultModel;
+  const fallback = rawDefault?.trim();
+  return fallback ? { modelName: fallback, modelSource: 'config-default' } : {};
+}

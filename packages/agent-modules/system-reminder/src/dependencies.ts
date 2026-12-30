@@ -121,6 +121,7 @@ export interface ProviderDiagnostic {
  */
 export interface SystemReminderDiagnostic {
   fullText: string | null;
+  staticFullText?: string | null | undefined;
   criticalOnly: boolean;
   providers: ProviderDiagnostic[];
   collectDurationMs: number;

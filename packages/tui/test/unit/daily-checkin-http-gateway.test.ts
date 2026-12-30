@@ -7,6 +7,10 @@ import {
   type ClaimSigninData,
   type SigninPanel,
 } from '@mavis/shared/daily-signin';
+import {
+  SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE,
+  TuiDailyCheckinError,
+} from '../../src/checkin/application.js';
 import { TuiDailyCheckinHttpGateway } from '../../src/checkin/http-gateway.js';
 
 function panel(status = SigninDayStatus.Claimable): SigninPanel {
@@ -158,5 +162,49 @@ describe('TuiDailyCheckinHttpGateway', () => {
         body: '{}',
       });
     }
+  });
+
+  it('classifies 1406010471 with controlled subscription guidance and does not leak unallowlisted status_msg (MCT-202612-9333UZAP)', async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            base_resp: {
+              status_code: SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE,
+              status_msg: 'raw backend diagnostic should stay unused',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            base_resp: {
+              status_code: 1406010999,
+              status_msg: 'rpc error: internal dbshard-3 timeout',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    const gateway = new TuiDailyCheckinHttpGateway({
+      appVersion: '0.9.2',
+      authContextGetter: () => ({ accessToken: 'token-1', realUserID: 'user-1' }),
+      fetchImpl,
+      origin: 'https://example.test',
+    });
+
+    await expect(gateway.getSigninPanel()).rejects.toMatchObject({
+      name: 'TuiDailyCheckinError',
+      kind: 'credits-unavailable',
+      statusCode: SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE,
+      message:
+        'Daily check-in Credits are unavailable for this account. An active MiniMax subscription is required.',
+    });
+    const secondError = await gateway.getSigninPanel().catch((error: unknown) => error);
+    expect(secondError).not.toBeInstanceOf(TuiDailyCheckinError);
+    expect((secondError as Error).message).toBe('Daily check-in request failed.');
   });
 });

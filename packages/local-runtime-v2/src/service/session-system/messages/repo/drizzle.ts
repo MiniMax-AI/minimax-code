@@ -13,10 +13,25 @@ import {
   sessionAssetIndexState,
   sessionAssets,
 } from '../../../../infra/db/schema/messages.js';
-import { SESSION_ASSET_INDEX_VERSION } from '../../files/index-policy.js';
-import { replaceMessageAssets } from '../asset-index.js';
-import { decodeDisplayMessage, decodeMessageSource, normalizeDisplayMessage } from './codec.js';
-import { readFromTurnStart } from './turn-start.js';
+import {
+  canAdvanceSessionAssetIndex,
+  markSessionAssetIndexCurrent,
+  replaceMessageAssets,
+} from '../asset-index.js';
+import {
+  decodeDisplayMessage,
+  decodeMessageSource,
+  normalizeDisplayMessage,
+  normalizedFromRow,
+  sameUserMessageCommit,
+  unconsumedSteeringTransfer,
+} from './codec.js';
+import { readForActionProjection } from './boundary-queries/action-projection.js';
+import { readForkBoundaryRows } from './boundary-queries/fork-boundary-rows.js';
+import { findRewindTargetRow } from './boundary-queries/shared-row-fields.js';
+import { readFromTurnStart } from './boundary-queries/turn-start.js';
+import { turnRowsQuery } from './turn-rows-query.js';
+import { addPendingDisplayText as writePendingDisplayText } from '../pending-display/pending-display-text.js';
 import type {
   LatestUserSourceFilter,
   ListMessagesOptions,
@@ -32,6 +47,7 @@ import type {
   MessageRewindInclusiveResult,
   MessageUpsertInput,
   MessageWriteOptions,
+  PendingDisplayTextInput,
   DisplayMessageRecord,
   NormalizedDisplayMessage,
   QueueSubmissionRejectionCommitInput,
@@ -52,6 +68,10 @@ import {
 } from './contract.js';
 import { ensureMessageRowsReadyInTransaction } from './readiness.js';
 import { syncMessageSourceProjection } from './source-projection.js';
+import {
+  createToolResultBlobStoreForRepo,
+  type ToolResultBlobStore,
+} from './blob-store/tool-result-blob-store.js';
 import { MessageWriteObservers } from './write-observers.js';
 
 const INPUT_REJECTED_DISPLAY_KIND = 'input_rejected';
@@ -90,17 +110,7 @@ function prepareMessageRead(db: AppDb) {
 }
 
 function prepareTurnRead(db: AppDb) {
-  return db
-    .select()
-    .from(messageRows)
-    .where(
-      and(
-        eq(messageRows.sessionId, placeholder('sessionId')),
-        eq(messageRows.turnId, placeholder('turnId')),
-      ),
-    )
-    .orderBy(asc(messageRows.id))
-    .prepare();
+  return turnRowsQuery(db).prepare();
 }
 
 const messageReads = new WeakMap<AppDb, ReturnType<typeof prepareMessageRead>>();
@@ -109,10 +119,23 @@ const turnReads = new WeakMap<AppDb, ReturnType<typeof prepareTurnRead>>();
 class DrizzleMessageRepository implements MessageRepository {
   private readonly nowMs: () => number;
   private readonly writes: MessageWriteObservers;
+  private readonly blobStore: ToolResultBlobStore | undefined;
   constructor(private readonly options: MessageRepositoryOptions) {
     this.nowMs = options.nowMs ?? Date.now;
     this.writes = options.writeObservers ?? new MessageWriteObservers();
+    this.blobStore = createToolResultBlobStoreForRepo(options);
   }
+
+  private decodeRow = (
+    row: typeof messageRows.$inferSelect,
+    inlinePreviewBytes?: number,
+  ): DisplayMessageRecord => {
+    const decoded = decodeDisplayMessage(row);
+    if (!this.blobStore) return decoded;
+    return this.blobStore.resolveDecodedMessage(decoded, {
+      ...(inlinePreviewBytes !== undefined ? { inlinePreviewBytes } : {}),
+    });
+  };
 
   watchWrites(sessionId: string, listener: (messageId?: string) => void): () => void {
     return this.writes.watch(sessionId, listener);
@@ -127,7 +150,31 @@ class DrizzleMessageRepository implements MessageRepository {
       messageReads.set(db, query);
     }
     const row = query.get({ sessionId, msgId });
-    return row ? decodeDisplayMessage(row) : undefined;
+    return row ? this.decodeRow(row) : undefined;
+  }
+
+  async hasCommittedUserText(sessionId: string, text: string): Promise<boolean> {
+    if (!text) return false;
+    this.ensureReady(sessionId);
+    // Match the literal tag in SQLite so old references also work without decoding the transcript.
+    return !!this.options.db
+      .select({ id: messageRows.id })
+      .from(messageRows)
+      .where(
+        and(
+          eq(messageRows.sessionId, sessionId),
+          eq(messageRows.role, 'user'),
+          inArray(messageRows.source, ['api', 'conversation-mutation']),
+          sql`coalesce(json_extract(${messageRows.dataJson}, '$.kind'), '') NOT IN (${INPUT_REJECTED_DISPLAY_KIND}, ${UNDELIVERED_USER_MESSAGE_KIND})`,
+          sql`length(${messageRows.turnId}) > 0`,
+          sql`json_extract(${messageRows.dataJson}, '$.msg_type') = ${MsgType.AgentContent}`,
+          sql`json_type(${messageRows.dataJson}, '$.msg_content') = 'text'`,
+          sql`instr(json_extract(${messageRows.dataJson}, '$.msg_content'), ${text}) > 0`,
+        ),
+      )
+      .orderBy(desc(messageRows.id))
+      .limit(1)
+      .get();
   }
 
   async list(sessionId: string, options: ListMessagesOptions = {}): Promise<ListMessagesResult> {
@@ -145,7 +192,7 @@ class DrizzleMessageRepository implements MessageRepository {
     const hasMore = limit > 0 && rows.length > limit;
     const selected = (hasMore ? rows.slice(0, limit) : rows).reverse();
     return {
-      messages: selected.map(decodeDisplayMessage),
+      messages: selected.map((row) => this.decodeRow(row, options.toolResultInlineBytes)),
       hasMore,
       ...(hasMore && selected[0] ? { nextCursor: selected[0].messageId } : {}),
       rowStats: rowStats(selected),
@@ -173,7 +220,7 @@ class DrizzleMessageRepository implements MessageRepository {
       )
       .orderBy(asc(messageRows.id))
       .all();
-    return { status: 'ok', messages: rows.map(decodeDisplayMessage) };
+    return { status: 'ok', messages: rows.map((row) => this.decodeRow(row)) };
   }
 
   async listTurn(sessionId: string, turnId: string): Promise<DisplayMessageRecord[]> {
@@ -184,7 +231,7 @@ class DrizzleMessageRepository implements MessageRepository {
       query = prepareTurnRead(db);
       turnReads.set(db, query);
     }
-    return query.all({ sessionId, turnId }).map(decodeDisplayMessage);
+    return query.all({ sessionId, turnId }).map((row) => this.decodeRow(row));
   }
 
   async listFromTurnStart(
@@ -201,6 +248,31 @@ class DrizzleMessageRepository implements MessageRepository {
       rowId(fromMessageId),
       rowId(throughMessageId),
     );
+  }
+
+  async listForActionProjection(
+    sessionId: string,
+    fromMessageId?: string,
+    throughMessageId?: string,
+  ): Promise<DisplayMessageRecord[]> {
+    this.ensureReady(sessionId);
+    const rowId = (messageId?: string) =>
+      messageId ? this.messageRowId(sessionId, messageId) : undefined;
+    return readForActionProjection(
+      this.options.db,
+      sessionId,
+      rowId(fromMessageId),
+      rowId(throughMessageId),
+    );
+  }
+
+  async listForkBoundaryRows(
+    sessionId: string,
+    assistantDisplayMessageId?: string,
+    options?: { readonly includeAllCompactions?: boolean },
+  ): Promise<readonly DisplayMessageRecord[]> {
+    this.ensureReady(sessionId);
+    return readForkBoundaryRows(this.options.db, sessionId, assistantDisplayMessageId, options);
   }
 
   async listRecent(
@@ -229,7 +301,7 @@ class DrizzleMessageRepository implements MessageRepository {
       .limit(normalizeLimit(options.limit, 0))
       .all()
       .reverse();
-    return rows.map(decodeDisplayMessage);
+    return rows.map((row) => this.decodeRow(row));
   }
 
   async commitUserMessage(input: UserMessageCommitInput): Promise<UserMessageCommitResult> {
@@ -263,7 +335,9 @@ class DrizzleMessageRepository implements MessageRepository {
             const transferred = unconsumedSteeringTransfer(stored, normalized, input);
             if (!transferred)
               throw new UserMessageCommitConflictError(input.sessionId, normalized.msgId);
+            const canAdvance = canAdvanceSessionAssetIndex(tx, input.sessionId);
             this.write(tx, input.sessionId, transferred, hasMessageProvenance(input));
+            if (canAdvance) markSessionAssetIndexCurrent(tx, input.sessionId, this.nowMs());
             return {
               created: false,
               firstUserMessageForSession: false,
@@ -276,7 +350,9 @@ class DrizzleMessageRepository implements MessageRepository {
             message: decodeDisplayMessage(existing),
           };
         }
+        const canAdvance = canAdvanceSessionAssetIndex(tx, input.sessionId);
         this.write(tx, input.sessionId, normalized, hasMessageProvenance(input));
+        if (canAdvance) markSessionAssetIndexCurrent(tx, input.sessionId, this.nowMs());
         const inserted = tx
           .select()
           .from(messageRows)
@@ -329,6 +405,7 @@ class DrizzleMessageRepository implements MessageRepository {
         });
         if (rejection) throw new UserMessageCommitAdmissionError(input.sessionId, rejection);
         this.ensureReadyInTransaction(tx, input.sessionId);
+        const canAdvance = canAdvanceSessionAssetIndex(tx, input.sessionId);
         let created = false;
         const messages = entries.map(({ message, replaceProvenance }) => {
           let row = tx
@@ -358,6 +435,7 @@ class DrizzleMessageRepository implements MessageRepository {
           }
           return decodeDisplayMessage(row);
         });
+        if (created && canAdvance) markSessionAssetIndexCurrent(tx, input.sessionId, this.nowMs());
         return { created, messages };
       },
       { behavior: 'immediate' },
@@ -386,7 +464,9 @@ class DrizzleMessageRepository implements MessageRepository {
         this.ensureReadyInTransaction(tx, input.sessionId);
         const existing = this.readRow(tx, input.sessionId, normalized.msgId);
         if (existing) return { created: false, message: decodeDisplayMessage(existing) };
+        const canAdvance = canAdvanceSessionAssetIndex(tx, input.sessionId);
         this.write(tx, input.sessionId, normalized, hasMessageProvenance(input));
+        if (canAdvance) markSessionAssetIndexCurrent(tx, input.sessionId, this.nowMs());
         const inserted = this.readRow(tx, input.sessionId, normalized.msgId);
         if (!inserted) throw new Error('Undelivered message insert did not produce a row');
         return { created: true, message: decodeDisplayMessage(inserted) };
@@ -444,7 +524,9 @@ class DrizzleMessageRepository implements MessageRepository {
         { generatedIdDiscriminator: 'undelivered', nowMs: this.nowMs },
       );
       if (normalized.turnId) throw new TypeError('Undelivered message rows carry no Turn id');
+      const canAdvance = canAdvanceSessionAssetIndex(tx, sessionId);
       this.write(tx, sessionId, normalized, false);
+      if (canAdvance) markSessionAssetIndexCurrent(tx, sessionId, this.nowMs());
       const updated = this.readRow(tx, sessionId, messageId);
       if (!updated) throw new Error('Undelivered message update lost its row');
       return { status: 'replaced', message: decodeDisplayMessage(updated) };
@@ -486,6 +568,19 @@ class DrizzleMessageRepository implements MessageRepository {
     }
   }
 
+  async addPendingDisplayText(input: PendingDisplayTextInput): Promise<{
+    readonly written: boolean;
+    readonly timestamp: number;
+  }> {
+    return writePendingDisplayText(this.options.db, this.nowMs, input, {
+      ensureReady: (db, sessionId) => this.ensureReadyInTransaction(db, sessionId),
+      readRow: (db, sessionId, messageId) => this.readRow(db, sessionId, messageId),
+      decodeRow: (row) => this.decodeRow(row),
+      write: (db, sessionId, message, replaceProvenance) =>
+        this.write(db, sessionId, message, replaceProvenance),
+    });
+  }
+
   upsertManyInTransaction(
     db: AppDb,
     inputs: readonly MessageUpsertInput[],
@@ -506,9 +601,11 @@ class DrizzleMessageRepository implements MessageRepository {
       replaceProvenance: hasMessageProvenance(input),
     }));
     this.ensureReadyInTransaction(db, sessionId);
+    const canAdvance = canAdvanceSessionAssetIndex(db, sessionId);
     normalized.forEach(({ message, replaceProvenance }) =>
       this.write(db, sessionId, message, replaceProvenance),
     );
+    if (canAdvance) markSessionAssetIndexCurrent(db, sessionId, this.nowMs());
     return normalized.map(({ message }) => message);
   }
 
@@ -537,17 +634,8 @@ class DrizzleMessageRepository implements MessageRepository {
         if (!input.fromMessageId.startsWith('msg-user-v1-')) {
           throw new Error(`Rewind target must be a committed user message: ${input.fromMessageId}`);
         }
-        const target = tx
-          .select({ id: messageRows.id, messageId: messageRows.messageId, role: messageRows.role })
-          .from(messageRows)
-          .where(
-            and(
-              eq(messageRows.sessionId, input.sessionId),
-              eq(messageRows.messageId, input.fromMessageId),
-            ),
-          )
-          .get();
-        if (!target || target.role !== 'user') {
+        const target = findRewindTargetRow(tx, input.sessionId, input.fromMessageId);
+        if (!target || target.effectiveRole !== 'user') {
           if (input.expectedDeletedMessageIds?.includes(input.fromMessageId)) {
             const remaining = tx
               .select({ messageId: messageRows.messageId })
@@ -596,7 +684,9 @@ class DrizzleMessageRepository implements MessageRepository {
           )
           .run();
         this.writes.deleted(tx, { sessionId: input.sessionId, messageIds: deletedMessageIds });
-        this.markSessionAssetIndexCurrent(tx, input.sessionId);
+        if (canAdvanceSessionAssetIndex(tx, input.sessionId)) {
+          markSessionAssetIndexCurrent(tx, input.sessionId, this.nowMs());
+        }
         return { deletedMessageIds };
       },
       { behavior: 'immediate' },
@@ -650,6 +740,17 @@ class DrizzleMessageRepository implements MessageRepository {
       .limit(1)
       .get();
     return row ? decodeMessageSource(row) : undefined;
+  }
+
+  async hasTurnMessages(sessionId: string, turnId: string): Promise<boolean> {
+    this.ensureReady(sessionId);
+    const row = this.options.db
+      .select({ id: messageRows.id })
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.turnId, turnId)))
+      .limit(1)
+      .get();
+    return row !== undefined;
   }
 
   async resolveLatestUserSource(sessionId: string, filter: LatestUserSourceFilter) {
@@ -719,7 +820,12 @@ class DrizzleMessageRepository implements MessageRepository {
     targetSessionId: string;
     throughMessageId: string;
   }): Promise<void> {
-    this.copyPrefixInTransaction(this.options.db, input);
+    this.options.db.transaction(
+      (tx) => {
+        this.copyPrefixInTransaction(tx, input);
+      },
+      { behavior: 'immediate' },
+    );
   }
 
   async copyPrefixAndAppendForkOrigin(input: {
@@ -788,8 +894,12 @@ class DrizzleMessageRepository implements MessageRepository {
         })
         .run();
       if (this.options.sourceProjectionEnabled !== false) {
-        syncMessageSourceProjection(db, input.targetSessionId, message, this.nowMs());
+        const projectionMessage = this.blobStore
+          ? { ...message, dataJson: this.blobStore.restoreDataJsonForProjection(message.dataJson) }
+          : message;
+        syncMessageSourceProjection(db, input.targetSessionId, projectionMessage, this.nowMs());
       }
+      this.writes.written(db, input.targetSessionId, message.msgId);
     }
   }
 
@@ -811,6 +921,7 @@ class DrizzleMessageRepository implements MessageRepository {
       kind: 'fork-origin',
       forkOrigin: { sourceSessionId: input.sourceSessionId },
     };
+    const canAdvance = canAdvanceSessionAssetIndex(db, input.targetSessionId);
     this.write(
       db,
       input.targetSessionId,
@@ -819,6 +930,7 @@ class DrizzleMessageRepository implements MessageRepository {
         nowMs: this.nowMs,
       }),
     );
+    if (canAdvance) markSessionAssetIndexCurrent(db, input.targetSessionId, this.nowMs());
   }
 
   async delete(sessionId: string): Promise<void> {
@@ -872,34 +984,68 @@ class DrizzleMessageRepository implements MessageRepository {
     );
   }
   private ensureReadyInTransaction(db: AppDb, sessionId: string): void {
-    ensureMessageRowsReadyInTransaction(db, sessionId, this.nowMs(), (message, index) => {
-      const normalized = normalizeDisplayMessage(message, {
-        generatedIdDiscriminator: `legacy:${index}`,
-        nowMs: this.nowMs,
-      });
-      this.write(db, sessionId, normalized);
+    const canAdvance = canAdvanceSessionAssetIndex(db, sessionId);
+    const backfilled = ensureMessageRowsReadyInTransaction(db, sessionId, this.nowMs(), {
+      normalizeLegacy: (message, index) =>
+        normalizeDisplayMessage(message, {
+          generatedIdDiscriminator: `legacy:${index}`,
+          nowMs: this.nowMs,
+        }),
+      writeNormalized: (tx, sid, normalized) => this.write(tx, sid, normalized),
+      clearExistingRows: (tx, sid) => {
+        tx.delete(messageRows).where(eq(messageRows.sessionId, sid)).run();
+        tx.delete(sessionAssets).where(eq(sessionAssets.sessionId, sid)).run();
+        this.writes.deleted(tx, { sessionId: sid });
+      },
     });
+    if (backfilled && canAdvance) markSessionAssetIndexCurrent(db, sessionId, this.nowMs());
   }
+  private readExistingRowForWrite(db: AppDb, sessionId: string, messageId: string) {
+    return db
+      .select({
+        source: messageRows.source,
+        sourceContextJson: messageRows.sourceContextJson,
+        dataJson: messageRows.dataJson,
+      })
+      .from(messageRows)
+      .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, messageId)))
+      .get();
+  }
+
+  private syncSourcesForWrite(
+    db: AppDb,
+    sessionId: string,
+    message: NormalizedDisplayMessage,
+    existingDataJson: string | undefined,
+  ): void {
+    const proj = this.blobStore?.resolveProjectionInput(message.dataJson, existingDataJson);
+    syncMessageSourceProjection(
+      db,
+      sessionId,
+      proj && proj.dataJson !== message.dataJson
+        ? { ...message, dataJson: proj.dataJson }
+        : message,
+      { nowMs: this.nowMs(), preservedToolCallIds: proj?.preservedToolCallIds },
+    );
+  }
+
   private write(
     db: AppDb,
     sessionId: string,
     message: NormalizedDisplayMessage,
     replaceProvenance = true,
   ): void {
-    const existing = replaceProvenance
-      ? undefined
-      : db
-          .select({
-            source: messageRows.source,
-            sourceContextJson: messageRows.sourceContextJson,
-          })
-          .from(messageRows)
-          .where(
-            and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, message.msgId)),
-          )
-          .get();
-    const source = existing?.source ?? message.source;
-    const sourceContextJson = existing?.sourceContextJson ?? message.sourceContextJson;
+    const needExisting = !replaceProvenance || this.blobStore !== undefined;
+    const existing = needExisting
+      ? this.readExistingRowForWrite(db, sessionId, message.msgId)
+      : undefined;
+    const source = replaceProvenance ? message.source : (existing?.source ?? message.source);
+    const sourceContextJson = replaceProvenance
+      ? message.sourceContextJson
+      : (existing?.sourceContextJson ?? message.sourceContextJson);
+    const storedDataJson = this.blobStore
+      ? this.blobStore.externalizeDataJson(message.dataJson, existing?.dataJson)
+      : message.dataJson;
     db.insert(messageRows)
       .values({
         sessionId,
@@ -909,7 +1055,7 @@ class DrizzleMessageRepository implements MessageRepository {
         source,
         sourceContextJson,
         createdAtMs: message.createdAtMs,
-        dataJson: message.dataJson,
+        dataJson: storedDataJson,
       })
       .onConflictDoUpdate({
         target: [messageRows.sessionId, messageRows.messageId],
@@ -919,12 +1065,12 @@ class DrizzleMessageRepository implements MessageRepository {
           source,
           sourceContextJson,
           createdAtMs: message.createdAtMs,
-          dataJson: message.dataJson,
+          dataJson: storedDataJson,
         },
       })
       .run();
     if (this.options.sourceProjectionEnabled !== false) {
-      syncMessageSourceProjection(db, sessionId, message, this.nowMs());
+      this.syncSourcesForWrite(db, sessionId, message, existing?.dataJson);
     }
     replaceMessageAssets(db, sessionId, message, this.nowMs());
     this.writes.written(db, sessionId, message.msgId);
@@ -955,30 +1101,8 @@ class DrizzleMessageRepository implements MessageRepository {
         this.writes.deleted(tx, { sessionId });
       }
       messages.forEach((message) => this.write(tx, sessionId, message));
-      this.markSessionAssetIndexCurrent(tx, sessionId);
+      markSessionAssetIndexCurrent(tx, sessionId, this.nowMs());
     });
-  }
-  private markSessionAssetIndexCurrent(db: AppDb, sessionId: string): void {
-    const latestRowId =
-      db
-        .select({ id: messageRows.id })
-        .from(messageRows)
-        .where(eq(messageRows.sessionId, sessionId))
-        .orderBy(desc(messageRows.id))
-        .limit(1)
-        .get()?.id ?? 0;
-    const state = {
-      sessionId,
-      indexVersion: SESSION_ASSET_INDEX_VERSION,
-      indexedThroughMessageRowId: latestRowId,
-      indexedAtMs: this.nowMs(),
-      status: 'ready',
-      errorJson: null,
-    };
-    db.insert(sessionAssetIndexState)
-      .values(state)
-      .onConflictDoUpdate({ target: sessionAssetIndexState.sessionId, set: state })
-      .run();
   }
   private visibleBoundaryId(sessionId: string, messageId?: string): number | undefined {
     if (!messageId) return undefined;
@@ -998,106 +1122,6 @@ class DrizzleMessageRepository implements MessageRepository {
       .where(and(eq(messageRows.sessionId, sessionId), eq(messageRows.messageId, messageId)))
       .get()?.id;
   }
-}
-
-function normalizedFromRow(row: typeof messageRows.$inferSelect): NormalizedDisplayMessage {
-  return {
-    msgId: row.messageId,
-    role: row.role,
-    turnId: row.turnId,
-    source: row.source,
-    sourceContextJson: row.sourceContextJson,
-    createdAtMs: row.createdAtMs,
-    dataJson: row.dataJson,
-  };
-}
-
-function unconsumedSteeringTransfer(
-  stored: NormalizedDisplayMessage,
-  intended: NormalizedDisplayMessage,
-  input: Pick<UserMessageCommitInput, 'unconsumedFromTurnIds' | 'unstartedFromTurnIds'>,
-): NormalizedDisplayMessage | undefined {
-  if (stored.role !== 'user') return undefined;
-  if (!canTransferUnconsumedDisplay(stored, input)) return undefined;
-  const oldData = parseJsonRecord(stored.dataJson);
-  const newData = parseJsonRecord(intended.dataJson);
-  const samePayload = { ...newData };
-  for (const field of ['kind', 'query_key', 'turnId']) {
-    if (Object.hasOwn(oldData, field)) samePayload[field] = oldData[field];
-    else delete samePayload[field];
-  }
-  if (
-    !sameUserMessageCommit(stored, {
-      ...intended,
-      turnId: stored.turnId,
-      dataJson: JSON.stringify(samePayload),
-    })
-  )
-    return undefined;
-  return {
-    ...intended,
-    createdAtMs: stored.createdAtMs,
-    dataJson: JSON.stringify({
-      ...newData,
-      timestamp: oldData.timestamp,
-      ...(oldData.created_at !== undefined ? { created_at: oldData.created_at } : {}),
-    }),
-  };
-}
-
-/**
- * The requeue names the Turns that never consumed this message, so their row
- * may move to the Turn that finally runs it. How the row was displayed does not
- * matter: a teardown that could not finish leaves a peer message's row in its
- * own display kind, not `steered_user`, and refusing it would conflict forever.
- */
-function canTransferUnconsumedDisplay(
-  stored: NormalizedDisplayMessage,
-  input: Pick<UserMessageCommitInput, 'unconsumedFromTurnIds' | 'unstartedFromTurnIds'>,
-): boolean {
-  const turnId = stored.turnId ?? '';
-  return (
-    input.unstartedFromTurnIds?.includes(turnId) === true ||
-    input.unconsumedFromTurnIds?.includes(turnId) === true
-  );
-}
-
-function sameUserMessageCommit(
-  stored: NormalizedDisplayMessage,
-  intended: NormalizedDisplayMessage,
-): boolean {
-  return JSON.stringify(commitIdentity(stored)) === JSON.stringify(commitIdentity(intended));
-}
-
-function commitIdentity(message: NormalizedDisplayMessage): unknown {
-  const data = parseJsonRecord(message.dataJson);
-  delete data.timestamp;
-  delete data.created_at;
-  return canonicalJsonValue({
-    role: message.role,
-    turnId: message.turnId,
-    source: message.source,
-    sourceContext: message.sourceContextJson ? parseJsonRecord(message.sourceContextJson) : null,
-    data,
-  });
-}
-
-function parseJsonRecord(value: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(value);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new TypeError('Committed user Message JSON must be an object');
-  }
-  return { ...(parsed as Record<string, unknown>) };
-}
-
-function canonicalJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalJsonValue);
-  if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(
-    Object.entries(value as Readonly<Record<string, unknown>>)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, entry]) => [key, canonicalJsonValue(entry)]),
-  );
 }
 
 function hasMessageProvenance(

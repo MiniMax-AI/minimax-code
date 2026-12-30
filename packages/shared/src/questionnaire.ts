@@ -1,4 +1,37 @@
-export interface AttachmentInput { readonly id?: string; readonly name?: string; readonly mime?: string; readonly dataUrl?: string; readonly path?: string; readonly size?: number; readonly [key: string]: unknown; }
+export interface AttachmentMeta {
+  attachmentType?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export interface LocalAttachmentRef {
+  assetId?: string;
+  filePath?: string;
+  dataUrl?: string;
+  desktopPath?: string;
+  driveNodeId?: string;
+  drivePath?: string;
+}
+
+export interface CloudAttachmentRef {
+  uploadId?: string;
+  driveNodeId?: string;
+  url?: string;
+  dataUrl?: string;
+  objectKey?: string;
+}
+
+export interface RemoteAttachmentRef {
+  url?: string;
+  dataUrl?: string;
+}
+
+export interface AttachmentInput {
+  meta?: AttachmentMeta;
+  local?: LocalAttachmentRef;
+  cloud?: CloudAttachmentRef;
+}
 
 /**
  * V2 multi-step questionnaire schema.
@@ -77,6 +110,22 @@ export interface AskQuestionStep {
   required: true;
 }
 
+/** Browser handoff confirms one released page with a single done-or-cancel choice. */
+export function hasBrowserHandoffConfirmation(steps: readonly AskQuestionStep[] = []): boolean {
+  const [step] = steps;
+  return (
+    steps.length === 1 &&
+    step?.selectionMode === 'single' &&
+    step.options.length === 2 &&
+    step.options.some(({ id }) => id === 'done') &&
+    step.options.some(({ id }) => id === 'cancel')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Request
+// ---------------------------------------------------------------------------
+
 /**
  * Lifecycle status of a questionnaire request. Lives on the request payload
  * so UI consumers can render expired / superseded panels without an extra
@@ -141,6 +190,8 @@ export interface AskQuestionnaireRequester {
   runId?: string;
   toolCallId?: string;
   agentName?: string;
+  taskSessionId?: string;
+  bunnyMainSessionId?: string;
 }
 
 /**
@@ -152,6 +203,9 @@ export interface AskQuestionnairePresentation {
   showProgress: boolean;
   allowBackNavigation: boolean;
 }
+
+/** 外部审批复用问卷展示。对方只接收原选项编号或取消，不能接收自定义回答。 */
+export const EXTERNAL_PERMISSION_PREFIX = 'external-permission:';
 
 /** Shared expiry window for pending Questionnaire requests and Plan lifecycle fences. */
 export const QUESTIONNAIRE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -182,6 +236,10 @@ export interface PluginPreparationRequest {
   reason: string;
   /** App providers the task needs; omitted means every app of the plugin. */
   requiredApps?: string[];
+  /** Optional target SSH runtime ID (ssh-project:<uuid>) when preparing a plugin for a remote dev machine from Bunny's main chat. */
+  targetRuntimeId?: string;
+  /** Human-readable SSH host label shown on the card when targetRuntimeId is set. */
+  targetHostLabel?: string;
   /** Server-projected from the row status; never model-authored or stored. */
   outcome?: 'ready' | 'declined';
 }
@@ -233,6 +291,7 @@ export interface OrdinaryQuestionnaireResponseOrigin {
   readonly requestId: string;
   readonly mode: 'questionnaire';
   readonly purpose: 'ordinary';
+  readonly continuedFromTurnId?: string;
 }
 
 /**
@@ -258,13 +317,19 @@ export function isOrdinaryQuestionnaireResponseOrigin(
 ): value is OrdinaryQuestionnaireResponseOrigin {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const origin = value as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(origin);
+  const validKeyCount =
+    keys.length === 4 ||
+    (keys.length === 5 &&
+      typeof origin.continuedFromTurnId === 'string' &&
+      origin.continuedFromTurnId.length > 0);
   return (
     origin.kind === 'questionnaire-response' &&
     typeof origin.requestId === 'string' &&
     origin.requestId.length > 0 &&
     origin.mode === 'questionnaire' &&
     origin.purpose === 'ordinary' &&
-    Object.keys(origin).length === 4
+    validKeyCount
   );
 }
 
@@ -399,6 +464,13 @@ export interface AskQuestionnaireReplyPayload {
    * writes the canonical source before persisting the reply.
    */
   source?: 'user' | 'automatic_timeout';
+  /**
+   * Machine-owned transport provenance persisted when the reply arrived over
+   * Remote Control; ignored from caller payloads.
+   */
+  remoteControl?: boolean;
+  /** Runtime-only proof of a manual reply received over a local desktop/CLI transport. */
+  fromLocalDesktop?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -457,6 +529,8 @@ export interface AskUserToolModePayload {
  * produces an {@link AskQuestionnaireRequest} from this shape.
  */
 export interface AskUserToolInput {
+  /** One-time ID returned by the Desktop Browser after it releases a page. */
+  browserHandoffId?: string;
   /** `feature-enable` reuses the existing pause/reply lifecycle. */
   mode?: AskUserToolMode;
   modePayload?: AskUserToolModePayload;
@@ -486,3 +560,55 @@ export const ASK_OTHER_PLACEHOLDER = 'Others...' as const;
  * `<questionnaire-ask>` XML instruction for the LLM to emit.
  */
 export const ASK_USER_TOOL_NAME = 'ask_user' as const;
+
+/**
+ * A recommendation marker a model still hand-writes at the very end of an option
+ * label, in half- or full-width brackets: `(Recommended)`, `（推荐）`, `[推荐]`,
+ * `【推荐】`. A card that renders its own badge from `recommended` would show the
+ * same recommendation twice. Only this exact trailing shape matches, and the
+ * brackets must pair, so neither text in the middle of a label nor an ordinary
+ * option that merely ends in a bracket is touched.
+ */
+const RECOMMENDATION_MARKER_RE =
+  /\s*(?:\(\s*(?:recommended|推荐)\s*\)|（\s*(?:recommended|推荐)\s*）|\[\s*(?:recommended|推荐)\s*\]|［\s*(?:recommended|推荐)\s*］|【\s*(?:recommended|推荐)\s*】)\s*$/iu;
+
+/**
+ * Drop every trailing marker, repeated ones included. A label that is nothing
+ * but a marker keeps its text: an empty label would lose the only content the
+ * option has.
+ *
+ * The caller decides which labels may be stripped: only an option that really
+ * ends up carrying `recommended` gets a badge, so only that label loses its
+ * hand-written marker. An option without the flag keeps the text, which is then
+ * the only recommendation cue the user has.
+ */
+export function stripTrailingRecommendationMarkers(label: string): {
+  label: string;
+  removed: number;
+} {
+  let current = label;
+  let removed = 0;
+  for (;;) {
+    const match = RECOMMENDATION_MARKER_RE.exec(current);
+    if (!match) return { label: current, removed };
+    const rest = current.slice(0, match.index);
+    if (!rest.trim()) return { label: current, removed };
+    current = rest;
+    removed += 1;
+  }
+}
+
+/**
+ * The option text a renderer shows, given whether that same row renders the
+ * recommendation badge.
+ *
+ * De-duplication lives at the display boundary and nowhere else: a row that
+ * renders a badge drops the hand-written marker at the end of its label (the
+ * badge already says it), while a row without a badge keeps its text, which is
+ * then the only recommendation cue the user has. The payload itself — the tool
+ * input a questionnaire was created from — is never rewritten, so a resumed
+ * call sends the very same input the original call did.
+ */
+export function displayQuestionnaireOptionLabel(label: string, badgeShown: boolean): string {
+  return badgeShown ? stripTrailingRecommendationMarkers(label).label : label;
+}

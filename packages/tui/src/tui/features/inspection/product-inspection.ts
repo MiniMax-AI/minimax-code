@@ -776,6 +776,17 @@ const PUBLIC_MCP_ERRORS = new Set([
   'MCP oauth.callbackHost must be localhost or 127.0.0.1.',
   'MCP oauth.authServerMetadataUrl must be an HTTPS URL.',
   'MCP oauth cannot be combined with a static Authorization header.',
+  'MCP command must not use environment variable interpolation.',
+  'Invalid environment variable reference in MCP configuration.',
+  'This MCP server name is reserved.',
+  'Unsupported MCP transport.',
+  'MCP URL must be HTTP or HTTPS.',
+  'MCP URL must be HTTP or HTTPS without embedded credentials.',
+  'MCP command must not be empty.',
+  'MCP args must be a string array.',
+  'MCP env and headers must be string maps.',
+  'MCP timeout must be a positive integer.',
+  'Project MCP server requires approval before connecting.',
 ]);
 
 /**
@@ -784,13 +795,19 @@ const PUBLIC_MCP_ERRORS = new Set([
  */
 const UNSUPPORTED_MCP_OAUTH_FIELDS =
   /^Unsupported MCP oauth fields: [A-Za-z_$][\w$-]{0,63}(?:, [A-Za-z_$][\w$-]{0,63}){0,9}\. Client secrets are stored through the settings secret field\.$/u;
+const SAFE_PROJECT_ENV_ERROR =
+  /^(?:Missing environment variable|Project MCP configuration cannot reference internal runtime variable): [A-Za-z_][A-Za-z0-9_]{0,127}\.$/u;
 
 function isPublicMcpError(message: string): boolean {
-  return PUBLIC_MCP_ERRORS.has(message) || UNSUPPORTED_MCP_OAUTH_FIELDS.test(message);
+  return (
+    PUBLIC_MCP_ERRORS.has(message) ||
+    UNSUPPORTED_MCP_OAUTH_FIELDS.test(message) ||
+    SAFE_PROJECT_ENV_ERROR.test(message)
+  );
 }
 
 export function readTuiMcpPublicStatus(configJson: string | undefined): {
-  status?: 'available' | 'configured' | 'disabled' | 'error' | 'unavailable';
+  status?: 'available' | 'configured' | 'pending_approval' | 'disabled' | 'error' | 'unavailable';
   error?: string;
 } {
   if (!configJson) return {};
@@ -799,6 +816,7 @@ export function readTuiMcpPublicStatus(configJson: string | undefined): {
     const status =
       value['status'] === 'available' ||
       value['status'] === 'configured' ||
+      value['status'] === 'pending_approval' ||
       value['status'] === 'disabled' ||
       value['status'] === 'error' ||
       value['status'] === 'unavailable'

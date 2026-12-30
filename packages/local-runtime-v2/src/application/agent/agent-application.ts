@@ -1,12 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import { isDefaultAgentAvatarMarker } from '@mavis/shared/agent-avatar';
+import { randomInt, randomUUID } from 'node:crypto';
 import {
-  BoundedInternalTurnPromptReadRegistry,
-  isPromptSnapshotInvalidError,
-  type InternalTurnPromptReadRegistry,
-  type PromptReadScope,
-  type PromptSnapshotSource,
-} from '@mavis/agent-runtime';
+  formatDefaultAgentAvatarMarker,
+  isDefaultAgentAvatarMarker,
+  isBunnyAgentAvatarMarker,
+} from '@mavis/shared/agent-avatar';
 import type {
   NativeSessionAgentDirectory,
   RootAgentPort,
@@ -24,7 +21,11 @@ import {
   type AgentUpdateInput,
   type AgentView,
 } from '../../service/agent/index.js';
-import { SAFETY_SCENE, type ContentSafetyService } from '../../service/content-safety/index.js';
+import {
+  SAFETY_SCENE,
+  type SafetyScene,
+  type ContentSafetyService,
+} from '../../service/content-safety/index.js';
 import { type GlobalEventPublisher, publishBestEffort } from '../events.js';
 import type { PinService } from '../../service/pin/index.js';
 
@@ -34,12 +35,22 @@ export interface AgentSessionPorts {
   readonly roots: RootAgentPort;
   readonly resolveWriteTarget: (requestRef: string) => Promise<string>;
   readonly requireExactAgentKey: (requestRef: string) => Promise<string>;
+  readonly resolveAgentReadScope: LocalAgentService['resolveAgentReadScope'];
 }
 
 /** Existing Root application API; AgentApplication never reimplements root promotion. */
 export interface AgentRootApplicationPort {
   getRootSessionByAgent(agentName: string): Promise<SessionRecord>;
 }
+
+export type AgentConfigReviewField =
+  | string
+  | null
+  | undefined
+  | {
+      readonly value: string | null | undefined;
+      readonly scene: SafetyScene;
+    };
 
 export interface AgentApplicationOptions {
   readonly service: LocalAgentService;
@@ -49,13 +60,10 @@ export interface AgentApplicationOptions {
   readonly deleteAgentCronTasks?: (agentName: string) => Promise<void>;
   readonly removeAgentPin?: (agentName: string) => Promise<void>;
   /** Compatibility content-safety gate for persisted, user-controlled fields. */
-  readonly reviewConfigFields?: (values: ReadonlyArray<string | null | undefined>) => Promise<void>;
+  readonly reviewConfigFields?: (values: ReadonlyArray<AgentConfigReviewField>) => Promise<void>;
   readonly greeting?: {
     readonly enabled: boolean;
     readonly canSend?: () => boolean;
-    /** Shared with Turn preparation so a Greeting Turn cannot mix prompt versions. */
-    readonly promptSnapshots?: PromptSnapshotSource;
-    readonly promptReads?: InternalTurnPromptReadRegistry;
     readonly sendSystemReminder: (input: {
       readonly agentName: string;
       readonly sessionId: string;
@@ -70,10 +78,6 @@ interface RuntimeAgentApplicationCompositionInput {
   readonly agentService: LocalAgentService;
   readonly safety: ContentSafetyService;
   readonly writeGlobalEvent: GlobalEventPublisher;
-  readonly internalTurnPromptReads: InternalTurnPromptReadRegistry;
-  readonly product: {
-    readonly promptSnapshots?: PromptSnapshotSource;
-  };
   readonly options: {
     readonly greetingEnabled?: boolean;
     readonly compatibility: {
@@ -113,8 +117,6 @@ export function createRuntimeAgentApplication(
       enabled: options.greetingEnabled === true,
       canSend: () => options.compatibility.greeting.canSend(),
       sendSystemReminder: (reminder) => options.compatibility.greeting.sendSystemReminder(reminder),
-      promptReads: input.internalTurnPromptReads,
-      ...(input.product.promptSnapshots ? { promptSnapshots: input.product.promptSnapshots } : {}),
     },
   });
 }
@@ -129,21 +131,11 @@ export class AgentApplication {
   private ensureBuiltinDefinitionsPromise: Promise<readonly AgentView[]> | undefined;
   private readonly greetingInFlight = new Set<string>();
   private readonly pendingGreetingByTurn = new Map<string, string>();
-  /** Ephemeral only: opaque scopes never enter queue storage, history, or public APIs. */
-  private readonly promptReads: InternalTurnPromptReadRegistry;
 
-  constructor(private readonly options: AgentApplicationOptions) {
-    this.promptReads = options.greeting?.promptReads ?? new BoundedInternalTurnPromptReadRegistry();
-  }
-
-  /** Consumed by TurnPreflight once an internally rendered Turn owns its lease. */
-  takeInternalTurnPromptRead(turnId: string): PromptReadScope | undefined {
-    return this.promptReads.take(turnId);
-  }
+  constructor(private readonly options: AgentApplicationOptions) {}
 
   close(): void {
     this.closed = true;
-    this.promptReads.close();
     this.pendingGreetingByTurn.clear();
     this.greetingInFlight.clear();
   }
@@ -189,7 +181,7 @@ export class AgentApplication {
    */
   async createDefinition(input: AgentCreateInput): Promise<AgentView> {
     await this.reviewConfigFields(createDefinitionReviewFields(input));
-    const created = await this.options.service.create(input);
+    const created = await this.options.service.create(withDefaultAvatar(input));
     publishBestEffort(this.options.publish ?? (() => undefined), {
       type: 'agent.created',
       payload: { agentName: created.exactOwnerName },
@@ -210,7 +202,11 @@ export class AgentApplication {
     readonly acceptedIssueIds?: readonly string[];
   }): Promise<{ readonly agent: AgentView; readonly config: AgentConfigDocument }> {
     const preview = new AgentImportService().create(input);
-    await this.reviewConfigFields([preview.canonicalContent]);
+    await this.reviewConfigFields([
+      preview.canonicalContent,
+      { value: preview.proposedName, scene: SAFETY_SCENE.AgentConfigName },
+      { value: preview.candidate.name, scene: SAFETY_SCENE.AgentConfigName },
+    ]);
     const created = await this.options.service.create({
       name: preview.proposedName,
       displayName: preview.candidate.name,
@@ -248,11 +244,11 @@ export class AgentApplication {
 
   async update(input: AgentUpdateInput): Promise<AgentView> {
     await this.reviewConfigFields([
-      input.displayName,
+      { value: input.displayName, scene: SAFETY_SCENE.AgentConfigName },
       input.description,
       input.persona,
       input.systemPrompt,
-      ...(isNonTextAgentAvatar(input.avatar) ? [] : [input.avatar]),
+      ...reviewableAvatar(input.avatar),
     ]);
     return this.options.service.update(input);
   }
@@ -322,7 +318,6 @@ export class AgentApplication {
   ): Promise<void> {
     const agentName = this.pendingGreetingByTurn.get(turnId);
     if (!agentName) return;
-    this.promptReads.discard(turnId);
     this.pendingGreetingByTurn.delete(turnId);
     this.greetingInFlight.delete(agentName);
     if (status === 'completed') await this.options.service.markGreetingSent(agentName);
@@ -364,9 +359,7 @@ export class AgentApplication {
     }
   }
 
-  private async reviewConfigFields(
-    values: ReadonlyArray<string | null | undefined>,
-  ): Promise<void> {
+  private async reviewConfigFields(values: ReadonlyArray<AgentConfigReviewField>): Promise<void> {
     await this.options.reviewConfigFields?.(values);
   }
 
@@ -389,22 +382,16 @@ export class AgentApplication {
     this.greetingInFlight.add(agent.exactOwnerName);
     const requestedTurnId = `turn_greeting_${randomUUID()}`;
     this.pendingGreetingByTurn.set(requestedTurnId, agent.exactOwnerName);
-    if (greeting.promptSnapshots && !this.promptReads.reserve(requestedTurnId)) {
-      this.pendingGreetingByTurn.delete(requestedTurnId);
-      this.greetingInFlight.delete(agent.exactOwnerName);
-      return;
-    }
     try {
-      const rendered = await this.renderGreeting(agent.exactOwnerName, greeting);
+      const content = await this.renderGreeting(agent.exactOwnerName);
       if (this.closed) {
         this.clearGreetingDispatch(agent.exactOwnerName, requestedTurnId);
         return;
       }
-      if (rendered.promptRead) this.promptReads.remember(requestedTurnId, rendered.promptRead);
       const result = await greeting.sendSystemReminder({
         agentName: agent.exactOwnerName,
         sessionId: rootSessionId,
-        content: rendered.content,
+        content,
         requestedTurnId,
       });
       if (this.closed) {
@@ -412,12 +399,10 @@ export class AgentApplication {
         return;
       }
       if (result === 'finished') {
-        this.promptReads.discard(requestedTurnId);
         this.pendingGreetingByTurn.delete(requestedTurnId);
         this.greetingInFlight.delete(agent.exactOwnerName);
         await this.options.service.markGreetingSent(agent.exactOwnerName);
       } else if (result.turnId !== requestedTurnId) {
-        this.promptReads.rebind(requestedTurnId, result.turnId);
         this.pendingGreetingByTurn.delete(requestedTurnId);
         this.pendingGreetingByTurn.set(result.turnId, agent.exactOwnerName);
       }
@@ -427,60 +412,37 @@ export class AgentApplication {
     }
   }
 
-  private async renderGreeting(
-    agentName: string,
-    greeting: NonNullable<AgentApplicationOptions['greeting']>,
-  ): Promise<{ readonly content: string; readonly promptRead?: PromptReadScope }> {
-    const source = greeting.promptSnapshots;
-    if (!source) {
-      const content = await this.options.service.buildGreetingReminder(agentName);
-      if (this.closed) throw new GreetingDispatchClosedError();
-      return { content };
-    }
-    const promptRead = { source, snapshot: await source.capture() };
+  private async renderGreeting(agentName: string): Promise<string> {
+    const content = await this.options.service.buildGreetingReminder(agentName);
     if (this.closed) throw new GreetingDispatchClosedError();
-    try {
-      const content = await this.options.service.buildGreetingReminder(agentName, promptRead);
-      if (this.closed) throw new GreetingDispatchClosedError();
-      return {
-        content,
-        promptRead,
-      };
-    } catch (error) {
-      if (!isPromptSnapshotInvalidError(error)) throw error;
-      const builtinPromptRead = { source, snapshot: await source.captureBuiltin() };
-      if (this.closed) throw new GreetingDispatchClosedError();
-      const content = await this.options.service.buildGreetingReminder(
-        agentName,
-        builtinPromptRead,
-      );
-      if (this.closed) throw new GreetingDispatchClosedError();
-      return {
-        content,
-        promptRead: builtinPromptRead,
-      };
-    }
+    return content;
   }
 
   private clearGreetingDispatch(agentName: string, turnId: string): void {
-    this.promptReads.discard(turnId);
     this.pendingGreetingByTurn.delete(turnId);
     this.greetingInFlight.delete(agentName);
   }
 }
 
-/** Local Electron image bytes are validated and materialized by AgentFiles, not text-reviewed. */
-function isLocalAgentImageDataUrl(value: string | null | undefined): boolean {
-  return typeof value === 'string' && value.startsWith('data:image/');
-}
-
-function isNonTextAgentAvatar(value: string | null | undefined): boolean {
-  return isLocalAgentImageDataUrl(value) || isDefaultAgentAvatarMarker(value);
+/**
+ * One create boundary for every entry point that reaches it: the create dialog,
+ * the `agent create` tool and host clients. An omitted or blank avatar persists a
+ * built-in portrait marker so the roster renders the portrait family instead of a
+ * name initial. Blank counts as omitted because the cloud Runtime reads the same
+ * field with a truthiness check, and a create has nothing to clear; a
+ * definition-supplied portrait stays authoritative.
+ */
+function withDefaultAvatar(input: AgentCreateInput): AgentCreateInput {
+  const explicitAvatar = input.avatar !== undefined && input.avatar.trim() !== '';
+  if (explicitAvatar || input.initialDefinition?.mavis?.avatar !== undefined) {
+    return input;
+  }
+  return { ...input, avatar: formatDefaultAgentAvatarMarker(randomInt(10)) };
 }
 
 function createDefinitionReviewFields(
   input: AgentCreateInput,
-): ReadonlyArray<string | null | undefined> {
+): ReadonlyArray<AgentConfigReviewField> {
   const definition = input.initialDefinition;
   return definition === undefined
     ? legacyCreateDefinitionReviewFields(input)
@@ -489,10 +451,12 @@ function createDefinitionReviewFields(
 
 function legacyCreateDefinitionReviewFields(
   input: AgentCreateInput,
-): ReadonlyArray<string | null | undefined> {
+): ReadonlyArray<AgentConfigReviewField> {
   return [
-    ...(input.name === undefined ? [] : [input.name]),
-    input.displayName,
+    ...(input.name === undefined
+      ? []
+      : [{ value: input.name, scene: SAFETY_SCENE.AgentConfigName }]),
+    { value: input.displayName, scene: SAFETY_SCENE.AgentConfigName },
     input.description,
     input.persona,
     input.systemPrompt,
@@ -503,10 +467,10 @@ function legacyCreateDefinitionReviewFields(
 function initialDefinitionReviewFields(
   input: AgentCreateInput,
   definition: AgentConfiguredDefinition,
-): ReadonlyArray<string | null | undefined> {
+): ReadonlyArray<AgentConfigReviewField> {
   const mavis = definition.mavis;
   return [
-    input.name ?? definition.name,
+    { value: input.name ?? definition.name, scene: SAFETY_SCENE.AgentConfigName },
     definition.description,
     definition.model,
     definition.effort,
@@ -514,7 +478,7 @@ function initialDefinitionReviewFields(
     ...(definition.disallowedTools ?? []),
     ...(definition.mcpServers ?? []),
     ...(definition.skills ?? []),
-    mavis?.displayName ?? input.displayName,
+    { value: mavis?.displayName ?? input.displayName, scene: SAFETY_SCENE.AgentConfigName },
     ...reviewableAvatar(mavis?.avatar ?? input.avatar),
     mavis?.defaultWorkspaceDir ?? input.defaultWorkspaceDir,
     ...(mavis?.extensionSkills ?? []),
@@ -522,22 +486,26 @@ function initialDefinitionReviewFields(
   ];
 }
 
-function reviewableAvatar(
-  value: string | null | undefined,
-): readonly (string | null | undefined)[] {
-  return isNonTextAgentAvatar(value) ? [] : [value];
+function reviewableAvatar(value: string | null | undefined): readonly AgentConfigReviewField[] {
+  return isDefaultAgentAvatarMarker(value) || isBunnyAgentAvatarMarker(value)
+    ? []
+    : [{ value, scene: SAFETY_SCENE.AgentConfigAvatar }];
 }
 
 class GreetingDispatchClosedError extends Error {}
 
 async function reviewAgentConfigFields(
   safety: ContentSafetyService,
-  values: ReadonlyArray<string | null | undefined>,
+  values: ReadonlyArray<AgentConfigReviewField>,
 ): Promise<void> {
   for (const raw of values) {
-    const value = raw?.trim() ?? '';
+    const field =
+      typeof raw === 'object' && raw !== null
+        ? raw
+        : { value: raw, scene: SAFETY_SCENE.ConfigField };
+    const value = field.value?.trim() ?? '';
     if (!value) continue;
-    if (await safety.blocks(value, SAFETY_SCENE.ConfigField)) {
+    if (await safety.blocks(value, field.scene)) {
       throw new AgentServiceError('CONTENT_POLICY_VIOLATION', 'Content validation failed');
     }
   }
@@ -545,7 +513,8 @@ async function reviewAgentConfigFields(
 
 export function createAgentSessionPorts(service: LocalAgentService): AgentSessionPorts {
   const roots: RootAgentPort = {
-    clearRootSession: (agentName, sessionId) => service.clearRootSessionByExactOwner(agentName, sessionId),
+    clearRootSession: (agentName, sessionId) =>
+      service.clearRootSessionByExactOwner(agentName, sessionId),
     get: async (agentName) => {
       const view = await service.getPersistedOwner(agentName);
       return view ? toRootAgentRecord(view) : undefined;
@@ -557,6 +526,7 @@ export function createAgentSessionPorts(service: LocalAgentService): AgentSessio
     roots,
     resolveWriteTarget: (requestRef) => service.resolveAgentWriteTarget(requestRef),
     requireExactAgentKey: (requestRef) => service.requireExactAgentKey(requestRef),
+    resolveAgentReadScope: (requestRef) => service.resolveAgentReadScope(requestRef),
     directory: {
       get: async (agentName) => {
         const view = await service.getPersistedOwner(agentName);

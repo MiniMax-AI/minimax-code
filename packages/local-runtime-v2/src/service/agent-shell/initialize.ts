@@ -1,6 +1,10 @@
 import { AgentShellService, type AgentShellServiceOptions } from './agent-shell.service.js';
 import { createWindowsShellDetector } from './windows-shell-detector.js';
-import type { AgentShellCapture, ResolvedAgentShell } from './contracts.js';
+import {
+  toPermissionShellFamily,
+  type AgentShellCapture,
+  type ResolvedAgentShell,
+} from './contracts.js';
 import type { AppDb } from '../../infra/db/client.js';
 import { readPreferenceValue, upsertPreferenceValue } from '../../infra/db/preference-values.js';
 
@@ -33,8 +37,7 @@ export function bindAgentShellService(
   ports.preparation.bindAgentShellResolver((id) => service.resolveSession(id));
   ports.bindPermissions?.(async (id) => {
     const shell = await service.ensureSession(id);
-    if (!shell) return undefined;
-    return shell.family === 'git-bash' ? 'posix' : 'powershell';
+    return shell ? toPermissionShellFamily(shell) : undefined;
   });
   // No discovery before the Runtime is ready: a probe that takes the process down would
   // otherwise fail startup. Session creation, chat preparation and Bash still start the

@@ -46,11 +46,13 @@ export async function readRemoteAssetSource(input: {
   readonly url: string;
   readonly maxBytes: number;
   readonly transport?: RemoteAssetTransport;
+  readonly signal?: AbortSignal;
 }): Promise<RemoteAssetSource> {
   const transport = input.transport ?? NODE_REMOTE_ASSET_TRANSPORT;
-  const signal = AbortSignal.timeout(DEFAULT_REMOTE_ASSET_TIMEOUT_MS);
+  const signal = input.signal ?? AbortSignal.timeout(DEFAULT_REMOTE_ASSET_TIMEOUT_MS);
   let current = input.url;
   for (let redirectCount = 0; redirectCount <= MAX_REMOTE_ASSET_REDIRECTS; redirectCount += 1) {
+    signal.throwIfAborted();
     const { url, addresses } = await requireSafeRemoteAssetUrl(current, transport, signal);
     const response = await requestFirstReachableAddress(transport, url, addresses, signal);
     if (isRedirect(response.statusCode)) {

@@ -4,6 +4,7 @@ import { and, desc, eq, isNull, isNotNull, lt, or, sql, type SQL } from 'drizzle
 
 import type { AppDb } from '../../../infra/db/client.js';
 import { cronDefinitions } from '../../../infra/db/schema/cron.js';
+import { normalizeAbsolutePath } from '../../session-system/index.js';
 import { CronRepositoryError } from '../errors.js';
 import {
   type CronDefinitionPatch,
@@ -39,7 +40,7 @@ export class SqliteCronDefinitionRepository implements CronDefinitionRepository 
           prompt,
           sessionTargetMode: storedTarget.mode,
           targetSessionId: storedTarget.sessionId,
-          project: optionalText(input.project),
+          project: optionalProject(input.project),
           model: optionalText(input.model),
           revision: 0,
           deletedAtMs: null,
@@ -90,6 +91,10 @@ export class SqliteCronDefinitionRepository implements CronDefinitionRepository 
     if (!query.includeDeleted) filters.push(isNull(cronDefinitions.deletedAtMs));
     if (query.agentName !== undefined) {
       filters.push(eq(cronDefinitions.agentName, text(query.agentName, 'agentName')));
+    }
+    if (query.sessionId !== undefined) {
+      filters.push(eq(cronDefinitions.sessionTargetMode, 'sessionId'));
+      filters.push(eq(cronDefinitions.targetSessionId, text(query.sessionId, 'sessionId')));
     }
     if (query.before) {
       timestamp(query.before.createdAtMs, 'before.createdAtMs');
@@ -166,7 +171,8 @@ export class SqliteCronDefinitionRepository implements CronDefinitionRepository 
     if (changes(result) === 1) return this.require(activeCronId);
     const current = this.get(activeCronId);
     if (!current) throw new CronRepositoryError('CRON_NOT_FOUND', 'Cron definition not found');
-    if (current.sessionTarget.mode === 'sessionId' && current.sessionTarget.sessionId) return current;
+    if (current.sessionTarget.mode === 'sessionId' && current.sessionTarget.sessionId)
+      return current;
     throw new CronRepositoryError('CRON_INVALID_STATE', 'Cron session target is not pending');
   }
 
@@ -247,7 +253,7 @@ function definitionUpdateValues(
     sessionTargetMode: storedTarget.mode,
     targetSessionId: storedTarget.sessionId,
     model: patch.model === undefined ? current.model : optionalText(patch.model),
-    project: patch.project === undefined ? current.project : optionalText(patch.project),
+    project: patch.project === undefined ? current.project : optionalProject(patch.project),
     revision: sql`${cronDefinitions.revision} + 1`,
     updatedAtMs: nowMs,
   };
@@ -318,6 +324,14 @@ function optionalText(value: string | null | undefined): string | null {
   return value.trim();
 }
 
+function optionalProject(value: string | null | undefined): string | null {
+  const project = optionalText(value);
+  if (project !== null && !normalizeAbsolutePath(project)) {
+    invalid('Cron project must be an absolute workspace path');
+  }
+  return project;
+}
+
 export function text(value: string, field: string): string {
   if (value.trim().length === 0) invalid(`${field} must be non-empty`);
   return value;
@@ -355,5 +369,6 @@ export function listCronTargetSessionIds(db: AppDb): string[] {
     .from(cronDefinitions)
     .where(and(isNull(cronDefinitions.deletedAtMs), isNotNull(cronDefinitions.targetSessionId)))
     .all()
-    .map((row) => row.id!);
+    .map((row) => row.id)
+    .filter((id): id is string => id !== null);
 }

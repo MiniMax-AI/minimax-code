@@ -8,11 +8,14 @@ import {
   formatModelKey,
   parseSourceQualifiedModelKey,
 } from '../resolution/model-key.js';
+import { isModelAccessProvider, modelAccessProviderView } from '../model-access/projection.js';
 import { isApiKeyProvider } from '../provider-identity.js';
 import { maskApiKey, readApiKeys, type StoredApiKey } from '../byok-keys/key-list.js';
 import { sharedByokKeyPool, type ByokKeyPool } from '../byok-keys/key-pool.js';
 import type {
   ApiKeyView,
+  ModelAccessBindingFacts,
+  ModelAccessProviderView,
   LocalCustomProviderConfig,
   LocalModelConfig,
   LocalProviderConfig,
@@ -133,6 +136,8 @@ export function buildMinimaxProviderView(
 }
 
 export interface CustomProviderViewOptions {
+  /** Metadata-only binding lookup for extension-owned providers. */
+  readonly modelAccessBinding?: (providerKey: string) => ModelAccessBindingFacts | undefined;
   /** In-memory key rests and tests; defaults to the process-wide pool. */
   readonly byokKeyPool?: ByokKeyPool;
 }
@@ -150,8 +155,8 @@ export function buildCustomProviderView(
 ): ModelProviderView {
   const providerId = `${CUSTOM_PROVIDER_ID_PREFIX}${providerKey}`;
   const providerName = provider.name ?? providerKey;
-  const credential = externalAccessFields(providerKey, provider, viewOptions);
-  const providerKind = customProviderKind(provider);
+  const { modelAccess, credential } = externalAccessFields(providerKey, provider, viewOptions);
+  const providerKind = customProviderKind(provider, providerKey);
   return {
     providerId,
     name: providerName,
@@ -175,25 +180,42 @@ export function buildCustomProviderView(
         customModelStatus({ cache, providerId, provider, modelId, model }),
     }),
     ...(fingerprintedProviderStatus(cache, providerId, provider) ?? {}),
+    ...(modelAccess ? { modelAccess } : {}),
   };
 }
 
+/** Extension-owned providers never own a stored key, even if a stray one exists. */
 function externalAccessFields(
   providerKey: string,
   provider: LocalCustomProviderConfig,
   viewOptions: CustomProviderViewOptions,
-): ReturnType<typeof credentialViewFields> & { apiKeys?: ApiKeyView[] } {
+): {
+  readonly modelAccess?: ModelAccessProviderView;
+  readonly credential: ReturnType<typeof credentialViewFields> & { apiKeys?: ApiKeyView[] };
+} {
   const providerId = `${CUSTOM_PROVIDER_ID_PREFIX}${providerKey}`;
+  if (isModelAccessProvider(provider)) {
+    return {
+      modelAccess: modelAccessProviderView(
+        provider,
+        safeModelAccessBinding(providerKey, viewOptions),
+      ),
+      credential: { hasApiKey: false },
+    };
+  }
   const keys = isApiKeyProvider(provider) ? readApiKeys(provider) : [];
   if (keys.length > 0) {
     const pool = viewOptions.byokKeyPool ?? sharedByokKeyPool();
     const first = keys.find((key) => key.enabled);
     return {
-      ...credentialViewFields(first ? { apiKey: first.key } : undefined, providerId),
-      apiKeys: keys.map((key) => apiKeyView(pool, providerKey, key)),
+      credential: {
+        // The first enabled key is the one `maskedApiKey` always meant.
+        ...credentialViewFields(first ? { apiKey: first.key } : undefined, providerId),
+        apiKeys: keys.map((key) => apiKeyView(pool, providerKey, key)),
+      },
     };
   }
-  return credentialViewFields(provider.options, providerId);
+  return { credential: credentialViewFields(provider.options, providerId) };
 }
 
 function apiKeyView(pool: ByokKeyPool, providerKey: string, key: StoredApiKey): ApiKeyView {
@@ -207,6 +229,17 @@ function apiKeyView(pool: ByokKeyPool, providerKey: string, key: StoredApiKey): 
     ...(rest ? { rest } : {}),
     ...(lastProbe ? { lastProbe } : {}),
   };
+}
+
+function safeModelAccessBinding(
+  providerKey: string,
+  viewOptions: CustomProviderViewOptions,
+): ModelAccessBindingFacts | undefined {
+  try {
+    return viewOptions.modelAccessBinding?.(providerKey);
+  } catch {
+    return undefined;
+  }
 }
 
 function providerModelEntries(

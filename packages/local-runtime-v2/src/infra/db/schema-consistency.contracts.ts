@@ -2,6 +2,40 @@ import { MINIAPP_STATE_TABLE_METADATA } from './schema/miniapp.js';
 import { MESSAGE_SEARCH_TABLE_METADATA } from './schema/message-search.js';
 
 export const EXPECTED_TABLES = {
+  local_runtime_external_harness_bindings: [
+    'session_id',
+    'plugin_id',
+    'harness_id',
+    'driver_kind',
+    'pinned_driver_version',
+    'external_thread_id',
+    'target_ref',
+    'capabilities_json',
+    'created_at_ms',
+    'updated_at_ms',
+    'assistant_label',
+  ],
+  local_runtime_external_dispatch_ledger: [
+    'dispatch_id',
+    'session_id',
+    'turn_id',
+    'plugin_id',
+    'dispatch_phase',
+    'external_ref',
+    'external_prompt_hash',
+    'attachments_json',
+    'result_text',
+    'error_code',
+    'created_at_ms',
+    'updated_at_ms',
+  ],
+  local_runtime_external_wait_rounds: [
+    'turn_id',
+    'dispatch_id',
+    'result_length',
+    'dispatch_phase',
+    'error_code',
+  ],
   local_runtime_miniapp_creations: [
     'account_id',
     'deployment',

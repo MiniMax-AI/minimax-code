@@ -4,7 +4,6 @@ import type {
   QueueUpdateInput,
   QueueItem,
 } from './contract.js';
-import { queueRoutingFingerprint } from '../routing.js';
 import { isQueueMessageInput, isQueueMessageSource, isQueueImmediateSendBatch } from './codec.js';
 
 export function validEnqueue(input: QueueEnqueueInput): boolean {
@@ -55,9 +54,6 @@ export function completePermutation(items: readonly QueueItem[], ids: readonly s
     new Set(ids).size === ids.length &&
     ids.every((id) => items.some((item) => item.itemId === id))
   );
-}
-export function routingFingerprint(item: QueueItem): string {
-  return queueRoutingFingerprint(item);
 }
 function emptyMessage(message: QueueItem['message']): boolean {
   return message.content.length === 0 && message.attachments.length === 0;

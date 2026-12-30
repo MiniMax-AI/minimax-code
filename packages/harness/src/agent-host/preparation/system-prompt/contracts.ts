@@ -120,6 +120,11 @@ export interface SystemPromptMemoryFacts {
   readonly userProfile?: string;
   /** Host guidance shown after the profile's `---` rule. */
   readonly userProfileGuidance: string;
+  /**
+   * Host 读到的记忆版本（配置里的真实选择）。只有显式 V2 才把资料放进整个共享预算；
+   * 缺失按 V1 处理——V1 读空或记忆关闭同样会交出空数组，不能从空数据反推版本。
+   */
+  readonly memoryV2?: boolean;
   /** Readable Agent memory directories; empty when Agent recall is off. */
   readonly agents: readonly SystemPromptAgentMemory[];
   /** Today first, one entry per day back to seven days ago; absent when unread. */

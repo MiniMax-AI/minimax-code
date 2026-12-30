@@ -130,6 +130,44 @@ describe('host capability inventory', () => {
     // The grant fact alone changes nothing where the Host does not ask for the tools.
     expect(input([tool('read')], false, true).reminder).toBe(ordinary.reminder);
   });
+
+  it('answers a Browser Use reference with the task delegation line where operator tools are blocked', () => {
+    const mention = '[@浏览器操控](plugin://browser-use%40official) 打开这个网页';
+    const input = (operatorToolsBlocked: boolean) =>
+      mergeAgentHostTurnCapabilities({
+        ...baseInput(mention),
+        tools: [tool('read')],
+        ...(operatorToolsBlocked ? { operatorToolsBlocked: true } : {}),
+        effectivePluginSkills: [
+          { pluginName: 'browser-use', name: 'browser-use:control-in-app-browser' },
+        ],
+        capabilities: view({
+          plugins: [{ name: 'browser-use', source: 'official', appProviders: [] }],
+          hostBindings: [
+            {
+              pluginName: 'browser-use',
+              packageDigest: 'sha256:browser-use',
+              bindingId: 'browser.use',
+              logicalToolName: 'browser',
+              hostCapability: { id: 'browser.use', version: 1 },
+              toolRef: 'browser',
+              requiredSkillRuntimeNames: ['control-in-app-browser'],
+              allowedSurfaces: ['interactive'],
+            },
+          ],
+        }),
+      });
+    const blocked = input(true);
+    expect(blocked.reminder).toContain('you cannot operate the browser yourself');
+    expect(blocked.reminder).toContain('a task has the in-app Browser by default');
+    expect(blocked.reminder).toContain('needs no grant from the user');
+    expect(blocked.reminder).not.toContain('<selected-plugin name="browser-use"');
+    expect(blocked.reminder).not.toContain('is unavailable for this turn');
+    // Every other Session keeps the capability list its Skill alone earned.
+    const ordinary = input(false);
+    expect(ordinary.reminder).toContain('<selected-plugin name="browser-use"');
+    expect(ordinary.reminder).not.toContain('you cannot operate the browser yourself');
+  });
 });
 
 describe('MCP naming in the final Plugin catalog', () => {
@@ -683,6 +721,22 @@ describe('Plugin Agent roster reminder', () => {
     expect(roster.indexOf('`alpha:review`')).toBeLessThan(roster.indexOf('`zeta:writer`'));
     expect(roster).toContain('- `zeta:writer`: Writes &lt;docs&gt; and notes');
     expect(roster).toContain(`- \`alpha:review\`: ${'x'.repeat(199)}…`);
+  });
+
+  it('exposes the roster beside the reminder, and none when an override leaves it out', () => {
+    const input = {
+      ...baseInput('inspect'),
+      tools: [tool('read'), tool('task')],
+      capabilities: view({ agents: [agent('demo:review', 'Review')] }),
+    };
+    const result = mergeAgentHostTurnCapabilities(input);
+
+    expect(result.pluginAgentRoster).toContain('<plugin-agents>');
+    expect(result.reminder).toContain(result.pluginAgentRoster);
+
+    const off = mergeAgentHostTurnCapabilities({ ...input, pluginAgentRoster: false });
+    expect(off.pluginAgentRoster).toBeUndefined();
+    expect(off.reminder ?? '').not.toContain('<plugin-agents>');
   });
 
   it('omits the roster when this Turn cannot call task', () => {

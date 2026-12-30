@@ -60,6 +60,12 @@ export interface McpOAuthBinding {
    * connections without waiting for a credential change.
    */
   connectionFingerprint?: string;
+  /**
+   * Live eligibility guard for repository-owned project `.mcp.json` servers. Checked before
+   * registering an attempt, exchanging an authorization code, or committing tokens so same- or
+   * cross-process approval revocations and `.mcp.json` edits invalidate in-flight OAuth flows.
+   */
+  canAuthorize?: () => Promise<boolean>;
 }
 
 export interface McpAuthStateView {
@@ -132,6 +138,12 @@ export interface McpOAuthService {
   onStateChanged(listener: McpAuthStateListener): () => void;
   /** Lifecycle cleanup of every stored record whose namespace equals `namespace` (plugin uninstall). */
   deleteNamespace(namespace: string): Promise<void>;
+  /** Cancels in-flight interactive attempts matching `namespace` (and optional `serverName`). */
+  cancelAttempts?(filter: {
+    namespace: string;
+    serverName?: string;
+    onlyUnauthorized?: boolean;
+  }): Promise<number>;
   close(): Promise<void>;
 }
 
@@ -147,7 +159,7 @@ export interface McpOAuthServiceDeps {
 }
 
 export const MCP_OAUTH_CIMD_CLIENT_ID =
-  'https://agent.minimax.io/minimax-code/oauth/mcp-client.json';
+  'https://code.minimax.io/minimax-code/oauth/mcp-client-code.json';
 
 export type McpOAuthErrorCode =
   | 'MCP_AUTH_REQUIRED'

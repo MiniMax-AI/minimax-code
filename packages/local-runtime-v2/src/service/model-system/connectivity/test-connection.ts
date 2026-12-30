@@ -286,7 +286,7 @@ async function geminiProbeThinkingConfig(
   target: ModelConnectionTestTarget,
 ): Promise<GoogleThinkingConfig | undefined> {
   const thinking = resolveModelThinkingProtocol(target.api, target.effort, target.modelId);
-  if (!thinking) return undefined;
+  if (!thinking || thinking.providerDefault) return undefined;
   const enabled = thinking.enabled !== false;
   const model: Model<'google-generative-ai'> = {
     id: target.modelId,

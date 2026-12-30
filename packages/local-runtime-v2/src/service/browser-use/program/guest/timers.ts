@@ -7,10 +7,11 @@ import type { QuickJSContext, QuickJSDeferredPromise } from 'quickjs-emscripten'
  */
 
 /**
- * Longest single setTimeout/sleep, the same order as the longest Browser
- * wait. The program wall clock still bounds the sum.
+ * Longest single setTimeout/sleep, matching the single-op max timeout and
+ * default program timeout (2 minutes). Delays above it fail immediately with
+ * Wait guidance; the program's own input.timeout still bounds the run.
  */
-const GUEST_TIMER_MAX_DELAY_MS = 30_000;
+const GUEST_TIMER_MAX_DELAY_MS = 120_000;
 
 /** setTimeout/sleep waits in flight: the Node timer and the guest promise it settles. */
 export type HostSleeps = Map<NodeJS.Timeout, QuickJSDeferredPromise>;

@@ -31,38 +31,49 @@ export function sandboxChangedFields(
 ): readonly string[] {
   const changed: string[] = [];
   if (previous.enabled !== next.enabled) changed.push('enabled');
-  if (previous.filesystem.policy.mode !== next.filesystem.policy.mode) {
-    changed.push('filesystem.policy.mode');
-  }
-  if (!sameStrings(previous.filesystem.denyRead, next.filesystem.denyRead)) {
-    changed.push('filesystem.denyRead');
-  }
-  if (!sameStrings(previous.filesystem.denyWrite, next.filesystem.denyWrite)) {
-    changed.push('filesystem.denyWrite');
-  }
-  if (previous.network.policy.mode !== next.network.policy.mode) {
-    changed.push('network.policy.mode');
-  }
-  if (!sameStrings(previous.network.deniedDomains, next.network.deniedDomains)) {
-    changed.push('network.deniedDomains');
-  }
+  pushFilesystemChangedFields(changed, previous.filesystem, next.filesystem);
+  pushNetworkChangedFields(changed, previous.network, next.network);
   if (previous.localAccess !== next.localAccess) changed.push('localAccess');
   return changed;
 }
 
+function pushFilesystemChangedFields(
+  changed: string[],
+  previous: SandboxConfig['filesystem'],
+  next: SandboxConfig['filesystem'],
+): void {
+  if (previous.policy.mode !== next.policy.mode) changed.push('filesystem.policy.mode');
+  if (!sameStrings(previous.denyRead, next.denyRead)) changed.push('filesystem.denyRead');
+  if (!sameStrings(previous.denyWrite, next.denyWrite)) changed.push('filesystem.denyWrite');
+  if ((previous.allowGitConfig ?? true) !== (next.allowGitConfig ?? true)) {
+    changed.push('filesystem.allowGitConfig');
+  }
+}
+
+function pushNetworkChangedFields(
+  changed: string[],
+  previous: SandboxConfig['network'],
+  next: SandboxConfig['network'],
+): void {
+  if (previous.policy.mode !== next.policy.mode) changed.push('network.policy.mode');
+  if (!sameStrings(previous.deniedDomains, next.deniedDomains)) {
+    changed.push('network.deniedDomains');
+  }
+}
+
+const NEXT_INVOCATION_FIELDS = new Set([
+  'enabled',
+  'filesystem.policy.mode',
+  'filesystem.denyRead',
+  'filesystem.denyWrite',
+  'filesystem.allowGitConfig',
+]);
+
 export function activationForChangedFields(changedFields: readonly string[]): SandboxActivation {
-  if (
-    changedFields.some(
-      (field) =>
-        field === 'enabled' ||
-        field === 'filesystem.policy.mode' ||
-        field === 'filesystem.denyRead' ||
-        field === 'filesystem.denyWrite',
-    )
-  ) {
+  if (changedFields.some((field) => NEXT_INVOCATION_FIELDS.has(field))) {
     return 'applied-next-invocation';
   }
-  if (changedFields.some((field) => field === 'localAccess')) {
+  if (changedFields.includes('localAccess')) {
     return 'applied-at-wrap';
   }
   return 'applied-live-global';

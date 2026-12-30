@@ -109,6 +109,34 @@ export function normalizeAssetPathKey(path: string): string {
     : withoutTrailingSlash;
 }
 
+const WINDOWS_ABSOLUTE = /^(?:[a-zA-Z]:[\\/]|\\\\|\/\/)/u;
+
+// Interpret the executor's file URI without assuming the coordinator's operating system.
+export function fileReferencePath(value: string): string {
+  if (!/^file:\/\//iu.test(value)) return value;
+  try {
+    const { hostname, pathname } = new URL(value);
+    if (/%(?:2f|5c)/iu.test(pathname)) return value;
+    const path = decodeURIComponent(pathname);
+    return hostname ? `//${hostname}${path}` : path.replace(/^\/(?=[a-z]:\/)/iu, '');
+  } catch {
+    return value;
+  }
+}
+
+/** The coordinator and the renderer must compare deliveries in the task's workspace, never by basename. */
+export function workspaceAssetPathKey(path: string, workspaceDir?: string | null): string {
+  const value = fileReferencePath(path.trim());
+  if (isHttpUrl(value)) return value.replace(/\/+$/u, '');
+  if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value) || /^(?:data|blob):/iu.test(value)) return value;
+  const root = workspaceDir?.replace(/[\\/]+$/u, '');
+  const relative =
+    !value.startsWith('/') && !value.startsWith('~/') && !WINDOWS_ABSOLUTE.test(value);
+  const absolute = workspaceDir && relative ? `${root}/${value}` : value;
+  const key = normalizeAssetPathKey(absolute).replace(/\/(?:\.\/)+/gu, '/');
+  return WINDOWS_ABSOLUTE.test(absolute) ? key.toLowerCase() : key;
+}
+
 /** Remote URLs, virtual URLs, and app API paths never enter the workspace. */
 export function shouldSkipAssetPath(path: string): boolean {
   const trimmed = path.trim();

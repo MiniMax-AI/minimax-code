@@ -6,9 +6,9 @@ The parts of the Browser Skill read on demand: long examples and rarely needed d
 
 Use `kind: "console"` only to diagnose the active Browser tab's current top-level page load. This
 query kind is available by default whenever the Browser tool is available; it needs no developer
-mode or experimental flag. Diagnostics reach the conversation only when this query is called. The query returns a bounded list of the newest
-`console.*` calls and uncaught exceptions, including safe argument summaries and source locations
-when Chromium provides them:
+mode or experimental flag. Diagnostics reach the conversation only when this query is called. The
+query returns a bounded list of the newest `console.*` calls and uncaught exceptions, including safe
+argument summaries and source locations when Chromium provides them:
 
 ```text
 browser({ action: "query", input: { kind: "console", levels: ["warn", "error"], filter: "TypeError", limit: 50 } })
@@ -67,7 +67,8 @@ incomplete Page/Network initialization once; remaining failure returns
 `kind: "network"` ends when a request whose sanitized URL contains `filter` has finished (loaded,
 HTTP error, or failed) and returns that `entry` with `lastSequence`. A matching request that already
 finished counts at once; to wait for a new one, pass a `lastSequence` saved before the action as
-`afterSequence`. On `ACTION_TIMEOUT`, `pendingMatches` says whether a matching request is still loading.
+`afterSequence`. On `ACTION_TIMEOUT`, `pendingMatches` says whether a matching request is still
+loading.
 
 ## Local Webpage Debugging
 
@@ -87,6 +88,30 @@ and `confidence` as the post-hover evidence. A `high` or `medium` result whose n
 intended action is sufficient to select that same ref; a `low` result is diagnostic only and does
 not authorize a click. If hover still yields no matching semantic name, use one screenshot for
 visual evidence or stop and ask the user instead of trying adjacent coordinates.
+
+## Element Lines
+
+`inspect` and `query` with `kind: "semantic"` list the page in `elements`, one line per element in
+document order:
+
+```text
+<ref> <role> <name> [state] [state]
+browser-element:<n>-<id> link Sign in [href=/account/login]
+browser-element:<n>-<id> textbox Email [value=ada@example.com]
+```
+
+The lines above show the shape, not usable refs. States: `value=`, `selected`, `checked`,
+`unchecked`, `expanded`, `disabled`, `required` and other control states, `type=` (an input that is
+not text), `href=` (where a link goes: a path on the page's own site, to be joined to the result's
+`url` for `navigate`, or a whole address), `frame=` (in a different frame from most of the page's
+elements), `not-actionable` (Chromium does not treat it as interactable), `offscreen` (its box lies
+outside the area the page scrolls through, such as an item of a closed drawer: open what holds it
+before acting on it) and `no-pointer` (its coordinates are unavailable: `click`, `double_click`,
+`triple_click`, `hover`, `drag`, `check` and `uncheck` are not safe on it, while `fill`, `type`,
+`select_option`, `paste` and `upload_files` may still use the ref). A line without a ref (a heading,
+a column header) is context. `omittedElements` counts elements left out because they say nothing or
+only repeat a neighbour; their refs stay valid. Coordinates are not listed: take them from a
+`screenshot` when a target is not a DOM element.
 
 ## Scroll Results
 
@@ -110,16 +135,16 @@ For `scroll`, treat the returned `effect` as the authoritative postcondition:
 
 Compact Browser actions never accept ElementMap `index` or editable-query ordinals. Use the opaque
 `ref` returned by the latest `inspect` or `query`. For `click`, `double_click`, `triple_click`,
-`hover`, and drag endpoints, `ref` or `selector` means the center of that DOM element. Use `position: { x, y }` only
-for a precise non-DOM target such as a canvas square, map point, or drawing surface; its values are
-absolute CSS pixels in the main Frame's current viewport. A direct call's `inspect` lists no
-coordinates: take the point from a `screenshot`. Inside `run_code`, the element records in
-`r.data.result.elements` can carry a `rect` in that same coordinate space, equivalent to the
-main-Frame `getBoundingClientRect()`: derive the point from the latest `rect` and the target's
-geometry, for example `x = rect.x + columnCenter` and `y = rect.y + rowCenter`. If a child-Frame element has no `rect`,
-its coordinates could not be mapped reliably; use its opaque `ref` for element-center actions and do
-not guess a `position`. `normalized_position` remains a legacy whole-viewport fallback when no
-stable element or absolute position is available.
+`hover`, and drag endpoints, `ref` or `selector` means the center of that DOM element. Use
+`position: { x, y }` only for a precise non-DOM target such as a canvas square, map point, or
+drawing surface; its values are absolute CSS pixels in the main Frame's current viewport. A direct
+call's `inspect` lists no coordinates: take the point from a `screenshot`. Inside `run_code`, the
+element records in `r.data.result.elements` can carry a `rect` in that same coordinate space,
+equivalent to the main-Frame `getBoundingClientRect()`: derive the point from the latest `rect` and
+the target's geometry, for example `x = rect.x + columnCenter` and `y = rect.y + rowCenter`. If a
+child-Frame element has no `rect`, its coordinates could not be mapped reliably; use its opaque
+`ref` for element-center actions and do not guess a `position`. `normalized_position` remains a
+legacy whole-viewport fallback when no stable element or absolute position is available.
 
 Do not combine `ref` or `selector` with `position` or `normalized_position`, and do not combine
 `position` with `normalized_position`; ambiguous targets fail validation instead of silently
@@ -128,25 +153,66 @@ choosing one. Every element action (`click`, `double_click`, `triple_click`, `ho
 `position`, or `normalized_position`; prefer the latest opaque ref. `scroll` takes the same locator
 fields directly inside `input` together with `direction` and `distance`; only `drag` nests its two
 endpoints as `source` and `target`, so never wrap a scroll or other single-target locator in a
-`target` object. With a coordinate locator,
-`fill`/`type` click the point and type into the focused field, and `check`/`uncheck`/
-`select_option` act on the checkbox, radio, or select under the point (a point on its label also
-resolves to the control). Use `triple_click` to select a whole line or field of text. `paste` and `upload_files` require an opaque ref from
-the latest inspect/query. Compact `paste` is available only when the active provider advertises it
-and requires explicit non-empty plain text:
+`target` object. With a coordinate locator, `fill`/`type` click the point and type into the focused
+field, and `check`/`uncheck`/ `select_option` act on the checkbox, radio, or select under the point
+(a point on its label also resolves to the control). Use `triple_click` to select a whole line or
+field of text. `paste` and `upload_files` require an opaque ref from the latest inspect/query.
+Compact `paste` is available only when the active provider advertises it and requires explicit
+non-empty plain text:
 `browser({ action: "paste", input: { ref: "<opaque-ref>", text: "<plain-text>" } })`. Do not omit
 `text` to read ambient OS clipboard contents, and do not pass legacy `html` or `waitMs` fields. The
-TUI headless provider keeps clipboard state isolated to the logical Browser session. `fill` always clears before entering text,
-so do not pass a `clear` field to `fill`; use `type` with `clear: true` only when per-key typing
-behavior is required.
+TUI headless provider keeps clipboard state isolated to the logical Browser session. `fill` always
+clears before entering text, so do not pass a `clear` field to `fill`; use `type` with `clear: true`
+only when per-key typing behavior is required.
+
+## Single-Step Inputs On A Browser Program Turn
+
+Every single-step input, flat in `input`; `observe` goes beside `input`, never inside it:
+
+- `navigate`, `open_tab`: `{ url }` (absolute HTTP(S)). `inspect`, `list_tabs`, `back`, `forward`,
+  `reload`: `{}`. `select_tab`, `close_tab`: `{ tabId }`. `mark_tab`:
+  `{ tabId, retention: "deliverable" | "carryover" }`.
+- `click`, `double_click`, `triple_click`, `hover`, `check`, `uncheck`: `{ ref }`. `fill`, `type`:
+  `{ ref, text }` (`fill` clears first). `select_option`: `{ ref, values: ["<value or label>"] }`.
+  `press_key`: `{ key }`. `scroll`: `{ ref, direction, distance }`. Element actions take exactly one
+  of `ref`, `selector`, `position` or `normalized_position`; prefer the latest ref. Only `drag`
+  nests: `{ source: { ref }, target: { ref } }`. `paste`: `{ ref, text }` (plain text, never the
+  host clipboard). `upload_files`: `{ ref, paths }`.
+- `query` always names a kind: `{ kind: "text", selector, maxChars }`, `{ kind: "dom", selector }`
+  (`all: true` for every match),
+  `{ kind: "rows", selector: "table tbody tr", fields: { sku: "td.sku", link: "a@href", row: "text" } }`,
+  `{ kind: "semantic", text }` (the refs of an exact visible identifier), `{ kind: "editable" }`,
+  `"console"` or `"network"` (diagnosis of the current page load).
+- `wait`: `{ kind: "selector", selector }`, `{ kind: "text", text }`, `{ kind: "url", url }`,
+  `{ kind: "load" }`, `{ kind: "network", filter: "/api/orders" }` or
+  `{ kind: "timeout", timeout }`. `screenshot`: `{}` (viewport) or `{ scope: "fullPage" }`.
+  `handle_js_dialog`: `{ dialogId, action: "accept" | "dismiss", promptText }`. The provider may
+  offer fewer actions.
+
+Tab single steps follow Pages And Control (`open_tab` is `browser.newPage`, `select_tab`
+`bringToFront`, `close_tab` `page.close()`, `mark_tab` `page.keep()`, `show_tab` `page.show()`,
+`list_tabs` `browser.tabs()`, `back` `page.goBack()`). A new turn has no controlled tab: a
+single-step write returns `TAB_NOT_CONTROLLED` until `open_tab` or `select_tab`. `navigate` replaces
+the controlled tab's page; `open_tab` is for a requested new tab or a page that must stay. Leave a
+tab a click opened with `close_tab`, then `select_tab` its `previousTabId`.
+
+## Single-Step Results
+
+- `effect.verified: false` on a `click`: the input was dispatched, nothing confirmed the effect.
+  After a navigation (`navigation.detected: true`) every earlier ref is invalid.
+- A submit reports `navigation.httpStatus`. A commit that times out, resets or ends unclearly
+  returns `uncertainWrite`: read the page before anything else.
+- Writing the same target again before a read returns `writeRetryWarning` or
+  `UNVERIFIED_WRITE_RETRY`; pass `confirmRetry: true` only to repeat it on purpose.
+- A post-action visual is `visualObservation.available: true`, at most four per turn.
 
 ## run_script page scripts (not used on a Browser program turn)
 
 The input is an async function body, either inline `code` or a saved active-workspace `.js` `path`
-(exactly one), with an optional `timeout` (1000-120000 ms, default 30000). The script body runs in an
-isolated worker with no Node.js APIs, filesystem, network or `require`; `page.evaluate` runs inside
-the page with its globals and the user's login on that site; while it runs, requests to another site
-are blocked. In scope:
+(exactly one), with an optional `timeout` (1000-120000 ms, default 30000). The script body runs in
+an isolated worker with no Node.js APIs, filesystem, network or `require`; `page.evaluate` runs
+inside the page with its globals and the user's login on that site; while it runs, requests to
+another site are blocked. In scope:
 
 - `page.keyboard.down/up/press/type` and `page.mouse.move/down/up/click/wheel`: real input to the
   page. Keys accept `KeyW`, `ArrowUp`, `Shift`, `Enter` style names; clicks made while a modifier is
@@ -179,12 +245,12 @@ return { mismatches: state };
 Evidence rules:
 
 - Drive the behavior under test with `page.keyboard` and `page.mouse`. Use `page.evaluate` to read
-  state or arrange a precondition, never to perform the action being verified. The result lists every
-  `page.evaluate` call site in `pageEvaluate`; report a conclusion as input-verified only when the
-  asserted behavior came from real input.
-- Every key and mouse button still held when the script returns, throws, times out or is cancelled is
-  released automatically and listed in `input.autoReleased`. Treat a non-empty list as a script bug
-  to fix, not as a verified release.
+  state or arrange a precondition, never to perform the action being verified. The result lists
+  every `page.evaluate` call site in `pageEvaluate`; report a conclusion as input-verified only when
+  the asserted behavior came from real input.
+- Every key and mouse button still held when the script returns, throws, times out or is cancelled
+  is released automatically and listed in `input.autoReleased`. Treat a non-empty list as a script
+  bug to fix, not as a verified release.
 - A failure returns `code`, `error.message` and `error.location` (script line and column) plus one
   failure screenshot. Fix the script or the page and rerun; do not retry an unchanged script.
 - Refs from earlier `inspect` calls are invalid after `run_script`; inspect again before a ref

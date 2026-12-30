@@ -1,4 +1,5 @@
 import { AuthStorage } from '@earendil-works/pi-coding-agent/auth-storage';
+import { logger } from '@mavis/shared/local-runtime-logging';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -916,5 +917,182 @@ describe('Codex device-code login', () => {
     const retry = await manager.startLogin({ method: 'device_code' });
     manager.cancelLogin(retry.loginId!);
     vi.useRealTimers();
+  });
+});
+
+describe('CodexOAuthManager diagnostics, port failure, and unhandled rejection guard', () => {
+  it('passes requireLocalCallback in browser mode and fails fast when port 1455 is occupied', async () => {
+    const config = createConfig(true);
+    let capturedRequireLocalCallback: boolean | undefined;
+    const manager = new CodexOAuthManager({
+      configGetter: () => config,
+      updateByokConfig: createUpdater(config),
+      authStorageFactory: () => ({
+        getCredentials: async () => undefined,
+        hasOAuth: () => false,
+        removeOAuth: vi.fn(),
+        login: vi.fn(async (_provider, callbacks) => {
+          capturedRequireLocalCallback = callbacks.requireLocalCallback;
+          throw Object.assign(
+            new Error('listen EADDRINUSE: address already in use 127.0.0.1:1455'),
+            {
+              code: 'EADDRINUSE',
+            },
+          );
+        }),
+      }),
+      catalogGetter: async () => codexCatalog(),
+    });
+
+    await expect(manager.startLogin({ method: 'browser' })).rejects.toMatchObject({
+      code: 'OAUTH_LOGIN_FAILED',
+      message: 'Codex OAuth callback port 1455 is already in use.',
+    });
+    expect(capturedRequireLocalCallback).toBe(true);
+    expect(manager.getStatus()).toEqual({
+      state: 'failed',
+      providerId: 'openai-codex',
+      error: 'Codex OAuth callback port 1455 is already in use.',
+    });
+  });
+
+  it.each([
+    [
+      'timeout',
+      Object.assign(new Error('The operation was aborted due to timeout'), {
+        name: 'TimeoutError',
+      }),
+      'Codex OAuth token exchange timed out after 30s. Check your network or proxy and try again.',
+      'token_exchange_timeout',
+    ],
+    [
+      'network error',
+      new TypeError('fetch failed', {
+        cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), {
+          code: 'ECONNREFUSED',
+        }),
+      }),
+      'Failed to connect to OpenAI authentication service. Check your network or proxy settings and try again.',
+      'network_error',
+    ],
+    [
+      'HTTP 400',
+      new Error(
+        'OpenAI Codex token exchange failed (400): {"error":"invalid_grant","code":"SECRET_CODE_VALUE","code_verifier":"SECRET_VERIFIER","refresh_token":"SECRET_RT"}',
+      ),
+      'OpenAI authentication rejected the token request (HTTP 400). Start login again.',
+      'auth_http_4xx',
+    ],
+    [
+      'HTTP 503',
+      new Error('OpenAI Codex token exchange failed (503): upstream unavailable'),
+      'OpenAI authentication service is temporarily unavailable (HTTP 503). Try again later.',
+      'auth_http_5xx',
+    ],
+  ])(
+    'classifies %s and logs redacted structured diagnostics without leaking secrets',
+    async (_label, failureError, expectedMessage, expectedCategory) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+      const config = createConfig(true);
+      const manager = new CodexOAuthManager({
+        configGetter: () => config,
+        updateByokConfig: createUpdater(config),
+        authStorageFactory: () => ({
+          getCredentials: async () => undefined,
+          hasOAuth: () => false,
+          removeOAuth: vi.fn(),
+          login: vi.fn(async (_provider, callbacks) => {
+            expect(callbacks.requireLocalCallback).toBe(true);
+            throw failureError;
+          }),
+        }),
+        catalogGetter: async () => codexCatalog(),
+      });
+
+      await expect(manager.startLogin()).rejects.toMatchObject({
+        code: 'OAUTH_LOGIN_FAILED',
+        message: expectedMessage,
+      });
+      expect(manager.getStatus()).toEqual({
+        state: 'failed',
+        providerId: 'openai-codex',
+        error: expectedMessage,
+      });
+
+      const logged = JSON.stringify([...warnSpy.mock.calls, ...infoSpy.mock.calls]);
+      expect(logged).toContain(expectedCategory);
+      expect(logged).not.toContain('SECRET_CODE_VALUE');
+      expect(logged).not.toContain('SECRET_VERIFIER');
+      expect(logged).not.toContain('SECRET_RT');
+    },
+  );
+
+  it('does not emit unhandledRejection when background completion fails after startLogin resolves', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const config = createConfig(true);
+      let triggerFailure!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        triggerFailure = resolve;
+      });
+      const manager = new CodexOAuthManager({
+        configGetter: () => config,
+        updateByokConfig: createUpdater(config),
+        authStorageFactory: () => ({
+          getCredentials: async () => undefined,
+          hasOAuth: () => false,
+          removeOAuth: vi.fn(),
+          login: vi.fn(async (_provider, callbacks) => {
+            callbacks.onAuth({ url: 'https://auth.openai.test/authorize?code=SECRET_Q' });
+            await gate;
+            throw new Error('OpenAI Codex token exchange failed (502): bad gateway');
+          }),
+        }),
+        catalogGetter: async () => codexCatalog(),
+      });
+
+      const started = await manager.startLogin();
+      expect(started.state).toBe('pending');
+      triggerFailure();
+      await waitFor(() =>
+        expect(manager.getStatus()).toEqual({
+          state: 'failed',
+          providerId: 'openai-codex',
+          error:
+            'OpenAI authentication service is temporarily unavailable (HTTP 502). Try again later.',
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('allows cancelling the active login without passing loginId', async () => {
+    const config = createConfig(true);
+    const completion = deferred();
+    const manager = new CodexOAuthManager({
+      configGetter: () => config,
+      updateByokConfig: createUpdater(config),
+      authStorageFactory: () => ({
+        getCredentials: async () => undefined,
+        hasOAuth: () => false,
+        removeOAuth: vi.fn(),
+        login: vi.fn(async (_provider, callbacks) => {
+          callbacks.onAuth({ url: 'https://auth.openai.test/authorize' });
+          await completion.promise;
+        }),
+      }),
+      catalogGetter: async () => codexCatalog(),
+    });
+
+    await manager.startLogin();
+    expect(manager.getStatus().state).toBe('pending');
+    expect(manager.cancelLogin()).toEqual({ state: 'disconnected', providerId: 'openai-codex' });
+    completion.resolve();
   });
 });

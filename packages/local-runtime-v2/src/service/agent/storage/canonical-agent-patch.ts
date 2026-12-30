@@ -63,6 +63,7 @@ function immutableBuiltinDocumentSource(content: string): {
   const frontmatter = { ...source.frontmatter };
   delete frontmatter.model;
   delete frontmatter.effort;
+  delete frontmatter.modelMode;
 
   const mavis = frontmatter['x-mavis'];
   if (mavis && typeof mavis === 'object' && !Array.isArray(mavis)) {
@@ -115,6 +116,51 @@ export function patchCanonicalMarkdown(
   ].join('');
   parseCanonicalAgentMarkdown(rendered, routeName);
   return rendered;
+}
+
+/**
+ * Removes one top-level frontmatter key from an otherwise untouched document.
+ *
+ * Comments, unknown keys and the prompt body keep their bytes; only the named
+ * key disappears. Returns `undefined` when the key is absent or the document
+ * cannot be parsed, so the caller keeps its own fail-closed path instead of
+ * writing a guess.
+ */
+export function removeCanonicalFrontmatterField(raw: string, field: string): string | undefined {
+  // A BOM is part of the canonical bytes but not a YAML token.
+  const prefix = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const source = prefix ? raw.slice(1) : raw;
+  let split: ReturnType<typeof splitCanonicalFrontmatterForPatch>;
+  try {
+    split = splitCanonicalFrontmatterForPatch(source);
+  } catch {
+    return undefined;
+  }
+  let document: ReturnType<typeof yaml.parseDocument>;
+  try {
+    document = yaml.parseDocument(split.frontmatter, {
+      prettyErrors: false,
+      uniqueKeys: true,
+    });
+  } catch {
+    return undefined;
+  }
+  if (document.errors.length > 0 || !yaml.isMap(document.contents)) return undefined;
+  if (!document.has(field)) return undefined;
+  document.delete(field);
+  let frontmatter: string;
+  try {
+    frontmatter = document.toString().trimEnd();
+  } catch {
+    return undefined;
+  }
+  return [
+    prefix,
+    `---${split.lineEnding}`,
+    frontmatter,
+    `${split.lineEnding}---${split.closingLineEnding}`,
+    split.suffix,
+  ].join('');
 }
 
 /** Rebinds a valid Custom document after its on-disk owner directory moves. */

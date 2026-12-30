@@ -9,6 +9,7 @@ import type {
   TurnWakeReason,
 } from '../preparation/contracts.js';
 import type { AgentHostTurnOutcome } from '../runner/contracts.js';
+import type { TurnSafetyWithdrawal } from '../runner/gateway/safety-withdrawal.js';
 
 export interface AgentEventContext {
   readonly sessionId: string;
@@ -42,6 +43,13 @@ export interface AgentTurnObservedContent {
   toolCall(toolCallId: string): ToolCallContentAccessor | undefined;
 }
 
+export type AgentRuntimeEventAttachment =
+  | AgentTurnObservedContent
+  | {
+      readonly content?: AgentTurnObservedContent;
+      readonly safetyWithdrawal?: TurnSafetyWithdrawal;
+    };
+
 export type AgentEventResult =
   | { readonly terminal: false }
   | {
@@ -55,7 +63,7 @@ export interface AgentEventDelivery {
     context: AgentEventContext,
     event: RuntimeEvent,
     signal?: AbortSignal,
-    content?: AgentTurnObservedContent,
+    attachment?: AgentRuntimeEventAttachment,
   ): Promise<AgentEventResult>;
   handleHistoryCommitted(context: AgentEventContext, change: CommittedHistoryChange): Promise<void>;
 }

@@ -13,7 +13,9 @@ export const questionnaireRequests = sqliteTable('questionnaire_requests', {
   requestJson: text('request_json').notNull(),
   status: text('status').notNull(),
   createdAt: integer('created_at').notNull(),
+  replyPayload: text('reply_payload'),
   injectedAt: integer('injected_at'),
+  dismissedAt: integer('dismissed_at'),
   /**
    * v1 migration 36 (AskUser v2). NULL = legacy questionnaire; 'sync'/'async'
    * rows never gate Plan entry or Plan cards, so v2 read models filter on it.

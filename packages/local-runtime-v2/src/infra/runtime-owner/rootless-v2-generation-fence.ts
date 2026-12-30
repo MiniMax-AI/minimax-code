@@ -1,4 +1,4 @@
-import { type Dirent } from 'node:fs';
+import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { chmod, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
@@ -6,7 +6,11 @@ import lockfile from 'proper-lockfile';
 
 import { logger } from '../logging/index.js';
 
-import { readProcessStartToken, type ProcessStartProbe } from './process-start-time.js';
+import {
+  readProcessStartToken,
+  readProcessStartTokenSync,
+  type ProcessStartProbe,
+} from './process-start-time.js';
 import {
   codedError,
   errorCode,
@@ -184,13 +188,64 @@ function ownersActiveError(verdict: LeaseVerdict, dataDir: string): Error {
   });
 }
 
-async function inspectLease(
-  leasePath: string,
+export interface SyncRuntimeOwnerProbes {
+  readonly selfPid?: number;
+  readonly isProcessAlive?: (pid: number) => boolean;
+  readonly readProcessStartTokenSync?: (pid: number) => ProcessStartProbe;
+  readonly checkLeaseLockedSync?: (path: string) => boolean;
+}
+
+/**
+ * Synchronous cross-process check reusing the exact `inspectLease` / `inspectLeaseHolder`
+ * rules (lock-held, lock-check error fail-closed, PID liveness, start-token PID-reuse
+ * rejection, and non-blocking `unreadable` leases) while ignoring the current process's
+ * own lease.
+ */
+export function hasOtherActiveRuntimeOwnerSync(
+  dataDir: string | undefined,
+  probes: SyncRuntimeOwnerProbes = {},
+): boolean {
+  if (!dataDir) return false;
+  const ownerDirectory = join(dataDir, 'v2', 'runtime-owner-leases');
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(ownerDirectory, { withFileTypes: true });
+  } catch (error) {
+    return errorCode(error) !== 'ENOENT';
+  }
+  const selfPid = probes.selfPid ?? process.pid;
+  return entries.some((entry) => isExternalLeaseActiveSync(entry, ownerDirectory, probes, selfPid));
+}
+
+function isExternalLeaseActiveSync(
+  entry: Dirent,
+  ownerDirectory: string,
+  probes: SyncRuntimeOwnerProbes,
+  selfPid: number,
+): boolean {
+  if (!entry.isFile() || !entry.name.endsWith('.owner')) return false;
+  const leasePath = join(ownerDirectory, entry.name);
+  const textResult = readOptionalTextSync(leasePath);
+  if (textResult.failed) return true;
+  const lease = parseRuntimeOwnerLease(textResult.text);
+  if ('pid' in lease && lease.pid === selfPid) return false;
+  const base = buildLeaseVerdictBase(entry.name, leasePath, lease);
+  const early = classifyLeaseBeforeHolder(base, inspectLeaseLockSync(leasePath, probes), lease);
+  if (early) return early.state === 'active';
+  const pidLease = lease as Extract<RuntimeOwnerLease, { pid: number }>;
+  return (
+    classifyLeaseHolder(pidLease, (probes.isProcessAlive ?? isProcessAlive)(pidLease.pid), () =>
+      (probes.readProcessStartTokenSync ?? readProcessStartTokenSync)(pidLease.pid),
+    ).state === 'active'
+  );
+}
+
+function buildLeaseVerdictBase(
   leaseFile: string,
-  probes: RuntimeOwnerProbes,
-): Promise<LeaseVerdict> {
-  const lease = parseRuntimeOwnerLease(await readOptionalText(leasePath));
-  const base: Omit<LeaseVerdict, 'state' | 'reason'> = {
+  leasePath: string,
+  lease: RuntimeOwnerLease,
+): Omit<LeaseVerdict, 'state' | 'reason'> {
+  return {
     leaseFile,
     leasePath,
     leaseFormat: lease.format,
@@ -199,7 +254,13 @@ async function inspectLease(
       ? { leaseRecordIssue: lease.recordIssue }
       : {}),
   };
-  const lock = await inspectLeaseLock(leasePath, probes);
+}
+
+function classifyLeaseBeforeHolder(
+  base: Omit<LeaseVerdict, 'state' | 'reason'>,
+  lock: { readonly state: 'held' | 'free' | 'error'; readonly code?: string },
+  lease: RuntimeOwnerLease,
+): LeaseVerdict | undefined {
   if (lock.state === 'held') return { ...base, state: 'active', reason: 'lock-held' };
   if (lock.state === 'error') {
     // Neither a released lease nor a permission problem can be told apart from a real
@@ -215,21 +276,21 @@ async function inspectLease(
   if (lease.format === 'unreadable') {
     return { ...base, state: 'indeterminate', reason: 'unreadable-lease' };
   }
-  return { ...base, ...(await inspectLeaseHolder(lease, probes)) };
+  return undefined;
 }
 
-async function inspectLeaseHolder(
+function classifyLeaseHolder(
   lease: Extract<RuntimeOwnerLease, { pid: number }>,
-  probes: RuntimeOwnerProbes,
-): Promise<Pick<LeaseVerdict, 'state' | 'reason' | 'livenessBasis' | 'startTokenUnavailable'>> {
-  const alive = (probes.isProcessAlive ?? isProcessAlive)(lease.pid);
+  alive: boolean,
+  readProbe: () => ProcessStartProbe,
+): Pick<LeaseVerdict, 'state' | 'reason' | 'livenessBasis' | 'startTokenUnavailable'> {
   if (!alive) return { state: 'dead', reason: 'pid-dead', livenessBasis: 'pid-only' };
   if (lease.format === 'legacy') {
     // Pre-start-token lease: the PID alone is all the evidence there is, so this keeps
     // the historical fail-closed answer rather than guessing.
     return { state: 'active', reason: 'pid-alive', livenessBasis: 'pid-only' };
   }
-  const probe = await (probes.readProcessStartToken ?? readProcessStartToken)(lease.pid);
+  const probe = readProbe();
   if (probe.token === undefined) {
     // No comparable token on this platform: degrade to the historical PID-only answer
     // instead of guessing, and record why the stronger check was skipped.
@@ -245,6 +306,63 @@ async function inspectLeaseHolder(
     return { state: 'dead', reason: 'start-time-mismatch', livenessBasis: 'start-time' };
   }
   return { state: 'active', reason: 'pid-alive', livenessBasis: 'start-time' };
+}
+
+async function inspectLease(
+  leasePath: string,
+  leaseFile: string,
+  probes: RuntimeOwnerProbes,
+): Promise<LeaseVerdict> {
+  const lease = parseRuntimeOwnerLease(await readOptionalText(leasePath));
+  const base = buildLeaseVerdictBase(leaseFile, leasePath, lease);
+  const lock = await inspectLeaseLock(leasePath, probes);
+  const early = classifyLeaseBeforeHolder(base, lock, lease);
+  if (early) return early;
+  return {
+    ...base,
+    ...(await inspectLeaseHolder(lease as Extract<RuntimeOwnerLease, { pid: number }>, probes)),
+  };
+}
+
+async function inspectLeaseHolder(
+  lease: Extract<RuntimeOwnerLease, { pid: number }>,
+  probes: RuntimeOwnerProbes,
+): Promise<Pick<LeaseVerdict, 'state' | 'reason' | 'livenessBasis' | 'startTokenUnavailable'>> {
+  const alive = (probes.isProcessAlive ?? isProcessAlive)(lease.pid);
+  if (!alive || lease.format === 'legacy') {
+    return classifyLeaseHolder(lease, alive, () => ({}));
+  }
+  const probe = await (probes.readProcessStartToken ?? readProcessStartToken)(lease.pid);
+  return classifyLeaseHolder(lease, true, () => probe);
+}
+
+function readOptionalTextSync(
+  filePath: string,
+): { readonly failed: false; readonly text?: string } | { readonly failed: true } {
+  try {
+    return { failed: false, text: readFileSync(filePath, 'utf8') };
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return { failed: false, text: undefined };
+    return { failed: true };
+  }
+}
+
+function inspectLeaseLockSync(
+  path: string,
+  probes: SyncRuntimeOwnerProbes,
+): { readonly state: 'held' | 'free' | 'error'; readonly code?: string } {
+  try {
+    const held = (probes.checkLeaseLockedSync ?? defaultCheckLeaseLockedSync)(path);
+    return { state: held ? 'held' : 'free' };
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT') return { state: 'free', code };
+    return { state: 'error', code: code ?? 'UNKNOWN' };
+  }
+}
+
+function defaultCheckLeaseLockedSync(path: string): boolean {
+  return lockfile.checkSync(path, { realpath: false, stale: OWNER_LEASE_STALE_MS });
 }
 
 async function reclaimDeadLeases(

@@ -55,6 +55,34 @@ export interface TurnControllerOptions {
   };
   /** Transfers pending Queue cancellation to the registered in-process owner. */
   readonly onRegister?: (sessionId: string, turnId: string) => string | undefined;
+  readonly nowMs?: () => number;
   readonly abortTimeoutMs?: number;
   readonly renewalIntervalMs?: number;
+}
+
+interface RuntimeProcessDrain {
+  readonly activeTurnCount: number;
+  readonly pendingAdmissionCount: number;
+  readonly idle: Promise<void>;
+}
+
+type RuntimeIdleDrainAttempt =
+  | { readonly acquired: true; readonly drain: RuntimeProcessDrain }
+  | {
+      readonly acquired: false;
+      readonly activeTurnCount: number;
+      readonly pendingAdmissionCount: number;
+    };
+
+/** Process shutdown admission gate owned by TurnController. */
+export interface TurnProcessLifecycle {
+  /** Read-only snapshot of active and pending Turn counts without closing admission. */
+  counts(): {
+    readonly activeTurnCount: number;
+    readonly pendingAdmissionCount: number;
+  };
+  /** Prevents new admissions and resolves after admitted/running work becomes idle. */
+  beginDrain(): RuntimeProcessDrain;
+  /** Atomically begins draining only when no admission or Turn is active. */
+  tryBeginDrainIfIdle(): RuntimeIdleDrainAttempt;
 }

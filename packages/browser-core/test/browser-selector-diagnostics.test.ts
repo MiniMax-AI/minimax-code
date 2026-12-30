@@ -43,6 +43,18 @@ describe('selectorMissRecovery', () => {
   it('explains that backend node ids are not DOM attributes', () => {
     expect(selectorMissRecovery({})).toMatch(/data-backend-node-id/);
   });
+
+  it("does not tell the model to use a candidate's ref or selector when no candidate has one", () => {
+    const withoutHandles = selectorMissRecovery({
+      candidates: [{ tag: 'li', text: 'Libro.fm', matched: ['store'] }],
+    });
+    expect(withoutHandles).not.toContain("use a candidate's ref or selector");
+    expect(withoutHandles).toContain('kind: "semantic"');
+    const withHandle = selectorMissRecovery({
+      candidates: [{ tag: 'li', text: 'Libro.fm', selector: 'li.store', matched: ['store'] }],
+    });
+    expect(withHandle).toContain("use a candidate's ref or selector");
+  });
 });
 
 describe('selectorHead / landmarkSelectorHead', () => {

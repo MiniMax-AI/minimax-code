@@ -597,7 +597,9 @@ export function countMcodePrefixUpdateBlockers(
 function resolvePrefixFromEntryFile(entryFile: string | undefined): string | undefined {
   if (!entryFile) return undefined;
   try {
-    const detected = resolveMcodeNpmPrefixInstall(entryFile);
+    const detected = resolveMcodeNpmPrefixInstall(entryFile, process.platform, undefined, {
+      healToolchain: false,
+    });
     if (detected) return detected.prefix;
   } catch {
     // Fall through to pending-journal recovery for legacy prefixes whose receipt is missing.

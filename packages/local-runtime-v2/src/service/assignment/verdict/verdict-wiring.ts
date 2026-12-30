@@ -9,17 +9,18 @@
  * changed when it moved.
  */
 import type { GlobalEvent } from '@mavis/shared/global-events';
+import { readRoundReply } from '../external/round-result.js';
 import {
   VERDICT_REVIEW_GAVE_UP,
   verdictReviewTimedOut,
   verdictUnreadTimedOut,
 } from '../../coordinator-text/index.js';
 import {
+  isRemoteAssignment,
   parseVerdict,
   type AssignmentReviewOf,
   type AssignmentReviewTask,
   type AssignmentVerdict,
-  type DisplayMessageRecord,
   type SessionAssignment,
   type SessionRecord,
 } from '../../session-system/index.js';
@@ -29,7 +30,10 @@ import {
   type AssignmentOptions,
   type ReviewVerdictPort,
 } from '../contracts.js';
+import { resolveAssignmentTaskSession } from '../boundary/index.js';
+import { readReportPayload, sameAssignment } from '../report-inbox/report-events.js';
 import { underReviewBy } from '../state/assignment-status-facts.js';
+import { isBlockingWrapUpReport } from '../state/origin-routing.js';
 import {
   claimStoredVerdict,
   conclusionNotRecorded,
@@ -39,7 +43,11 @@ import {
   type VerdictGateStore,
 } from './verdict-gate.js';
 import { giveUpReason } from './review-give-up.js';
-import { reviewedReply } from '../text-review/task-text.js';
+import {
+  isByokCoordinatorTarget,
+  reviewedReply,
+  writableSummary,
+} from '../text-review/task-text.js';
 
 /** The terminal events a review round can end with. */
 type TerminalEvent = Extract<
@@ -143,8 +151,7 @@ export class AssignmentVerdictWiring {
     return this.host.serialize(async () => {
       // Only the task's own assigner, or its current root, may gate its conclusion.
       const caller = await this.host.require(input.callerSessionId);
-      const task = await this.host.require(input.sessionId);
-      await this.host.requireSummaryAssignment(task, caller);
+      await this.checkVerdictReview(caller, input);
       return startVerdictReview(this.verdictStore(), input);
     });
   }
@@ -192,15 +199,31 @@ export class AssignmentVerdictWiring {
           'ASSIGNMENT_VERDICT_NOT_REVIEWER',
         );
       await this.requireVerdictWriter(caller.sessionId, reviewOf.sessionId);
-      const stored = (await this.host.options.tasks.get(reviewOf.sessionId))?.verdict;
+      const checkedTask = await this.host.options.tasks.get(reviewOf.sessionId);
+      const stored = checkedTask?.verdict;
       const revision = stored?.reviewTaskId === caller.sessionId ? stored.revision + 1 : 1;
-      const verdict = parseVerdict({
+      const parsed = parseVerdict({
         reviewTaskId: caller.sessionId,
         revision,
         source: 'runtime',
         at: input.at,
         text: input.text,
       });
+      const byokTarget = await isByokCoordinatorTarget(
+        this.host.options.writeReview,
+        checkedTask,
+        this.host.options.agents.currentRoot,
+      );
+      const verdict =
+        parsed.summary && byokTarget
+          ? {
+              ...parsed,
+              summary: await writableSummary(
+                this.host.options.writeReview?.summary,
+                parsed.summary,
+              ),
+            }
+          : parsed;
       const result = await recordVerdict(this.verdictStore(), {
         sessionId: reviewOf.sessionId,
         verdict,
@@ -324,6 +347,19 @@ export class AssignmentVerdictWiring {
     });
   }
 
+  private awaitsExternalReport(assignment: SessionAssignment) {
+    return (
+      assignment.external &&
+      assignment.reportBack &&
+      !isRemoteAssignment(assignment) &&
+      !assignment.completion &&
+      !assignment.review &&
+      (!assignment.reviewTask || assignment.reviewTask.reportKey !== assignment.lastReportedKey) &&
+      !assignment.reviewError &&
+      this.host.options.reviewChecks?.()
+    );
+  }
+
   /**
    * Why this task's conclusion is held because the user stopped its review, or undefined when it
    * is not held. The one place that rule is decided: the check that refuses a whole batch before
@@ -344,8 +380,13 @@ export class AssignmentVerdictWiring {
     assignment: SessionAssignment | undefined,
     userAskedRecheck: boolean,
   ): string | undefined {
-    if (assignment?.reviewError?.stopped !== true) return undefined;
-    return userAskedRecheck ? undefined : STOPPED_REVIEW_NOTE;
+    // 普通队列允许提前写结论。外部验收结果要到本轮回报交付时才能确定。
+    if (assignment && this.awaitsExternalReport(assignment))
+      return 'Wait for the external delivery checks in the task report before concluding. Do not resend.';
+    if (userAskedRecheck) return undefined;
+    if (assignment?.reviewError?.deliveryUnverified)
+      return 'This external delivery is unverified. Report the gaps and wait for the user. Only after the user asks you to re-check and conclude, set user_asked_recheck=true. Do not resend or rework.';
+    return assignment?.reviewError?.stopped ? STOPPED_REVIEW_NOTE : undefined;
   }
 
   /** Whether this conclusion is refused for a stopped review; logs the door the user's request opened. */
@@ -354,7 +395,10 @@ export class AssignmentVerdictWiring {
     assignment: SessionAssignment | undefined,
   ): boolean {
     const asked = result.userAskedRecheck === true;
-    if (this.stoppedReviewBlock(assignment, asked) !== undefined) return true;
+    const block = this.stoppedReviewBlock(assignment, asked);
+    if (block && !assignment?.reviewError?.stopped)
+      throw conclusionNotRecorded([result.sessionId], block);
+    if (block) return true;
     if (assignment?.reviewError?.stopped !== true) return false;
     this.host.options.logger.warn(
       { sessionId: result.sessionId },
@@ -363,9 +407,115 @@ export class AssignmentVerdictWiring {
     return false;
   }
 
+  private async isRoundStillLatest(
+    sessionId: string,
+    turnId: string,
+    reportKey: string,
+  ): Promise<boolean> {
+    const [latest, last] = await Promise.all([
+      this.host.options.facts.latestTurn?.(sessionId),
+      this.host.options.facts.lastTurn(sessionId),
+    ]);
+    if (latest && latest.turnId !== turnId) return false;
+    if (last && `${sessionId}:${last.turnId}:${last.state}` !== reportKey) return false;
+    return true;
+  }
+
+  private async queuedReviewReports(
+    assignment: SessionAssignment,
+    sessionId: string,
+    reportKey: string,
+  ): Promise<readonly { readonly seq: number }[]> {
+    try {
+      const open =
+        this.host.options.inbox?.open({ type: 'turn_ended', taskSessionId: sessionId }) ?? [];
+      const matching = open.flatMap((event) => {
+        const parsed = readReportPayload(event.payload);
+        if (!parsed || !parsed.checked || parsed.state !== 'completed') return [];
+        if (isBlockingWrapUpReport(parsed)) return [];
+        if (parsed.key !== reportKey || !sameAssignment(assignment, parsed)) return [];
+        return [{ seq: event.seq, turnId: parsed.turnId }];
+      });
+      const first = matching[0];
+      if (!first) return [];
+      const current = await this.isRoundStillLatest(sessionId, first.turnId, reportKey);
+      return current ? matching : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private async resolveReviewedClosureMode(
+    assignment: SessionAssignment,
+    callerSessionId: string,
+    sessionId: string,
+    reportKey: string,
+  ): Promise<
+    | {
+        readonly reReviewed: boolean;
+        readonly queuedReports: readonly { readonly seq: number }[];
+      }
+    | undefined
+  > {
+    // A review that gave up left no link to close through, on either path: the report path
+    // dropped `review` when it wrote `reviewError`, and the verdict path never writes one at
+    // all. Bunny re-checking the delivered work itself is the review that was owed — the
+    // dispatched one never ran — so it may conclude here, and the closure says the conclusion
+    // is its own reading rather than the review task's.
+    //
+    // `reviewError` alone decides that, not `verdictGateReleased`. The two are written together,
+    // but only `reviewError` is the reason the panel shows a task waiting for the user, and only it is
+    // dropped when a later report arrives. A released gate that outlived its reason would
+    // otherwise close a task the panel says is fine as Bunny's own re-check, with nothing on the
+    // card telling the user a review had given up at all. With no reason left, this task reads
+    // like any other nobody put under review.
+    const reReview = assignment.reviewError !== undefined;
+    const underReview =
+      assignment.review !== undefined && underReviewBy(assignment, callerSessionId, reportKey);
+    if (this.verdictGateOn() && assignment.reviewTask !== undefined) {
+      return {
+        reReviewed: false,
+        queuedReports: await this.queuedReviewReports(assignment, sessionId, reportKey),
+      };
+    }
+    if (underReview) return { reReviewed: false, queuedReports: [] };
+    if (reReview) return { reReviewed: true, queuedReports: [] };
+    const queuedReports = await this.queuedReviewReports(assignment, sessionId, reportKey);
+    return queuedReports.length > 0 ? { reReviewed: false, queuedReports } : undefined;
+  }
+
+  private bypassQueuedReports(queuedReports: readonly { readonly seq: number }[]): void {
+    for (const event of queuedReports) {
+      try {
+        this.host.options.inbox?.bypass?.(event.seq);
+      } catch {
+        // Delivery backstop skips completed tasks even if inbox bypass fails.
+      }
+    }
+  }
+
+  private preCloseHold(
+    result: AssignmentConclusion,
+    assignment: SessionAssignment,
+  ): ConclusionOutcome | undefined {
+    if (result.assignedAt !== undefined && assignment.assignedAt !== result.assignedAt) {
+      return 'not-written';
+    }
+    const blocked = this.conclusionBlock(assignment);
+    if (blocked) throw coded(blocked, 'ASSIGNMENT_VERDICT_REQUIRED');
+    if (
+      assignment.reviewError?.deliveryUnverified &&
+      assignment.reviewError.reportKey !== result.reportKey
+    )
+      return 'write-failed';
+    if (this.stoppedReviewHolds(result, assignment)) return 'review-stopped';
+    return undefined;
+  }
+
   /**
-   * Closes a task through the report Bunny is reviewing now, or through Bunny's own re-check of
-   * one whose dispatched review gave up, keeping its conclusion and delivered files.
+   * Closes a task through the report Bunny is reviewing now, through a completed report still
+   * queued in BunnyInbox awaiting turn delivery, or through Bunny's own re-check of one whose
+   * dispatched review gave up, keeping its conclusion and delivered files.
    *
    * Says what it did rather than returning nothing: a task nobody put under review has nothing
    * this can close, and the caller has to tell that apart both from a closure that landed and
@@ -377,40 +527,41 @@ export class AssignmentVerdictWiring {
   ): Promise<ReviewedClosure> {
     return this.host.serialize(async () => {
       const { sessionId, reportKey } = result;
-      const assignment = await this.host.options.tasks.get(sessionId);
-      if (assignment?.completion) return { outcome: 'already-closed' };
-      if (this.stoppedReviewHolds(result, assignment)) return { outcome: 'review-stopped' };
-      // A review that gave up left no link to close through, on either path: the report path
-      // dropped `review` when it wrote `reviewError`, and the verdict path never writes one at
-      // all. Bunny re-checking the delivered work itself is the review that was owed — the
-      // dispatched one never ran — so it may conclude here, and the closure says the conclusion
-      // is its own reading rather than the review task's.
-      //
-      // `reviewError` alone decides that, not `verdictGateReleased`. The two are written together,
-      // but only `reviewError` is the reason the panel shows a task waiting for the user, and only it is
-      // dropped when a later report arrives. A released gate that outlived its reason would
-      // otherwise close a task the panel says is fine as Bunny's own re-check, with nothing on the
-      // card telling the user a review had given up at all. With no reason left, this task reads
-      // like any other nobody put under review.
-      const reReview = assignment?.reviewError !== undefined;
-      const underReview =
-        assignment?.review !== undefined && underReviewBy(assignment, callerSessionId, reportKey);
+      const current = await this.host.options.tasks.get(sessionId);
+      if (current?.completion) return { outcome: 'already-closed' };
+      const caller = await this.host.require(callerSessionId);
+      const task = await this.host.require(sessionId);
+      const assignment = await this.host.requireSummaryAssignment(task, caller);
+      const holdOutcome = this.preCloseHold(result, assignment);
+      if (holdOutcome) return { outcome: holdOutcome };
+      const mode = await this.resolveReviewedClosureMode(
+        assignment,
+        callerSessionId,
+        sessionId,
+        reportKey,
+      );
       // A task nobody put under review has no conclusion of this kind to write.
-      if (!underReview && !reReview) return { outcome: 'not-written' };
+      if (!mode) return { outcome: 'not-written' };
       const closed = await this.host.options.tasks.finishReview(sessionId, {
         completion: {
           state: 'completed',
           by: 'assigner',
           at: this.host.options.nowMs(),
           reason: 'review_passed',
-          ...(underReview ? {} : { reReviewed: true as const }),
+          ...(mode.reReviewed ? { reReviewed: true as const } : {}),
           summary: result.summary,
-          ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
+          ...(await deliveredArtifacts(
+            this.host.options.assets,
+            sessionId,
+            result.deliverables,
+            result,
+          )),
         },
         clearReportedKey: false,
         result: 'passed',
       });
       if (!closed?.completion) return { outcome: 'write-failed' };
+      this.bypassQueuedReports(mode.queuedReports);
       this.host.mark(sessionId);
       return { outcome: 'written' };
     });
@@ -437,9 +588,13 @@ export class AssignmentVerdictWiring {
     for (const result of results) {
       if (gated.has(result.sessionId)) {
         if (!(await this.closeGated(result))) failed.push(result.sessionId);
+        else await this.host.options.quotaAutoResume?.forgetSession?.(result.sessionId);
         continue;
       }
       const { outcome } = await this.closeReviewed(result, callerSessionId);
+      if (outcome === 'written') {
+        await this.host.options.quotaAutoResume?.forgetSession?.(result.sessionId);
+      }
       if (outcome === 'write-failed') failed.push(result.sessionId);
       if (outcome === 'review-stopped') stopped.push(result.sessionId);
     }
@@ -465,6 +620,9 @@ export class AssignmentVerdictWiring {
       const { sessionId } = result;
       const assignment = await this.host.options.tasks.get(sessionId);
       if (!assignment || assignment.completion) return false;
+      if (this.preCloseHold(result, assignment)) return false;
+      if (assignment.external && assignment.reviewTask?.reportKey !== result.reportKey)
+        return false;
       const closed = await this.host.options.tasks.finishReview(sessionId, {
         completion: {
           state: 'completed',
@@ -472,7 +630,12 @@ export class AssignmentVerdictWiring {
           at: this.host.options.nowMs(),
           reason: 'review_passed',
           summary: result.summary,
-          ...(await deliveredArtifacts(this.host.options.assets, sessionId, result.deliverables)),
+          ...(await deliveredArtifacts(
+            this.host.options.assets,
+            sessionId,
+            result.deliverables,
+            result,
+          )),
         },
         clearReportedKey: false,
         result: 'passed',
@@ -499,7 +662,12 @@ export class AssignmentVerdictWiring {
    */
   async checkVerdictReview(caller: SessionRecord, reviewOf: AssignmentReviewOf): Promise<string> {
     const task = await this.host.require(reviewOf.sessionId);
-    await this.host.requireSummaryAssignment(task, caller);
+    const assignment = await this.host.requireSummaryAssignment(task, caller);
+    // 独立复核会接管结案，不能让它抢在外部验收前或代替用户决定。
+    if (assignment.external) {
+      const block = this.stoppedReviewBlock(assignment, false);
+      if (block) throw conclusionNotRecorded([task.sessionId], block);
+    }
     const reportKey = await this.reviewReportKey(reviewOf);
     if (!reportKey)
       throw coded('That task has no finished round to review yet', 'ASSIGNMENT_REVIEW_NO_REPORT');
@@ -550,8 +718,6 @@ export interface ReportVerdictHost {
   readonly reviewTimeoutMs: number;
   /** Whether the round's input was typed by the user in the task itself. */
   userTurn(signal: { readonly sessionId: string; readonly turnId: string }): Promise<boolean>;
-  /** The last assistant reply of one round; the reviewer's output a verdict is read from. */
-  lastReply(messages: readonly DisplayMessageRecord[]): string;
   /** Runs `run` on the report service's serial chain. */
   track(run: () => Promise<unknown>): void;
   /** Runs `run` beside that chain: a write review, whose result `run` hands back to it. */
@@ -623,13 +789,18 @@ export class ReportVerdictWiring {
     this.host.offChainInOrder(
       `verdict:${sessionId}`,
       async () => {
-        const messages = await this.host.options.facts.messages(sessionId, turnId);
+        const reply = (await readRoundReply(this.host.options, sessionId, turnId)) ?? '';
+        if (
+          await isByokCoordinatorTarget(
+            this.host.options.writeReview,
+            assignment,
+            this.host.options.agents.currentRoot,
+          )
+        ) {
+          return { text: reply };
+        }
         // A refused reply becomes a notice that parses as no verdict, so the gate still settles.
-        return reviewedReply(
-          this.host.options.writeReview?.verdict,
-          this.host.lastReply(messages),
-          sessionId,
-        );
+        return reviewedReply(this.host.options.writeReview?.verdict, reply, sessionId);
       },
       (text) => {
         this.host.track(() =>
@@ -646,14 +817,12 @@ export class ReportVerdictWiring {
     sessionId: string,
     checked: string,
     turnId: string,
-    text: string,
+    { text }: { text: string },
   ): Promise<void> {
     if (!this.gateOn()) return;
     const assignment = await this.host.options.tasks.get(sessionId);
-    if (
-      assignment?.reviewOf?.sessionId !== checked ||
-      assignment.completion?.state === 'cancelled'
-    ) return;
+    if (assignment?.reviewOf?.sessionId !== checked || assignment.completion?.state === 'cancelled')
+      return;
     const latest = await this.host.options.facts.latestTurn?.(sessionId);
     if (latest && latest.turnId !== turnId) return;
     await this.port?.record({ reviewTaskId: sessionId, text, at: this.host.options.nowMs() });
@@ -737,9 +906,14 @@ export class ReportVerdictWiring {
 
   /** Why this review will not report at all, or undefined while it still might. */
   private async reviewWillNotReport(reviewTaskId: string): Promise<VerdictGiveUp | undefined> {
-    const review = await this.host.options.sessions.get(reviewTaskId);
+    const reviewAssignment = await this.host.options.tasks.get(reviewTaskId);
+    const review = await resolveAssignmentTaskSession(
+      this.host.options,
+      reviewTaskId,
+      reviewAssignment,
+    );
     if (!review || review.archived) return 'missing';
-    const completion = (await this.host.options.tasks.get(reviewTaskId))?.completion;
+    const completion = reviewAssignment?.completion;
     if (completion?.state === 'cancelled') return 'closed';
     const last = await this.host.options.facts.lastTurn(reviewTaskId);
     // The normal report can close the review task while its verdict is still being checked.

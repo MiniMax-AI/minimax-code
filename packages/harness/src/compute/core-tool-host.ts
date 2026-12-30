@@ -12,7 +12,7 @@
  * - homedir = workspace.home；没有 home 时 core 拒绝 `~` 路径。
  */
 import { Buffer } from 'node:buffer';
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import type {
   CoreRgOptions,
@@ -21,11 +21,16 @@ import type {
   CoreToolHost,
 } from '@mavis/agent-tools/core-tools';
 
-import { requireComputeProcess, type ReservedPathGuard } from './compute-paths.js';
+import {
+  requireComputeProcess,
+  resolveComputePath,
+  type ReservedPathGuard,
+} from './compute-paths.js';
 import type { ComputeEnvironment, ExecResult } from './contracts.js';
 import { createCachedComputeToolFs, type InvocationFsController } from './invocation-fs-cache.js';
 import {
   normalizeRgMatchLine,
+  powershellRgInvocation,
   RG_STREAM_CFG_ENV,
   RG_TIMEOUT_MS,
   rgCommand,
@@ -37,9 +42,12 @@ import {
 /** 与桌面 runRg 的 stdout 安全上限一致。 */
 const MAX_RG_STDOUT_BYTES = 8 * 1024 * 1024;
 
+export type ComputeShellFamily = 'posix' | 'powershell';
+
 interface RgHostTarget {
   readonly env: ComputeEnvironment;
   readonly guard: ReservedPathGuard;
+  readonly getShellFamily?: () => ComputeShellFamily;
 }
 
 interface PreparedRgInvocation {
@@ -50,11 +58,12 @@ interface PreparedRgInvocation {
 export function createComputeToolHost(
   env: ComputeEnvironment,
   guard: ReservedPathGuard,
+  getShellFamily?: () => ComputeShellFamily,
 ): CoreToolHost & { readonly fsCache: InvocationFsController } {
   const { fs, controller } = createCachedComputeToolFs(env, guard);
   return {
     fs,
-    runRg: createComputeRgRunner({ env, guard }),
+    runRg: createComputeRgRunner({ env, guard, getShellFamily }),
     homedir: () => env.workspace.home,
     fsCache: controller,
   };
@@ -65,7 +74,7 @@ function createComputeRgRunner(target: RgHostTarget): CoreRgRunner {
     const result = await execRg(target, args, cwd, opts);
     const pathOf = rgLinePath(args);
     const lines = completeLines(result).filter(
-      (line) => !target.guard.isReserved(posix.resolve(cwd, pathOf(line))),
+      (line) => !target.guard.isReserved(resolveComputePath(cwd, pathOf(line))),
     );
     const collected = collectRgStdout(lines, opts);
     return {
@@ -78,12 +87,18 @@ function createComputeRgRunner(target: RgHostTarget): CoreRgRunner {
   };
 }
 
+function isWin32WorkspacePath(p: string): boolean {
+  return !posix.isAbsolute(p) && win32.isAbsolute(p);
+}
+
 function reservedNegativeGlobArgs(cwd: string, reservedDirs: readonly string[]): string[] {
-  const resolvedCwd = posix.resolve(cwd);
+  const pathImpl = isWin32WorkspacePath(cwd) ? win32 : posix;
+  const resolvedCwd = pathImpl.resolve(cwd);
   const out: string[] = [];
   for (const dir of reservedDirs) {
-    const rel = posix.relative(resolvedCwd, dir);
-    if (rel && !rel.startsWith('..') && !posix.isAbsolute(rel)) {
+    const relRaw = pathImpl.relative(resolvedCwd, dir);
+    const rel = relRaw.replaceAll('\\', '/');
+    if (rel && !rel.startsWith('..') && !pathImpl.isAbsolute(relRaw)) {
       out.push(`--iglob=!/${rel}`, `--iglob=!/${rel}/**`);
     }
   }
@@ -106,7 +121,18 @@ function prepareRgInvocation(
   cwd: string,
   opts: CoreRgOptions,
 ): PreparedRgInvocation {
-  if (target.env.capabilities.streamingOutput || !opts.stdoutLineRegex) {
+  if (target.getShellFamily?.() === 'powershell') {
+    const effectiveArgs = withReservedExcludes(
+      args,
+      reservedNegativeGlobArgs(cwd, target.guard.reservedDirs),
+    );
+    return powershellRgInvocation(effectiveArgs);
+  }
+  if (
+    target.env.capabilities.streamingOutput ||
+    !opts.stdoutLineRegex ||
+    isWin32WorkspacePath(cwd)
+  ) {
     return { command: rgCommand(args) };
   }
   const effectiveArgs = withReservedExcludes(

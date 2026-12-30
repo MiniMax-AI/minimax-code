@@ -41,7 +41,7 @@ export async function listBunnyOwnedSessions(db: AppDb, system: BunnyOwnedSessio
   );
   const all = await system.repositories.sessions.list({ includeHidden: true });
   const assignments = new Map(
-    (await system.repositories.assignmentTasks.list()).map((task) => [
+    (await system.repositories.assignmentTasks.list({ includeDeletedSpaces: true })).map((task) => [
       task.sessionId,
       task.assignment,
     ]),
@@ -142,7 +142,7 @@ export function createBunnyResetData(
         ownedSessionIds.filter((sessionId) => assignments.has(sessionId)),
       );
       const spaces = system.artifactCatalog.library.summary().spaces;
-      ownedSpaceIds = spaces.map((space) => space.id);
+      ownedSpaceIds = library.spaces().map((space) => space.id);
       const settings = bunny
         .select()
         .from(bunnySettings)
@@ -220,6 +220,7 @@ export function createBunnyResetData(
         mediaDescriptions.clear(tx);
       });
       system.repositories.assignmentTasks.reloadAssigners();
+      system.artifactCatalog.library.reloadLinkedSessions?.();
       db.transaction((tx) => {
         routines.clear(tx);
         clearMessageSearchIndex(tx);
@@ -233,8 +234,10 @@ export function createBunnyResetData(
       bunny.transaction((tx) => {
         library.restoreImports(tx, data.assetMarks);
         mediaDescriptions.restore(tx, data.mediaDescriptions);
+        for (const owner of owners) owner.afterRestore?.(tx);
       });
       system.repositories.assignmentTasks.reloadAssigners();
+      system.artifactCatalog.library.reloadLinkedSessions?.();
       await restoreSessionStates(system, backup.sessions);
       return routines.restore(data, nowMs);
     },

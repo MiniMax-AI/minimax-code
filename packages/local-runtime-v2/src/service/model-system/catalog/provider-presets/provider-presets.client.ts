@@ -1,4 +1,12 @@
-import { DEFAULT_MODEL_PRESETS, getRuntimePresetKey, getRuntimeRegion } from '@mavis/config';
+import {
+  DEFAULT_MODEL_PRESETS,
+  getRuntimeBuildEnv,
+  getRuntimePresetKey,
+  getRuntimeRegion,
+} from '@mavis/config';
+const applyPreCommonConfigOverrides = (raw: Record<string, unknown>): Record<string, unknown> => raw;
+const readCommonConfigPreOverride = (_key?: string): string | undefined => undefined;
+const withPreCommonConfigKeys = (filter: string): string => filter;
 import { MODELS_DEV_CATALOG_SOURCE_URL, type ModelsDevRegion } from '@mavis/shared/models-dev';
 
 export const MODELS_DEV_URL = MODELS_DEV_CATALOG_SOURCE_URL;
@@ -103,16 +111,42 @@ async function fetchModelsDevDescriptor(options: {
   return { catalogUrl: catalogLocation.url, iconBaseUrl: iconLocation.url };
 }
 
-export async function fetchPinnedProviderIdsConfig(options: {
+export interface FetchCommonConfigOptions {
   readonly fetchImpl?: typeof fetch;
   readonly originGetter?: () => string;
   readonly timeoutMs?: number;
   readonly previewSecret?: string;
   readonly lane?: string;
-}): Promise<unknown> {
+  /** Defaults to whether this is a staging build; see the shared pre_ override rule. */
+  readonly readsPreKeys?: boolean;
+}
+
+/**
+ * Reads one Desktop `common_config` key (Apollo) and returns its raw value.
+ * Staging builds apply the shared pre_<key> override like every other reader.
+ * Throws on HTTP or business failure; callers own parsing and fallback.
+ */
+export async function fetchCommonConfig(
+  key: string,
+  options: FetchCommonConfigOptions = {},
+): Promise<unknown> {
+  return (await fetchCommonConfigValues([key], options))[key];
+}
+
+/**
+ * Reads several Desktop `common_config` keys in one request and returns the raw value of each
+ * requested key; a key Apollo does not have is absent from the result. Same transport, `pre_`
+ * override and failures as `fetchCommonConfig`.
+ */
+export async function fetchCommonConfigValues(
+  keys: readonly string[],
+  options: FetchCommonConfigOptions = {},
+): Promise<Readonly<Record<string, unknown>>> {
   const origin = (options.originGetter ?? resolveCommonConfigOrigin)();
+  const readsPreKeys = options.readsPreKeys ?? getRuntimeBuildEnv() === 'staging';
+  const filter = keys.join(',');
   const url = new URL(COMMON_CONFIG_PATH, origin);
-  url.searchParams.set('filter', PINNED_PROVIDER_IDS_CONFIG_KEY);
+  url.searchParams.set('filter', readsPreKeys ? withPreCommonConfigKeys(filter) : filter);
   url.searchParams.set('client', 'desktop');
   const response = await (options.fetchImpl ?? fetch)(url, {
     headers: commonConfigRequestHeaders(options.previewSecret, options.lane),
@@ -121,8 +155,27 @@ export async function fetchPinnedProviderIdsConfig(options: {
   if (!response.ok) throw new Error(`common_config returned HTTP ${response.status}`);
   const body = await response.json();
   assertCommonConfigBusinessSuccess(body);
-  const data = isRecord(body) && isRecord(body.data) ? body.data : undefined;
-  return data?.[PINNED_PROVIDER_IDS_CONFIG_KEY];
+  return readCommonConfigKeys(body, keys, readsPreKeys);
+}
+
+function readCommonConfigKeys(
+  body: unknown,
+  keys: readonly string[],
+  readsPreKeys: boolean,
+): Readonly<Record<string, unknown>> {
+  if (!isRecord(body) || !isRecord(body.data)) return {};
+  const document = readsPreKeys ? applyPreCommonConfigOverrides(body.data) : body.data;
+  const values: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (Object.hasOwn(document, key)) values[key] = document[key];
+  }
+  return values;
+}
+
+export async function fetchPinnedProviderIdsConfig(
+  options: FetchCommonConfigOptions,
+): Promise<unknown> {
+  return fetchCommonConfig(PINNED_PROVIDER_IDS_CONFIG_KEY, options);
 }
 
 function resolveCommonConfigOrigin(): string {

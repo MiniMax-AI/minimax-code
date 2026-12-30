@@ -22,7 +22,7 @@ import {
   isCronCallableInRunCode,
   limitLocalManagementOutput,
 } from './local-mavis.js';
-import { assignmentOriginChannel } from './local-assignment-tools.js';
+import { createdTaskOriginChannel } from './local-assignment-tools.js';
 import { withDesktopCompletenessReport } from './ptc-result-projection.js';
 import type {
   LocalMavisAgentAdapter,
@@ -221,7 +221,8 @@ export function buildLocalCronTools(deps: {
 }
 
 /**
- * A schedule a main-conversation Agent (Bunny) creates from an IM chat keeps that chat's
+ * A schedule a main-conversation Agent (Bunny) creates from an IM chat — or during a task
+ * report/verdict Turn answering an IM chat (MCT-202612-HYU5XS0Z) — keeps that chat's
  * address, so each run's final reply also goes back there. Best-effort: a failure only
  * keeps the runs on the desktop and never changes the creation result.
  */
@@ -232,7 +233,7 @@ async function recordScheduleOrigin(
 ): Promise<void> {
   if (!cronId || !ctx.agentName || !adapter.recordScheduleOrigin) return;
   if (!schedulesTargetMainConversation(ctx.coordination)) return;
-  const originChannel = assignmentOriginChannel(ctx);
+  const originChannel = createdTaskOriginChannel(ctx);
   if (!originChannel) return;
   try {
     await adapter.recordScheduleOrigin({ cronId, agentName: ctx.agentName, originChannel });

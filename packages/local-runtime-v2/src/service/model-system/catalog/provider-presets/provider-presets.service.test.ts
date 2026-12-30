@@ -957,6 +957,39 @@ describe('models.dev model recency ranking', () => {
     controller.abort(new Error('closed'));
     await expect(ranking).rejects.toThrow('closed');
   });
+
+  it('skips models.dev and common_config network fetches when remoteRefreshEnabled is false', async () => {
+    const paths = await catalogPaths();
+    await writeFile(
+      paths.bundledCatalogPath,
+      gzipSync(
+        JSON.stringify({
+          version: 1,
+          source: 'https://models.dev/api.json',
+          updatedAt: 1,
+          catalog: providerCatalog(['openai', 'deepseek']),
+        }),
+      ),
+    );
+    const modelsDevFetch = vi.fn(async () => new Response('{}', { status: 200 })) as typeof fetch;
+    const commonConfigFetch = vi.fn(async () => commonConfigResponse([])) as typeof fetch;
+    const catalog = new ProviderPresetCatalog({
+      ...paths,
+      modelsDevFetch,
+      commonConfigFetch,
+      regionGetter: () => 'en',
+      now: () => 24 * 60 * 60_000,
+      remoteRefreshEnabled: () => false,
+    });
+
+    const presets = await catalog.listProviderPresets();
+    const ranked = await catalog.rankModelsByRecency({ modelIds: ['m1', 'm2'] });
+
+    expect(presets.map((preset) => preset.providerId)).toEqual(['deepseek', 'openai']);
+    expect(ranked).toEqual(['m1', 'm2']);
+    expect(modelsDevFetch).not.toHaveBeenCalled();
+    expect(commonConfigFetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('Provider Preset ordering', () => {

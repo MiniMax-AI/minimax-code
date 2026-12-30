@@ -13,6 +13,7 @@ export type {
   SkillLoser,
   SkillRefreshMetrics,
   SkillRegistryDump,
+  SkillRegistryOptions,
   SkillRegistryWatcher,
   SkillRegistryWatchOptions,
   SkillRenderMetrics,

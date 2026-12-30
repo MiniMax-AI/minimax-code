@@ -382,7 +382,6 @@ function createHostedReviewExtension(
           agentName: turn.agentName,
           workspaceDir: turn.workspaceDir,
           userInput: turn.userInput.text,
-          ...(turn.promptRead ? { promptRead: turn.promptRead } : {}),
           ...(turn.turnIntent ? { intent: turn.turnIntent } : {}),
         }),
       );

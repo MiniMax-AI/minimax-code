@@ -130,17 +130,38 @@ export function applySessionUpdate(
   fields: SessionUpdateFields,
   fallbackUpdatedAtMs: number,
 ): SessionRecord {
-  return {
+  const effectiveFields = withRestoredStaleEmptyVisibility(existing, fields);
+  const next: SessionRecord & { staleEmptyHidden?: true } = {
     ...existing,
-    ...pickDefinedUpdateFields(fields),
-    ...(fields.sessionType === undefined
+    ...pickDefinedUpdateFields(effectiveFields),
+    ...(effectiveFields.sessionType === undefined
       ? {}
-      : { sessionType: normalizeSessionType(fields.sessionType) }),
-    ...pickOwnedUpdateFields(fields),
+      : { sessionType: normalizeSessionType(effectiveFields.sessionType) }),
+    ...pickOwnedUpdateFields(effectiveFields),
     updatedAtMs:
-      fields.updatedAtMs ??
-      (isArchiveOnlyUpdate(fields) ? existing.updatedAtMs : fallbackUpdatedAtMs),
+      effectiveFields.updatedAtMs ??
+      (isArchiveOnlyUpdate(effectiveFields) ? existing.updatedAtMs : fallbackUpdatedAtMs),
   };
+  if (next.staleEmptyHidden !== true) delete next.staleEmptyHidden;
+  return next;
+}
+
+function withRestoredStaleEmptyVisibility(
+  existing: SessionRecord,
+  fields: SessionUpdateFields,
+): SessionUpdateFields {
+  if (existing.staleEmptyHidden !== true) return fields;
+  if (fields.archived === false) {
+    return {
+      ...fields,
+      visibility: fields.visibility ?? 'visible',
+      staleEmptyHidden: undefined,
+    };
+  }
+  if (fields.visibility === 'visible' && !own(fields, 'staleEmptyHidden')) {
+    return { ...fields, staleEmptyHidden: undefined };
+  }
+  return fields;
 }
 
 /**
@@ -215,6 +236,7 @@ const OWNED_UPDATE_FIELDS = [
   'advisor',
   'scratchpadPath',
   'origin',
+  'staleEmptyHidden',
 ] as const;
 
 function pickDefinedUpdateFields(fields: SessionUpdateFields): Partial<SessionRecord> {

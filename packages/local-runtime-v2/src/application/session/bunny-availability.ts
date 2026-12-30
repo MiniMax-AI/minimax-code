@@ -1,14 +1,49 @@
 import { isBunnyEnabledInConfig } from '@mavis/config';
 
+import type { ChannelSystemOwner } from '../../service/channel-system/index.js';
+import type { AssignmentQuotaAutoResumePort } from '../../service/assignment/index.js';
+import type { QuotaAutoResumeCapability } from '../../service/quota-auto-resume/index.js';
+
 import type { bindLateBunnyOwners } from './bunny-composition.js';
 import { composeBunnyWithMemory } from './bunny-memory-composition.js';
 import { startupRecoveryControls } from './runtime-services-lifecycle.js';
+
+type ResolvedCreateRuntimeServicesOptions = Record<string, any>;
+import { bindBunnyStateHistory } from '../../service/bunny-state-history/index.js';
+import { bindBunnyStepSnapshots } from '../../service/bunny-step-snapshot/index.js';
+
+/** Bunny's state history and step snapshots; each only records in the builds its gate opens. */
+export function bindBunnyCaptures(
+  options: ResolvedCreateRuntimeServicesOptions,
+  config: () => unknown,
+  nowMs: () => number,
+): void {
+  const input = {
+    dataDir: options.dataDir,
+    db: options.db,
+    bunnyStore: options.bunnyStore,
+    config,
+    eventBus: options.eventBus,
+    nowMs,
+  };
+  bindBunnyStateHistory({
+    ...input,
+    warn: (error) =>
+      options.logger?.warn({ error: String(error) }, 'bunny state history capture failed'),
+  });
+  bindBunnyStepSnapshots({
+    ...input,
+    warn: (error) =>
+      options.logger?.warn({ error: String(error) }, 'bunny step snapshot capture failed'),
+  });
+}
 
 type BunnyComposition = ReturnType<typeof composeBunnyWithMemory>;
 
 /** `unavailable` is set by the store opener when this run could not open the Bunny store. */
 type BunnyStoreState = {
   readonly unavailable?: string;
+  readonly unavailableKind?: 'schema_incompatible' | 'schema_mismatch' | 'open_error';
   hasData(): boolean;
   open(): void;
 };
@@ -38,11 +73,36 @@ export function composeBunnyUnlessUnavailable(
     store.open();
   if (store.unavailable === undefined) return composeBunnyWithMemory(...args);
   return {
-    services: {},
+    services: { bunnyStoreState: input.options.bunnyStore },
     ready: () => input.owners.miniAppComposition.ready(),
     // Assignment tasks live in the Bunny store; an unavailable store has none to recover.
     recoverAssignments: async () => undefined,
     recovery: (lifecycle, beginClose) => startupRecoveryControls(lifecycle, close, beginClose),
+  };
+}
+
+function toAssignmentQuotaAutoResumePort(
+  capability: QuotaAutoResumeCapability | undefined,
+): AssignmentQuotaAutoResumePort | undefined {
+  const service = capability?.service;
+  if (!service?.waitForTurnAutoResumePlan || !service.hasPendingAutoResumePlan) return undefined;
+  return {
+    waitForTurnAutoResumePlan: (turn) => service.waitForTurnAutoResumePlan!(turn),
+    hasPendingAutoResumePlan: (sessionId, turnId) =>
+      service.hasPendingAutoResumePlan!(sessionId, turnId),
+    getPlan: (sessionId) => {
+      const fullPlan = service.getPlan?.(sessionId);
+      return fullPlan
+        ? {
+            turnId: fullPlan.turnId,
+            resumeAtMs: fullPlan.resumeAtMs,
+            interruptedAtMs: fullPlan.interruptedAtMs,
+            autoRetryCount: fullPlan.autoRetryCount,
+            modelName: fullPlan.modelName,
+          }
+        : undefined;
+    },
+    forgetSession: (sessionId) => service.forgetSession(sessionId, 'bunny-task-closed'),
   };
 }
 
@@ -54,20 +114,98 @@ export function bunnyCompositionOptions<
       readonly backgroundTasks: {
         readonly service: unknown;
         readonly bindClosedTaskRoute: (route: Route) => void;
+        readonly isDeliverySuppressed?: (taskId: string) => boolean;
       };
     };
   },
 >(
   options: Options,
   lateBunny: Pick<ReturnType<typeof bindLateBunnyOwners>, 'userInputTurns' | 'mayCoordinate'>,
+  quotaAutoResume?: QuotaAutoResumeCapability,
 ) {
   const { backgroundTasks } = options.prepared;
+  const quotaPort = toAssignmentQuotaAutoResumePort(quotaAutoResume);
   return {
     ...options,
     userInputTurns: lateBunny.userInputTurns,
     mayCoordinate: lateBunny.mayCoordinate,
     backgroundTasks: backgroundTasks.service as Options['prepared']['backgroundTasks']['service'],
+    ...(backgroundTasks.isDeliverySuppressed
+      ? {
+          isBackgroundTaskDeliverySuppressed: (taskId: string) =>
+            backgroundTasks.isDeliverySuppressed!(taskId),
+        }
+      : {}),
     bindClosedTaskBackgroundRoute: (route: Route) => backgroundTasks.bindClosedTaskRoute(route),
+    ...(quotaPort ? { quotaAutoResume: quotaPort } : {}),
+  };
+}
+
+/** What the coordinator takes from the channel system: the creator check and the final replies. */
+export function coordinatorChannelPorts(channelSystem: any | undefined) {
+  return {
+    ...coordinatorChannelCreatorCheck(channelSystem),
+    ...(channelSystem ? { finalReplies: channelSystem.finalReplies } : {}),
+  };
+}
+
+/**
+ * An IM Computer Use grant's sender check, for the Bunny composition: the address a task kept
+ * from an admitted direct message must still belong to a coordinator Bot and to that Bot's
+ * verified creator. Only Feishu and WeChat Bots carry a creator proof.
+ */
+const GRANT_CHANNEL_PLATFORMS = new Set<
+  'feishu' | 'telegram' | 'qq' | 'wechat' | 'wecom' | 'dingtalk' | 'slack' | 'discord'
+>(['feishu', 'telegram', 'qq', 'wechat', 'wecom', 'dingtalk', 'slack', 'discord']);
+
+function toGrantChannelPlatform(
+  value: string,
+):
+  | 'feishu'
+  | 'telegram'
+  | 'qq'
+  | 'wechat'
+  | 'wecom'
+  | 'dingtalk'
+  | 'slack'
+  | 'discord'
+  | undefined {
+  return GRANT_CHANNEL_PLATFORMS.has(value as never)
+    ? (value as
+        | 'feishu'
+        | 'telegram'
+        | 'qq'
+        | 'wechat'
+        | 'wecom'
+        | 'dingtalk'
+        | 'slack'
+        | 'discord')
+    : undefined;
+}
+
+function coordinatorChannelCreatorCheck(channelSystem: any | undefined): {
+  verifyCoordinatorChannelCreator?: (channel: {
+    readonly platform: string;
+    readonly clientName: string;
+    readonly chatId: string;
+    readonly chatType: string;
+    readonly senderId?: string;
+  }) => Promise<boolean>;
+} {
+  if (!channelSystem) return {};
+  const infra = channelSystem.subsystem.wired.channelBridgeInfra;
+  return {
+    verifyCoordinatorChannelCreator: async (channel) => {
+      const platform = toGrantChannelPlatform(channel.platform);
+      if (!platform || !channel.senderId) return false;
+      return infra.isVerifiedCoordinatorCreator({
+        platform,
+        clientName: channel.clientName,
+        chatId: channel.chatId,
+        chatType: channel.chatType,
+        senderId: channel.senderId,
+      });
+    },
   };
 }
 

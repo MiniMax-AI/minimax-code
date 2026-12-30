@@ -5,12 +5,53 @@ import { dirname } from 'node:path';
 import type { LocalMcpServerConfig } from '../contracts.js';
 import { LocalMcpSettingsError } from '../errors.js';
 import { readRecord, normalizeServerName, normalizeServerConfig } from './config.js';
-import { isRetiredLegacyMatrixMcpServerConfig } from './builtin-matrix.js';
+import { isBuiltinMatrixConfig, isRetiredLegacyMatrixMcpServerConfig } from './builtin-matrix.js';
 import { isRetiredLegacyCuMcpServerConfig } from './retired-cu.js';
 import { assertStoredMcpServerConfig, replacementFileMode } from './settings-config.js';
 
 export interface LocalMcpFile extends Record<string, unknown> {
   mcpServers: Record<string, LocalMcpServerConfig>;
+}
+
+export interface LocalMcpRawDocument {
+  document: Record<string, unknown>;
+  servers: Record<string, unknown>;
+}
+
+export async function readLocalMcpRawDocument(filePath: string): Promise<LocalMcpRawDocument> {
+  try {
+    const parsed = JSON.parse(await readFile(filePath, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { document: {}, servers: {} };
+    }
+    const document = parsed as Record<string, unknown>;
+    const rawServers = readRecord(document['mcpServers']) ?? {};
+    return { document, servers: rawServers };
+  } catch {
+    return { document: {}, servers: {} };
+  }
+}
+
+export function normalizeRawMcpServers(
+  servers: Readonly<Record<string, unknown>>,
+  builtinMatrixEnabled: boolean,
+): LocalMcpFile {
+  const normalized: Record<string, LocalMcpServerConfig> = {};
+  for (const [name, rawConfig] of Object.entries(servers)) {
+    const rawConfigObject = readRecord(rawConfig);
+    if (!rawConfigObject) continue;
+    const serverName = normalizeServerName(name);
+    const config = normalizeServerConfig(rawConfigObject);
+    if (
+      !isRetiredLegacyMatrixMcpServerConfig(serverName, config) &&
+      !(isBuiltinMatrixConfig(serverName, config) && !builtinMatrixEnabled) &&
+      !isRetiredLegacyCuMcpServerConfig(serverName, config) &&
+      !(serverName === 'nd' && config.builtin === true)
+    ) {
+      normalized[serverName] = config;
+    }
+  }
+  return { mcpServers: normalized };
 }
 /**
  * The legacy `auth` field is accepted and ignored: it never reaches the normalized

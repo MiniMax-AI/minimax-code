@@ -3,9 +3,16 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, realpath, rmdir, stat, unlink } from 'node:fs/promises';
 import { replaceFileAtomically } from '../../../infra/file/jsonl.js';
-import { git } from '../../workspace/index.js';
-import type { SessionRecord } from '../../session-system/index.js';
-import { executionLocationText } from '../../coordinator-text/index.js';
+import { isSensitiveSearchRoot } from '@mavis/agent-tools/desktop';
+import { git, gitRoot } from '../../workspace/index.js';
+import { SPACE_ARTIFACTS_DIR, type SessionRecord } from '../../session-system/index.js';
+import {
+  ASSIGNMENT_ERROR,
+  executionLocationText,
+  worktreeSubPathMissing,
+} from '../../coordinator-text/index.js';
+import type { AssignmentCreateInput, AssignmentOptions } from '../contracts.js';
+import { assignmentEntryName, assignmentLink } from '../task-input.js';
 
 /**
  * The registered Project a Session belongs to, as a directory: the Project its creator named
@@ -65,7 +72,10 @@ function newAssignmentWorktreeBranch(nowMs: number): string {
   return `feat/auto-${stamp}-${randomBytes(4).toString('hex')}`;
 }
 
-/** Creates `dir` and returns the directories that did not exist before, outermost first. */
+/**
+ * Creates `dir` and returns the directories that did not exist before, outermost first.
+ * @internal Exported only for focused tests.
+ */
 export async function claimDirectory(dir: string): Promise<readonly string[]> {
   const first = await mkdir(dir, { recursive: true });
   if (first === undefined) return [];
@@ -81,6 +91,7 @@ export async function claimDirectory(dir: string): Promise<readonly string[]> {
  * Atomically writes a new file the call owns, e.g. a project task's `.link.json` pointer, and
  * returns what it created. A file already at `file` is left alone and not claimed. A failed
  * write gives back the (still empty) directories it created before throwing.
+ * @internal Exported only for focused tests.
  */
 export async function claimFile(file: string, contents: string): Promise<ExecutionLocationClaim> {
   const createdDirs = await claimDirectory(path.dirname(file));
@@ -94,7 +105,10 @@ export async function claimFile(file: string, contents: string): Promise<Executi
   return { createdDirs, createdFiles: [file] };
 }
 
-/** Both claims together: a failed create gives back what either put on disk. */
+/**
+ * Both claims together: a failed create gives back what either put on disk.
+ * @internal Exported only for focused tests.
+ */
 export function mergeClaims(
   left: ExecutionLocationClaim,
   right: ExecutionLocationClaim,
@@ -240,6 +254,11 @@ export interface ProjectTarget {
   readonly projectName: string;
   /** The exact directory to run in: the project itself or a directory inside it. */
   readonly directory: string;
+  /**
+   * `projectDir` as the user registered it, when that spelling differs from the folded
+   * key (a Windows path with capitals): what a task Session records as its Project.
+   */
+  readonly projectRoot?: string;
 }
 
 /**
@@ -328,6 +347,63 @@ async function repositoryOf(
   return { root: root.trim(), subPath: prefix.trim().replace(/[\\/]+$/, '') };
 }
 
+// Git 子目录共用一个工作树。普通目录则要防止从上级、下级和符号链接绕回原目录。
+export async function sameExecutionTree(first: string, second: string) {
+  const [a, b] = await Promise.all([gitRoot(first), gitRoot(second)]);
+  const [left, right] = await Promise.all([
+    canonicalDirectory(a ?? first),
+    canonicalDirectory(b ?? second),
+  ]);
+  if (a && b) return left === right;
+  return Boolean(containment(left, right) || containment(right, left));
+}
+
+function handoffStats(numstat: string) {
+  const stats = new Map<string, string>();
+  for (const row of numstat.split('\0')) {
+    const match = /^([0-9]+)\t([0-9]+)\t(.+)$/.exec(row);
+    if (match?.[3]) stats.set(match[3], `+${match[1]} −${match[2]}`);
+  }
+  return stats;
+}
+
+async function visibleHandoffFile(root: string, file: string) {
+  if (!file || file.length > 220 || /[\r\n<>]/.test(file)) return false;
+  return !(await isSensitiveSearchRoot(path.join(root, file)));
+}
+
+// 交接只向本机协调者说明磁盘现状，不把 diff 内容或额外文件拼到外发正文。
+export async function localHandoff(directory: string) {
+  const root = await gitRoot(directory);
+  if (!root) return undefined;
+  const [status, diff] = await Promise.all([
+    git(
+      ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal', '--', '.'],
+      directory,
+      { timeoutMs: 4500, env: { GIT_OPTIONAL_LOCKS: '0' } },
+    ),
+    git(
+      ['diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', 'HEAD', '--', '.'],
+      directory,
+      { timeoutMs: 4500 },
+    ),
+  ]);
+  if (status.code !== 0) return undefined;
+  const stats = handoffStats(diff.code === 0 ? diff.stdout : '');
+  const files = [];
+  for (const row of status.stdout.split('\0').slice(0, 64)) {
+    const file = row.slice(3);
+    if (!(await visibleHandoffFile(root, file))) continue;
+    files.push(
+      [row.slice(0, 2).trim(), JSON.stringify(file), stats.get(file)].filter(Boolean).join(' '),
+    );
+    if (files.length >= 12) break;
+  }
+  return files.length
+    ? `原工作区未提交的变更（最多 12 项，仅供本机核对，未转发）\n${files.join('\n')}`
+    : undefined;
+}
+
 /**
  * Where a project task starts. A worktree is always made at the repository
  * root, even for a directory inside it; `subPath` is then where the task runs
@@ -335,6 +411,7 @@ async function repositoryOf(
  * `claim` records the worktree and branch the create will make, computed from
  * the same repository root the record service gets as `workspaceDir`, so a
  * failed create removes exactly them and never a sub directory.
+ * @internal Exported only for focused tests.
  */
 export async function projectStart(
   directory: string,
@@ -397,9 +474,149 @@ export function normalizeProjectDir(directory: string): string {
   return normalizeCase(path.resolve(directory));
 }
 
-/** A name matches exactly one candidate's directory name; it never reaches inside a project. */
+export interface WorkspaceProjectRankInput {
+  readonly workspaceDir: string | null | undefined;
+  readonly hidden?: boolean;
+  readonly sessionCount?: number;
+}
+
+/**
+ * Priority among case-variant rows sharing one folded Windows comparison key:
+ * visible active projects with conversations (2) beat visible empty ones (1),
+ * which beat hidden/removed ones (0). Within the same tier, `listPage` order wins.
+ */
+export function workspaceProjectRank(
+  project: Pick<WorkspaceProjectRankInput, 'hidden' | 'sessionCount'>,
+): number {
+  if (project.hidden) return 0;
+  if (project.sessionCount === 0) return 1;
+  return 2;
+}
+
+/**
+ * Candidate projects by their comparison key (`normalizeProjectDir`), each beside the
+ * directory as the user registered or linked it. On Windows the key is folded to lower
+ * case while the directory keeps its capitals; `exactDirs` retains every spelling at the
+ * winning visibility/activity tier so an exact active path does not jump across visible
+ * case-variant rows.
+ */
+export type RegisteredProjectDirs = ReadonlyMap<
+  string,
+  {
+    readonly workspaceDir: string;
+    readonly exactDirs?: ReadonlyMap<string, string>;
+  }
+>;
+
+/**
+ * The approval scope of a recorded project root. A task Session records its root as
+ * registered, capitals included, while its create was approved under the folded key, so a
+ * root that is a candidate is asked about by that key again; any other root, including one
+ * a Session recorded before as the key itself, is kept as it is.
+ */
+export function approvalKeyOf(projectRoot: string, candidates: readonly string[]): string {
+  const key = normalizeProjectDir(projectRoot);
+  return key !== projectRoot && candidates.includes(key) ? key : projectRoot;
+}
+
+/**
+ * Candidates keyed for comparison: registered workspace projects ranked by visibility and
+ * activity, then the absolute directories linked to spaces. A registered project's spelling
+ * wins over a linked one for the same folder; a match at a project root runs as registered
+ * (`registeredTarget`).
+ */
+function registeredProjectDirs(
+  registered: readonly WorkspaceProjectRankInput[],
+  linked: readonly string[],
+): RegisteredProjectDirs {
+  const dirs = new Map<
+    string,
+    {
+      readonly workspaceDir: string;
+      readonly rank: number;
+      readonly exactDirs: Map<string, string>;
+    }
+  >();
+  for (const row of registered) {
+    const { workspaceDir } = row;
+    if (!workspaceDir) continue;
+    const key = normalizeProjectDir(workspaceDir);
+    const rank = workspaceProjectRank(row);
+    const resolved = path.resolve(workspaceDir);
+    const current = dirs.get(key);
+    if (!current || rank > current.rank) {
+      dirs.set(key, {
+        workspaceDir,
+        rank,
+        exactDirs: new Map([[resolved, workspaceDir]]),
+      });
+    } else if (rank === current.rank && !current.exactDirs.has(resolved)) {
+      current.exactDirs.set(resolved, workspaceDir);
+    }
+  }
+  for (const workspaceDir of linked.filter((dir) => path.isAbsolute(dir))) {
+    const key = normalizeProjectDir(workspaceDir);
+    if (!dirs.has(key)) {
+      dirs.set(key, {
+        workspaceDir,
+        rank: -1,
+        exactDirs: new Map([[path.resolve(workspaceDir), workspaceDir]]),
+      });
+    }
+  }
+  return dirs;
+}
+
+/**
+ * An assignment match in the registered spelling: a project root runs in the directory as
+ * registered (`registeredDirectory`), and `projectRoot` names the project as registered
+ * for the task Session to record, so it joins that project instead of a folded copy.
+ */
+function registeredTarget(
+  registered: RegisteredProjectDirs,
+  target: ProjectTarget,
+  reference?: string,
+): ProjectTarget {
+  const corrected = registeredDirectory(registered, target, reference);
+  const key = normalizeProjectDir(target.projectDir);
+  const root =
+    normalizeProjectDir(corrected.directory) === key
+      ? corrected.directory
+      : registered.get(key)?.workspaceDir;
+  return root && root !== target.projectDir ? { ...corrected, projectRoot: root } : corrected;
+}
+
+/**
+ * A match reports the comparison key as the directory of a project root, so a root whose
+ * registered directory differs from its key, as a Windows path with capitals does, is put
+ * back: a session running in the folded key would open a second project for the same
+ * folder. `projectDir` stays the key that matching, de-duplication and the saved approvals
+ * use. A directory inside a project keeps the one it resolved to, and a directory no
+ * candidate claims is left as it is.
+ */
+export function registeredDirectory(
+  registered: RegisteredProjectDirs,
+  target: ProjectTarget,
+  reference?: string,
+): ProjectTarget {
+  const key = normalizeProjectDir(target.projectDir);
+  if (normalizeProjectDir(target.directory) !== key) return target;
+  const project = registered.get(key);
+  if (!project) return target;
+  const exact =
+    reference && path.isAbsolute(reference)
+      ? project.exactDirs?.get(path.resolve(reference))
+      : undefined;
+  return { ...target, directory: exact ?? project.workspaceDir };
+}
+
+/**
+ * A name matches exactly one candidate's directory name; it never reaches inside a project.
+ * @internal Exported for focused unit tests.
+ */
 export function projectByName(dirs: readonly string[], name: string): ProjectTarget | undefined {
-  const matches = dirs.filter((dir) => path.basename(dir) === name);
+  const wanted = normalizeCase(name);
+  const matches = dirs.filter((dir) => normalizeCase(path.basename(dir)) === wanted);
   const projectDir = matches.length === 1 ? matches[0] : undefined;
   return projectDir
     ? { projectDir, projectName: path.basename(projectDir), directory: projectDir }
@@ -408,4 +625,111 @@ export function projectByName(dirs: readonly string[], name: string): ProjectTar
 
 function normalizeCase(directory: string): string {
   return process.platform === 'win32' ? directory.toLowerCase() : directory;
+}
+
+/** Lists every registered workspace project across pages, including hidden or empty ones. */
+export async function listWorkspaceProjects(repository: AssignmentOptions['projects']) {
+  const projects = [];
+  let cursor: string | undefined;
+  do {
+    const page = await repository.listPage({
+      includeHiddenProjects: true,
+      includeEmptyProjects: true,
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    });
+    projects.push(
+      ...page.projects.filter((item) => item.projectKind === 'workspace' && item.workspaceDir),
+    );
+    cursor = page.hasMore ? page.nextCursor : undefined;
+    if (page.hasMore && !cursor)
+      throw new Error('Project pagination is missing its continuation cursor');
+  } while (cursor);
+  return projects;
+}
+
+/** Registered workspace projects combined with projects linked to task spaces. */
+export async function collectRegisteredProjectDirs(
+  options: Pick<AssignmentOptions, 'projects' | 'worklines'>,
+): Promise<RegisteredProjectDirs> {
+  const linked = (await options.worklines.list()).flatMap((item) => item.projects ?? []);
+  const registered = await listWorkspaceProjects(options.projects);
+  return registeredProjectDirs(registered, linked);
+}
+
+/** Resolves an explicit `project` path or directory name against registered and linked projects. */
+export async function resolveRegisteredProjectTarget(
+  options: Pick<AssignmentOptions, 'projects' | 'worklines'>,
+  project: string,
+): Promise<ProjectTarget> {
+  const registered = await collectRegisteredProjectDirs(options);
+  const dirs = [...registered.keys()];
+  const target = path.isAbsolute(project)
+    ? await containingProject(dirs, project)
+    : projectByName(dirs, project);
+  if (!target) {
+    throw Object.assign(
+      new Error(
+        path.isAbsolute(project)
+          ? ASSIGNMENT_ERROR.projectPathNotFound
+          : ASSIGNMENT_ERROR.projectNotMatched,
+      ),
+      {
+        code: 'ASSIGNMENT_PROJECT_NOT_FOUND',
+        candidates: dirs.map((dir) => ({ name: path.basename(dir), path: dir })),
+      },
+    );
+  }
+  return registeredTarget(registered, target, project);
+}
+
+export async function resolveTaskExecutionLocation(params: {
+  readonly input: AssignmentCreateInput;
+  readonly spaceDir: string;
+  readonly sessionId: string;
+  readonly project: ProjectTarget | undefined;
+  readonly nowMs: () => number;
+}) {
+  const { input, spaceDir, sessionId, project, nowMs } = params;
+  if (!project && input.worktree === true) throw new Error('A worktree requires a Git project');
+  const taskEntry = path.join(
+    spaceDir,
+    SPACE_ARTIFACTS_DIR,
+    assignmentEntryName(sessionId, input.title),
+  );
+  if (!project) {
+    const claim = { createdDirs: await claimDirectory(taskEntry) };
+    return {
+      project,
+      workspaceDir: taskEntry,
+      runLocation: undefined,
+      subPath: undefined,
+      claim,
+    };
+  }
+  const start = await projectStart(project.directory, input.worktree === true, nowMs());
+  const link = await claimFile(
+    `${taskEntry}.link.json`,
+    assignmentLink({
+      sessionId,
+      title: input.title,
+      path: project.directory,
+      runLocation: start.runLocation?.mode ?? 'current',
+      createdAtMs: nowMs(),
+    }),
+  );
+  return { project, ...start, claim: mergeClaims(start.claim, link) };
+}
+
+export async function enterTaskSubPath(
+  sessions: AssignmentOptions['sessions'],
+  session: SessionRecord,
+  subPath: string | undefined,
+): Promise<{ session: SessionRecord; hint?: string }> {
+  if (!subPath) return { session };
+  const dir = path.join(session.workspaceDir, subPath);
+  if (!(await isDirectory(dir))) return { session, hint: worktreeSubPathMissing(subPath) };
+  const updated = await sessions.update(session.sessionId, { workspaceDir: dir });
+  if (!updated) throw new Error('Assignment target was deleted');
+  return { session: updated };
 }

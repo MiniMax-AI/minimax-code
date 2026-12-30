@@ -37,6 +37,7 @@ export class SegmentManualCompaction {
       }
       await input.onStarted?.();
       const snapshot = this.manualSnapshot(input);
+      const activeSnapshot = this.core.prefixes.get(input.sessionId) ?? snapshot;
       const generated = await generateRebuild({
         ports: this.core.ports,
         sessionId: input.sessionId,
@@ -54,6 +55,7 @@ export class SegmentManualCompaction {
         active: current.records,
         route: input.route,
         snapshot,
+        ...(activeSnapshot ? { activeSnapshot } : {}),
         background: false,
         limit: Number.MAX_SAFE_INTEGER,
       });

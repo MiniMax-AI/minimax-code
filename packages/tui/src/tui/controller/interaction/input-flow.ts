@@ -295,7 +295,7 @@ export class TuiInputFlow {
       void this.options.toggleSideConversation?.().then((toggled) => {
         if (!toggled) {
           this.options.setHint(
-            'No side conversation is open. Run /btw first; this shortcut only switches conversations.',
+            'No side conversation is open. Run /side first; this shortcut only switches conversations.',
             'warning',
           );
         }
@@ -497,6 +497,12 @@ export class TuiInputFlow {
       if (this.options.liveRunId()) {
         this.lastEscapeAtMs = 0;
         void this.options.abortLiveTurn();
+        this.options.tui.requestRender();
+        return { consume: true };
+      }
+      if (this.options.featureFlow.isCompacting?.()) {
+        this.lastEscapeAtMs = 0;
+        void this.options.featureFlow.abortCompaction?.();
         this.options.tui.requestRender();
         return { consume: true };
       }

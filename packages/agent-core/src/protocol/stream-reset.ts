@@ -131,25 +131,4 @@ export function isAbandonedStreamClosingEvent(event: unknown): boolean {
   );
 }
 
-/**
- * Whether a materialised assistant message is the half answer of an abandoned
- * attempt rather than a model output.
- *
- * The bridge closes an abandoned attempt with `finish_reason: 'length'` and no
- * usage. Every real reply carries provider usage, even one that stopped on the
- * length limit or failed, so the pair survives serialisation and storage and
- * needs no wire field. Consumers that build a single reply out of a turn (IM
- * delivery, cron fan-out, eval capture) skip it so the user does not receive
- * the half answer followed by the resent full answer.
- */
-export function isAbandonedStreamClosingMessage(message: unknown): boolean {
-  if (typeof message !== 'object' || message === null) return false;
-  const record = message as Record<string, unknown>;
-  if (record.role === 'user') return false;
-  const finishReason = record.finish_reason ?? record.finishReason;
-  return (
-    typeof finishReason === 'string' &&
-    finishReason.toLowerCase() === 'length' &&
-    record.usage === undefined
-  );
-}
+export { isAbandonedStreamClosingMessage } from '@mavis/shared/turn-message-kind';

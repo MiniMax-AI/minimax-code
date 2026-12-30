@@ -134,7 +134,7 @@ interface DatabaseBackupPort {
 export interface CreateDatabaseBackupOptions {
   readonly database: Pick<DatabaseClient, keyof DatabaseBackupPort>;
   readonly dataDir: string;
-  /** Determined by migration preflight; undefined means no pending migrations and no backup. */
+  /** 由 schema/data migration 预检结果决定;undefined 表示无 pending,不备份。 */
   readonly campaign?: DatabaseBackupCampaign;
 }
 
@@ -143,7 +143,14 @@ export interface DatabaseBackupRetentionResult {
   readonly retainedFileName?: string;
 }
 
-/** Creates or reuses a verified online SQLite backup for the current migration campaign. */
+/**
+ * 在待迁移时创建一个经过校验的 SQLite 在线备份。
+ *
+ * 同一 campaign(源库 identity + applied/pending 版本状态)只保留第一份备份:
+ * 命中既有 sidecar 且备份文件 identity 未变时直接复用,不再创建新文件。失败
+ * 重试之间数据库已被 recovery 步骤改写,后拷的是半迁移态,作为还原点更差。
+ * 返回值包含备份标识与校验时的文件元数据,不暴露用户目录或数据库内容。
+ */
 export async function createDatabaseBackupIfPending(
   options: CreateDatabaseBackupOptions,
 ): Promise<DatabaseBackupResult> {
@@ -294,7 +301,11 @@ async function readSourceDbIdentity(databasePath: string): Promise<SourceDbIdent
   }
 }
 
-/** Prechecks disk headroom (1.2x DB + WAL) before copying; skips if statfs is unavailable. */
+/**
+ * 磁盘余量预检:备份目标卷必须能容纳主库 + 现存 -wal 的 1.2 倍,否则以专用
+ * error code fail-stop,不产生半成品文件。statfs 不可用(旧内核/特殊文件系统)
+ * 时跳过预检,由实际写入的 ENOSPC 兜底。
+ */
 async function assertBackupDiskSpace(databasePath: string, directoryPath: string): Promise<void> {
   let availableBytes: number;
   try {
@@ -322,7 +333,11 @@ async function readFileSizeBytes(path: string): Promise<number> {
   }
 }
 
-/** Scans backup .meta.json sidecars for the earliest verified backup of the same campaign. */
+/**
+ * 扫描备份目录内的 `.meta.json` sidecar,寻找同 campaign 且文件 identity 与
+ * sidecar 记录一致的既有备份。命中多个时取 createdAtMs 最早的一份 —— 同一
+ * campaign 永远保留第一份,拒绝后拷。
+ */
 async function findReusableCampaignBackup(
   directoryPath: string,
   campaignKey: string,
@@ -407,7 +422,10 @@ function isDatabaseBackupSidecar(value: unknown): value is DatabaseBackupSidecar
   );
 }
 
-/** Writes the campaign sidecar best-effort after integrity verification succeeds. */
+/**
+ * Sidecar 在 integrity 校验成功后写入。写失败不致命:该次备份仍然有效,只是
+ * 下一次失败重试无法复用而已,绝不能因此让启动失败。
+ */
 async function writeCampaignSidecar(
   destinationPath: string,
   sidecar: DatabaseBackupSidecar,

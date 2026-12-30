@@ -36,10 +36,19 @@ function bunnyPlanAfterModelChange(current: SessionRecord, fields: SessionMutati
     'effectiveModelContextWindow',
   ] as const;
   const modelChanged = modelFields.some(
-    (key) => fields[key] !== undefined &&
+    (key) =>
+      fields[key] !== undefined &&
       JSON.stringify(fields[key] ?? null) !== JSON.stringify(current[key] ?? null),
   );
   return modelChanged ? { bunnyModelPlan: { task: current.bunnyModelPlan.task } } : {};
+}
+
+function restoredSweptVisibilityFields(
+  current: SessionRecord,
+  fields: SessionMutationFields,
+): Pick<SessionMetadataUpdateFields, 'visibility' | 'staleEmptyHidden'> {
+  if (current.staleEmptyHidden !== true || fields.archived !== false) return {};
+  return { visibility: fields.visibility ?? 'visible', staleEmptyHidden: undefined };
 }
 
 export function normalizeSessionMutation(
@@ -49,6 +58,7 @@ export function normalizeSessionMutation(
   const { memoryPolicy, preserveBunnyModelPlan, ...rest } = fields;
   const normalized = {
     ...rest,
+    ...restoredSweptVisibilityFields(current, fields),
     ...(preserveBunnyModelPlan ? {} : bunnyPlanAfterModelChange(current, fields)),
     ...(fields.title !== undefined ? { titleSource: fields.titleSource ?? 'manual' } : {}),
   };

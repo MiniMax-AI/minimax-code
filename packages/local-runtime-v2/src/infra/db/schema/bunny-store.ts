@@ -9,6 +9,7 @@ import {
   text,
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core';
+import { taskExecutor } from '../bunny-task-executor.js';
 
 /**
  * Bunny 独立库（`<dataDir>/bunny/data/bunny.sqlite`）的表。
@@ -27,6 +28,7 @@ export const bunnySpaces = sqliteTable('local_runtime_task_spaces', {
   projects: text('projects_json', { mode: 'json' }).$type<string[]>().notNull().default([]),
   createdAtMs: integer('created_at_ms').notNull(),
   updatedAtMs: integer('updated_at_ms').notNull(),
+  deletedAtMs: integer('deleted_at_ms'),
 });
 
 /** 会话归属哪个空间。会话在大库，所以这里不设指向会话的外键，读取时按大库过滤。 */
@@ -44,11 +46,15 @@ export const bunnyMemoryCursors = sqliteTable('local_runtime_bunny_memory_cursor
   updatedAtMs: integer('updated_at_ms').notNull(),
 });
 
+export const BUNNY_SETTINGS_TABLE_NAME = 'bunny_settings';
+
 /** Bunny 自己的设置项，值是 JSON。 */
-export const bunnySettings = sqliteTable('bunny_settings', {
+export const bunnySettings = sqliteTable(BUNNY_SETTINGS_TABLE_NAME, {
   key: text('key').primaryKey().notNull(),
   valueJson: text('value_json').notNull(),
 });
+
+export const BUNNY_ASSIGNMENT_TASK_TABLE_NAME = 'local_runtime_assignment_tasks';
 
 /**
  * One delegated piece of work and the only source of its delegation state.
@@ -62,7 +68,7 @@ export const bunnySettings = sqliteTable('bunny_settings', {
  * would add rows rather than change the shape.
  */
 export const bunnyAssignmentTasks = sqliteTable(
-  'local_runtime_assignment_tasks',
+  BUNNY_ASSIGNMENT_TASK_TABLE_NAME,
   {
     taskId: text('task_id').primaryKey().notNull(),
     /** 会话在大库，这里不设外键；会话删除时由删除流程清理（C1），启动时清理孤儿（C13）。 */
@@ -93,6 +99,17 @@ export const bunnyAssignmentTasks = sqliteTable(
     }>(),
     requestId: text('request_id'),
     requestAssignerSessionId: text('request_assigner_session_id'),
+    executorKind: text('executor_kind', { enum: [taskExecutor.builtIn, taskExecutor.external] })
+      .notNull()
+      .default(taskExecutor.builtIn),
+    executorPluginId: text('executor_plugin_id'),
+    executorLabel: text('executor_label'),
+    pendingDispatchId: text('pending_dispatch_id'),
+    externalStart: text('external_start_json', { mode: 'json' }).$type<{
+      content: string;
+      queuedAt: number;
+      attachments?: readonly string[] | null;
+    }>(),
     pendingStartContent: text('pending_start_content'),
     pendingStartQueuedAtMs: integer('pending_start_queued_at_ms'),
     /** A queued task's files, as a JSON array of local paths; null when it has none. */
@@ -108,6 +125,15 @@ export const bunnyAssignmentTasks = sqliteTable(
     reviewReportKey: text('review_report_key'),
     reviewSummary: text('review_summary'),
     lastReportedKey: text('last_reported_key'),
+    /** Where the task runs: 'local' on this machine or 'ssh-project:<uuid>' on an SSH host. */
+    executorRuntimeId: text('executor_runtime_id').notNull().default('local'),
+    /** Stable executor_id reported by the SSH host executing this task; null for local tasks. */
+    executorId: text('executor_id'),
+    /** Remote dispatch phase: null for local tasks; queued|dispatching|dispatched|dispatch_failed|close_pending. */
+    dispatchState: text('dispatch_state'),
+    /** Last AssignmentExecutionView snapshot fetched from the SSH executor. */
+    executorViewJson: text('executor_view_json'),
+    pendingRemoteDispatchJson: text('pending_remote_dispatch_json'),
     /** Optimistic concurrency token; every named write increments it. */
     revision: integer('revision').notNull().default(0),
     createdAtMs: integer('created_at_ms').notNull(),
@@ -124,6 +150,9 @@ export const bunnyAssignmentTasks = sqliteTable(
     index('idx_assignment_tasks_pending')
       .on(table.pendingStartQueuedAtMs)
       .where(sql`${table.pendingStartQueuedAtMs} IS NOT NULL`),
+    index('idx_assignment_external_pending')
+      .on(table.pendingDispatchId)
+      .where(sql`${table.pendingDispatchId} IS NOT NULL`),
     index('idx_assignment_tasks_request')
       .on(table.requestAssignerSessionId, table.requestId)
       .where(sql`${table.requestId} IS NOT NULL`),
@@ -244,7 +273,7 @@ export const bunnyWorkingStateEntries = sqliteTable(
     ),
     check(
       'working_state_entries_scope',
-      sql`${table.scope} = 'global' OR (${table.kind} = 'context_gap' AND ${table.scope} LIKE 'space:_%')`,
+      sql`${table.scope} = 'global' OR ${table.scope} LIKE 'space:_%'`,
     ),
     check('working_state_entries_status', sql`${table.status} IN ('active', 'superseded', 'done')`),
     check(
@@ -413,10 +442,287 @@ export const bunnyReadStates = sqliteTable(
   (table) => [primaryKey({ columns: [table.userId, table.sessionId] })],
 );
 
+/** The processing states of an inbox event: two open ones, then five terminal ones. */
+export const BUNNY_INBOX_STATUSES = [
+  'pending',
+  'claimed',
+  'done',
+  'skipped',
+  'abandoned',
+  'expired',
+  'bypassed',
+] as const;
+
+/**
+ * Bunny's inbox (event-driven phase one, spec 2): one row per event that wakes the main
+ * conversation, the user's own input included, and per signal the Worker uses itself. Producers
+ * only insert; the Worker is the only reader and the only writer of `status`, `attempts`,
+ * `awaiting_idle`, `claimed_until_ms` and the outcome columns.
+ */
+export const bunnyInbox = sqliteTable(
+  'local_runtime_bunny_inbox',
+  {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    type: text('type').notNull(),
+    producer: text('producer').notNull(),
+    targetSessionId: text('target_session_id').notNull(),
+    /** The task Session a report or a verdict is about. */
+    taskSessionId: text('task_session_id'),
+    payload: text('payload_json', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    dedupeKey: text('dedupe_key').notNull(),
+    /** The earliest moment the Worker may process it. */
+    notBeforeMs: integer('not_before_ms').notNull(),
+    status: text('status', { enum: BUNNY_INBOX_STATUSES }).notNull(),
+    /** It waits for its target Session to go idle; only that signal takes it up again. */
+    awaitingIdle: integer('awaiting_idle', { mode: 'boolean' }).notNull().default(false),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+    claimedUntilMs: integer('claimed_until_ms'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+    finishedAtMs: integer('finished_at_ms'),
+  },
+  (table) => [
+    uniqueIndex('idx_bunny_inbox_dedupe').on(table.dedupeKey),
+    index('idx_bunny_inbox_open')
+      .on(table.targetSessionId, table.seq)
+      .where(sql`${table.status} IN ('pending', 'claimed')`),
+    index('idx_bunny_inbox_task')
+      .on(table.taskSessionId, table.type)
+      .where(sql`${table.taskSessionId} IS NOT NULL AND ${table.status} IN ('pending', 'claimed')`),
+    check(
+      'bunny_inbox_identity',
+      sql`length(trim(${table.type})) > 0 AND length(trim(${table.producer})) > 0
+        AND length(trim(${table.targetSessionId})) > 0 AND length(trim(${table.dedupeKey})) > 0`,
+    ),
+    check(
+      'bunny_inbox_payload',
+      sql`json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`,
+    ),
+    check(
+      'bunny_inbox_status',
+      sql`${table.status} IN ('pending', 'claimed', 'done', 'skipped', 'abandoned', 'expired', 'bypassed')`,
+    ),
+    check('bunny_inbox_flags', sql`${table.awaitingIdle} IN (0, 1) AND ${table.attempts} >= 0`),
+    check(
+      'bunny_inbox_timestamps',
+      sql`${table.createdAtMs} >= 0 AND ${table.updatedAtMs} >= ${table.createdAtMs} AND ${table.notBeforeMs} >= 0`,
+    ),
+  ],
+);
+
+/** The kinds of an outbox record (event-driven phase one, spec 6.1). */
+export const BUNNY_OUTBOX_KINDS = ['message', 'main_turn_ended'] as const;
+
+/**
+ * Bunny's outbox (event-driven phase one, spec 6): one row per output of the main conversation
+ * the user sees — a `send_to_user` call, the end of a main-conversation Turn. Records carry no
+ * state. Dispatch is its only reader for the outlets.
+ */
+export const bunnyOutbox = sqliteTable(
+  'local_runtime_bunny_outbox',
+  {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    kind: text('kind', { enum: BUNNY_OUTBOX_KINDS }).notNull(),
+    /** The main conversation that spoke or ran the Turn. */
+    sessionId: text('session_id').notNull(),
+    turnId: text('turn_id'),
+    /** The IM chat the work came from; null when it started on the desktop. */
+    originChannel: text('origin_channel_json', { mode: 'json' }).$type<Record<string, unknown>>(),
+    payload: text('payload_json', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    dedupeKey: text('dedupe_key').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+    /** Changed once at most: a Turn end takes its IM reply facts when they are read. */
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_bunny_outbox_dedupe').on(table.dedupeKey),
+    index('idx_bunny_outbox_turn')
+      .on(table.sessionId, table.turnId)
+      .where(sql`${table.turnId} IS NOT NULL`),
+    check(
+      'bunny_outbox_identity',
+      sql`length(trim(${table.kind})) > 0 AND length(trim(${table.sessionId})) > 0
+        AND length(trim(${table.dedupeKey})) > 0`,
+    ),
+    check('bunny_outbox_kind', sql`${table.kind} IN ('message', 'main_turn_ended')`),
+    check(
+      'bunny_outbox_payload',
+      sql`json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`,
+    ),
+    check(
+      'bunny_outbox_timestamps',
+      sql`${table.createdAtMs} >= 0 AND ${table.updatedAtMs} >= ${table.createdAtMs}`,
+    ),
+  ],
+);
+
+/** How far each asynchronous outlet read the outbox: the last record it took (spec 6.3). */
+export const bunnyOutboxCursors = sqliteTable('local_runtime_bunny_outbox_cursors', {
+  outlet: text('outlet').primaryKey().notNull(),
+  throughSeq: integer('through_seq').notNull(),
+  updatedAtMs: integer('updated_at_ms').notNull(),
+});
+
+/** Coordinator-side event pull cursor per remote executor_id. */
+export const assignmentPeerCursors = sqliteTable('assignment_peer_cursors', {
+  executorId: text('executor_id').primaryKey().notNull(),
+  afterSeq: integer('after_seq').notNull(),
+  updatedAtMs: integer('updated_at_ms').notNull(),
+});
+
+/** Coordinator-side dedupe log for pulled remote executor events (retained 30 days). */
+export const assignmentPeerSeen = sqliteTable('assignment_peer_seen', {
+  dedupeKey: text('dedupe_key').primaryKey().notNull(),
+  atMs: integer('at_ms').notNull(),
+});
+
+/** Shared peer identity & watermark metadata (coordinator_id, executor_id, outbox watermarks). */
+export const assignmentPeerMeta = sqliteTable('assignment_peer_meta', {
+  key: text('key').primaryKey().notNull(),
+  value: text('value').notNull(),
+});
+
+/** Executor-side external task records (isolated from this machine's own Bunny assignment ledger). */
+export const assignmentExecutorTasks = sqliteTable('assignment_executor_tasks', {
+  sessionId: text('session_id').primaryKey().notNull(),
+  coordinatorId: text('coordinator_id').notNull(),
+  coordinatorJson: text('coordinator_json').notNull(),
+  projectDir: text('project_dir').notNull(),
+  workspaceDir: text('workspace_dir').notNull(),
+  runLocation: text('run_location').notNull(),
+  permissionMode: text('permission_mode'),
+  reminderJson: text('reminder_json').notNull(),
+  skillsJson: text('skills_json').notNull(),
+  state: text('state').notNull(),
+  createdAtMs: integer('created_at_ms').notNull(),
+  closedAtMs: integer('closed_at_ms'),
+});
+
+/** Executor-side reliable outbox partitioned by coordinator_id. */
+export const assignmentExecutorOutbox = sqliteTable(
+  'assignment_executor_outbox',
+  {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    coordinatorId: text('coordinator_id').notNull(),
+    sessionId: text('session_id').notNull(),
+    turnId: text('turn_id'),
+    kind: text('kind').notNull(),
+    payloadJson: text('payload_json').notNull(),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (table) => [
+    index('idx_assignment_executor_outbox_coordinator').on(table.coordinatorId, table.seq),
+  ],
+);
+
+/**
+ * Per-item append-only action ledger (`local_runtime_task_space_ledger`). Written synchronously
+ * and deterministically on every substantive item change; read only by Bunny tools and tests.
+ */
+export const bunnySpaceLedger = sqliteTable(
+  'local_runtime_task_space_ledger',
+  {
+    seq: integer('seq').primaryKey({ autoIncrement: true }),
+    spaceId: text('space_id').notNull(),
+    action: text('action').notNull(),
+    actor: text('actor').notNull(),
+    payload: text('payload_json', { mode: 'json' }).$type<Record<string, unknown>>().notNull(),
+    dedupeKey: text('dedupe_key'),
+    createdAtMs: integer('created_at_ms').notNull(),
+  },
+  (table) => [
+    index('idx_task_space_ledger_space').on(table.spaceId, table.seq),
+    uniqueIndex('idx_task_space_ledger_dedupe')
+      .on(table.dedupeKey)
+      .where(sql`${table.dedupeKey} IS NOT NULL`),
+    check(
+      'task_space_ledger_identity',
+      sql`length(trim(${table.spaceId})) > 0 AND length(trim(${table.action})) > 0
+        AND (${table.dedupeKey} IS NULL OR length(trim(${table.dedupeKey})) > 0)`,
+    ),
+    check('task_space_ledger_actor', sql`${table.actor} IN ('user', 'bunny', 'system')`),
+    check(
+      'task_space_ledger_payload',
+      sql`json_valid(${table.payload}) AND json_type(${table.payload}) = 'object'`,
+    ),
+    check('task_space_ledger_timestamp', sql`${table.createdAtMs} >= 0`),
+  ],
+);
+
+const BUNNY_PROACTIVE_SUGGESTION_CATEGORIES = [
+  'cron',
+  'skill',
+  'space_merge',
+  'space_tidy_action',
+] as const;
+
+export type BunnyProactiveSuggestionCategory =
+  (typeof BUNNY_PROACTIVE_SUGGESTION_CATEGORIES)[number];
+
+const BUNNY_PROACTIVE_SUGGESTION_STATUSES = [
+  'candidate',
+  'shown',
+  'acted',
+  'dismissed_30d',
+  'dismissed_permanent',
+] as const;
+
+export type BunnyProactiveSuggestionStatus = (typeof BUNNY_PROACTIVE_SUGGESTION_STATUSES)[number];
+
+/**
+ * Single-candidate proactive suggestion pool and cooldown/permanent-dismissal ledger (`v26`).
+ * At most one row may stay in `status = 'candidate'` at a time; dismissed and acted rows keep
+ * their `fingerprint` so 30-day cooldowns and permanent dismissals remain enforceable.
+ */
+export const bunnyProactiveSuggestions = sqliteTable(
+  'local_runtime_bunny_proactive_suggestions',
+  {
+    id: text('id').primaryKey().notNull(),
+    fingerprint: text('fingerprint').notNull().unique(),
+    category: text('category', { enum: BUNNY_PROACTIVE_SUGGESTION_CATEGORIES }).notNull(),
+    status: text('status', { enum: BUNNY_PROACTIVE_SUGGESTION_STATUSES }).notNull(),
+    payloadJson: text('payload_json').notNull(),
+    confidence: integer('confidence').notNull(),
+    shownAtMs: integer('shown_at_ms'),
+    cooldownUntilMs: integer('cooldown_until_ms'),
+    questionnaireRequestId: text('questionnaire_request_id'),
+    createdAtMs: integer('created_at_ms').notNull(),
+    updatedAtMs: integer('updated_at_ms').notNull(),
+  },
+  (table) => [
+    index('idx_bunny_proactive_suggestions_status').on(table.status, table.updatedAtMs),
+    index('idx_bunny_proactive_suggestions_questionnaire')
+      .on(table.questionnaireRequestId)
+      .where(sql`${table.questionnaireRequestId} IS NOT NULL`),
+    check(
+      'proactive_suggestions_identity',
+      sql`length(trim(${table.id})) > 0 AND length(trim(${table.fingerprint})) > 0`,
+    ),
+    check(
+      'proactive_suggestions_category',
+      sql`${table.category} IN ('cron', 'skill', 'space_merge', 'space_tidy_action')`,
+    ),
+    check(
+      'proactive_suggestions_status',
+      sql`${table.status} IN ('candidate', 'shown', 'acted', 'dismissed_30d', 'dismissed_permanent')`,
+    ),
+    check(
+      'proactive_suggestions_payload',
+      sql`json_valid(${table.payloadJson}) AND json_type(${table.payloadJson}) = 'object'`,
+    ),
+    check(
+      'proactive_suggestions_timestamps',
+      sql`${table.createdAtMs} >= 0 AND ${table.updatedAtMs} >= 0`,
+    ),
+  ],
+);
+
 const BUNNY_STORE_TABLES = [
   bunnyTaskTelemetry,
   bunnySpaces,
   bunnySpaceSessions,
+  bunnySpaceLedger,
   bunnyMemoryCursors,
   bunnySettings,
   bunnyAssignmentTasks,
@@ -429,6 +735,15 @@ const BUNNY_STORE_TABLES = [
   bunnyScheduleOrigins,
   bunnyMessageReactions,
   bunnyReadStates,
+  bunnyInbox,
+  bunnyOutbox,
+  bunnyOutboxCursors,
+  bunnyProactiveSuggestions,
+  assignmentPeerCursors,
+  assignmentPeerSeen,
+  assignmentPeerMeta,
+  assignmentExecutorTasks,
+  assignmentExecutorOutbox,
 ] as const;
 
 /** 启动时的轻量 schema 检查用：每张表应有的列。 */
@@ -439,7 +754,7 @@ export const BUNNY_STORE_TABLE_METADATA = BUNNY_STORE_TABLES.map((table) => {
 
 /**
  * Bunny 步快照（service/bunny-step-snapshot，经 infra/db/bunny-store-snapshot.ts 只读）整表复制的表：
- * 这些行原地更新，只有副本能说明当时的值。不含任务遥测、媒体描述、产物库、消息表情、已读状态（不进提示词）和只追加的事件表。
+ * 这些行原地更新，只有副本能说明当时的值。不含任务遥测、媒体描述、产物库、消息表情、已读状态、inbox 与 outbox（不进提示词）和只追加的事件表。
  */
 export const BUNNY_STEP_SNAPSHOT_TABLE_NAMES: readonly string[] = [
   bunnySpaces,
@@ -450,10 +765,12 @@ export const BUNNY_STEP_SNAPSHOT_TABLE_NAMES: readonly string[] = [
   bunnyWorkingStateEntries,
   bunnyDeliveryBaseline,
   bunnyScheduleOrigins,
+  bunnyProactiveSuggestions,
 ].map((table) => getTableConfig(table).name);
 
 /** 步快照只记最大 seq 的只追加事件表：按 seq 截断即可还原。 */
 export const BUNNY_STEP_HIGH_WATER_TABLE_NAMES: readonly string[] = [
   bunnyAssignmentTaskEvents,
   bunnyWorkingStateEvents,
+  bunnySpaceLedger,
 ].map((table) => getTableConfig(table).name);

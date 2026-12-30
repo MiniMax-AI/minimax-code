@@ -32,6 +32,13 @@ const ID_LIMIT = 512;
  * do not read them yet.
  */
 export function createBunnyMessageReactions(options: {
+  readonly onChanged?: (change: {
+    sessionId: string;
+    messageId: string;
+    partId: string;
+    emoji: string | null;
+    updatedAt: number;
+  }) => void;
   readonly db: BunnyDb;
   readonly nowMs: () => number;
   readonly isMainConversation: (sessionId: string) => Promise<boolean>;
@@ -60,13 +67,21 @@ export function createBunnyMessageReactions(options: {
         eq(bunnyMessageReactions.messageId, messageId),
         eq(bunnyMessageReactions.partId, partId),
       );
+      const updatedAt = options.nowMs();
+      const notify = () => {
+        try {
+          options.onChanged?.({ sessionId, messageId, partId, emoji: emoji || null, updatedAt });
+        } catch {
+          /* An observer cannot undo the committed reaction. */
+        }
+      };
       if (!emoji) {
-        db.delete(bunnyMessageReactions).where(key).run();
+        if (db.delete(bunnyMessageReactions).where(key).run().changes) notify();
         return undefined;
       }
       const changed = {
         emoji,
-        updatedAtMs: options.nowMs(),
+        updatedAtMs: updatedAt,
       };
       db.insert(bunnyMessageReactions)
         .values({ sessionId, messageId, partId, ...changed })
@@ -79,6 +94,7 @@ export function createBunnyMessageReactions(options: {
           set: changed,
         })
         .run();
+      notify();
       return { sessionId, messageId, partId, ...changed };
     },
   };

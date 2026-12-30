@@ -3,10 +3,11 @@ import {
   type AssignmentReportState,
   type AssignmentStatus,
 } from '../contracts.js';
+import { backgroundWorkFingerprint } from '../boundary/phase-derivation.js';
 import type { AssignmentCompletion } from '../../session-system/index.js';
 import {
+  resolveTaskClosedLabel,
   TASK_CATEGORY_LABEL,
-  TASK_CLOSED_LABEL,
   TASK_CLOSURE_LABEL,
   TASK_STATE_LABEL,
   taskCountLine,
@@ -49,6 +50,8 @@ export interface TaskDeltaInput {
   readonly partial?: boolean;
   /** When the previous Turn started; a full block lists tasks that ended since. */
   readonly previousTurnStartedAt?: number;
+  /** Tasks whose owning space was soft-deleted disappear silently without a removed-task line. */
+  readonly isDeletedSpaceTask?: (sessionId: string) => boolean;
   readonly render: (task: AssignmentStatus, label: string) => string;
 }
 
@@ -61,12 +64,36 @@ export interface TaskDeltaResult {
   readonly undelivered: number;
 }
 
+type TaskDeltaSelectionInput = Omit<TaskDeltaInput, 'render'>;
+
 interface Row {
   readonly key: string;
   readonly fingerprint: string | null;
   readonly category: Category;
-  readonly line: string;
+  readonly task?: AssignmentStatus;
+  readonly label?: string;
+  readonly removedLine?: string;
   readonly at: number;
+}
+
+function selectTaskRows(
+  input: TaskDeltaSelectionInput,
+  updates: Map<string, string | null>,
+): { readonly shown: readonly Row[]; readonly counted: readonly Row[] } {
+  const activeTasks = input.isDeletedSpaceTask
+    ? input.tasks.filter((task) => input.isDeletedSpaceTask!(task.session.sessionId) !== true)
+    : input.tasks;
+  const effectiveInput: TaskDeltaSelectionInput =
+    activeTasks === input.tasks ? input : { ...input, tasks: activeTasks };
+  const rows = [...changedRows(effectiveInput, updates), ...removedRows(effectiveInput, updates)];
+  rows.sort((a, b) => CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category] || b.at - a.at);
+  return { shown: rows.slice(0, MAX_TASK_ROWS), counted: rows.slice(MAX_TASK_ROWS) };
+}
+
+/** Returns the tasks (at most MAX_TASK_ROWS) that will actually be rendered into the delta block. */
+export function selectDisplayedTasks(input: TaskDeltaSelectionInput): readonly AssignmentStatus[] {
+  const { shown } = selectTaskRows(input, new Map());
+  return shown.flatMap((row) => (row.task ? [row.task] : []));
 }
 
 /**
@@ -78,16 +105,16 @@ interface Row {
  */
 export function renderTaskDelta(input: TaskDeltaInput): TaskDeltaResult {
   const updates = new Map<string, string | null>();
-  const rows = [...changedRows(input, updates), ...removedRows(input)];
-  rows.sort((a, b) => CATEGORY_RANK[a.category] - CATEGORY_RANK[b.category] || b.at - a.at);
-  const shown = rows.slice(0, MAX_TASK_ROWS);
-  const counted = rows.slice(MAX_TASK_ROWS);
+  const { shown, counted } = selectTaskRows(input, updates);
   for (const row of shown) updates.set(row.key, row.fingerprint);
   // A counted task new to the baseline is recorded as undelivered, so it is never
   // mistaken later for one Bunny dispatched and already knows about.
   for (const row of counted) if (!input.baseline?.has(row.key)) updates.set(row.key, UNDELIVERED);
+  const lines = shown.map((row) =>
+    row.task ? input.render(row.task, row.label ?? '') : (row.removedLine ?? ''),
+  );
   return {
-    lines: [...shown.map((row) => row.line), ...countLine(counted)],
+    lines: [...lines, ...countLine(counted)],
     updates,
     listed: shown.length,
     undelivered: counted.length,
@@ -95,7 +122,7 @@ export function renderTaskDelta(input: TaskDeltaInput): TaskDeltaResult {
 }
 
 /** A row for each task whose state differs from the baseline; silent ones go to `updates`. */
-function changedRows(input: TaskDeltaInput, updates: Map<string, string | null>): Row[] {
+function changedRows(input: TaskDeltaSelectionInput, updates: Map<string, string | null>): Row[] {
   const rows: Row[] = [];
   for (const task of input.tasks) {
     const key = taskKey(task);
@@ -111,7 +138,8 @@ function changedRows(input: TaskDeltaInput, updates: Map<string, string | null>)
       key,
       fingerprint,
       category: categoryOf(task),
-      line: input.render(task, transitionLabel(task, previous, fingerprint) ?? stateLabel(task)),
+      task,
+      label: transitionLabel(task, previous, fingerprint) ?? stateLabel(task),
       at: task.assignment?.completion?.at ?? task.session.updatedAtMs,
     });
   }
@@ -119,22 +147,51 @@ function changedRows(input: TaskDeltaInput, updates: Map<string, string | null>)
 }
 
 /** A row for each delivered task the view no longer has: archived or deleted. */
-function removedRows(input: TaskDeltaInput): Row[] {
+function removedRows(input: TaskDeltaSelectionInput, updates: Map<string, string | null>): Row[] {
   if (input.partial) return [];
   const present = new Set(input.tasks.map(taskKey));
-  return [...(input.baseline ?? [])]
-    .filter(([key]) => key.startsWith(TASK_KEY) && !present.has(key))
-    .map(([key]) => ({
+  const rows: Row[] = [];
+  for (const [key] of input.baseline ?? []) {
+    if (!key.startsWith(TASK_KEY) || present.has(key)) continue;
+    const sessionId = key.slice(TASK_KEY.length);
+    if (input.isDeletedSpaceTask?.(sessionId) === true) {
+      updates.set(key, null);
+      continue;
+    }
+    rows.push({
       key,
       fingerprint: null,
       category: 'ended' as const,
-      line: taskRemovedRow(key.slice(TASK_KEY.length)),
+      removedLine: taskRemovedRow(sessionId),
       at: 0,
-    }));
+    });
+  }
+  return rows;
 }
 
 function taskKey(task: AssignmentStatus): string {
   return `${TASK_KEY}${task.session.sessionId}`;
+}
+
+const RUNNING_TRACKED_PHASES = new Set([
+  'background_only',
+  'waiting_external_timer',
+  'quota_backoff',
+]);
+
+function runningTaskFingerprint(task: AssignmentStatus): string {
+  // Entering or leaving a stall, or a new reason for it, is a change Bunny sees (R5.5).
+  if (task.stalled) return `running:stalled:${task.stallReason ?? ''}`;
+  const phase = task.executionPhase;
+  if (!phase || !RUNNING_TRACKED_PHASES.has(phase)) return 'running';
+  if (phase === 'waiting_external_timer') {
+    return `running:phase:${phase}:${task.phaseDetail?.reminder?.nextFireAtMs ?? ''}`;
+  }
+  if (phase === 'background_only') {
+    const fp = backgroundWorkFingerprint(task.phaseDetail?.background);
+    return fp ? `running:phase:${phase}:${fp}` : `running:phase:${phase}`;
+  }
+  return `running:phase:${phase}`;
 }
 
 /** A task's delivered state: what a later block compares against. */
@@ -143,17 +200,21 @@ function taskFingerprint(task: AssignmentStatus): string {
   if (isStallClosure(completion)) return STALL_CLOSED;
   if (completion)
     return ['ended', completion.state, completion.by, completion.reason].filter(Boolean).join(':');
-  if (task.state === 'failed') return 'error';
+  if (task.state === 'failed') {
+    return task.executionPhase === 'quota_backoff' ? 'running:phase:quota_backoff' : 'error';
+  }
   if (task.state === 'stopped') return STOPPED;
-  if (ATTENTION_ASSIGNMENT_STATES.has(task.state)) return `attention:${task.state}`;
-  // Entering or leaving a stall, or a new reason for it, is a change Bunny sees (R5.5).
-  if (task.stalled) return `running:stalled:${task.stallReason ?? ''}`;
-  return 'running';
+  if (ATTENTION_ASSIGNMENT_STATES.has(task.state)) {
+    return task.executionPhase === 'waiting_browser_handoff'
+      ? 'attention:waiting_browser_handoff'
+      : `attention:${task.state}`;
+  }
+  return runningTaskFingerprint(task);
 }
 
 function isSilent(
   task: AssignmentStatus,
-  input: TaskDeltaInput,
+  input: TaskDeltaSelectionInput,
   previous: string | undefined,
   fingerprint: string,
 ): boolean {
@@ -180,7 +241,7 @@ function isSilent(
 
 function silentBaselineFingerprint(
   task: AssignmentStatus,
-  input: TaskDeltaInput,
+  input: TaskDeltaSelectionInput,
   previous: string | undefined,
   fingerprint: string,
 ): string | undefined {
@@ -200,7 +261,12 @@ function silentBaselineFingerprint(
 }
 
 function isRunningFingerprint(fingerprint: string): boolean {
-  return fingerprint === 'running' || isStalledFingerprint(fingerprint);
+  return (
+    fingerprint === 'running' ||
+    fingerprint.startsWith('running:phase:') ||
+    fingerprint.startsWith('running:ui:') ||
+    isStalledFingerprint(fingerprint)
+  );
 }
 
 function isStallClosure(completion: AssignmentCompletion | undefined): boolean {
@@ -244,18 +310,41 @@ function closureLabel(completion: AssignmentCompletion): string {
   if (completion.reason === 'review_passed' && completion.reReviewed)
     return TASK_CLOSURE_LABEL.reReviewed;
   if (completion.reason) return TASK_CLOSURE_LABEL[completion.reason];
-  return completion.state === 'cancelled' ? TASK_CLOSURE_LABEL.cancelled : TASK_CLOSED_LABEL;
+  return completion.state === 'cancelled' ? TASK_CLOSURE_LABEL.cancelled : resolveTaskClosedLabel();
+}
+
+const RUNNING_PHASE_LABEL: Partial<
+  Record<NonNullable<AssignmentStatus['executionPhase']>, string>
+> = {
+  waiting_external_timer: '定时等待',
+  background_only: '后台运行中',
+  quota_backoff: '限流退避中',
+};
+
+function runningStateLabel(task: AssignmentStatus): string {
+  if (task.stalled) return TASK_STATE_LABEL.stalled;
+  const phaseLabel = task.executionPhase ? RUNNING_PHASE_LABEL[task.executionPhase] : undefined;
+  return phaseLabel ?? TASK_STATE_LABEL.running;
+}
+
+function attentionLabel(task: AssignmentStatus): string | undefined {
+  if (task.state === 'waiting_approval') return TASK_STATE_LABEL.waitingApproval;
+  if (task.state === 'waiting_answer' && task.executionPhase === 'waiting_browser_handoff') {
+    return '等浏览器操作';
+  }
+  return ATTENTION_ASSIGNMENT_STATES.has(task.state) ? TASK_STATE_LABEL.attention : undefined;
 }
 
 function stateLabel(task: AssignmentStatus): string {
-  if (task.state === 'waiting_approval') return TASK_STATE_LABEL.waitingApproval;
-  if (task.state === 'failed') return TASK_STATE_LABEL.failed;
+  if (task.state === 'failed') {
+    return task.executionPhase === 'quota_backoff' ? '限流退避中' : TASK_STATE_LABEL.failed;
+  }
   if (task.state === 'review_failed') return TASK_STATE_LABEL.reviewFailed;
   if (task.state === 'stopped') return TASK_STATE_LABEL.stopped;
-  if (ATTENTION_ASSIGNMENT_STATES.has(task.state)) return TASK_STATE_LABEL.attention;
+  const attention = attentionLabel(task);
+  if (attention) return attention;
   if (task.assignment?.pendingStart || task.state === 'queued') return TASK_STATE_LABEL.queued;
-  if (task.state === 'running')
-    return task.stalled ? TASK_STATE_LABEL.stalled : TASK_STATE_LABEL.running;
+  if (task.state === 'running') return runningStateLabel(task);
   return TASK_STATE_LABEL.reviewing;
 }
 

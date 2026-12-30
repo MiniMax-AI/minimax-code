@@ -3,6 +3,7 @@ import type {
   LocalSkillsCatalogRenderResult,
   SkillCatalogUsage,
 } from '@mavis/context-manager';
+import { isNewestNotice } from '../mcp-disclosure/window-notice.js';
 import { skillSnapshot, type SkillDeviation, type SkillSnapshot } from './deviation.js';
 import { SKILL_AVAILABILITY_NOTICE_TAG, userMessageText } from './notice.js';
 import {
@@ -61,7 +62,8 @@ interface FrozenSkillCatalogRecord {
 type Pairs<V> = readonly (readonly [string, V])[];
 type Listing = 'described' | 'name_only';
 
-const RECORD_VERSION = 1;
+/** Bumped to 2 when `<available_skills>` added XML entity escaping so stale unescaped windows re-render. */
+const RECORD_VERSION = 2;
 
 /** The Session's state as a record; undefined when this process keeps none. */
 export function exportSkillCatalogSession(
@@ -135,22 +137,12 @@ export function restoreSkillCatalogSession(
  * compaction dropped an update that said all Skills are as shown).
  */
 function historyShowsTold(state: SkillCatalogSessionState, history: readonly unknown[]): boolean {
-  const text = newestNoticeHolder(history);
-  if (text === undefined) return !state.told?.size;
-  const notice = state.newestNotice;
-  if (notice === undefined) return false;
-  const sent = text.lastIndexOf(notice);
-  const newest = text.lastIndexOf(SKILL_AVAILABILITY_NOTICE_TAG);
-  return sent !== -1 && sent + notice.indexOf(SKILL_AVAILABILITY_NOTICE_TAG) === newest;
-}
-
-/** Text of the newest user message carrying an update. */
-function newestNoticeHolder(messages: readonly unknown[]): string | undefined {
-  for (let at = messages.length - 1; at >= 0; at -= 1) {
-    const text = userMessageText(messages[at]);
-    if (text?.includes(SKILL_AVAILABILITY_NOTICE_TAG)) return text;
-  }
-  return undefined;
+  const hasAnyNotice = history.some((msg) =>
+    userMessageText(msg)?.includes(SKILL_AVAILABILITY_NOTICE_TAG),
+  );
+  if (!hasAnyNotice) return !state.told?.size;
+  if (state.newestNotice === undefined) return false;
+  return isNewestNotice(history as never, state.newestNotice, SKILL_AVAILABILITY_NOTICE_TAG, false);
 }
 
 function windowRecord(window: FrozenSkillCatalog): FrozenSkillCatalogRecord {

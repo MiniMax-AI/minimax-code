@@ -99,6 +99,7 @@ function foldLineContinuationsWithSourceMap(input: string): FoldedSourceMap {
   let out = '';
   const ranges: FoldedSourceRange[] = [];
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let inComment = false;
   let previousExpansionEnd = -1;
@@ -115,9 +116,21 @@ function foldLineContinuationsWithSourceMap(input: string): FoldedSourceMap {
       if (ch === '\n') inComment = false;
       continue;
     }
-    if (isShellCommentStart(input, i, inSingleQuote, inDoubleQuote, previousExpansionEnd)) {
+    if (
+      !inAnsiSingleQuote &&
+      isShellCommentStart(input, i, inSingleQuote, inDoubleQuote, previousExpansionEnd)
+    ) {
       inComment = true;
       append(i);
+      continue;
+    }
+    if (inAnsiSingleQuote) {
+      append(i);
+      if (ch === '\\' && i + 1 < input.length) {
+        append(++i);
+      } else if (ch === "'") {
+        inAnsiSingleQuote = false;
+      }
       continue;
     }
     if (ch === '\\' && !inSingleQuote) {
@@ -140,6 +153,12 @@ function foldLineContinuationsWithSourceMap(input: string): FoldedSourceMap {
       for (let j = i; j < expansion.end; j++) append(j);
       previousExpansionEnd = expansion.end;
       i = expansion.end - 1;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && input[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      append(i);
+      append(++i);
       continue;
     }
     if (ch === "'" && !inDoubleQuote) inSingleQuote = !inSingleQuote;
@@ -167,7 +186,7 @@ function isAssignmentOnlySegment(seg: string): boolean {
 }
 
 function hasUnquotedRedirect(input: string): boolean {
-  let quote: "'" | '"' | undefined;
+  let quote: "'" | '"' | "$'" | undefined;
   for (let i = 0; i < input.length; i++) {
     const ch = input[i];
     if (ch === '\\' && quote !== "'") {
@@ -175,7 +194,13 @@ function hasUnquotedRedirect(input: string): boolean {
       continue;
     }
     if (quote) {
-      if (ch === quote) quote = undefined;
+      if (ch === "'" && quote === "$'") quote = undefined;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '$' && input[i + 1] === "'") {
+      quote = "$'";
+      i++;
       continue;
     }
     if (ch === "'" || ch === '"') quote = ch;
@@ -395,6 +420,7 @@ function skipArithmeticContext(input: string, start: number): number | undefined
 function parseHeredocMarkers(header: string): HeredocMarker[] {
   const markers: HeredocMarker[] = [];
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -404,8 +430,18 @@ function parseHeredocMarkers(header: string): HeredocMarker[] {
       escaped = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && header[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -441,6 +477,7 @@ function parseHeredocMarkers(header: string): HeredocMarker[] {
 
 function findFirstHeredocBodyStart(input: string): number | undefined {
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
 
@@ -450,8 +487,18 @@ function findFirstHeredocBodyStart(input: string): number | undefined {
       escaped = false;
       continue;
     }
+    if (inAnsiSingleQuote) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
+      continue;
+    }
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && input[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      i++;
       continue;
     }
     if (ch === "'" && !inDoubleQuote) {
@@ -512,6 +559,7 @@ export function splitShellSourceSegments(input: string, preservePipes = false): 
   const rawSegments: string[] = [];
   let current = '';
   let inSingleQuote = false;
+  let inAnsiSingleQuote = false;
   let inDoubleQuote = false;
   let escaped = false;
   let inComment = false;
@@ -542,6 +590,13 @@ export function splitShellSourceSegments(input: string, preservePipes = false): 
       continue;
     }
 
+    if (inAnsiSingleQuote) {
+      current += ch;
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inAnsiSingleQuote = false;
+      continue;
+    }
+
     if (ch === '\\' && !inSingleQuote) {
       escaped = true;
       current += ch;
@@ -561,6 +616,13 @@ export function splitShellSourceSegments(input: string, preservePipes = false): 
       current += folded.slice(i, expansion.end);
       previousExpansionEnd = expansion.end;
       i = expansion.end - 1;
+      continue;
+    }
+
+    if (!inSingleQuote && !inDoubleQuote && ch === '$' && folded[i + 1] === "'") {
+      inAnsiSingleQuote = true;
+      current += "$'";
+      i++;
       continue;
     }
 
@@ -744,6 +806,23 @@ function collectHeredocBodyRanges(input: string, offset: number, ranges: Heredoc
  */
 export function findHeredocBodyRanges(input: string): HeredocBodyRange[] {
   return findHeredocBodies(input).map(({ start, end }) => ({ start, end }));
+}
+
+/**
+ * Replace heredoc body ranges (body content + terminator line) with spaces so
+ * downstream quote/token/redirect scans inspect only the shell command header
+ * while preserving character offsets and line breaks.
+ */
+export function maskHeredocBodies(subcommand: string): string {
+  const ranges = findHeredocBodyRanges(subcommand);
+  if (ranges.length === 0) return subcommand;
+  const chars = subcommand.split('');
+  for (const range of ranges) {
+    for (let index = range.start; index < range.end && index < chars.length; index++) {
+      if (chars[index] !== '\n' && chars[index] !== '\r') chars[index] = ' ';
+    }
+  }
+  return chars.join('');
 }
 
 /** Preserve each body's expansion mode and owning pipeline for safety callers. */

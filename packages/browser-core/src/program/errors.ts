@@ -97,11 +97,16 @@ export function locatorNotFound(
   candidates: readonly ProgramCandidate[] = [],
 ): BrowserProgramError {
   const closest = candidates.length > 0;
+  // Bench (B2/B3/H2/H3): 39 of 204 misses had only hidden near matches (a
+  // closed admin menu's "All Reviews", a mass-action "Submit"), and 20 used
+  // exact: true against a longer name.
+  const allHidden = closest && candidates.every((candidate) => !candidate.visible);
+  const exact = /exact: true/u.test(target);
   return new BrowserProgramError(
     'LOCATOR_NOT_FOUND',
     `${target} matched no element within ${timeoutMs} ms.`,
     {
-      recovery: `${closest ? "details.candidates lists the current page's closest elements; locate one by its selector, or by the role and name shown there. " : ''}${candidates.some((candidate) => candidate.count !== undefined) ? 'A candidate with a count is a repeated structure: its selector matches that many elements, so read it with all(), readAll() or rows(). ' : ''}Check the page with page.observe() or a broader locator; if it renders later, waitFor it with a longer timeout.`,
+      recovery: `${closest ? "details.candidates lists the current page's closest elements; locate one by its selector, or by the role and name shown there. " : ''}${allHidden ? "Every close match is hidden (in a closed menu, a collapsed section or another tab panel): open what holds it first, or go to a hidden link's address with page.goto(). " : ''}${exact && closest ? 'With exact: true the whole name must equal the text; drop exact or give the full name a candidate shows. ' : ''}${candidates.some((candidate) => candidate.count !== undefined) ? 'A candidate with a count is a repeated structure: its selector matches that many elements, so read it with all(), readAll() or rows(). ' : ''}Check the page with page.observe() or a broader locator; if it renders later, waitFor it with a longer timeout.`,
       ...(closest ? { details: { candidates } } : {}),
     },
   );
@@ -185,6 +190,10 @@ export interface ProgramNotActionableFacts {
   readonly closable?: false;
   /** Required fields of the disabled control's form that are still empty. */
   readonly missing?: readonly ProgramBlockerControl[];
+  /** A hidden target picked with nth()/first()/last(): how many it was picked from are visible. */
+  readonly visibleMatches?: number;
+  /** The locator naming the one visible element it was picked from, when exactly one is. */
+  readonly visibleLocator?: string;
 }
 
 function describeControl(control: ProgramBlockerControl): string {
@@ -223,7 +232,18 @@ export function notActionable(
   timeoutMs: number,
   facts: ProgramNotActionableFacts = {},
 ): BrowserProgramError {
-  const { coveredBy, hiddenBy, collapsed, href, opener, closer, closable, missing } = facts;
+  const {
+    coveredBy,
+    hiddenBy,
+    collapsed,
+    href,
+    opener,
+    closer,
+    closable,
+    missing,
+    visibleMatches,
+    visibleLocator,
+  } = facts;
   const detail: Record<ProgramNotActionableReason, string> = {
     hidden:
       collapsed && hiddenBy
@@ -251,7 +271,7 @@ export function notActionable(
     'NOT_ACTIONABLE',
     `${target} was not actionable within ${timeoutMs} ms: ${detail[reason]}.`,
     {
-      recovery: `${[blockerGuidance(facts), recovery[reason]].filter(Boolean).join(' ')}${href ? ` It is a link to ${href}; page.goto() opens it directly.` : ''}`,
+      recovery: `${visibleMatchesGuidance(visibleMatches, visibleLocator)}${[blockerGuidance(facts), recovery[reason]].filter(Boolean).join(' ')}${href ? ` It is a link to ${href}; page.goto() opens it directly.` : ''}`,
       details: {
         reason,
         ...(coveredBy ? { coveredBy } : {}),
@@ -262,9 +282,28 @@ export function notActionable(
         ...(closer ? { closer } : {}),
         ...(closable === false ? { closable } : {}),
         ...(missing ? { missing } : {}),
+        ...(visibleMatches ? { visibleMatches } : {}),
+        ...(visibleLocator ? { visibleLocator } : {}),
       },
     },
   );
+}
+
+/**
+ * The visible elements a hidden nth()/first()/last() pick was made from. With
+ * exactly one, its exact locator leads: the hidden pick is usually a copy, and
+ * opening the copy's container (the guidance after this) is the wrong move.
+ */
+function visibleMatchesGuidance(
+  visibleMatches: number | undefined,
+  visibleLocator: string | undefined,
+): string {
+  if (!visibleMatches) return '';
+  const copy = 'the hidden one is often a copy (a sticky header, a mobile menu)';
+  if (visibleMatches === 1 && visibleLocator) {
+    return `Exactly one of the elements it was picked from (before nth(), first() or last()) is visible, and ${copy}: ${visibleLocator} names the visible one (CSS can also say :visible). If that is the element you meant, use it instead of the pick. `;
+  }
+  return `${visibleMatches} of the elements it was picked from (before nth(), first() or last()) ${visibleMatches === 1 ? 'is' : 'are'} visible; ${copy}: add .filter({ visible: true }) before picking. `;
 }
 
 export function waitTimedOut(what: string, timeoutMs: number): BrowserProgramError {

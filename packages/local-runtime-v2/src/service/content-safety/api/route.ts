@@ -14,8 +14,12 @@ import type { LocalRuntimeConfig } from '../../../infra/config/types.js';
 import type { LocalRuntimeAuthContext } from '../../model-system/index.js';
 import type { LocalRuntimeRoutingContext } from '../../../infra/config/routing-headers.js';
 import {
+  isAccountHoldReviewScene,
   SAFETY_SCENE,
+  type AccountHoldReviewScene,
   type RuntimeContentSafetyCapability,
+  type SafetyCheckResult,
+  type SafetyTextRequest,
 } from '@mavis/shared/local-runtime-safety';
 import { bunnyWritePasses, isBunnyWireScene } from '../transport/config-api.js';
 
@@ -67,8 +71,10 @@ async function routeTextSafetyCheck(input: LocalContentSafetyApiOptions): Promis
   const body = (await readJsonBody(input.request)) as {
     content?: unknown;
     attachments?: unknown;
+    scene_hint?: unknown;
   };
   const content = typeof body.content === 'string' ? body.content : '';
+  const sceneHint = readSceneHint(body.scene_hint);
   let attachments: ReturnType<typeof mapAttachmentsForSafety>;
   try {
     attachments = mapAttachmentsForSafety(
@@ -82,11 +88,11 @@ async function routeTextSafetyCheck(input: LocalContentSafetyApiOptions): Promis
   }
   if (!content.trim() && !attachments?.length) return json({ pass: true });
 
-  const result = await input.safety.reviewText({
-    content,
-    attachments,
-    scene: SAFETY_SCENE.UserInput,
-  });
+  const result = await reviewRouteText(
+    input.safety,
+    { content, attachments, scene: SAFETY_SCENE.UserInput },
+    sceneHint,
+  );
 
   return json({
     pass: result.pass,
@@ -108,6 +114,27 @@ async function routeTextSafetyCheck(input: LocalContentSafetyApiOptions): Promis
         }
       : {}),
   });
+}
+
+/**
+ * Labels the review for `account_hold_content_review_total` where this route's wire
+ * scene cannot: every `/content` caller arrives as `UserInput`. Unrecognized values
+ * are dropped, and the review itself is unchanged either way.
+ */
+function readSceneHint(value: unknown): AccountHoldReviewScene | undefined {
+  return isAccountHoldReviewScene(value) ? value : undefined;
+}
+
+/**
+ * Passes the hint only when there is one, so a caller that sends no `scene_hint`
+ * sees the exact argument list — and arity — it always saw.
+ */
+function reviewRouteText(
+  safety: RuntimeContentSafetyCapability,
+  request: SafetyTextRequest,
+  sceneHint: AccountHoldReviewScene | undefined,
+): Promise<SafetyCheckResult> {
+  return sceneHint ? safety.reviewText(request, sceneHint) : safety.reviewText(request);
 }
 
 function mapAttachmentsForSafety(
@@ -138,8 +165,10 @@ function mapAttachmentsForSafety(
 }
 
 function validateAttachmentSource(objectKey: string, fileUrl: string): void {
-  if (!objectKey && !fileUrl) throw new Error('content-safety attachment requires one object key or URL');
-  if (objectKey && fileUrl) throw new Error('content-safety attachment must use exactly one object key or URL');
+  if (!objectKey && !fileUrl)
+    throw new Error('content-safety attachment requires one object key or URL');
+  if (objectKey && fileUrl)
+    throw new Error('content-safety attachment must use exactly one object key or URL');
 }
 
 function readAttachmentString(primary: unknown, fallback: unknown): string | undefined {

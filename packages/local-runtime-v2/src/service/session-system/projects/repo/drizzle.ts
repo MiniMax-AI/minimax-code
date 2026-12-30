@@ -15,7 +15,8 @@ import {
 import { DEFAULT_PROJECT_ORDER_INDEX, projects } from '../../../../infra/db/schema/projects.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
 import { canonicalProjectWorkspaceDir } from '../../shared/workspace.js';
-import { listedFirstValues, moveProjectInList } from '../../shared/project-list-position.js';
+import { listedFirstValues } from '../../shared/project-list-position.js';
+import { moveProjectInList } from './project-list-move.js';
 import {
   recordProjectRemoval,
   restoreSessionAfterProjectRemoval,

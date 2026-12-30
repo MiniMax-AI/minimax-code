@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { relative } from 'node:path';
+import { HTML_PREVIEW_ROUTE, HTML_PREVIEW_TOKEN_BYTES } from '@mavis/shared/html-preview';
 
 import type {
   CreateHtmlPreviewLeaseResult,
@@ -16,7 +17,6 @@ import {
 
 const HTML_PREVIEW_LEASE_TTL_MS = 30 * 60 * 1_000;
 const HTML_PREVIEW_LEASE_LIMIT = 128;
-const HTML_PREVIEW_ROUTE = '/mavis/api/file/html-preview';
 export const HTML_PREVIEW_BRIDGE_SCRIPT_MAX_BYTES = 256 * 1024;
 
 interface HtmlPreviewLease {
@@ -81,12 +81,12 @@ export class WorkspaceHtmlPreviewService {
       };
     }
     const lease: HtmlPreviewLease = existing ?? {
-      token: randomBytes(18).toString('base64url'),
+      token: createPreviewToken(),
       rootDir,
       entryPath,
       expiresAtMs: nowMs + HTML_PREVIEW_LEASE_TTL_MS,
       lastAccessedAtMs: nowMs,
-      ...(options.managed ? { ownerToken: randomBytes(18).toString('base64url') } : {}),
+      ...(options.managed ? { ownerToken: createPreviewToken() } : {}),
     };
     lease.expiresAtMs = nowMs + HTML_PREVIEW_LEASE_TTL_MS;
     lease.lastAccessedAtMs = nowMs;
@@ -172,6 +172,10 @@ export class WorkspaceHtmlPreviewService {
     this.leases.delete(oldest.token);
     return true;
   }
+}
+
+function createPreviewToken() {
+  return randomBytes(HTML_PREVIEW_TOKEN_BYTES).toString('base64url');
 }
 
 function createdLeaseResult(lease: HtmlPreviewLease): CreateHtmlPreviewLeaseResult {

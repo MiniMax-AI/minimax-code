@@ -1,4 +1,5 @@
 import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
+import type { ExternalTaskMarks } from './wire.js';
 import {
   artifactRoleContextFor,
   isAssignedByBunny,
@@ -19,19 +20,33 @@ export type DeliveredPaths = (sessionId: string) => readonly RoleAsset[];
  */
 export async function bunnyArtifactRoleContext(
   delivered: DeliveredPaths,
-  sessionSystem: Pick<SessionSystemOwner, 'repositories'>,
+  sessionSystem: Pick<SessionSystemOwner, 'repositories'> & {
+    readonly artifactCatalog?: {
+      readonly library: { sessionSpace(sessionId: string): string | undefined };
+    };
+  },
   sessionId: string,
+  externalTaskMarks?: ExternalTaskMarks,
 ): Promise<ArtifactRoleContext | undefined> {
   const session = await sessionSystem.repositories.sessions.get(sessionId);
   if (!session) return undefined;
   if (isBunnyAgentName(session.agentName)) return { coordinator: true, attachedByBunny: [] };
-  const assignment = await sessionSystem.repositories.assignmentTasks.get(sessionId);
-  if (!assignment || !isAssignedByBunny(assignment)) return undefined;
+  const local = await sessionSystem.repositories.assignmentTasks.get(sessionId);
+  const assignment = local ?? externalTaskMarks?.([sessionId])?.get(sessionId);
+  if (!assignment) {
+    return sessionSystem.artifactCatalog?.library.sessionSpace(sessionId)
+      ? { coordinator: true, attachedByBunny: [] }
+      : undefined;
+  }
+  if (!isAssignedByBunny(assignment)) return undefined;
   const assets = delivered(sessionId);
+  // An external coordinator's attachments belong to another Runtime, even for the same ID.
   const context = await artifactRoleContextFor(assignment.completion, assets, () =>
-    delivered(assignment.assignerSessionId),
+    local ? delivered(local.assignerSessionId) : [],
   );
-  const taskDeclarations = new Map(assets.flatMap(({ path, role }) => role ? [[path, role] as const] : []));
+  const taskDeclarations = new Map(
+    assets.flatMap(({ path, role }) => (role ? [[path, role] as const] : [])),
+  );
   return taskDeclarations.size ? { ...context, taskDeclarations } : context;
 }
 
@@ -39,8 +54,10 @@ export async function bunnyArtifactRoleContext(
 export function bindBunnyArtifactRoles(
   delivered: DeliveredPaths,
   sessionSystem: Pick<SessionSystemOwner, 'repositories' | 'artifactCatalog'>,
+  externalTaskMarks?: ExternalTaskMarks,
 ): void {
   sessionSystem.artifactCatalog.roles.bind({
-    context: (sessionId) => bunnyArtifactRoleContext(delivered, sessionSystem, sessionId),
+    context: (sessionId) =>
+      bunnyArtifactRoleContext(delivered, sessionSystem, sessionId, externalTaskMarks),
   });
 }

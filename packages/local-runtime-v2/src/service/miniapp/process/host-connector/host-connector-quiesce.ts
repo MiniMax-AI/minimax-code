@@ -1,6 +1,6 @@
 import type { HostProcessConnectorGateway } from '../../../host-connector-system/index.js';
 import type { MiniAppHostConnectorQuiesceAttempt } from '../../contracts.js';
-import { HostConnectorProtocolError } from './host-connector-ndjson.js';
+import { HostConnectorProtocolError } from './host-connector-errors.js';
 
 type HostConnectorSessionState =
   | 'candidate'
@@ -53,7 +53,8 @@ export class HostConnectorSessionLifecycle {
     readonly pending: readonly Promise<void>[];
     readonly deadlineMs: number;
     readonly signal?: AbortSignal;
-    readonly commit: () => void;
+    /** `forced` when the quiesce did not drain and its in-flight requests must end now. */
+    readonly commit: (forced: boolean) => void;
   }): MiniAppHostConnectorQuiesceAttempt {
     if (this.#state !== 'active') {
       throw new HostConnectorProtocolError('Host Connector cannot quiesce');
@@ -79,13 +80,13 @@ export class HostConnectorSessionLifecycle {
         this.#state = 'active';
         return true;
       },
-      commit: async () => {
-        if (!drained || !this.#ownsQuiesce(token)) {
+      commit: async (options) => {
+        if (!this.#ownsQuiesce(token) || !(drained || options?.force === true)) {
           throw new HostConnectorProtocolError('Host Connector quiesce is not drained');
         }
         this.#activeQuiesce = undefined;
         this.#state = 'stale';
-        input.commit();
+        input.commit(!drained);
       },
     };
   }

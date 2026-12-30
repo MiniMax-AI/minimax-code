@@ -296,6 +296,148 @@ describe('bash child calls', () => {
     expect(guest('bash', result).data).toEqual({ status: 'complete', exitCode: 3 });
   });
 
+  it('restores full output from a managed foreground task log without leaking task_output receipts or <bash_status>', async () => {
+    const fullRows = `${Array.from({ length: 400 }, (_, i) => `row-${i}-${'x'.repeat(90)}`).join('\n')}\n`;
+    const logPath = join(workspace, 'managed-task.log');
+    await writeFile(
+      logPath,
+      `${fullRows}\n<bash_status>Background bash failed: Command exited with code 3</bash_status>\n`,
+      'utf8',
+    );
+    const preview = 'row-0-preview...row-399-preview';
+    const tool = new LocalBashTool(
+      workspace,
+      {
+        startBackground: vi.fn(),
+        runManagedForeground: vi.fn(async () => ({
+          status: 'completed' as const,
+          taskId: 'task-managed-uncapped',
+          text: `${preview}\n\nCommand exited with code 3\n\n[Full output: task_output with task_id=task-managed-uncapped; continue with next_offset (log file bytes).]`,
+          isError: true,
+          details: {
+            fullOutputPath: logPath,
+            truncation: { truncated: true, content: preview },
+            execution: { status: 'failed', reason: 'exited', exitCode: 3 },
+            output: {
+              rawBytes: Buffer.byteLength(fullRows),
+              persistence: 'complete',
+              omittedBytes: 0,
+            },
+          },
+        })),
+      },
+      { mode: 'off' },
+    );
+
+    const result = await tool.execute(
+      { ...CHILD, allowBashAutoPromotion: true, canConsumeBackgroundBashOutput: true },
+      { command: 'managed-failing-command' },
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.text.split('\n').filter((line) => line.startsWith('row-'))).toHaveLength(400);
+    expect(result.text).not.toContain('<bash_status>');
+    expect(result.text).not.toContain('[Full output: task_output');
+    expect(result.text.endsWith('Command exited with code 3')).toBe(true);
+    expect(result.programmatic).toMatchObject({
+      completeness: { truncated: false },
+      uncappedOutput: true,
+    });
+    expect(guest('bash', result)).toMatchObject({
+      status: 'complete',
+      data: { status: 'complete', exitCode: 3 },
+    });
+  });
+
+  it('preserves a command own <bash_status> output verbatim on the direct foreground path', async () => {
+    const tool = new LocalBashTool(workspace, undefined, { mode: 'off' });
+    const command = nodeCommand(
+      `for(let i=0;i<400;i++) console.log('row-'+i+'-'+'x'.repeat(90)); console.log('<bash_status>user-payload</bash_status>'); process.exit(3)`,
+    );
+    const result = await tool.execute(CHILD, { command });
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('<bash_status>user-payload</bash_status>');
+    expect(result.text.endsWith('Command exited with code 3')).toBe(true);
+  });
+
+  it('preserves historical <bash_status> blocks and subsequent diagnostics in managed failed output while stripping only the final runner trailer (streamed and unstreamed)', async () => {
+    const historicalAndDiag = [
+      ...Array.from({ length: 400 }, (_, index) => `row-${index}-${'x'.repeat(90)}`),
+      '<bash_status>Background bash failed: earlier historical run exited 2</bash_status>',
+      'IMPORTANT_DIAGNOSTIC_AFTER_HISTORICAL_TAG=42',
+    ].join('\n');
+    const preview = historicalAndDiag.slice(0, 1_024);
+
+    // 1) Streamed failure trailer: must NOT cross the earlier </bash_status> and swallow IMPORTANT_DIAGNOSTIC.
+    const streamedLogPath = join(workspace, 'managed-historical-streamed.log');
+    await writeFile(
+      streamedLogPath,
+      `${historicalAndDiag}\n<bash_status>Background bash failed: Command exited with code 7</bash_status>\n`,
+    );
+    // 2) Unstreamed failure trailer (`${text}\n\nBackground bash failed: ...`), including multi-line errorText
+    //    and an earlier historical unstreamed block printed by the command itself.
+    const historicalWithUnstreamed = [
+      historicalAndDiag,
+      '',
+      'Background bash failed: historical unstreamed line 1',
+      'historical unstreamed line 2',
+      'POST_UNSTREAMED_HISTORICAL_DIAG=99',
+    ].join('\n');
+    const unstreamedLogPath = join(workspace, 'managed-historical-unstreamed.log');
+    await writeFile(
+      unstreamedLogPath,
+      `${historicalWithUnstreamed}\n\nBackground bash failed: Command exited with code 7\nextra failure detail line 2`,
+    );
+
+    for (const [logPath, expectedBody] of [
+      [streamedLogPath, historicalAndDiag],
+      [unstreamedLogPath, historicalWithUnstreamed],
+    ] as const) {
+      const tool = new LocalBashTool(
+        workspace,
+        {
+          startBackground: vi.fn(),
+          runManagedForeground: vi.fn(async () => ({
+            status: 'completed' as const,
+            taskId: 'bg-hist',
+            isError: true,
+            text: `${preview}\n\nCommand exited with code 7\n\n[Full output: task_output with task_id=bg-hist; continue with next_offset (log file bytes).]`,
+            details: {
+              fullOutputPath: logPath,
+              truncation: { truncated: true, content: preview },
+              execution: { status: 'failed', reason: 'exited', exitCode: 7 },
+              output: {
+                rawBytes: Buffer.byteLength(expectedBody),
+                persistence: 'complete',
+                omittedBytes: 0,
+              },
+            },
+          })),
+        },
+        { mode: 'off' },
+      );
+
+      const result = await tool.execute(
+        { ...CHILD, allowBashAutoPromotion: true, canConsumeBackgroundBashOutput: true },
+        { command: 'cat old.log && exit 7' },
+      );
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain(
+        '<bash_status>Background bash failed: earlier historical run exited 2</bash_status>',
+      );
+      expect(result.text).toContain('IMPORTANT_DIAGNOSTIC_AFTER_HISTORICAL_TAG=42');
+      if (logPath === unstreamedLogPath) {
+        expect(result.text).toContain('Background bash failed: historical unstreamed line 1');
+        expect(result.text).toContain('POST_UNSTREAMED_HISTORICAL_DIAG=99');
+        expect(result.text).not.toContain('extra failure detail line 2');
+      }
+      expect(result.text).not.toContain('Background bash failed: Command exited with code 7');
+      expect(result.text).not.toContain('[Full output: task_output');
+      expect(result.text.endsWith('Command exited with code 7')).toBe(true);
+    }
+  });
+
   it('keeps the preview and the full-output path above 8 MiB', async () => {
     const tool = new LocalBashTool(workspace, undefined, { mode: 'off' });
     // 9 MiB in 64 KiB blocks, paced so Pi's pending file writes stay below

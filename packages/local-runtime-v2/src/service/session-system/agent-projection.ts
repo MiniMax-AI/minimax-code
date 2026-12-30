@@ -4,8 +4,9 @@ import {
   RuntimeEventType,
   type RuntimeEvent,
 } from '@mavis/agent-core/protocol';
-import { RespDataType, Role, type AgentMessage } from '@mavis/agent-core/protocol/agent-message';
-import type { CompactionTokenUsage } from '@mavis/shared/global-events';
+import { RespDataType, Role } from '@mavis/agent-core/protocol/agent-message';
+import type { CompactionTokenUsage, GlobalEventPublisher } from '@mavis/shared/global-events';
+import { isStorageFullError } from '../../infra/util/storage-full-error.js';
 
 import {
   CanonicalAssistantBoundaryLinker,
@@ -16,11 +17,15 @@ import {
   type SessionPostCompactionContextUsage,
 } from './messages/compaction-context-usage.js';
 import type { DisplayMessageRecord, MessageRepository } from './messages/repo/contract.js';
-import { streamMessageOrigin, type MessageOriginProjectionOptions } from './messages/source.js';
 import {
-  mergePtcDisplayToolCalls,
-  ptcToolCallDisplayMessage,
-} from './messages/ptc/display-tool-calls.js';
+  createPendingDisplayDraftTracker,
+  type PendingDisplayDraftLookup,
+} from './messages/pending-display/pending-display-draft.js';
+import {
+  prewritePendingAssistantDisplay,
+  projectDisplayRuntimeEvent,
+} from './messages/pending-display/pending-display-projection.js';
+import { streamMessageOrigin, type MessageOriginProjectionOptions } from './messages/source.js';
 import { projectPtcSafetyDisplay } from './messages/ptc/safety-reconcile.js';
 import { describeRetractedInput, type RetractedGoalKickoff } from './messages/retracted-input.js';
 import type { QueryCollapseProjector } from './query-collapse-projector.js';
@@ -45,7 +50,20 @@ import {
   type CommittedCompactionMethod,
   type SessionToolCallModeRefresh,
 } from './sessions/support/tool-call-mode.js';
-import type { SessionStreamWriter } from './stream/session-frame.js';
+import {
+  describeError,
+  describePublicError,
+  parseRuntimePreparationFailure,
+  persistPreparationFailure,
+  publishFallbackTerminal,
+  readPublicPreparationFailure,
+  rememberProjectedTurn,
+} from './stream/preparation-failure-projection.js';
+import type { SessionFrameInput, SessionStreamWriter } from './stream/session-frame.js';
+import type {
+  ProjectedFrameContext,
+  SessionStreamProjectionWriter,
+} from './stream/projection-writer.js';
 import { logger } from '../../infra/logging/logger.js';
 
 export interface SessionAgentEventContext {
@@ -59,6 +77,8 @@ export interface SessionAgentEventContext {
     readonly routingFingerprint: string;
     readonly sourceContext?: Readonly<Record<string, unknown>>;
   };
+  /** Why the Turn started, from its starting batch. */
+  readonly wakeReasons?: readonly string[];
 }
 
 export interface SessionAgentProjectionInput {
@@ -70,9 +90,17 @@ export interface SessionAgentProjectionInput {
 export interface SessionSystemAgentProjectionOptions extends MessageOriginProjectionOptions {
   readonly subagentExecutions?: SubagentExecutionEvents;
   readonly state: Pick<SessionStateWriter, 'markStarted' | 'markIdle' | 'markTerminal'>;
-  readonly sessions: Pick<SessionRepository, 'update'>;
-  readonly messages: Pick<MessageRepository, 'get' | 'upsert' | 'listTurn' | 'rewind'>;
+  readonly sessions: Pick<SessionRepository, 'update'> & Partial<Pick<SessionRepository, 'get'>>;
+  readonly messages: Pick<
+    MessageRepository,
+    'get' | 'upsert' | 'listTurn' | 'rewind' | 'addPendingDisplayText'
+  >;
   readonly stream: Pick<SessionStreamWriter, 'write'>;
+  /**
+   * Where the stream projection writes a Turn's frames; absent, `stream`. Its other frames
+   * (rewinds, compaction, safety reconcile) are written to `stream` directly.
+   */
+  readonly projectionStream?: SessionStreamProjectionWriter;
   readonly conversationActions?: Pick<ConversationActionProjectionService, 'projectTerminalTurn'>;
   readonly conversationFacts: SessionConversationFactSink;
   /** Display sidecar is read only for Session-owned message/stream projection. */
@@ -83,12 +111,23 @@ export interface SessionSystemAgentProjectionOptions extends MessageOriginProjec
   readonly queryCollapse?: QueryCollapseProjector;
   readonly compactionFacts?: SessionCompactionFactSink;
   readonly toolCallMode?: SessionToolCallModeRefresh;
+  /** Fallback global event publisher when a Turn ends outside TURN_TERMINAL (e.g. ENOSPC). */
+  readonly publishGlobalEvent?: GlobalEventPublisher;
   readonly nowMs?: () => number;
 }
 
 export function createSessionSystemAgentProjection(options: SessionSystemAgentProjectionOptions) {
   const compactionLane = createCompactionProjectionLane();
   const assistantBoundaries = new CanonicalAssistantBoundaryLinker(options);
+  const pendingDisplay = createPendingDisplayDraftTracker();
+  const terminalProjectedTurns = new Set<string>();
+  const failureFramesWritten = new Set<string>();
+  const displayCapabilities = {
+    assistantBoundaries,
+    pendingDisplay,
+    queryKeyForTurn: (context: { readonly sessionId: string; readonly turnId: string }) =>
+      queryKeyForTurn(options, context),
+  };
   const startedCompactions = new Set<string>();
   // Attempts without display records (started quietly, or committed/failed as a hidden
   // rebuild), until their terminal observation publishes the fact.
@@ -109,53 +148,31 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
       },
     },
     session: {
-      projectRuntimeEvent: (input: SessionAgentProjectionInput) =>
-        projectSessionRuntime(options, input),
+      projectRuntimeEvent: async (input: SessionAgentProjectionInput) => {
+        const outcome = await projectSessionRuntime(options, input);
+        // The Turn is over: nothing it streamed may be written into history any more.
+        if (outcome.terminal) {
+          pendingDisplay.invalidateTurn(input.context);
+          rememberProjectedTurn(terminalProjectedTurns, input.context);
+        }
+        return outcome;
+      },
     },
     messages: {
       projectRuntimeEvent: async (input: SessionAgentProjectionInput) => {
-        const message =
-          displayMessage(input.event) ?? ptcToolCallDisplayMessage(streamResponseData(input.event));
-        if (message && !isTerminalAssistantDisplayError(message)) {
-          const queryKey = await queryKeyForTurn(options, input.context);
-          const merged = await mergePtcDisplayToolCalls(
-            options.messages,
-            input.context.sessionId,
-            message,
-          );
-          const { settled, ...kept } = await assistantBoundaries.identityForWrite(
-            input.context,
-            merged,
-          );
-          await options.messages.upsert(
-            {
-              sessionId: input.context.sessionId,
-              turnId: input.context.turnId,
-              message: {
-                ...merged,
-                turn_id: input.context.turnId,
-                ...(queryKey ? { query_key: queryKey } : {}),
-                ...kept,
-              },
-              source: input.context.provenance?.source ?? 'agent',
-              ...(input.context.provenance?.sourceContext
-                ? { sourceContext: input.context.provenance.sourceContext }
-                : {}),
-            },
-            // Tool results and approved abort partials are cleanup facts. Persist
-            // them within the write-lock budget even when the lease is cancelled.
-            merged.tool_calls?.length || merged.finish_reason === 'aborted'
-              ? undefined
-              : { signal: input.signal },
-          );
-          if (merged.role === Role.Assistant && !settled)
-            await assistantBoundaries.displayWritten(input.context);
-        }
+        await projectDisplayRuntimeEvent(options, displayCapabilities, input);
         await projectQueryCollapse(() => options.queryCollapse?.projectRuntimeEvent(input));
       },
       projectHistoryCommitted: async (input: SessionAgentHistoryProjectionInput) => {
         await assistantBoundaries.committed(input);
-        await projectCommittedConversation(options, input);
+        // A rewind and a pre-write of the same Turn must not interleave: whichever runs
+        // first decides whether the row exists, and neither may resurrect the other's row.
+        await pendingDisplay.exclusive(input.context, async () => {
+          if (input.change.operation.kind === 'output-recall') {
+            pendingDisplay.invalidateTurn(input.context);
+          }
+          await projectCommittedConversation(options, input);
+        });
         await projectQueryCollapse(() =>
           options.queryCollapse?.projectHistoryCommitted({
             context: input.context,
@@ -165,29 +182,30 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
       },
     },
     attemptRecall: {
-      recallAssistantAttempt: (input: SessionAssistantAttemptRecallInput) => {
-        assistantBoundaries.recalled(input);
-        return recallAssistantAttempt(options, input);
-      },
+      recallAssistantAttempt: (input: SessionAssistantAttemptRecallInput) =>
+        pendingDisplay.exclusive(input, async () => {
+          // A single-message retraction leaves the rest of the Turn running: only the named
+          // messages stop being writable, and a retraction that names none stops nothing.
+          if (input.messagesOnly) pendingDisplay.invalidateMessages(input, input.messageIds);
+          else pendingDisplay.invalidateTurn(input);
+          assistantBoundaries.recalled(input);
+          return recallAssistantAttempt(options, input);
+        }),
+    },
+    /**
+     * A sync questionnaire is readable before the assistant message it belongs to has a
+     * display row: the complete `agent_message` is only emitted once the last tool ends,
+     * and this tool blocks until the user answers. Writing the message's already approved
+     * text under its own `msg_id` first keeps it in history for a client that reloads
+     * during the wait; the terminal message then upserts the same row.
+     */
+    pendingDisplay: {
+      prewrite: (input: PendingDisplayDraftLookup) =>
+        prewritePendingAssistantDisplay(options, displayCapabilities, input),
     },
     stream: {
-      projectRuntimeEvent: async (input: SessionAgentProjectionInput) => {
-        const terminal = terminalOutcome(input.event);
-        const streamData = terminal
-          ? undefined
-          : streamProjectionData(options, input, await queryKeyForTurn(options, input.context));
-        const messageActionDeltas = terminal
-          ? await terminalConversationActions(options, input.context)
-          : [];
-        options.stream.write({
-          identity: `runtime:${input.event.event_id}`,
-          sessionId: input.context.sessionId,
-          turnId: input.context.turnId,
-          kind: terminal ? 'turn-terminal' : 'runtime-event',
-          data: terminal ? terminalFrameData(input.event, terminal) : (streamData ?? input.event),
-          ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
-        });
-      },
+      projectRuntimeEvent: (input: SessionAgentProjectionInput) =>
+        projectStreamFrame(options, input),
     },
     historyFailures: {
       projectHistoryFailure: async (input: {
@@ -214,14 +232,35 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
         readonly status?: 'aborted';
         readonly abortInitiator?: string;
         readonly provenance?: { readonly source: string };
+        readonly skipGlobalTerminalEvent?: boolean;
       }) => {
         const status = input.status ?? 'failed';
+        // The Turn ended outside its runtime events: nothing it streamed may be written later.
+        pendingDisplay.invalidateTurn(input);
         const publicFailure = readPublicPreparationFailure(input.error);
         const errorMessage = describePublicError(input.error, publicFailure);
-        if (status === 'failed' && publicFailure)
-          await persistPreparationFailure(options, input, publicFailure);
-        await projectSubagentExecution(options, input, status);
-        const result = await options.state.markTerminal({
+        const emitFailureFrameAndEvent = async (
+          deltas: Parameters<typeof writeFailureFrame>[2],
+        ) => {
+          if (rememberProjectedTurn(failureFramesWritten, input)) {
+            writeFailureFrame(options, input, deltas, {
+              status,
+              ...(status === 'failed' ? { error: errorMessage } : {}),
+              ...(publicFailure ? { errorSource: publicFailure.code } : {}),
+            });
+          }
+          if (!input.skipGlobalTerminalEvent) {
+            await publishFallbackTerminal(options, terminalProjectedTurns, {
+              ...input,
+              status,
+              errorMessage,
+              ...(publicFailure ? { errorSource: publicFailure.code } : {}),
+            });
+          }
+        };
+        const markInput: Parameters<
+          SessionSystemAgentProjectionOptions['state']['markTerminal']
+        >[0] = {
           sessionId: input.sessionId,
           turnId: input.turnId,
           turnSequence: input.turnSequence,
@@ -230,25 +269,25 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
           ...(status === 'failed'
             ? { errorMessage, errorSource: publicFailure?.code ?? 'turn-system' }
             : stopSourceOf(input.error, input.abortInitiator)),
-        });
-        assertStateWrite(result.status);
-        await projectQueryCollapse(() => options.queryCollapse?.projectFailure(input));
-        const messageActionDeltas = await terminalConversationActions(options, {
-          sessionId: input.sessionId,
-          turnId: input.turnId,
-        });
-        options.stream.write({
-          identity: `turn-${status === 'aborted' ? 'abort' : 'failure'}:${input.eventId}`,
-          sessionId: input.sessionId,
-          turnId: input.turnId,
-          kind: 'turn-terminal',
-          data: {
-            status,
-            ...(status === 'failed' ? { error: errorMessage } : {}),
-            ...(publicFailure ? { errorSource: publicFailure.code } : {}),
-          },
-          ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
-        });
+        };
+        try {
+          if (status === 'failed' && publicFailure) {
+            const queryKey = await queryKeyForTurn(options, input);
+            await persistPreparationFailure(options, input, publicFailure, queryKey);
+          }
+          await projectSubagentExecution(options, input, status);
+          const result = await options.state.markTerminal(markInput);
+          assertStateWrite(result.status);
+          await projectQueryCollapse(() => options.queryCollapse?.projectFailure(input));
+          const messageActionDeltas = await terminalConversationActions(options, {
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+          });
+          await emitFailureFrameAndEvent(messageActionDeltas);
+        } catch (failureError) {
+          if (isStorageFullError(failureError)) await emitFailureFrameAndEvent([]);
+          throw failureError;
+        }
       },
     },
     compactionLifecycle: {
@@ -299,6 +338,73 @@ export function createSessionSystemAgentProjection(options: SessionSystemAgentPr
         }),
     },
   };
+}
+
+/** A runtime event's frame: its Turn's progress, or its end. */
+async function projectStreamFrame(
+  options: SessionSystemAgentProjectionOptions,
+  input: SessionAgentProjectionInput,
+): Promise<void> {
+  const terminal = terminalOutcome(input.event);
+  const streamData = terminal
+    ? undefined
+    : streamProjectionData(options, input, await queryKeyForTurn(options, input.context));
+  const messageActionDeltas = terminal
+    ? await terminalConversationActions(options, input.context)
+    : [];
+  writeProjected(
+    options,
+    {
+      identity: `runtime:${input.event.event_id}`,
+      sessionId: input.context.sessionId,
+      turnId: input.context.turnId,
+      kind: terminal ? 'turn-terminal' : 'runtime-event',
+      data: terminal ? terminalFrameData(input.event, terminal) : (streamData ?? input.event),
+      ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
+    },
+    {
+      eventId: input.event.event_id,
+      event: input.event,
+      ...(input.context.provenance ? { provenance: input.context.provenance } : {}),
+      ...(input.context.wakeReasons ? { wakeReasons: input.context.wakeReasons } : {}),
+    },
+  );
+}
+
+/** The end frame of a Turn that failed or was stopped outside its runtime events. */
+function writeFailureFrame(
+  options: Pick<SessionSystemAgentProjectionOptions, 'stream' | 'projectionStream'>,
+  input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly eventId: string;
+    readonly provenance?: { readonly source: string };
+  },
+  messageActionDeltas: readonly ConversationMessageActionDelta[],
+  data: { readonly status: 'failed' | 'aborted' } & Readonly<Record<string, unknown>>,
+): void {
+  writeProjected(
+    options,
+    {
+      identity: `turn-${data.status === 'aborted' ? 'abort' : 'failure'}:${input.eventId}`,
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      kind: 'turn-terminal',
+      data,
+      ...(messageActionDeltas.length > 0 ? { messageActionDeltas } : {}),
+    },
+    input.provenance ? { provenance: input.provenance } : {},
+  );
+}
+
+/** A frame of the stream projection: through its writer when one is given (spec 6.4). */
+function writeProjected(
+  options: Pick<SessionSystemAgentProjectionOptions, 'stream' | 'projectionStream'>,
+  input: SessionFrameInput,
+  context: ProjectedFrameContext,
+): void {
+  if (options.projectionStream) options.projectionStream.write(input, context);
+  else options.stream.write(input);
 }
 
 async function terminalConversationActions(
@@ -695,21 +801,7 @@ async function projectSessionRuntime(
   const identity = eventIdentity(input);
   const terminal = terminalOutcome(input.event);
   if (terminal) {
-    await projectSubagentExecution(options, input.context, terminal);
-    const error = terminalError(input.event);
-    const result = await options.state.markTerminal({
-      ...identity,
-      outcome: terminal,
-      ...(error?.message ? { errorMessage: error.message } : {}),
-      ...(error?.code !== undefined ? { errorCode: error.code } : {}),
-      ...(error?.errorSource ? { errorSource: error.errorSource } : {}),
-      ...(error?.details ? { errorDetail: error.details } : {}),
-      ...(terminal === 'aborted' && !error
-        ? stopSourceOf(input.signal?.reason, abortInitiatorOf(input.signal))
-        : {}),
-    });
-    assertStateWrite(result.status);
-    return { terminal: true, outcome: terminal };
+    return projectTerminalSessionRuntime(options, input, identity, terminal);
   }
   if (isSessionStatus(input.event, RuntimeEventStatus.RUNNING)) {
     const result = await options.state.markStarted(identity);
@@ -724,6 +816,48 @@ async function projectSessionRuntime(
     assertStateWrite(result.status);
   }
   return { terminal: false };
+}
+
+async function projectTerminalSessionRuntime(
+  options: SessionSystemAgentProjectionOptions,
+  input: SessionAgentProjectionInput,
+  identity: ReturnType<typeof eventIdentity>,
+  terminal: 'completed' | 'failed' | 'aborted',
+): Promise<{ readonly terminal: true; readonly outcome: 'completed' | 'failed' | 'aborted' }> {
+  await projectSubagentExecution(options, input.context, terminal);
+  const error = terminalError(input.event);
+  const preparationFailure =
+    terminal === 'failed' ? parseRuntimePreparationFailure(error?.message) : undefined;
+  if (preparationFailure) {
+    const queryKey = await queryKeyForTurn(options, input.context);
+    await persistPreparationFailure(options, input.context, preparationFailure, queryKey);
+  }
+  const result = await options.state.markTerminal({
+    ...identity,
+    outcome: terminal,
+    ...terminalErrorFields(terminal, error, preparationFailure, input.signal),
+  });
+  assertStateWrite(result.status);
+  return { terminal: true, outcome: terminal };
+}
+
+function terminalErrorFields(
+  terminal: 'completed' | 'failed' | 'aborted',
+  error: ReturnType<typeof terminalError>,
+  preparationFailure: { readonly code: string; readonly message: string } | undefined,
+  signal: AbortSignal | undefined,
+) {
+  const errorMessage = preparationFailure?.message ?? error?.message;
+  const errorSource = preparationFailure?.code ?? error?.errorSource;
+  return {
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(error?.code !== undefined ? { errorCode: error.code } : {}),
+    ...(errorSource ? { errorSource } : {}),
+    ...(error?.details ? { errorDetail: error.details } : {}),
+    ...(terminal === 'aborted' && !error
+      ? stopSourceOf(signal?.reason, abortInitiatorOf(signal))
+      : {}),
+  };
 }
 
 function eventIdentity(input: SessionAgentProjectionInput) {
@@ -753,9 +887,13 @@ function terminalFrameData(
   status: 'completed' | 'failed' | 'aborted',
 ): Readonly<Record<string, unknown>> {
   const error = terminalError(event);
+  const preparationFailure =
+    status === 'failed' ? parseRuntimePreparationFailure(error?.message) : undefined;
+  const message = preparationFailure?.message ?? error?.message;
   return {
     status,
-    ...(error?.message ? { error: error.message } : {}),
+    ...(message ? { error: message } : {}),
+    ...(preparationFailure ? { errorSource: preparationFailure.code } : {}),
     ...(error?.code !== undefined ? { errorCode: error.code } : {}),
     ...(error?.details ? { detail: error.details } : {}),
   };
@@ -907,35 +1045,8 @@ function streamMessageField(
   return undefined;
 }
 
-function displayMessage(event: RuntimeEvent): AgentMessage | undefined {
-  const raw = streamResponseData(event);
-  if (!raw) return undefined;
-  try {
-    const response: unknown = JSON.parse(raw);
-    if (!isRecord(response) || response.type !== RespDataType.AgentMessage) return undefined;
-    const message = response.agent_message;
-    return isAgentMessage(message) ? message : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function isAgentMessage(value: unknown): value is AgentMessage {
-  return isRecord(value) && typeof value.msg_id === 'string' && value.msg_id.length > 0;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isTerminalAssistantDisplayError(message: AgentMessage): boolean {
-  return message.role === Role.Assistant && finishReason(message) === 'error';
-}
-
-function finishReason(message: AgentMessage): string | undefined {
-  if (message.finish_reason) return message.finish_reason;
-  const value = Reflect.get(message, 'finishReason');
-  return typeof value === 'string' ? value : undefined;
 }
 
 function isBackgroundCompaction(metadata: unknown): boolean {
@@ -1059,58 +1170,4 @@ function safeJson(value: unknown): string {
   } catch {
     return '[unserializable]';
   }
-}
-
-function readPublicPreparationFailure(
-  error: unknown,
-): { code: string; message: string } | undefined {
-  const source = error instanceof AggregateError ? error.cause : error;
-  if (!isRecord(source)) return undefined;
-  const value = source.publicFailure;
-  if (!isRecord(value)) return undefined;
-  return typeof value.code === 'string' && typeof value.message === 'string'
-    ? { code: value.code, message: value.message }
-    : undefined;
-}
-
-async function persistPreparationFailure(
-  options: SessionSystemAgentProjectionOptions,
-  input: { readonly sessionId: string; readonly turnId: string },
-  publicFailure: { readonly code: string; readonly message: string },
-): Promise<void> {
-  const queryKey = await queryKeyForTurn(options, input);
-  const previous = (await options.messages.listTurn(input.sessionId, input.turnId)).find(
-    (message) => message.msg_id === `${input.turnId}-preparation-error`,
-  );
-  const message = {
-    msg_id: `${input.turnId}-preparation-error`,
-    role: 'assistant',
-    turn_id: input.turnId,
-    finish_reason: 'error',
-    msg_content: '',
-    timestamp: previous?.timestamp ?? (options.nowMs ?? Date.now)(),
-    preparation_error: publicFailure,
-    ...(queryKey ? { query_key: queryKey } : {}),
-  };
-  await options.messages.upsert({
-    sessionId: input.sessionId,
-    turnId: input.turnId,
-    source: 'turn-preparation',
-    message,
-  });
-  options.stream.write({
-    identity: `preparation-error:${input.turnId}`,
-    sessionId: input.sessionId,
-    turnId: input.turnId,
-    kind: 'message-committed',
-    data: { messages: [message] },
-  });
-}
-
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function describePublicError(error: unknown, failure: { message: string } | undefined): string {
-  return failure?.message ?? describeError(error);
 }

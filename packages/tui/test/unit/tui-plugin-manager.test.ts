@@ -1,7 +1,8 @@
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
-import { TuiPluginManager } from '../../src/tui/features/plugin/manager.js';
+import { McodePluginApplication } from '../../src/plugin/application.js';
+import { TuiPluginManager, toPluginManagerContent } from '../../src/tui/features/plugin/manager.js';
 import { CURSOR_MARKER } from '../../src/tui/engine/public.js';
 import { stripAnsi, visibleWidth } from '../../src/tui/rendering/text.js';
 
@@ -42,12 +43,220 @@ function createManager() {
     onInstall: vi.fn(async (plugin) => ({ ...plugin, installed: true, enabled: true })),
     onRemove: vi.fn(async (plugin) => ({ ...plugin, installed: false, enabled: false })),
     onSetEnabled: vi.fn(async (plugin, enabled) => ({ ...plugin, enabled })),
-    onRefresh: vi.fn(async () => plugins),
+    onRefresh: vi.fn(async () => ({ plugins })),
     onCancel: vi.fn(),
     requestRender: vi.fn(),
   };
   return { manager: new TuiPluginManager(options), options };
 }
+
+const marketplace = (name: string) => ({
+  name,
+  builtIn: name === 'official' || name === 'local',
+  source: { kind: 'git' as const, url: `https://git.example.com/${name}.git` },
+  autoUpdate: false,
+  installedPlugins: [],
+});
+
+const addedPlugins = [
+  ...plugins,
+  {
+    pluginId: 'docs@acme',
+    name: 'docs',
+    displayName: 'Acme Docs',
+    marketplace: 'acme',
+    installed: true,
+    enabled: true,
+    capabilities: { appCount: 0, mcpServerCount: 0, skillCount: 3 },
+  },
+  {
+    pluginId: 'lint@acme',
+    name: 'lint',
+    displayName: 'Acme Lint',
+    marketplace: 'acme',
+    installed: false,
+    enabled: false,
+    capabilities: { appCount: 0, mcpServerCount: 0, skillCount: 1 },
+  },
+];
+
+function createMarketplaceManager(
+  overrides: Partial<ConstructorParameters<typeof TuiPluginManager>[0]> = {},
+) {
+  const { options } = createManager();
+  const merged = {
+    ...options,
+    plugins: addedPlugins,
+    // The Runtime lists the built-in marketplaces too; they must not get a second tab.
+    marketplaces: [marketplace('official'), marketplace('local'), marketplace('acme'), marketplace('team')],
+    ...overrides,
+  };
+  return { manager: new TuiPluginManager(merged), options: merged };
+}
+
+const renderText = (manager: TuiPluginManager, width = 120) =>
+  stripVTControlCharacters(manager.render(width).join('\n'));
+
+describe('TuiPluginManager marketplace tabs', () => {
+  it('adds one tab per added marketplace after MiniMax Official and Local', () => {
+    const { manager } = createMarketplaceManager();
+
+    expect(renderText(manager).split('\n')).toContain(
+      '[All Plugins]  Installed (3)  MiniMax Official  Local  acme  team',
+    );
+  });
+
+  it('cycles every tab with Tab and Shift+Tab and filters by marketplace', () => {
+    const { manager } = createMarketplaceManager();
+    const activeTab = () => /\[([^\]]+)\]/u.exec(renderText(manager).split('\n')[2] ?? '')?.[1];
+
+    const forward = [];
+    for (let index = 0; index < 6; index += 1) {
+      manager.handleInput('\t');
+      forward.push(activeTab());
+    }
+    expect(forward).toEqual([
+      'Installed (3)',
+      'MiniMax Official',
+      'Local',
+      'acme',
+      'team',
+      'All Plugins',
+    ]);
+
+    manager.handleInput('\u001B[Z');
+    expect(activeTab()).toBe('team');
+    manager.handleInput('\u001B[Z');
+    const rendered = renderText(manager);
+    expect(activeTab()).toBe('acme');
+    expect(rendered).toContain('Acme Docs');
+    expect(rendered).toContain('Enabled · docs@acme');
+    expect(rendered).toContain('Available · lint@acme');
+    expect(rendered).not.toContain('Documents');
+    expect(rendered).not.toContain('Notes');
+  });
+
+  it('installs from the active marketplace tab', async () => {
+    const { manager, options } = createMarketplaceManager();
+    for (let index = 0; index < 4; index += 1) manager.handleInput('\t');
+    manager.handleInput('\u001B[B');
+
+    manager.handleInput('\r');
+
+    await vi.waitFor(() =>
+      expect(options.onInstall).toHaveBeenCalledWith(
+        expect.objectContaining({ pluginId: 'lint@acme' }),
+      ),
+    );
+  });
+
+  it('keeps the active tab visible when the tab line is narrower than the terminal', () => {
+    const { manager } = createMarketplaceManager();
+    for (let index = 0; index < 5; index += 1) manager.handleInput('\t');
+
+    const lines = manager.render(36);
+    const tabLine = stripVTControlCharacters(lines[2] ?? '');
+    expect(lines.every((line) => visibleWidth(line) <= 36)).toBe(true);
+    expect(tabLine).toContain('[team]');
+    expect(tabLine.startsWith('…')).toBe(true);
+  });
+
+  it('explains an unreadable marketplace catalog instead of an empty tab', () => {
+    const { manager } = createMarketplaceManager({
+      failures: [{ marketplace: 'team', error: new Error('catalog unreadable') }],
+    });
+
+    expect(renderText(manager)).toContain(
+      "Couldn't load team; other Plugins are listed. Press Ctrl+R to retry.",
+    );
+    for (let index = 0; index < 5; index += 1) manager.handleInput('\t');
+    expect(renderText(manager)).toContain(
+      "Couldn't load this marketplace: catalog unreadable. Press Ctrl+R to retry.",
+    );
+  });
+
+  it('returns to All Plugins when a refresh drops the active marketplace', async () => {
+    const { manager, options } = createMarketplaceManager({
+      onRefresh: vi.fn(async () => ({
+        plugins,
+        marketplaces: [{ ...marketplace('team'), lastErrorCode: 'PLUGIN_MARKETPLACE_UNREACHABLE' }],
+      })),
+    });
+    for (let index = 0; index < 4; index += 1) manager.handleInput('\t');
+
+    manager.handleInput('\x12');
+
+    await vi.waitFor(() => expect(options.onRefresh).toHaveBeenCalledOnce());
+    const rendered = renderText(manager);
+    expect(rendered).toContain('[All Plugins]  Installed (2)  MiniMax Official  Local  team');
+    expect(rendered).toContain(
+      "Plugin catalogs refreshed. Couldn't sync team (PLUGIN_MARKETPLACE_UNREACHABLE); showing the last catalog.",
+    );
+  });
+
+  it('surfaces failed plugin upgrades during interactive catalog refresh separately from sync errors', async () => {
+    const { manager, options } = createMarketplaceManager({
+      onRefresh: vi.fn(async () => ({
+        plugins,
+        marketplaces: [marketplace('acme')],
+        updatedPlugins: ['lint@acme'],
+        failedPluginUpgrades: [{ pluginId: 'docs@acme', errorCode: 'PLUGIN_CACHE_BUSY' }],
+      })),
+    });
+
+    manager.handleInput('\x12');
+
+    await vi.waitFor(() => expect(options.onRefresh).toHaveBeenCalledOnce());
+    expect(renderText(manager)).toContain(
+      "Plugin catalogs refreshed. Couldn't upgrade docs@acme (PLUGIN_CACHE_BUSY).",
+    );
+  });
+});
+
+describe('TuiPluginManager in a build without user-added marketplaces', () => {
+  it('shows no marketplace tabs, keeps installed copies listed, and refreshes the built-in sources', async () => {
+    const disabled = Object.assign(
+      new Error('Plugin marketplaces are not available in this build'),
+      { code: 'PLUGIN_MARKETPLACE_DISABLED' },
+    );
+    const installedAcme = addedPlugins.filter((plugin) => plugin.installed);
+    const access = {
+      listInstalledPlugins: vi.fn(async () => installedAcme),
+      listPluginMarketplaces: vi.fn(async () => {
+        throw disabled;
+      }),
+      listMarketplacePlugins: vi.fn(async ({ marketplace: name }: { marketplace: string }) =>
+        plugins.filter((plugin) => plugin.marketplace === name && !plugin.installed),
+      ),
+      refreshPlugins: vi.fn(async () => undefined),
+      refreshPluginMarketplaces: vi.fn(async () => {
+        throw disabled;
+      }),
+    };
+    const application = new McodePluginApplication(access as never);
+    const loadAll = async () =>
+      toPluginManagerContent(await application.catalog({ includeAvailable: true }));
+    const { options } = createManager();
+    const onRefresh = vi.fn(async () => {
+      await application.refresh();
+      return loadAll();
+    });
+    const manager = new TuiPluginManager({ ...options, ...(await loadAll()), onRefresh });
+
+    const rendered = renderText(manager);
+    expect(rendered.split('\n')).toContain('[All Plugins]  Installed (3)  MiniMax Official  Local');
+    expect(rendered).toContain('Browse MiniMax Official and Local plugins');
+    expect(rendered).toContain('Enabled · docs@acme');
+    expect(access.listMarketplacePlugins).not.toHaveBeenCalledWith({ marketplace: 'acme' });
+
+    manager.handleInput('\x12');
+    await vi.waitFor(() => expect(renderText(manager)).toContain('Plugin catalogs refreshed.'));
+    expect(access.refreshPlugins).toHaveBeenCalledOnce();
+    expect(renderText(manager).split('\n')).toContain(
+      '[All Plugins]  Installed (3)  MiniMax Official  Local',
+    );
+  });
+});
 
 describe('TuiPluginManager', () => {
   it('renders a searchable logical catalog with source tabs and bounded lines', () => {

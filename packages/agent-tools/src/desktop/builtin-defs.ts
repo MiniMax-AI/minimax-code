@@ -11,6 +11,7 @@ import {
   LocalWriteToolDef as CoreWriteToolDef,
 } from '../core-tools/defs.js';
 import { createMavisOperationClassifier } from '../shared/mavis-operation-classifier.js';
+import { TASK_TITLE_GUIDANCE } from '../shared/task-title.js';
 import { LOCAL_MAVIS_COMMANDS } from './local-mavis-commands.js';
 import {
   LocalAskUserToolDef,
@@ -19,11 +20,7 @@ import {
   type LocalFeatureEnableToolInput,
 } from '../ask-user/defs.js';
 
-import {
-  LOCAL_MAVIS_AGENT_NAME_DESCRIPTION,
-  agentNameDescription,
-  roleDirectoryText,
-} from './subagent-roles.js';
+import { LOCAL_MAVIS_AGENT_NAME_DESCRIPTION } from './subagent-roles.js';
 
 export * from './builtin-browser-defs.js';
 
@@ -207,6 +204,38 @@ export {
   type LocalFeatureEnableToolInput,
 };
 
+/**
+ * `prompt` and `fetch_mode` are cloud-only: the local adapter reads `url` and
+ * `method` and ignores both, so they are not in the schema the model sees. A
+ * call that still sends them — an older prompt, or a model copying the cloud
+ * tool — keeps working: they are dropped here, before schema validation, on the
+ * native path and inside `run_code` alike.
+ */
+const LocalWebFetchSchema = Type.Object({
+  url: Type.String({ description: 'Absolute HTTP/HTTPS URL.' }),
+  method: Type.Optional(
+    Type.Union([Type.Literal('GET'), Type.Literal('HEAD')], {
+      description: 'HTTP method. Defaults to GET.',
+    }),
+  ),
+});
+
+/**
+ * Typed from the schema constant, not from the tool def: the def carries
+ * `prepareArguments`, so a return type read back from it would be circular.
+ */
+export type LocalWebFetchToolInput = Static<typeof LocalWebFetchSchema>;
+
+function prepareWebFetchArguments(args: unknown): LocalWebFetchToolInput {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return args as LocalWebFetchToolInput;
+  }
+  const prepared = { ...(args as Record<string, unknown>) };
+  delete prepared.prompt;
+  delete prepared.fetch_mode;
+  return prepared as LocalWebFetchToolInput;
+}
+
 export const LocalWebFetchToolDef = {
   name: 'web_fetch',
   executionMode: 'parallel',
@@ -217,167 +246,98 @@ export const LocalWebFetchToolDef = {
     '- Does not summarize content or answer questions about it.\n' +
     '- Defaults to GET; HEAD returns status metadata.\n' +
     '- Follows redirects. Large responses may be truncated.',
-  schema: Type.Object({
-    url: Type.String({ description: 'Absolute HTTP/HTTPS URL.' }),
-    prompt: Type.Optional(
-      Type.String({
-        description: 'Ignored locally; omit this field.',
-      }),
-    ),
-    fetch_mode: Type.Optional(
-      Type.Union([Type.Literal('default'), Type.Literal('deep')], {
-        description: 'Ignored locally; omit this field.',
-      }),
-    ),
-    method: Type.Optional(
-      Type.Union([Type.Literal('GET'), Type.Literal('HEAD')], {
-        description: 'HTTP method. Defaults to GET.',
-      }),
-    ),
-  }),
+  schema: LocalWebFetchSchema,
+  prepareArguments: prepareWebFetchArguments,
 } as const satisfies ToolDefinition;
-export type LocalWebFetchToolInput = Static<typeof LocalWebFetchToolDef.schema>;
 
 /**
- * The two sentences of the `task` description that point at the
- * `session.dispatch` namespace. A trusted coordinator (Bunny) owns none of
- * those tools, so it reads the assignment variants instead; every other Agent
- * keeps the sentences below byte for byte.
+ * The two pointers of the `task` description that name the `session.dispatch`
+ * namespace. A trusted coordinator (Bunny) owns none of those tools, so it
+ * reads the assignment variants instead; every other Agent keeps the pointers
+ * below byte for byte.
  */
-const TASK_NEW_SESSION_SENTENCE = `When the user asks for a new or separate session, use session_create
-(find it with tool_search) instead of task: a task child belongs to this
-session and reports back here, so never describe it as a new session.`;
+const TASK_NEW_SESSION_SENTENCE =
+  'For a separate user-visible conversation, use `session_create` (via `tool_search`), never `task`.';
 
-const TASK_REACH_SESSION_SENTENCE = `To reach a Session you do not own, load
-  the session-dispatch Skill and use session_send with session_id: it delivers a
-  message to any reachable session and returns once it is admitted; a session
-  that answers sends its reply back to this conversation.`;
+const TASK_REACH_SESSION_SENTENCE =
+  'reach unowned sessions via `session_send` (`session-dispatch` Skill)';
 
-const COORDINATOR_TASK_NEW_SESSION_SENTENCE = `When the user asks for a new or separate session, use assignment_create
-instead of task: a task child belongs to this session and reports back here, so
-never describe it as a new session.`;
+const COORDINATOR_TASK_NEW_SESSION_SENTENCE =
+  'For a separate user-visible conversation, use `assignment_create`, never `task`.';
 
 /**
  * `assignment_send` refuses a Session the coordinator did not dispatch with
  * `BUNNY_TARGET_NOT_OWN_TASK`, so it continues its own work and nothing else.
  * Kept on one line so the sentence reads and asserts as one sentence.
  */
-const COORDINATOR_TASK_REACH_SESSION_SENTENCE = `To continue a task you dispatched, use assignment_send with session_id and reason. A Session you did not dispatch is read-only for you; to continue its work, start a new task with assignment_create.`;
+export const COORDINATOR_TASK_REACH_SESSION_SENTENCE = `To continue a task you dispatched, use assignment_send with session_id and reason. A Session you did not dispatch is read-only for you; to continue its work, start a new task with assignment_create.`;
 
-export const LOCAL_TASK_TOOL_DESCRIPTION = `Launch a fresh child Agent for one concrete, bounded subtask.
+/** The same boundary as a clause inside the coordinator's task bullet. */
+const COORDINATOR_TASK_REACH_SESSION_CLAUSE =
+  'continue a task you dispatched with `assignment_send` (session_id, reason); a Session you did not dispatch is read-only, so start a new task with `assignment_create` for its work';
 
-## When to use
-Delegate when the child buys something concrete that direct tools cannot: a
-sweep across many files where you only need the conclusion, not the file
-dumps in your context; parallel work disjoint from your own; or an
-independent second opinion. Name that purchase in one clause before calling
-task; if you cannot, do the work directly. A research-style request is not by
-itself a reason to delegate. Handle conversation, targeted lookups, and small
-changes directly. If the user explicitly requests a specific Agent, use that
-exact reference as agent_name even for simple work.
+export const LOCAL_TASK_TOOL_DESCRIPTION = `Launch a fresh child Agent for a concrete, bounded subtask.
 
-Stay within the user's authorized scope; delegation grants no additional
-permission. Parallel writers must own disjoint files; otherwise use one
-writer serially.
+## When to delegate vs. handle directly
+- Handle targeted lookups, known files, conversation, and small edits directly without spawning a child.
+- Delegate when a child buys concrete isolation or parallelism: broad multi-file sweeps where only the conclusion belongs in your context, parallel work across disjoint modules/repos, or an independent second opinion. Once delegated, do not duplicate the assigned scope yourself.
+- If the user explicitly names an Agent, use that exact \`agent_name\`. ${TASK_NEW_SESSION_SENTENCE}
 
-## Agent types
-${roleDirectoryText()}
+## Roles & boundaries
+- \`explore\`: read-only code/Git investigation and evidence collection.
+- \`worker\`: bounded code/file changes and validation; parallel writers must own disjoint files.
+- \`verifier\`: read-only review, audit, or acceptance verdict (temporary validation artifacts only in explicitly designated temporary locations).
+- Custom Agents use their stable name (\`agent:<name>\` on collision); Plugin Agents use \`<plugin>:<agent>\`.
 
-A known custom Agent may also be selected by its stable name. An enabled
-Plugin Agent may be selected by the \`<plugin>:<agent>\` scoped name listed
-in the Plugin context.
-
-## When not to delegate
-Run the first 2-3 searches yourself; delegate a search only when those
-attempts show the scope is genuinely broad and you are not confident the next
-few tries will land. Never decide to delegate before your first search. Do
-not open a child when the target is already known or when it would only
-repeat work you are already doing. Once you have delegated a scope, do not
-also run it yourself — wait for the result, or work only on parts you did
-not assign. ${TASK_NEW_SESSION_SENTENCE}
-
-## Choosing a role
-Match the deliverable, not the tool access. A code review, audit, or acceptance
-verdict belongs to \`verifier\`, including one that changes no file; a change to
-the code belongs to \`worker\`; evidence about existing code belongs to \`explore\`.
-These are defaults rather than a partition, so let a role stretch when it can do
-the work well. Tool access is a separate axis: \`verifier\` is as read-only as
-\`explore\` over the artifact it judges, so "read-only" never selects a role.
-
-Do not make project-file creation or edits an acceptance criterion for explore
-or verifier. Use worker for changes, or have the child return findings or content
-for the parent to persist.
-
-## Context and results
-- The child has no parent conversation history. Provide a self-contained prompt;
-  its Agent contract, scoped context, applicable project instructions and exposed
-  tools still apply. Never say "continue the work above".
-- The parent owns task interpretation, scope, decisions and final delivery.
-  Review the child's status, evidence and changes, then integrate the result.
-- If execution is incomplete, inspect the returned status, final text and error
-  details to identify the blocker before deciding how to continue.
-
-## Execution and continuation
-- When native task_output is available, tasks start in the background by default
-  and return a task_id. A started task is not a completed result. Completion
-  automatically resumes the owner; avoid routine polling.
-- To run several children at once, start them all in one response and omit
-  run_in_background, even when you need every result before continuing. Combine
-  the results after their completion notices arrive.
-- Set run_in_background=false only for a single child whose result you need
-  before doing anything else.
-- The Runtime enforces each parent Session's configured child-Agent concurrency
-  limit. Start the tasks the work needs without guessing the
-  limit or pre-splitting batches. A started result may report active_child_tasks and
-  child_task_limit as a point-in-time snapshot. If task returns
-  SUBAGENT_CONCURRENCY_LIMIT, wait for an existing task to finish before retrying.
-- Continue the child asynchronously with task_append using task_id; read
-  task_output with the returned task_id. ${TASK_REACH_SESSION_SENTENCE}
-  Start a new task for independent work needing fresh context.`;
+## Context & execution
+- Children have no parent history: pass a self-contained prompt. The parent owns scope, decisions, and final user delivery.
+- Tasks run in the background by default when \`task_output\` is available and auto-resume the owner on completion (do not poll). To run several children in parallel, start them all in one response and omit \`run_in_background\`; set \`run_in_background: false\` only to wait on a single child before doing anything else.
+- Continue an existing child with \`task_append(task_id)\`; ${TASK_REACH_SESSION_SENTENCE}. On \`SUBAGENT_CONCURRENCY_LIMIT\`, wait for an active child to finish.
+- Stay within the user's authorized scope; delegation grants no additional permission. State the benefit before delegating. Inspect incomplete results and integrate the evidence. Do not retry an admitted background task or treat admission as completion.`;
 
 /** The same description with the two session-dispatch pointers a coordinator cannot follow. */
 export const LOCAL_TASK_COORDINATOR_TOOL_DESCRIPTION = LOCAL_TASK_TOOL_DESCRIPTION.replace(
   TASK_NEW_SESSION_SENTENCE,
   COORDINATOR_TASK_NEW_SESSION_SENTENCE,
-).replace(TASK_REACH_SESSION_SENTENCE, COORDINATOR_TASK_REACH_SESSION_SENTENCE);
+).replace(TASK_REACH_SESSION_SENTENCE, COORDINATOR_TASK_REACH_SESSION_CLAUSE);
 
 const LocalTaskSchema = Type.Object(
   {
     description: Type.String({
       minLength: 1,
-      description:
-        "Short child Session title shown to the user, separate from the execution prompt. Write it in the user's language, matching your replies; keep identifiers verbatim.",
+      description: TASK_TITLE_GUIDANCE,
     }),
     prompt: Type.String({
       description:
-        'Self-contained first user message: objective and why, relevant facts and ruled-out paths, scope and file ownership, constraints and out-of-scope actions, deliverable, acceptance criteria, and desired response format and length.',
+        'Self-contained objective, evidence, scope, file ownership, constraints, deliverable, acceptance and reply format.',
     }),
     agent_name: Type.String({
-      description: agentNameDescription(),
+      description: 'Built-in, stable custom name or exact enabled Plugin Agent.',
     }),
     model: Type.Optional(
       Type.String({
         minLength: 1,
         description:
-          'Set only when the user explicitly specifies a model; otherwise omit to use the target Agent or inherited model. Do not choose or guess a model or send an empty string. Use an exact source-qualified model key (<provider>/<model>). Naming the parent Session model keeps its effort; naming any other model resets inherited effort and also needs effort when that model offers effort levels. An unusable model fails the task; ask the user instead of trying another model.',
+          'Only if explicitly requested. Use the exact provider/model. Never guess or retry with a different model. Omit to inherit.',
       }),
     ),
     effort: Type.Optional(
       Type.String({
         minLength: 1,
         description:
-          'Set when the user explicitly specifies an effort level. Also required with a model other than the parent Session model when that model offers effort levels; if the user did not say which one, ask the user instead of guessing. Otherwise omit to keep the inherited effort. Do not infer effort from task complexity, or send an empty string. The value must be supported by the resolved model (MiniMax M3: on/off); do not assume high is supported. May be supplied alone to override inherited effort. A missing required or unsupported effort fails the task; ask the user for the exact model and effort instead of retrying with a guess.',
+          'Set only if specified or required for a different model that supports effort. Ask if required and unknown. Use a supported level; do not infer it from complexity. Omit to inherit.',
       }),
     ),
     run_in_background: Type.Optional(
       Type.Boolean({
         description:
-          "Optional; defaults to background execution when native task_output is available. Omit it when starting several children in parallel. Set false only to wait for a single child's final result. True requires native task_output and returns a task_id.",
+          'Omit for parallel work. True requires task_output. False waits for a single blocking child.',
       }),
     ),
   },
   { additionalProperties: false },
 );
+
 export type LocalTaskToolInput = Static<typeof LocalTaskSchema>;
 
 function prepareTaskArguments(args: unknown): LocalTaskToolInput {
@@ -479,7 +439,20 @@ export const LocalTaskQueryToolDef = {
 export type LocalTaskQueryToolInput = Static<typeof LocalTaskQueryToolDef.schema>;
 
 const LocalTaskOutputSchema = Type.Object({
-  task_id: Type.String({ description: 'The local background task id to read output from.' }),
+  task_id: Type.Optional(
+    Type.String({
+      description:
+        'The local background task id to read output from. Pass either task_id (to read one task output) or task_ids (to wait on multiple tasks together).',
+    }),
+  ),
+  task_ids: Type.Optional(
+    Type.Array(Type.String({ minLength: 1 }), {
+      minItems: 1,
+      maxItems: 32,
+      description:
+        "Multiple local background task ids to wait for together (up to 30000 ms via wait_ms). Returns each task's status metadata and output byte size; call task_output with task_id to read a finished task's output body.",
+    }),
+  ),
   offset: Type.Optional(
     Type.Integer({
       minimum: 0,
@@ -491,7 +464,7 @@ const LocalTaskOutputSchema = Type.Object({
     Type.Integer({
       minimum: 0,
       description:
-        'Maximum milliseconds to wait for output after the selected offset or for task completion. Optional non-negative integer; defaults to 0 (return immediately). Values above 30000 are accepted and capped at 30000 ms (30 seconds). Existing output or a terminal task status returns immediately.',
+        'Maximum milliseconds to wait for output after the selected offset or for task completion. Optional non-negative integer; defaults to 0 for single task_id and 30000 for batch task_ids. Values above 30000 are accepted and capped at 30000 ms (30 seconds). Existing output or a terminal task status returns immediately.',
     }),
   ),
 });
@@ -501,7 +474,7 @@ export const LocalTaskOutputToolDef = {
   name: 'task_output',
   executionMode: 'parallel',
   description:
-    "Read output from a local background task. Completion automatically notifies and resumes the owning conversation; do not poll frequently while waiting. For an incremental read, pass the previous next_offset as offset, or consistently omit offset to use this session's automatic cursor. wait_ms waits up to 30000 ms; larger integer values are capped at 30000 ms without an error. Existing output or a terminal task status returns immediately, so wait_ms is not a minimum polling interval. Reading or reaching the wait limit does not stop the background task.",
+    "Read output from a local background task (with task_id), or wait on multiple background tasks at once (with task_ids). Completion automatically notifies and resumes the owning conversation; do not poll frequently while waiting. For an incremental single-task read, pass the previous next_offset as offset, or consistently omit offset to use this session's automatic cursor. With task_ids, waits until all listed tasks reach a terminal status or wait_ms elapses (up to 30000 ms) and returns each task's status metadata and output byte count. wait_ms waits up to 30000 ms; larger integer values are capped at 30000 ms without an error. Reading or reaching the wait limit does not stop the background task.",
   schema: LocalTaskOutputSchema,
 } as const satisfies ToolDefinition;
 

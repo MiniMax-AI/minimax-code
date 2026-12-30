@@ -298,7 +298,7 @@ export async function unreadableDispatchAttachments(
  * Both stored shapes are read — the structured `local.filePath` and the legacy `file_path` — and
  * an attachment with no local path (a cloud upload, an inline data URL) has nothing to hand on.
  */
-function userTurnAttachmentPaths(messages: readonly unknown[]): string[] {
+export function userTurnAttachmentPaths(messages: readonly unknown[]): string[] {
   const paths: string[] = [];
   for (const message of messages) {
     if (field(message, 'role') !== 'user') continue;

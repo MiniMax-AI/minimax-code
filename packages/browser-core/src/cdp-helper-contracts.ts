@@ -122,6 +122,17 @@ export interface CDPEditableState {
   focused: boolean;
   textLength: number;
   fingerprint: string;
+  /**
+   * The field is a code editor's input (Monaco, CodeMirror): the text is the
+   * editor's whole document when the page exposes it, and text goes in as a paste.
+   */
+  codeEditor?: true;
+  /**
+   * A code editor whose document the page keeps out of reach (Monaco bundled
+   * without its global): the text is its input's lines around the cursor, and
+   * an expected value matches when those lines end it.
+   */
+  cursorLinesOnly?: true;
   /** Computed in-page only when an expected value is supplied; editable content is never returned. */
   matchesExpected?: boolean;
   /** Computed in-page only when expected text is supplied; editable content is never returned. */

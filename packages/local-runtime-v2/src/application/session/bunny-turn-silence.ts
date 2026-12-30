@@ -39,8 +39,21 @@ export interface BunnyTurnSilenceOptions {
    * Turn's trace (spec 17.1). Failures are ignored.
    */
   readonly turnEnded?: (facts: BunnyTurnEndFacts) => void;
+  /** Called synchronously when a running Bunny Turn consumes a user-sourced steered message. */
+  readonly userSteeringConsumed?: (turn: {
+    readonly sessionId: string;
+    readonly turnId: string;
+  }) => void;
   /** Clock for the Bunny Turn's first-visible-text latency; defaults to `Date.now`. */
   readonly nowMs?: () => number;
+  /**
+   * Checks whether the coordinator still has open dispatched tasks. When a visible `task_report`
+   * wake Turn completes with no remaining open tasks, it emits `bunnyNotification`.
+   */
+  readonly hasOpenTasksForCoordinator?: (
+    sessionId: string,
+    turnId?: string,
+  ) => Promise<boolean> | boolean;
 }
 
 /** Per-Turn facts the silent decision needs beyond the event context. */
@@ -51,6 +64,7 @@ interface TurnSilenceFacts {
   visibleText: boolean;
   notificationMessageId?: string;
   importantUpdate?: boolean;
+  taskReportWake?: boolean;
   /** Bunny Turns only: when the Turn's first event and first visible text arrived. */
   startedAtMs?: number;
   firstVisibleTextAtMs?: number;
@@ -87,8 +101,12 @@ export class BunnyTurnSilenceObserver
       provenance: input.message.provenance,
       origin: input.message.message.origin,
     });
-    if (isUserSourcedWakeReason(reason)) this.silenceFactsFor(input).consumedUserInput = true;
+    if (isUserSourcedWakeReason(reason)) {
+      this.silenceFactsFor(input).consumedUserInput = true;
+      this.options.userSteeringConsumed?.({ sessionId: input.sessionId, turnId: input.turnId });
+    }
     if (isImportantUpdate(reason)) this.silenceFactsFor(input).importantUpdate = true;
+    if (reason === 'task_report') this.silenceFactsFor(input).taskReportWake = true;
   }
 
   /**
@@ -123,6 +141,7 @@ export class BunnyTurnSilenceObserver
     facts.startedAtMs ??= now();
     if (tracksSilence(context)) facts.tracked = true;
     if (context.wakeReasons?.some(isImportantUpdate)) facts.importantUpdate = true;
+    if (context.wakeReasons?.includes('task_report')) facts.taskReportWake = true;
     if (!hasVisibleAssistantText(event)) return;
     // The visible-text predicate has already validated this projected message.
     const response = JSON.parse(event.payload.stream_resp as string) as RespData;
@@ -131,14 +150,24 @@ export class BunnyTurnSilenceObserver
     facts.firstVisibleTextAtMs ??= now();
   }
 
-  payload(turn: TurnTerminal): ReturnType<TurnTerminalExtension['payload']> {
+  async payload(
+    turn: TurnTerminal,
+  ): Promise<Awaited<ReturnType<TurnTerminalExtension['payload']>>> {
     if (turn.status !== 'completed' || turn.agentName !== BUNNY_AGENT_NAME) return undefined;
     if (this.isSilent(turn)) return { silent: true };
     const facts = this.silenceFacts.get(turnKey(turn.context));
-    // Acknowledgements and ordinary progress do not need a system notification.
-    return facts?.importantUpdate && facts.notificationMessageId
-      ? { bunnyNotification: { messageId: facts.notificationMessageId } }
-      : undefined;
+    if (!facts?.notificationMessageId) return undefined;
+    if (facts.importantUpdate) {
+      return { bunnyNotification: { messageId: facts.notificationMessageId } };
+    }
+    if (facts.taskReportWake && this.options.hasOpenTasksForCoordinator) {
+      const hasOpen = await this.options.hasOpenTasksForCoordinator(
+        turn.context.sessionId,
+        turn.context.turnId,
+      );
+      if (!hasOpen) return { bunnyNotification: { messageId: facts.notificationMessageId } };
+    }
+    return undefined;
   }
 
   published(turn: TurnTerminal): void {
@@ -248,8 +277,6 @@ function turnKey(context: Pick<AgentEventContext, 'sessionId' | 'turnId'>): stri
 }
 
 function isImportantUpdate(reason: string | undefined): boolean {
-  return (
-    reason !== undefined &&
-    ['task_report', 'cron', 'self_reminder', 'background_task'].includes(reason)
-  );
+  // 任务回报可以产生正文和未读，只有定时提醒和待处理事项需要主动通知。
+  return reason === 'cron' || reason === 'self_reminder' || reason === 'attention';
 }

@@ -12,7 +12,6 @@ import {
   type LLMRequestSettledEvent,
 } from '@mavis/agent-core/pi-turn-runner';
 import { createDefaultTokenEstimator } from '@mavis/context-manager';
-import type { PromptReadSnapshot } from '@mavis/agent-runtime';
 import { describe, expect, it, vi } from 'vitest';
 
 import { buildLocalRequestPayloadTransform } from '../../agent-host/assembly/payload/local-turn-payload-transform.js';
@@ -288,52 +287,16 @@ describe('checkpoint Provider request', () => {
 });
 
 describe('checkpoint Provider prompt selection and delivery', () => {
-  it('uses the builtin checkpoint template for the whole request after a remote read fails', async () => {
-    const remote = {} as PromptReadSnapshot;
-    const builtin = {} as PromptReadSnapshot;
-    const streamFn: StreamFn = vi.fn(() => completedStream(assistant({ content: [] })));
-    const promptSnapshots = {
-      capture: vi.fn(async () => remote),
-      captureBuiltin: vi.fn(async () => builtin),
-      read: vi.fn(async (snapshot: PromptReadSnapshot) =>
-        snapshot === remote
-          ? { kind: 'invalid' as const }
-          : { kind: 'found' as const, content: 'builtin checkpoint prompt' },
-      ),
-    };
-    const session = await createCheckpointSession({
-      model: model(),
-      streamFn,
-      thinkingLevel: 'off',
-      maxOutputTokens: 321,
-      providerInputLimit: 128_000,
-      promptSnapshots,
-    });
-
-    await session.generate({ messages: [user('context', 1)] });
-
-    expect(vi.mocked(streamFn).mock.calls[0]?.[1]?.systemPrompt).toBe('builtin checkpoint prompt');
-    expect(promptSnapshots.capture).toHaveBeenCalledOnce();
-    expect(promptSnapshots.captureBuiltin).toHaveBeenCalledOnce();
-  });
-
-  it('uses one captured managed template for both fits and generate', async () => {
-    const snapshot = {} as PromptReadSnapshot;
-    const systemPrompt = `${CHECKPOINT_SYSTEM_PROMPT}\nmanaged extension`;
+  it('uses the built-in checkpoint template for both fits and generate', async () => {
     const messages = [user('Preserve the request.', 1)];
     const requestContext = {
-      systemPrompt,
+      systemPrompt: CHECKPOINT_SYSTEM_PROMPT,
       messages: [
         ...projectAgentMessagesForModel(messages, model()).messages,
         user(buildCheckpointControl(), 1),
       ],
     };
     const streamFn: StreamFn = vi.fn(() => completedStream(assistant({ content: [] })));
-    const promptSnapshots = {
-      capture: vi.fn(async () => snapshot),
-      captureBuiltin: vi.fn(async () => snapshot),
-      read: vi.fn(async () => ({ kind: 'found' as const, content: systemPrompt })),
-    };
     const session = await createCheckpointSession({
       model: model(),
       streamFn,
@@ -341,15 +304,12 @@ describe('checkpoint Provider prompt selection and delivery', () => {
       maxOutputTokens: 0,
       providerInputLimit: 128_000,
       maxSerializedInputBytes: Buffer.byteLength(JSON.stringify(requestContext), 'utf8'),
-      promptSnapshots,
     });
 
     expect(session.fits({ messages })).toBe(true);
     await session.generate({ messages });
 
-    expect(vi.mocked(streamFn).mock.calls[0]?.[1]?.systemPrompt).toBe(systemPrompt);
-    expect(promptSnapshots.capture).toHaveBeenCalledOnce();
-    expect(promptSnapshots.read).toHaveBeenCalledOnce();
+    expect(vi.mocked(streamFn).mock.calls[0]?.[1]?.systemPrompt).toBe(CHECKPOINT_SYSTEM_PROMPT);
   });
 
   it('uses the selected model and shared target projection in an isolated request', async () => {
@@ -673,7 +633,7 @@ describe('checkpoint Provider image limits (#425)', () => {
         ? message.content.filter((block) => block.type === 'image')
         : [],
     );
-    expect(images).toHaveLength(20);
+    expect(images).toHaveLength(24);
     expect(JSON.stringify(sent)).toContain('Earlier image omitted');
     // The caller's history is untouched.
     expect(messages.every((message) => JSON.stringify(message).includes('"type":"image"'))).toBe(

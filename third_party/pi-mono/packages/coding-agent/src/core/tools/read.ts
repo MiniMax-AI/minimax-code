@@ -235,6 +235,18 @@ export function createReadToolDefinition(
 ): ToolDefinition<typeof readSchema, ReadToolDetails | undefined> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	const ops = options?.operations ?? defaultReadOperations;
+	// Custom reads must not probe another filesystem before reaching ops.access.
+	// Keep the default F_OK probe unchanged for hosts without custom operations.
+	const pathExistenceProbe = options?.operations
+		? async (filePath: string): Promise<boolean> => {
+				try {
+					await ops.access(filePath);
+					return true;
+				} catch {
+					return false;
+				}
+			}
+		: undefined;
 	return {
 		name: "read",
 		label: "read",
@@ -264,7 +276,7 @@ export function createReadToolDefinition(
 
 					(async () => {
 						try {
-							const absolutePath = await resolveReadPathAsync(path, cwd);
+							const absolutePath = await resolveReadPathAsync(path, cwd, pathExistenceProbe);
 							if (aborted) return;
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);

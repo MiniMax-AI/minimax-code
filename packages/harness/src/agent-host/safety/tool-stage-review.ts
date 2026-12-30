@@ -1,3 +1,5 @@
+import type { PiBeforeToolCallHook } from '@mavis/agent-core/pi-turn-runner';
+
 import type {
   HarnessSafetyConfig,
   SafetyCheck,
@@ -25,14 +27,27 @@ export const TOOL_RESULT_UNAVAILABLE =
   'This tool result was blocked by the content safety policy. ' +
   'The call ran, but its output cannot be shown. Do not try to reconstruct it; ' +
   'take a different approach.';
+/**
+ * 回合被中止（用户点了停止）时给模型的说明。
+ *
+ * 不能说成内容安审拦截：这一轮是用户打断的，下一轮模型看到「被安审拦截」会这样告诉用户。
+ * 未完成审核的原始输出同样不能放行，所以仍替换结果，只是如实说明中止。
+ */
+export const TOOL_CALL_ABORTED =
+  'This tool call was interrupted because the turn was aborted before completion.';
+export const TOOL_RESULT_ABORTED = TOOL_CALL_ABORTED;
 
 /**
  * Tool-stage review run by the harness. `block`, `regenerate` and an `unavailable`
  * verdict that outlives the retries all fail closed: tool arguments and results have no
  * model output to regenerate, and executing replacement arguments would run a call the
  * model never made.
+ *
+ * `aborted` is the one outcome that is not a safety verdict: the Turn signal was already
+ * aborted, so no review happened. Callers still fail closed on it, but must not report a
+ * content-safety block for a turn the user stopped.
  */
-export type ToolContentReviewOutcome = 'pass' | 'blocked' | 'unavailable';
+export type ToolContentReviewOutcome = 'pass' | 'blocked' | 'unavailable' | 'aborted';
 
 export interface ToolContentReview {
   /** `tool-args`, after the permission gate: whether the call may run. */
@@ -112,6 +127,9 @@ async function evaluateStage(
   content: string | undefined,
   signal: AbortSignal,
 ): Promise<ToolContentReviewOutcome> {
+  // An aborted Turn never produced a verdict, so it is neither a safety failure nor a
+  // metric: a timeout or a 500 from the review service keeps `unavailable`.
+  if (signal.aborted) return 'aborted';
   if (content === undefined) return 'unavailable';
   for (let attempt = 0; !signal.aborted; attempt += 1) {
     const verdict = await boundedSafetyCheck(
@@ -120,7 +138,7 @@ async function evaluateStage(
       signal,
       runner.policy.timeoutMs,
     );
-    if (signal.aborted) return 'unavailable';
+    if (signal.aborted) return 'aborted';
     runner.metrics.check(stage, verdict.kind);
     if (verdict.kind !== 'unavailable') {
       return verdict.kind === 'pass' ? 'pass' : 'blocked';
@@ -131,7 +149,39 @@ async function evaluateStage(
     }
     await runner.retryDelay(signal);
   }
-  return 'unavailable';
+  return 'aborted';
+}
+
+type BeforeToolCallContext = Parameters<PiBeforeToolCallHook>[0];
+
+/**
+ * Evaluates content-safety `tool-args` review. PTC child calls skip review only
+ * when no Plugin Hook rewrote their arguments; once `updatedInput` alters the
+ * child args, the rewritten payload must be reviewed even with `parentToolCallId`.
+ */
+export async function evaluateToolArgsReview(
+  review: ToolContentReview | undefined,
+  context: BeforeToolCallContext,
+  signal: AbortSignal,
+  inputRewrittenByHook = false,
+): Promise<ToolContentReviewOutcome> {
+  if (review === undefined) return 'pass';
+  if (context.parentToolCallId && !inputRewrittenByHook) {
+    review.childCallSkipped?.('tool-args');
+    return 'pass';
+  }
+  if (review.reviewArgs) return review.reviewArgs(context.args, signal);
+  return (await review.allowsArgs(context.args, signal)) ? 'pass' : 'blocked';
+}
+
+/** `tool-result` reviews the result the Plugin PostToolUse hooks saw; a failure replaces it. */
+export async function evaluateToolResultReview(
+  review: ToolContentReview,
+  result: unknown,
+  signal: AbortSignal,
+): Promise<ToolContentReviewOutcome> {
+  if (review.reviewResult) return review.reviewResult(result, signal);
+  return (await review.allowsResult(result, signal)) ? 'pass' : 'blocked';
 }
 
 /** v1 content: a string as is, anything else as JSON; unserializable content fails closed. */

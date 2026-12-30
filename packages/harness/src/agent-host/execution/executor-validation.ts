@@ -3,7 +3,7 @@ import type {
   PiBeforeLlmCallHook,
   UserMessageInput,
 } from '@mavis/agent-core/pi-turn-runner';
-import type { RuntimeTool, ToolExecutionContext } from '@mavis/agent-core/tools';
+import type { ToolExecutionContext } from '@mavis/agent-core/tools';
 import type { AgentExecutionSnapshot } from '../preparation/contracts.js';
 import type { LocalTurnExecutionInput } from '../runner/contracts.js';
 import { assertAgentHostCapabilityAvailable } from '../empty-dependencies.js';
@@ -12,15 +12,6 @@ import type {
   LocalRuntimeTurnExecutorOptions,
   LocalTurnPermissionResolution,
 } from './contracts.js';
-
-export function validateRoutedTurnTools(tools: readonly RuntimeTool[]): readonly RuntimeTool[] {
-  return tools.reduce<RuntimeTool[]>((catalog, tool) => {
-    if (catalog.some((candidate) => candidate.def.name === tool.def.name)) {
-      throw new Error(`Duplicate tool name '${tool.def.name}' after v2 tool routing.`);
-    }
-    return [...catalog, tool];
-  }, []);
-}
 
 export function validateOptions<
   TAgent extends AgentExecutionSnapshot,

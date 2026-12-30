@@ -1,5 +1,4 @@
 export const MINIMAX_CODE_WELCOME_PASTE_IMAGE_SHORTCUT = '{paste-image-shortcut}';
-const MINIMAX_CODE_WELCOME_CHECKIN_TIP = '/checkin claims the daily reward.';
 
 export const MINIMAX_CODE_WELCOME_DESIGN = {
   sectionTitles: {
@@ -17,14 +16,13 @@ export const MINIMAX_CODE_WELCOME_DESIGN = {
     'Use /goal to keep long-running work focused on a finish line.',
     'Use /permission to choose how MCode handles tool approvals.',
     'Use /feedback to preview a redacted report before upload.',
-    MINIMAX_CODE_WELCOME_CHECKIN_TIP,
   ],
   wide: {
     tips: [
       'Say what you want and how to verify it.',
       `Use @ for files; ${MINIMAX_CODE_WELCOME_PASTE_IMAGE_SHORTCUT} for images.`,
       'Run /init to teach MCode this repo.',
-      MINIMAX_CODE_WELCOME_CHECKIN_TIP,
+      'Use /sessions to resume earlier work.',
     ],
     news: [
       'Send follow-ups while MCode works.',
@@ -36,7 +34,7 @@ export const MINIMAX_CODE_WELCOME_DESIGN = {
     tips: [
       'Say what you want and how to verify it.',
       `@ files · ${MINIMAX_CODE_WELCOME_PASTE_IMAGE_SHORTCUT} images · /init guidance`,
-      '/checkin daily reward',
+      '/sessions resume earlier work',
     ],
     news: ['Follow-ups wait while MCode works.', '/context budget · /feedback preview'],
   },
@@ -44,7 +42,7 @@ export const MINIMAX_CODE_WELCOME_DESIGN = {
     tips: [
       `@ files · ${MINIMAX_CODE_WELCOME_PASTE_IMAGE_SHORTCUT} images`,
       '/init repo guidance',
-      '/checkin reward',
+      '/sessions resume work',
     ],
     news: ['Follow-ups wait', '/context · /feedback'],
   },

@@ -91,9 +91,8 @@ export const SAFE_BASH_FIRST_WORDS: ReadonlySet<string> = new Set([
   'sh',
   'zsh',
   'dash',
-  // Package managers / build tools
+  // Package managers / build tools (`npx` is excluded: it downloads and runs arbitrary remote packages)
   'npm',
-  'npx',
   'yarn',
   'pnpm',
   'bun',
@@ -175,7 +174,6 @@ export const SAFE_BASH_FIRST_WORDS: ReadonlySet<string> = new Set([
   'esac',
   'in',
 ]);
-
 
 const SIGKILL_SHORT_TOKEN = /^-(?:9|KILL|SIGKILL)$/i;
 const SIGKILL_LONG_EQ_TOKEN = /^--signal=(?:9|KILL|SIGKILL)$/i;

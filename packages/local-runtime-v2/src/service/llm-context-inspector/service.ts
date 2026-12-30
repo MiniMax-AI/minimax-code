@@ -7,12 +7,17 @@ import type {
 } from './contracts.js';
 import { KeyedOperationLane } from '@mavis/shared/keyed-operation-lane';
 import { LlmContextInspectorServiceError } from './errors.js';
-import type { LlmContextInspectorHistoryStore } from './history-store.js';
+import type { LlmContextInspectorHistoryStore } from './storage/history-store.js';
 import { compareContextPrefix, type PrefixComparison } from './prefix-comparator.js';
 import type { AppDb } from '../../infra/db/client.js';
 import { readPreferenceValue, upsertPreferenceValue } from '../../infra/db/preference-values.js';
 
 const CAPTURE_PREFERENCE_KEY = 'llm-context-inspector.capture';
+/**
+ * Builds that record Bunny conversations until the user makes a choice, so a
+ * later fork can replay exactly what Bunny was sent. Other Sessions stay off.
+ */
+const BUNNY_CAPTURE_DEFAULT_VARIANTS: ReadonlySet<InspectorBuildVariant> = new Set(['dev', 'test']);
 
 interface PersistedCapturePreference {
   readonly version: 1;
@@ -48,16 +53,62 @@ export interface CallDetailResult {
   readonly responseByteLength?: number;
 }
 
+/** Why a Call's request could not be read back; `available` carries the original body. */
+export type CallRequestReadback =
+  | {
+      readonly status: 'available';
+      readonly sessionId: string;
+      readonly callId: string;
+      readonly turnId: string;
+      readonly startedAtMs: number;
+      readonly providerId: string;
+      readonly modelId: string;
+      readonly apiId: string;
+      readonly outcome?: 'error';
+      readonly requestJson: string;
+      readonly requestByteLength: number;
+    }
+  | {
+      /** `payload_missing`: recorded AVAILABLE, but the file was removed or damaged after capture. */
+      readonly status: 'not_captured' | 'omitted_too_large' | 'capture_failed' | 'payload_missing';
+      readonly sessionId: string;
+      readonly callId: string;
+      readonly requestByteLength?: number;
+    };
+
+/** One captured Call as a list shows it, with why its request cannot be replayed if it cannot. */
+export interface CallListingEntry {
+  readonly callId: string;
+  readonly turnId: string;
+  readonly startedAtMs: number;
+  readonly durationMs: number;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly apiId: string;
+  readonly attemptStartedAtMs?: number;
+  readonly firstEventAtMs?: number;
+  readonly requestStatus: 'available' | 'omitted_too_large' | 'capture_failed' | 'payload_missing';
+  readonly responseJson?: string;
+}
+
+export interface LlmContextInspectorDeps {
+  readonly nowMs: () => number;
+  /** Whether an Agent is a bundled coordinator; its Sessions are recorded by default. */
+  readonly isCoordinatorAgent?: (agentName: string) => Promise<boolean>;
+}
+
 export class LlmContextInspectorService {
   private capture: PersistedCapturePreference = { version: 1, enabled: false, captureEpoch: 0 };
   private readonly capturePreferenceLane = new KeyedOperationLane<'capture'>();
   private forceCaptureEnabled = false;
+  /** Whether the profile holds a capture choice; absent means the build default applies. */
+  private captureChoiceStored = false;
 
   constructor(
     private readonly store: LlmContextInspectorHistoryStore,
     private readonly db: AppDb,
     private readonly buildVariant: InspectorBuildVariant,
-    private readonly nowMs: () => number,
+    private readonly deps: LlmContextInspectorDeps,
   ) {}
 
   async initialize(forceCaptureEnabled = false): Promise<void> {
@@ -65,8 +116,12 @@ export class LlmContextInspectorService {
     this.forceCaptureEnabled = forceCaptureEnabled;
     if (this.forceCaptureEnabled) return;
     try {
-      this.capture = decodeCapturePreference(readPreferenceValue(this.db, CAPTURE_PREFERENCE_KEY));
+      const stored = readPreferenceValue(this.db, CAPTURE_PREFERENCE_KEY);
+      // A stored but invalid value still counts as a choice and fails closed.
+      this.captureChoiceStored = stored !== undefined;
+      this.capture = decodeCapturePreference(stored);
     } catch {
+      this.captureChoiceStored = true;
       this.capture = { version: 1, enabled: false, captureEpoch: 0 };
     }
   }
@@ -75,14 +130,22 @@ export class LlmContextInspectorService {
     return this.buildVariant !== 'unavailable';
   }
 
+  /**
+   * The switch as Developer Tools shows it: whether every Session is recorded
+   * now, which is also when a chat tool card may offer Inspect. Without a
+   * stored choice it reads off while a dev/test build still records Bunny
+   * conversations; turning it on records every Session, turning it off none.
+   */
   getCaptureEnabled(): boolean {
     this.requireAvailable();
-    return this.forceCaptureEnabled || this.capture.enabled;
+    return this.forceCaptureEnabled || this.effectiveEnabled(false);
   }
 
-  captureState(): { readonly enabled: boolean; readonly epoch: number } {
+  /** Whether a Call is recorded; `coordinatorSession` comes from `resolveCoordinatorSession`. */
+  captureState(coordinatorSession = false): { readonly enabled: boolean; readonly epoch: number } {
     return {
-      enabled: this.available && (this.forceCaptureEnabled || this.capture.enabled),
+      enabled:
+        this.available && (this.forceCaptureEnabled || this.effectiveEnabled(coordinatorSession)),
       epoch: this.capture.captureEpoch,
     };
   }
@@ -91,7 +154,7 @@ export class LlmContextInspectorService {
     this.requireAvailable();
     if (this.forceCaptureEnabled) return true;
     return this.capturePreferenceLane.run('capture', async () => {
-      if (enabled === this.capture.enabled) return this.capture.enabled;
+      if (this.captureChoiceStored && enabled === this.capture.enabled) return this.capture.enabled;
       const next: PersistedCapturePreference = {
         version: 1,
         enabled,
@@ -99,8 +162,14 @@ export class LlmContextInspectorService {
       };
       upsertPreferenceValue(this.db, CAPTURE_PREFERENCE_KEY, next);
       this.capture = next;
+      this.captureChoiceStored = true;
       return enabled;
     });
+  }
+
+  private effectiveEnabled(bunnySession: boolean): boolean {
+    if (this.captureChoiceStored) return this.capture.enabled;
+    return bunnySession && BUNNY_CAPTURE_DEFAULT_VARIANTS.has(this.buildVariant);
   }
 
   listSessions(): Promise<readonly InspectorSessionSummary[]> {
@@ -149,6 +218,55 @@ export class LlmContextInspectorService {
     };
   }
 
+  /**
+   * Read back the exact request body sent for one captured Call, for an internal
+   * replay. Never throws for a missing Call or body; the status says why.
+   */
+  async readCallRequest(sessionId: string, callId: string): Promise<CallRequestReadback> {
+    this.requireAvailable();
+    const stored = await this.store.readCallRequest(sessionId, callId);
+    if (!stored) return { status: 'not_captured', sessionId, callId };
+    const { request } = stored;
+    if (request.state === 'AVAILABLE' && request.json !== undefined) {
+      return {
+        status: 'available',
+        sessionId,
+        callId,
+        turnId: stored.turnId,
+        startedAtMs: stored.startedAtMs,
+        providerId: stored.providerId,
+        modelId: stored.modelId,
+        apiId: stored.apiId,
+        ...(stored.outcome ? { outcome: stored.outcome } : {}),
+        requestJson: request.json,
+        requestByteLength: request.byteLength ?? Buffer.byteLength(request.json),
+      };
+    }
+    return {
+      status: unavailableRequestStatus(request.state, stored.requestPayloadMissing),
+      sessionId,
+      callId,
+      ...(request.byteLength === undefined ? {} : { requestByteLength: request.byteLength }),
+    };
+  }
+
+  /**
+   * Every captured Call of a Session in capture order, read in one pass: what a list of Calls
+   * needs without the per-call reads or prefix comparisons of the overview.
+   */
+  async readCallListing(sessionId: string): Promise<readonly CallListingEntry[]> {
+    this.requireAvailable();
+    const listing = await this.store.readCallListing(sessionId);
+    return listing.map(({ requestState, requestPayloadMissing, response, ...call }) => ({
+      ...call,
+      requestStatus:
+        requestState === 'AVAILABLE'
+          ? 'available'
+          : unavailableRequestStatus(requestState, requestPayloadMissing),
+      ...(response.json === undefined ? {} : { responseJson: response.json }),
+    }));
+  }
+
   deleteTurns(sessionId: string, turnIds: readonly string[]): Promise<void> {
     this.requireAvailable();
     return this.store.deleteTurns(sessionId, turnIds);
@@ -159,13 +277,29 @@ export class LlmContextInspectorService {
     return this.store.clearSession(sessionId);
   }
 
+  /**
+   * Whether one Session belongs to a bundled coordinator, as `captureState` needs it; false
+   * when the answer cannot change the outcome (a stored choice or a forced capture).
+   */
+  async resolveCoordinatorSession(sessionId: string): Promise<boolean> {
+    if (this.forceCaptureEnabled || this.captureChoiceStored) return false;
+    try {
+      const agentName = await this.store.resolveSessionAgent(sessionId);
+      return (
+        agentName !== undefined && ((await this.deps.isCoordinatorAgent?.(agentName)) ?? false)
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async recordCompletedCompaction(sessionId: string, attemptId: string): Promise<void> {
-    const capture = this.captureState();
+    const capture = this.captureState(await this.resolveCoordinatorSession(sessionId));
     if (!capture.enabled) return;
     await this.store.recordCompletedCompaction({
       sessionId,
       attemptId,
-      completedAtMs: this.nowMs(),
+      completedAtMs: this.deps.nowMs(),
       captureEpoch: capture.epoch,
     });
   }
@@ -202,6 +336,8 @@ export class LlmContextInspectorService {
             : undefined,
         );
         calls.push({ ...call, prefixComparison });
+        // A rejected request produced no response and warmed no cache.
+        if (call.outcome === 'error') continue;
         baseline = call;
         baselineRequestJson = currentRequestJson;
       }
@@ -218,6 +354,14 @@ export class LlmContextInspectorService {
       'the LLM Context Inspector is not available in this build',
     );
   }
+}
+
+function unavailableRequestStatus(
+  state: CapturedPayloadState,
+  payloadMissing: boolean,
+): 'omitted_too_large' | 'capture_failed' | 'payload_missing' {
+  if (payloadMissing) return 'payload_missing';
+  return state === 'OMITTED_TOO_LARGE' ? 'omitted_too_large' : 'capture_failed';
 }
 
 function decodeCapturePreference(value: unknown): PersistedCapturePreference {

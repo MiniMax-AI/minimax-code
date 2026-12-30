@@ -23,6 +23,46 @@ export interface ResolveMcodeAuthEnvironmentOptions {
   readonly embeddedBuildVariant?: TuiBuildVariant;
   readonly runtimeRegion?: MavisRegion;
   readonly runtimeBuildEnv?: MavisBuildEnv;
+  readonly timeZone?: string;
+}
+
+const MAINLAND_CHINA_TIME_ZONES = new Set([
+  'asia/shanghai',
+  'asia/chongqing',
+  'asia/harbin',
+  'asia/urumqi',
+  'asia/kashgar',
+  'asia/beijing',
+  'prc',
+]);
+
+function normalizeTimeZoneName(value: string | undefined): string | undefined {
+  const trimmed = value?.trim().replace(/^:/u, '').trim();
+  return trimmed || undefined;
+}
+
+export function inferMcodeRegionFromTimeZone(timeZone?: string): MavisRegion {
+  const candidate = normalizeTimeZoneName(timeZone);
+  if (candidate && MAINLAND_CHINA_TIME_ZONES.has(candidate.toLowerCase())) {
+    return 'cn';
+  }
+  try {
+    const resolved = Intl.DateTimeFormat(undefined, candidate ? { timeZone: candidate } : undefined)
+      .resolvedOptions()
+      .timeZone?.trim()
+      .toLowerCase();
+    if (resolved && MAINLAND_CHINA_TIME_ZONES.has(resolved)) {
+      return 'cn';
+    }
+  } catch {
+    // Non-IANA or unknown TZ strings outside mainland China zones fall back to Global.
+  }
+  return 'en';
+}
+
+function readProcessRuntimeRegion(): MavisRegion | undefined {
+  const value = process.env.MAVIS_REGION;
+  return value === 'cn' || value === 'en' ? value : undefined;
 }
 
 export interface McodeAuthEnvironment {
@@ -38,6 +78,10 @@ export function setMcodeStartupBuildEnvironment(
   startupBuildEnvironment = environment;
 }
 
+export function getMcodeStartupBuildEnvironment(): TuiBuildEnvironment | undefined {
+  return startupBuildEnvironment;
+}
+
 export function resolveMcodeBuildIdentity(
   options: ResolveMcodeAuthEnvironmentOptions = {},
 ): ProductBuildIdentity {
@@ -48,17 +92,41 @@ export function resolveMcodeBuildIdentity(
 
   return resolveProductBuildIdentity({
     buildEnv: embeddedBuildEnvironment ?? normalizeRuntimeBuildEnvironment(runtimeBuildEnv),
-    internalBuild: embeddedBuildVariant === 'internal',
+    internalBuild:
+      embeddedBuildVariant === 'internal' || process.env.__MAVIS_BUILD_INTERNAL === 'true',
+    insideBuild:
+      embeddedBuildVariant !== 'internal' &&
+      process.env.__MAVIS_BUILD_INTERNAL !== 'true' &&
+      process.env.__MAVIS_BUILD_INSIDE === 'true',
   });
 }
 
 /**
- * User-added Plugin marketplaces and the advisor ship in internal and test packages only.
- * Like Codex OAuth, the package identity decides: the process env does not carry the
- * internal-package flag, so the config file's resolved value cannot tell them apart.
+ * Compute Connector internal-beta gate for TUI/CLI: enabled strictly in local dev,
+ * `test` builds (`@minimax/code@test`), and `internal` preview packages (`@minimax/code@preview`);
+ * disabled in `inside` (insider), standalone non-internal `staging`, and all formal `prod` releases
+ * (both `@minimax-ai/code@latest` and `@minimax/code@latest`).
+ */
+export function isMcodeComputeConnectorEnabled(
+  buildIdentity: Pick<
+    ProductBuildIdentity,
+    'isDev' | 'isTest' | 'isInternalBuild' | 'isInsideBuild'
+  > &
+    Partial<Pick<ProductBuildIdentity, 'isProd'>> = resolveMcodeBuildIdentity(),
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (buildIdentity.isInsideBuild || buildIdentity.isProd || env.__MAVIS_BUILD_INSIDE === 'true') {
+    return false;
+  }
+  return Boolean(buildIdentity.isDev || buildIdentity.isTest || buildIdentity.isInternalBuild);
+}
+
+/**
+ * Resolves package-level feature availability from the build identity when the process env
+ * does not carry the internal-package flag.
  */
 export function isMcodeInternalFeatureReleased(
-  feature: 'pluginMarketplaces' | 'advisor',
+  feature: 'advisor',
   buildIdentity: Pick<ProductBuildIdentity, 'isInternalBuild'> &
     Partial<Pick<ProductBuildIdentity, 'buildEnv'>> = resolveMcodeBuildIdentity(),
 ): boolean {
@@ -98,9 +166,11 @@ export function resolveMcodeAuthEnvironment(
   options: ResolveMcodeAuthEnvironmentOptions = {},
 ): McodeAuthEnvironment {
   const buildIdentity = resolveMcodeBuildIdentity(options);
+  const inheritedRegion = options.timeZone === undefined ? readProcessRuntimeRegion() : undefined;
 
   return {
-    region: options.runtimeRegion ?? 'cn',
+    region:
+      options.runtimeRegion ?? inheritedRegion ?? inferMcodeRegionFromTimeZone(options.timeZone),
     buildEnv: startupBuildEnvironment ?? buildIdentity.buildEnv ?? 'test',
   };
 }

@@ -5,6 +5,7 @@ import type {
 } from '../../contracts.js';
 import { boundaryNotFound, HistoryMutationError } from '../history-mutation-error.js';
 import {
+  createIncrementalHistoryHasher,
   semanticHistoryRevision,
   withoutHistoryArtifact,
   type CanonicalHistoryRecord,
@@ -125,12 +126,74 @@ export interface HistoryLineageCodec<TEntry extends HistoryArchiveEntry = Histor
   archiveEntry(archive: HistoryArchive): TEntry;
 }
 
+/** One `msg-user-v1-` identity in record order; no fingerprint when it is not on a user message. */
+export interface ExternalUserOccurrence {
+  readonly messageId: string;
+  readonly fingerprint?: string;
+}
+
+/**
+ * Lightweight summary produced by streaming one archive record-by-record without
+ * retaining multi-megabyte intermediate tool/assistant message payloads in memory.
+ */
+export interface ScannedHistoryArchive {
+  readonly revision: string;
+  /** First canonical record (0 or 1 element) so `codec.parentOf` can decode parent pointers. */
+  readonly headRecords: readonly CanonicalHistoryRecord[];
+  /** Envelope identities in canonical record order, without message payloads. */
+  readonly records: readonly HistoryRecordIdentity[];
+  /** External user identities in canonical record order, fingerprinted identically to `verifyHistoryLineage`. */
+  readonly users: readonly ExternalUserOccurrence[];
+}
+
+export interface HistoryArchiveScanner {
+  push(record: CanonicalHistoryRecord): void;
+  finish(): ScannedHistoryArchive;
+}
+
+/**
+ * Builds a single-pass archive summary scanner: feed each decoded canonical record
+ * via `push(record)` and immediately drop its message body; `finish()` yields the
+ * exact semantic revision, leading record, envelope identities, and external-user
+ * fingerprints required by `verifyHistoryLineage` and `indexHistoryLineage`.
+ */
+export function createHistoryArchiveScanner(): HistoryArchiveScanner {
+  const hasher = createIncrementalHistoryHasher();
+  let first: CanonicalHistoryRecord | undefined;
+  const records: HistoryRecordIdentity[] = [];
+  const users: ExternalUserOccurrence[] = [];
+  return {
+    push(record) {
+      if (first === undefined) first = record;
+      hasher.push(record);
+      records.push({ message_id: record.message_id, turn_id: record.turn_id });
+      for (const occurrence of externalUsers([record])) {
+        users.push(occurrence);
+      }
+    },
+    finish() {
+      return {
+        revision: hasher.digest(),
+        headRecords: first ? [first] : EMPTY_RECORDS,
+        records,
+        users,
+      };
+    },
+  };
+}
+
 export interface HistoryLineageSource<TEntry extends HistoryArchiveEntry> {
   readonly active: readonly CanonicalHistoryRecord[];
   readonly codec: HistoryLineageCodec<TEntry>;
   /** Every stored archive, reachable or not. */
   listArchives(): Promise<readonly TEntry[]>;
   readArchive(entry: TEntry): Promise<readonly CanonicalHistoryRecord[]>;
+  /**
+   * Optional O(single-record) streaming scan used by `verifyHistoryLineage` and
+   * `indexHistoryLineage` so large multi-image snapshots are never materialized as
+   * full record arrays when only lineage verification or message indexing is needed.
+   */
+  scanArchive?(entry: TEntry): Promise<ScannedHistoryArchive>;
   /**
    * Semantic revision the Host already verified for the records `readArchive` just returned
    * for `entry` (for example while streaming the file), or undefined to hash them here. A Host
@@ -202,10 +265,12 @@ export interface VerifiedIndexedLineage<TEntry> {
 
 type ReadLink<TEntry> = Omit<HistoryLineageLink<TEntry>, 'generation'>;
 
-/** One `msg-user-v1-` identity in record order; no fingerprint when it is not on a user message. */
-interface ExternalUserOccurrence {
-  readonly messageId: string;
-  readonly fingerprint?: string;
+interface ScannedLink<TEntry> {
+  readonly entry: TEntry;
+  readonly revision: string;
+  readonly headRecords: readonly CanonicalHistoryRecord[];
+  readonly records: readonly HistoryRecordIdentity[];
+  readonly users: readonly ExternalUserOccurrence[];
 }
 
 interface LineageIdentities {
@@ -240,10 +305,10 @@ export async function resolveHistoryLineage<TEntry extends HistoryArchiveEntry>(
 export async function verifyHistoryLineage<TEntry extends HistoryArchiveEntry>(
   source: HistoryLineageSource<TEntry>,
 ): Promise<VerifiedHistoryLineage<TEntry>> {
-  const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => ({
+  const verified = await scanVerifiedLineage(source, ({ entry, revision, users }) => ({
     entry,
     revision,
-    users: [...externalUsers(records)],
+    users,
   }));
   return {
     activeGeneration: verified.links.length,
@@ -274,17 +339,20 @@ export async function indexHistoryLineage<TEntry extends HistoryArchiveEntry>(
 export async function indexVerifiedHistoryLineage<TEntry extends HistoryArchiveEntry>(
   source: HistoryLineageSource<TEntry>,
 ): Promise<VerifiedIndexedLineage<TEntry>> {
-  const verified = await scanVerifiedLineage(source, ({ entry, revision, records }) => {
-    const first = records[0];
-    const summaryId = first?.message.role === 'compactionSummary' ? first.message_id : undefined;
-    return {
-      entry,
-      revision,
-      ...(summaryId === undefined ? {} : { summaryId }),
-      records: records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
-      users: [...externalUsers(records)],
-    };
-  });
+  const verified = await scanVerifiedLineage(
+    source,
+    ({ entry, revision, headRecords, records, users }) => {
+      const first = headRecords[0];
+      const summaryId = first?.message.role === 'compactionSummary' ? first.message_id : undefined;
+      return {
+        entry,
+        revision,
+        ...(summaryId === undefined ? {} : { summaryId }),
+        records,
+        users,
+      };
+    },
+  );
   return {
     activeGeneration: verified.links.length,
     chain: verified.links.map((link, generation) => ({ ...link, generation })),
@@ -370,14 +438,50 @@ async function scanVerifiedLineage<
   TLink extends { readonly users: readonly ExternalUserOccurrence[] },
 >(
   source: HistoryLineageSource<TEntry>,
-  keep: (link: ReadLink<TEntry>) => TLink,
+  keep: (link: ScannedLink<TEntry>) => TLink,
 ): Promise<{ readonly links: readonly TLink[]; readonly orphans: readonly TEntry[] }> {
-  const walk = await walkHistoryLineage(source, keep);
+  const walk = source.scanArchive
+    ? await walkScannedHistoryLineage(source, source.scanArchive, keep)
+    : await walkHistoryLineage(source, ({ entry, revision, records }) =>
+        keep({
+          entry,
+          revision,
+          headRecords: records[0] ? [records[0]] : EMPTY_RECORDS,
+          records: records.map(({ message_id, turn_id }) => ({ message_id, turn_id })),
+          users: [...externalUsers(records)],
+        }),
+      );
   validateExternalUserLineage([
     ...walk.links.map(({ users }, generation) => ({ generation, users })),
     { generation: walk.links.length, users: externalUsers(source.active) },
   ]);
   return walk;
+}
+
+async function walkScannedHistoryLineage<TEntry extends HistoryArchiveEntry, TLink>(
+  source: HistoryLineageSource<TEntry>,
+  scanArchive: NonNullable<HistoryLineageSource<TEntry>['scanArchive']>,
+  keep: (link: ScannedLink<TEntry>) => TLink,
+): Promise<{ readonly links: readonly TLink[]; readonly orphans: readonly TEntry[] }> {
+  const entries = await source.listArchives();
+  const claimed = source.codec.storedGeneration?.(source.active);
+  let pointer = source.codec.parentOf(source.active, claimed, entries);
+  const reached = new Set<TEntry>();
+  const links: TLink[] = [];
+  while (pointer) {
+    const entry = parentEntry(entries, pointer);
+    if (entry.regular === false) throw new HistoryLineageError('unsafe-artifact');
+    if (reached.has(entry)) throw new HistoryLineageError('invalid-generation-marker');
+    reached.add(entry);
+    let scanned: ScannedHistoryArchive | undefined = await scanArchive(entry);
+    if (pointer.revision !== undefined && scanned.revision !== pointer.revision) {
+      throw new HistoryLineageError('artifact-revision-mismatch');
+    }
+    links.unshift(keep({ entry, ...scanned }));
+    pointer = source.codec.parentOf(scanned.headRecords, pointer.generation, entries);
+    scanned = undefined;
+  }
+  return { links, orphans: entries.filter((entry) => !reached.has(entry)) };
 }
 
 /** Reachable parents oldest first, each reduced by `keep` before the next one is read. */
@@ -470,18 +574,26 @@ function validateExternalUserLineage(artifacts: readonly LineageIdentities[]): v
   }
 }
 
+/** Extracts the external-user lineage occurrence for a single canonical record, if applicable. */
+export function externalUserOccurrence(
+  record: CanonicalHistoryRecord,
+): ExternalUserOccurrence | undefined {
+  if (!EXTERNAL_USER_ID.test(record.message_id)) return undefined;
+  return record.message.role === 'user'
+    ? {
+        messageId: record.message_id,
+        fingerprint: semanticHistoryRevision([withoutHistoryArtifact(record)]),
+      }
+    : { messageId: record.message_id };
+}
+
 /** External user identities of `records` in order, fingerprinted lazily as the check reaches them. */
 function* externalUsers(
   records: readonly CanonicalHistoryRecord[],
 ): Generator<ExternalUserOccurrence, void, undefined> {
   for (const record of records) {
-    if (!EXTERNAL_USER_ID.test(record.message_id)) continue;
-    yield record.message.role === 'user'
-      ? {
-          messageId: record.message_id,
-          fingerprint: semanticHistoryRevision([withoutHistoryArtifact(record)]),
-        }
-      : { messageId: record.message_id };
+    const occurrence = externalUserOccurrence(record);
+    if (occurrence) yield occurrence;
   }
 }
 

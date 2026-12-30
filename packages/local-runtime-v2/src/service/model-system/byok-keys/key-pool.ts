@@ -1,7 +1,9 @@
-const KEY_FALLBACK_COOLDOWN_MS = 60_000;
-const KEY_LONGEST_RETRY_MS = 10 * 60_000;
-const KEY_LONGEST_RATE_REST_MS = 30 * 60_000;
-const KEY_RATE_FORGET_MS = 30 * 60_000;
+import {
+  FAILOVER_FALLBACK_COOLDOWN_MS,
+  FAILOVER_LONGEST_RATE_REST_MS,
+  FAILOVER_LONGEST_RETRY_MS,
+  FAILOVER_RATE_FORGET_MS,
+} from '../failover/pool-state.js';
 
 export type ApiKeyRestReason = 'auth' | 'rate' | 'quota';
 
@@ -33,7 +35,8 @@ const POOL_LIMIT = 4096;
 
 /**
  * In-memory state of BYOK keys, keyed `providerKey#keyId`: which key rests and why, and each key's
- * latest test. Nothing is persisted; a restart starts every key fresh.
+ * latest test. Nothing is persisted; a restart starts every key fresh, as the extension accounts'
+ * in-memory rests do.
  */
 export class ByokKeyPool {
   private readonly rests = new Map<string, RestEntry>();
@@ -70,7 +73,8 @@ export class ByokKeyPool {
   /**
    * Rests a key. Without a vendor time: a minute, doubled for each repeat of the same reason
    * within 30 minutes of the last one ending, at most 10 minutes for a refused key and 30 for a
-   * limit. A vendor time (Retry-After, a reset time) is honored when it is at least as long. A key resting longer already keeps that rest (and its reason): a
+   * limit. A vendor time (Retry-After, a reset time) is honored when it is at least as long, as
+   * Magpie's rateRest does. A key resting longer already keeps that rest (and its reason): a
    * probe of a used-up key that meets a brief 429 must not cut its hours to a minute. Returns the
    * end of the rest.
    */
@@ -83,8 +87,8 @@ export class ByokKeyPool {
     const now = this.now();
     const slot = ByokKeyPool.slot(providerKey, keyId);
     const n = this.repeats(slot, reason, now);
-    const longest = reason === 'auth' ? KEY_LONGEST_RETRY_MS : KEY_LONGEST_RATE_REST_MS;
-    const doubled = Math.min(longest, KEY_FALLBACK_COOLDOWN_MS * 2 ** (n - 1));
+    const longest = reason === 'auth' ? FAILOVER_LONGEST_RETRY_MS : FAILOVER_LONGEST_RATE_REST_MS;
+    const doubled = Math.min(longest, FAILOVER_FALLBACK_COOLDOWN_MS * 2 ** (n - 1));
     const until = Math.max(now + doubled, input.until ?? 0);
     const live = this.rests.get(slot);
     if (live && live.until > until) return live.until;
@@ -108,7 +112,7 @@ export class ByokKeyPool {
   private repeats(slot: string, reason: ApiKeyRestReason, now: number): number {
     const previous = this.rests.get(slot) ?? this.history.get(slot);
     if (!previous || previous.reason !== reason) return 1;
-    if (previous.until + KEY_RATE_FORGET_MS <= now) return 1;
+    if (previous.until + FAILOVER_RATE_FORGET_MS <= now) return 1;
     return previous.n + (previous.until > now ? 0 : 1);
   }
 

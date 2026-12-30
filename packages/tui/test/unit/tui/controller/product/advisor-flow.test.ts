@@ -334,14 +334,13 @@ describe('TuiAdvisorFlow', () => {
           providerId: 'minimax',
           modelId: 'MiniMax-M3',
           thinking: { effort: 'low' },
-          contextLimit: 512_000,
         },
         'session-a',
       ),
     );
     await waitFor(() =>
       expect(harness.append).toHaveBeenCalledWith(
-        'Advisor on: minimax/MiniMax-M3 · Effort low · Context 512K for this session and saved as the default. The full conversation, including tool results and images, is sent to this model.',
+        'Advisor on: minimax/MiniMax-M3 · Effort low for this session and saved as the default. The full conversation, including tool results and images, is sent to this model.',
       ),
     );
   });
@@ -354,10 +353,11 @@ describe('TuiAdvisorFlow', () => {
       thinking: { effort: 'high' },
       contextLimit: 200_000,
     };
+    const { contextLimit: _legacyWindow, ...expectedCopied } = saved;
     const withModel = createHarness({ advisor: saved });
     await withModel.flow.copyDefaultToSession('session-new');
     expect(withModel.runtime.getAdvisor).toHaveBeenCalledWith();
-    expect(withModel.runtime.selectSessionAdvisor).toHaveBeenCalledWith(saved, 'session-new');
+    expect(withModel.runtime.selectSessionAdvisor).toHaveBeenCalledWith(expectedCopied, 'session-new');
     expect(withModel.runtime.selectAdvisor).not.toHaveBeenCalled();
 
     const noModel = createHarness({ advisor: { enabled: false } });

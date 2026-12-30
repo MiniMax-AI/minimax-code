@@ -2306,4 +2306,170 @@ describe('unified backoff', () => {
     expect(attempts).toBeLessThan(RETRIES + 1);
     expect(observed.at(-1)).toMatchObject({ status: 'exhausted', retryAttempt: 6 });
   });
+
+  it('reports maxRetries matching the reachable retries within maxRetryElapsedMs on a 300s stream watchdog timeout', async () => {
+    const { withLLMStreamFailure } = await import('../../../src/pi-turn-runner/llm-stream-failure.js');
+    let now = 0;
+    let attempts = 0;
+    const observed: LLMRetryEvent[] = [];
+    const inner = (async () => {
+      attempts += 1;
+      now += 300_000;
+      const timedOut = withLLMStreamFailure(
+        assistant('error', []),
+        'llm_first_event_timeout',
+        'LLM request timed out: no response from the provider within 300000ms.',
+        { timeoutMs: 300_000 },
+      );
+      return stream([{ type: 'error', reason: 'error', error: timedOut }], timedOut);
+    }) as StreamFn;
+
+    await collectEvents(
+      await withLLMRetry(
+        inner,
+        retryOptions({
+          nowMs: () => now,
+          sleep: vi.fn(async (delayMs: number) => {
+            now += delayMs;
+          }),
+          observer: (event: LLMRetryEvent) => observed.push(event),
+        }),
+      )(fakeModel('minimax'), CONTEXT, {}),
+    );
+
+    expect(attempts).toBe(2);
+    expect(observed).toMatchObject([
+      {
+        status: 'waiting',
+        retryAttempt: 1,
+        maxRetries: 1,
+        requestAttempt: 2,
+        error: { reason: 'timeout' },
+      },
+      {
+        status: 'exhausted',
+        retryAttempt: 1,
+        maxRetries: 1,
+        requestAttempt: 2,
+        exhaustedReason: 'window_expired',
+      },
+    ]);
+
+    const { readLLMStreamFailureTimeoutMs } = await import(
+      '../../../src/pi-turn-runner/llm-stream-failure.js'
+    );
+    const emptyFailure = withLLMStreamFailure(
+      assistant('stop', []),
+      'llm_empty_response',
+      'empty',
+      { timeoutMs: 300_000 },
+    );
+    expect(readLLMStreamFailureTimeoutMs({ final: emptyFailure })).toBeUndefined();
+  });
+
+  it('recomputes maxRetries per current failure during partial-stream recovery (F-116813)', async () => {
+    const { withLLMStreamFailure } = await import('../../../src/pi-turn-runner/llm-stream-failure.js');
+
+    // Case 1: initial 300s idle timeout (1/1) -> fast 429 on resend (2/10) -> recovered
+    let now1 = 0;
+    let calls1 = 0;
+    const observed1: LLMRetryEvent[] = [];
+    const partial = assistant('stop', [{ type: 'text', text: 'partial' }]);
+    const inner1 = (async () => {
+      calls1 += 1;
+      if (calls1 === 1) {
+        now1 += 300_000;
+        const idleTimedOut = withLLMStreamFailure(
+          partial,
+          'llm_stream_idle_timeout',
+          'LLM request timed out: stream idle for 300000ms.',
+          { timeoutMs: 300_000 },
+        );
+        return stream(
+          [
+            { type: 'start', partial },
+            { type: 'text_delta', contentIndex: 0, delta: 'partial', partial },
+            { type: 'error', reason: 'error', error: idleTimedOut },
+          ],
+          idleTimedOut,
+        );
+      }
+      if (calls1 === 2) {
+        return errorStream('[Error] 429 Too Many Requests');
+      }
+      return successStream('recovered-ok');
+    }) as StreamFn;
+
+    await collectEvents(
+      await withLLMRetry(
+        inner1,
+        retryOptions({
+          recoverPartialStream: true,
+          nowMs: () => now1,
+          sleep: vi.fn(async (delayMs: number) => {
+            now1 += delayMs;
+          }),
+          observer: (event: LLMRetryEvent) => observed1.push(event),
+        }),
+      )(fakeModel('minimax'), CONTEXT, {}),
+    );
+    expect(observed1).toMatchObject([
+      { status: 'waiting', retryAttempt: 1, maxRetries: 1, error: { reason: 'timeout' } },
+      { status: 'waiting', retryAttempt: 2, maxRetries: RETRIES, error: { reason: 'rate_limited' } },
+      { status: 'recovered', retryAttempt: 2 },
+    ]);
+
+    // Case 2: initial non-timeout drop (1/10) -> 200s first-event timeout on resend (2/2) -> recovered
+    let now2 = 0;
+    let calls2 = 0;
+    const observed2: LLMRetryEvent[] = [];
+    const droppedFinal = {
+      ...partial,
+      stopReason: 'error' as const,
+      errorMessage: 'net::ERR_CONNECTION_RESET',
+    };
+    const inner2 = (async () => {
+      calls2 += 1;
+      if (calls2 === 1) {
+        return stream(
+          [
+            { type: 'start', partial },
+            { type: 'text_delta', contentIndex: 0, delta: 'partial', partial },
+            { type: 'error', reason: 'error', error: droppedFinal },
+          ],
+          droppedFinal,
+        );
+      }
+      if (calls2 === 2) {
+        now2 += 200_000;
+        const firstTimedOut = withLLMStreamFailure(
+          assistant('error', []),
+          'llm_first_event_timeout',
+          'LLM request timed out: no response from the provider within 200000ms.',
+          { timeoutMs: 200_000 },
+        );
+        return stream([{ type: 'error', reason: 'error', error: firstTimedOut }], firstTimedOut);
+      }
+      return successStream('recovered-after-timeout');
+    }) as StreamFn;
+
+    await collectEvents(
+      await withLLMRetry(
+        inner2,
+        retryOptions({
+          recoverPartialStream: true,
+          nowMs: () => now2,
+          sleep: vi.fn(async (delayMs: number) => {
+            now2 += delayMs;
+          }),
+          observer: (event: LLMRetryEvent) => observed2.push(event),
+        }),
+      )(fakeModel('minimax'), CONTEXT, {}),
+    );
+    expect(observed2).toMatchObject([
+      { status: 'waiting', retryAttempt: 1, maxRetries: RETRIES, error: { reason: 'network' } },
+      { status: 'waiting', retryAttempt: 2, maxRetries: 2, error: { reason: 'timeout' } },
+      { status: 'recovered', retryAttempt: 2 },
+    ]);
+  });
 });

@@ -6,7 +6,7 @@ import type {
   TuiClipboardImageErrorCode,
 } from '../host/clipboard-image.js';
 
-export type TuiObservabilitySurface = 'tui' | 'headless' | 'acp' | 'inspection';
+export type TuiObservabilitySurface = 'tui' | 'headless' | 'acp' | 'app-server' | 'inspection';
 export type TuiRuntimeAccessSource = 'process-local';
 
 export interface TuiStartupObservation {

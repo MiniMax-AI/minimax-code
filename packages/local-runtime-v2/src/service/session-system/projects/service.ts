@@ -30,7 +30,21 @@ export class ProjectService {
 
   async list(input: ProjectListInput): Promise<ProjectGroupPage> {
     const page = await this.options.projects.listPage(input);
-    const sessionLimit = normalizeLimit(input.sessionLimit, 5);
+    const sessionLimit = normalizeSessionLimit(input.sessionLimit, 5);
+    if (sessionLimit === 0) {
+      const emptyChildren = new Map<string, readonly SessionRecord[]>();
+      return {
+        projects: page.projects.map((project) => ({
+          project,
+          sessionCount: project.sessionCount,
+          sessions: [],
+          childrenByParent: emptyChildren,
+          hasMoreSessions: project.sessionCount > 0,
+        })),
+        hasMore: page.hasMore,
+        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+      };
+    }
     const projectIds = page.projects.map(({ projectId }) => projectId);
     const rootsByProject = await this.options.sessions.listProjectRootPreviews(projectIds, {
       agentName: input.agentName,
@@ -647,9 +661,10 @@ function projectFolderName(workspaceDir: string): string {
   );
 }
 
-function normalizeLimit(value: number | undefined, fallback: number): number {
+function normalizeSessionLimit(value: number | undefined, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
   const normalized = Math.floor(value as number);
+  if (normalized === 0) return 0;
   return normalized > 0 ? Math.min(normalized, 200) : fallback;
 }
 

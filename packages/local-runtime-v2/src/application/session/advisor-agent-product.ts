@@ -71,14 +71,17 @@ export function withAdvisorAgentProduct(
     ...(dependencies.nowMs ? { nowMs: dependencies.nowMs } : {}),
   };
   const tool = createAdvisorTool({ ...consultation, captures });
+  const baseRequestHooks = product.executor?.productRequestHooks;
+  const advisorHooks = createAdvisorReviewHooks({
+    ...consultation,
+    logger: dependencies.logger,
+  });
   return {
     ...product,
     executor: {
       ...product.executor,
-      productRequestHooks: createAdvisorReviewHooks({
-        ...consultation,
-        logger: dependencies.logger,
-      }),
+      productRequestHooks: (turn) =>
+        mergeProductTurnHooks(baseRequestHooks?.(turn), advisorHooks(turn)),
     },
     toolSources: {
       resolve: async (input) => {
@@ -87,6 +90,47 @@ export function withAdvisorAgentProduct(
       },
     },
     normalExtensions: [createAdvisorExtension(captures), ...(product.normalExtensions ?? [])],
+  };
+}
+
+type ProductTurnHooks = ReturnType<
+  NonNullable<ProductionAgentProductCapabilities['executor']['productRequestHooks']>
+>;
+
+function combineCloseCallbacks(
+  first: (() => void) | undefined,
+  second: (() => void) | undefined,
+): (() => void) | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  return () => {
+    try {
+      second();
+    } finally {
+      first();
+    }
+  };
+}
+
+function mergeList<T>(
+  left: readonly T[] | undefined,
+  right: readonly T[] | undefined,
+): readonly T[] {
+  return [...(left ?? []), ...(right ?? [])];
+}
+
+function mergeProductTurnHooks(
+  prior: ProductTurnHooks | undefined,
+  own: ProductTurnHooks,
+): ProductTurnHooks {
+  if (!prior) return own;
+  const close = combineCloseCallbacks(prior.close, own.close);
+  return {
+    beforeLlmCall: mergeList(prior.beforeLlmCall, own.beforeLlmCall),
+    afterLlmCall: mergeList(prior.afterLlmCall, own.afterLlmCall),
+    onHistoryChanged: mergeList(prior.onHistoryChanged, own.onHistoryChanged),
+    onLlmCallPrepared: mergeList(prior.onLlmCallPrepared, own.onLlmCallPrepared),
+    ...(close ? { close } : {}),
   };
 }
 

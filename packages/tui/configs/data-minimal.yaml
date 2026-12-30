@@ -38,7 +38,6 @@ beta:
   browserUseTooling: false
   browserAgentCursor: false
   desktopPlanMode: false
-  peek: false
   keepAlive: false
   promptOverride: false
   asr: false
@@ -52,8 +51,6 @@ beta:
   ptcScripts: false
   # The run_code session store follows the same rollout as ptc; this baseline keeps it off too.
   ptcStore: false
-  pluginMarketplaces: false
   modelAccess: false
   advisor: false
-  reviewStatus: false
   compactionModel: false

@@ -397,6 +397,7 @@ describe.skipIf(process.platform === "win32")("createLocalBashOperations parent-
 			expect(captured.launcher).toContain("RequiredPSVersion");
 			expect(captured.launcher).toContain("RequiredModules");
 			expect(captured.launcher).toContain("ScriptBlock]::Create");
+			expect(captured.launcher).toMatch(/; exit \$LASTEXITCODE$/);
 			expect(captured.launcher).not.toContain("$__mavisSource");
 			expect(captured.launcher).not.toContain(".ps1");
 			expect(captured.launcher.length).toBeLessThan(8192);

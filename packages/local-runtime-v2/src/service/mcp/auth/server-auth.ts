@@ -140,7 +140,12 @@ export class McpServerAuth {
       return undefined;
     }
     const project = this.options.projectSource(config);
-    if (project) return projectAuthBinding(project, config);
+    if (project) {
+      const effectiveProject = context?.workspaceRoot
+        ? { ...project, workspaceRoot: context.workspaceRoot }
+        : project;
+      return projectAuthBinding(effectiveProject, config);
+    }
     return isUserServer(config)
       ? userAuthBinding(server, config, this.options.dataDir())
       : undefined;
@@ -163,10 +168,17 @@ export class McpServerAuth {
     });
   }
 
-  projectBindings(servers: Readonly<Record<string, LocalMcpServerConfig>>): McpOAuthBinding[] {
+  projectBindings(
+    servers: Readonly<Record<string, LocalMcpServerConfig>>,
+    requestedWorkspaceRoot?: string,
+  ): McpOAuthBinding[] {
     return Object.values(servers).flatMap((config) => {
       const source = this.options.projectSource(config);
-      const binding = source && projectAuthBinding(source, config);
+      const effectiveSource =
+        source && requestedWorkspaceRoot
+          ? { ...source, workspaceRoot: requestedWorkspaceRoot }
+          : source;
+      const binding = effectiveSource && projectAuthBinding(effectiveSource, config);
       return binding ? [binding] : [];
     });
   }
@@ -282,7 +294,10 @@ export class McpServerAuth {
     workspaceRoot: string;
   }): Promise<McpOAuthBinding[]> {
     this.options.owner.assertOpen();
-    return this.projectBindings(await this.options.owner.resolveProject(context));
+    return this.projectBindings(
+      await this.options.owner.resolveProject(context),
+      context.workspaceRoot,
+    );
   }
 
   /**

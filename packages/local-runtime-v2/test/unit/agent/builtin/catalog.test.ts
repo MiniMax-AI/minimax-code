@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { resolveAgentCapabilities } from '@mavis/config';
-import type { PromptReadSnapshot, PromptSnapshotSource } from '@mavis/agent-runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -17,10 +16,6 @@ import {
   renderBunnyHelperAgentSections,
   renderBunnyMemorySections,
 } from '../../../../src/service/agent/builtin/bunny-prompt.js';
-import type {
-  PromptFileReader,
-  PromptReadContext,
-} from '../../../../src/service/prompt-config/index.js';
 
 const fixtureDirectories: string[] = [];
 const markdownLinkPolicy =
@@ -47,38 +42,6 @@ afterEach(async () => {
   );
 });
 
-function promptReadContext(directory: string): PromptReadContext {
-  return {
-    scopeId: 'scope',
-    subject: 'anonymous',
-    version: directory,
-    cacheId: directory,
-    directory,
-    storageMode: 'plaintext',
-    keyVersion: 'desktop-v1',
-  };
-}
-
-function promptFiles(version: string): Readonly<Record<string, string>> {
-  return {
-    'worker/PERSONA.md': `${version} persona`,
-    'worker/system-prompt.md.hbs': `${version} system`,
-    '_default/prompt-base-all.md.hbs': `${version} base`,
-    '_default/prompt-base-worker.md.hbs': `${version} worker base`,
-    '_default/prompt-session-root.md.hbs': `${version} root surface`,
-  };
-}
-
-function promptReader(
-  byDirectory: Readonly<Record<string, Readonly<Record<string, string>>>>,
-): PromptFileReader & { readonly read: ReturnType<typeof vi.fn> } {
-  return {
-    read: vi.fn(
-      async (context: PromptReadContext, relativePath: string) =>
-        byDirectory[context.directory]?.[relativePath],
-    ),
-  };
-}
 
 // Texts the rendered Bunny prompt must not contain. Kept at module scope so the describe
 // callback below stays inside the 200-line max-lines-per-function budget.
@@ -236,7 +199,7 @@ describe('BuiltinAgentCatalog Bunny prompt', () => {
       'clear “推进建议”, except for existing suggestions that remain valid.',
       'A round awakened by a system event may also create a space.',
       'When the scope of a space has clearly changed and its original name would be misleading, rename it with bunny_task_space_update',
-      'The “我的事项” view shows only the “最新进展” and “推进建议” sections; the other sections are for you and tasks only.',
+      'The “我的事项” (“My items”) view shows only the “最新进展” (“Latest Progress”) and “推进建议” (“Suggested Next Steps”) sections; the other sections are for you and tasks only.',
       'Do not include session IDs, file paths, tool names, a task’s English identifier, or internal steps.',
       'Leave this section empty when a task is still running and the user has nothing to do.',
       'Do not suggest actions involving things that have not yet been produced',
@@ -267,9 +230,9 @@ describe('BuiltinAgentCatalog Bunny prompt', () => {
       // while a review the user stopped is still not Bunny's to redo.
       'If verification passes according to <verification>, record the conclusion with assignment_summary and close the task',
       'this conclusion will be recorded as your re-verification result.',
-      'The other is when verification is stopped (the reason says “核对被停止” or “核对任务被停止”)',
+      'The other is when verification is stopped (the reason says “核对被停止”, “核对任务被停止”, “Verification stopped”, or “Verification task stopped”)',
       // Transient 429 retry first, then user model choice card.
-      'When a task is stuck because the model is at capacity (429, rate limiting, or exhausted quota), do not switch models yourself: task dispatch has no model-selection parameter, so every new task must use the task model the user selected in settings. Do not name another model as a recommendation either.',
+      'When a task is stuck because the model is at capacity (429, rate limiting, or exhausted quota), do not switch models yourself or name another model as a recommendation.',
       'On the first 429 or transient rate-limit error, follow the same procedure as for a temporary failure: use assignment_send to automatically resend the task for one retry.',
       'Always include the two fixed options “等一会儿自动续上” and “我自己去设置里改任务模型”.',
       'Do not record temporary conditions such as the model being at capacity or a temporary model switch in context.md, the ledger, or memory.',
@@ -279,9 +242,9 @@ describe('BuiltinAgentCatalog Bunny prompt', () => {
       'for a turn with run_code, call session_messages within run_code to read it; for other turns, use mcp_invoke to invoke session_messages, setting tool_name to session_messages.',
       // The coordinator's space and task model operations are top-level tools of their own.
       'After a status update shows that an item\'s context.md has been modified, before answering or assigning work involving that item, first use bunny_task_space_context_read to reread it.',
-      'pass the user\'s exact words to bunny_task_model_set so it can validate, save, and read back the selection.',
+      'by default, keep the global default task model unchanged and call assignment_create with takes_over and model set to the user\'s exact choice for each blocked task so the blocked work continues on that temporary model. Call bunny_task_model_set first (validate, save, and read back confirmed) only if the user explicitly asks to change the global default task model as well',
       // R1.1: every outward action waits for the user's own consent, whatever was granted before.
-      'writing outside the working directory, archiving all conversations in a project, removing a project from the sidebar, deleting a sidebar section, enabling or disabling a plugin, or uninstalling a plugin. For the last five operations, the user\'s request counts as consent when it names both the target and the action. If the request is vague, the target does not match, or you proposed the operation, use blocking ask_user first. Skipping, closing, or leaving the question unanswered does not grant consent. Before scheduling any of those five operations, ask if the user did not name the target and the action. Never turn a vague request into a specific scheduled operation for them.',
+      'writing outside the working directory, archiving all conversations in a project, removing a project from the sidebar, deleting a sidebar section, enabling or disabling a plugin or a skill, or uninstalling a plugin. For the last five operations, the user\'s request counts as consent when it names both the target and the action. If the request is vague, the target does not match, or you proposed the operation, use blocking ask_user first. Skipping, closing, or leaving the question unanswered does not grant consent. Before scheduling any of those five operations, ask if the user did not name the target and the action. Never turn a vague request into a specific scheduled operation for them.',
       // A scheduled run is not the user speaking now, but an instruction the user had scheduled
       // that names the object and the operation still counts under the tool rules.
       'This is a system event, not something the user said in the moment. If the scheduled task created at the user\'s request clearly identifies the target and the operation, treat that as consent according to the tool instructions.',
@@ -347,10 +310,11 @@ describe('BuiltinAgentCatalog Bunny prompt', () => {
     const prompt = (await catalog.render(input)).corePrompt;
     const helperText = [
       'Division of responsibility between creating assignments and delegating to sub-Agents:',
-      'use task to delegate a read-only sub-Agent: use explore to check facts and verifier to judge whether they are correct.',
-      'If verification cannot be completed within three rounds, dispatch a verifier sub-agent to verify it, or send it back to the original task so it can provide the missing evidence',
+      'Do not dispatch a sub-Agent for upfront investigation or to gather new facts; use task only to dispatch the read-only verifier sub-Agent to verify an existing result under <verification>.',
+      'If verification cannot be completed within three rounds, dispatch a verifier sub-agent in the background',
     ];
     for (const text of helperText) expect(prompt.includes(text)).toBe(on);
+    expect(prompt).not.toContain('use explore');
     expect(prompt.includes('verifier')).toBe(on);
     expect(prompt.includes('If verification cannot be completed within three rounds, send it back to the original task so it can provide the missing evidence')).toBe(!on);
     expect(prompt).not.toContain('helper_agents');
@@ -363,7 +327,8 @@ describe('BuiltinAgentCatalog Bunny prompt', () => {
 });
 
 describe('BuiltinAgentCatalog Bunny memory switch', () => {
-  // config.yaml bunny.memory.enabled (off by default) keeps the paragraphs about Bunny's memory.
+  // Default runtime mode (`bunnyMemory: false`) always includes global Memory V2 & ledger routing,
+  // while keeping legacy `{if memory}` blocks suppressed unless explicitly toggled in renderer unit tests.
   it.each([false, true])('renders the memory paragraphs only when bunny.memory.enabled is %s', async (on) => {
     const catalog = new BuiltinAgentCatalog();
     const input = {
@@ -377,28 +342,29 @@ describe('BuiltinAgentCatalog Bunny memory switch', () => {
       ...(on ? { bunnyMemory: true } : {}),
     };
     const prompt = (await catalog.render(input)).corePrompt;
-    const memoryText = [
-      '<bunny-memory> is the user memory compiled by the system',
+    const legacyMemoryText = [
       '<bunny-memory> is organized by the system each day',
       'memory/memory.md',
-      'use remember to write them to memory.',
       'Earlier consent in memory does not count.',
       'use remember to update that entry.',
       'Anything written to memory must be an expectation the user himself has expressed or confirmed.',
     ];
-    for (const text of memoryText) expect(prompt.includes(text)).toBe(on);
+    for (const text of legacyMemoryText) expect(prompt.includes(text)).toBe(on);
     expect(/\bremember\b/u.test(prompt)).toBe(on);
     expect(prompt).not.toContain('{if memory}');
     expect(prompt).not.toContain('{end memory}');
     expect(prompt).not.toContain('{memory_policy}');
-    // Off keeps the ledger, the rest of the consent rule and the section frame.
-    expect(prompt).toContain('Corrections and constraints that apply across matters or have a time limit: use working_state to write them to the ledger in the current turn.');
+    // Global Memory V2 + ledger routing is always present regardless of the retired legacy switch.
+    expect(prompt).toContain('call memories_add_ad_hoc_note when available');
+    expect(prompt).toContain('<memory-v2-summary>');
+    expect(prompt).toContain('use working_state to write or update them in the ledger in the current turn');
+    expect(prompt).toContain('closes_question_ids');
     expect(prompt.includes('memory/memory.md')).toBe(on);
     expect(prompt).toContain('Ask even in Always Allow mode.');
     expect(prompt).toContain('</memory>');
     const seed = (await catalog.readCanonicalTemplate(input)).systemPrompt ?? '';
     expect(seed).not.toContain('{if memory}');
-    expect(seed.includes('use remember to write them to memory.')).toBe(on);
+    expect(seed.includes('use remember to update that entry.')).toBe(on);
   });
 });
 
@@ -502,132 +468,23 @@ describe('BuiltinAgentCatalog', () => {
     const desktop = await catalog.renderSharedBaseParts(input, 'orchestrator', {
       includeAllLayer: false,
     });
-    expect(desktop.core).toContain('<genui-terminal');
-    expect(desktop.core).toContain('secret-env=');
+    expect(desktop.core).toContain('# Inline terminal actions in Desktop chat');
+    expect(desktop.core).toContain('inline-terminal');
+    expect(desktop.core).not.toContain('<genui-terminal');
     for (const surface of ['cli', 'task-child'] as const) {
       expect(
         (await catalog.renderSharedBaseParts({ ...input, surface }, 'orchestrator')).core,
-      ).not.toContain('<genui-terminal');
+      ).not.toContain('# Inline terminal actions in Desktop chat');
     }
     expect(
       (await catalog.renderSharedBaseParts({ ...input, inlineActions: false }, 'orchestrator'))
         .core,
-    ).not.toContain('<genui-terminal');
-  });
-
-  it('keeps managed Prompt keys POSIX-normalized on Windows', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'local-runtime-v2-agent-windows-prompt-'));
-    fixtureDirectories.push(root);
-    await mkdir(join(root, 'worker'), { recursive: true });
-    await writeFile(join(root, 'builtin-agents.json'), '["worker"]');
-    await writeFile(join(root, 'worker', 'PERSONA.md'), 'Static identity only');
-    const snapshot = {} as PromptReadSnapshot;
-    const source: PromptSnapshotSource = {
-      capture: vi.fn(async () => snapshot),
-      captureBuiltin: vi.fn(async () => snapshot),
-      read: vi.fn(async (_snapshot, key) => ({
-        kind: 'found' as const,
-        content: key,
-      })),
-    };
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
-
-    await new BuiltinAgentCatalog({ assetsDir: root }).render({
-      agentName: 'worker',
-      surface: 'interactive',
-      appMode: 'coding',
-      locale: 'en-US',
-      promptChannel: 'online',
-      capabilities: resolveAgentCapabilities({ tools: ['bash'] }),
-      promptReadContext: { source, snapshot },
-    });
-
-    const keys = vi.mocked(source.read).mock.calls.map(([, key]) => key);
-    expect(keys).toContain('_default/prompt-base-windows.md.hbs');
-    expect(keys).toContain('worker/features/delegation.md.hbs');
-    expect(keys.every((key) => !key.includes('\\'))).toBe(true);
-  });
-
-  it('continues locale fallback on a missing optional candidate and rejects an invalid managed template', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'local-runtime-v2-agent-locale-fallback-'));
-    fixtureDirectories.push(root);
-    await mkdir(join(root, 'worker'), { recursive: true });
-    await writeFile(join(root, 'builtin-agents.json'), '["worker"]');
-    await writeFile(join(root, 'worker', 'PERSONA.md'), 'static metadata');
-    const snapshot = {} as PromptReadSnapshot;
-    const source: PromptSnapshotSource = {
-      capture: vi.fn(async () => snapshot),
-      captureBuiltin: vi.fn(async () => snapshot),
-      read: vi.fn(async (_snapshot, key) => {
-        if (key === 'worker/PERSONA-en.md') return { kind: 'missing' as const };
-        if (key === 'worker/PERSONA.md')
-          return { kind: 'found' as const, content: 'remote persona' };
-        if (key === 'worker/system-prompt.md.hbs') return { kind: 'invalid' as const };
-        return { kind: 'missing' as const };
-      }),
-    };
-    const catalog = new BuiltinAgentCatalog({ assetsDir: root });
-    const input = {
-      agentName: 'worker',
-      surface: 'interactive' as const,
-      appMode: 'coding' as const,
-      locale: 'en-US',
-      promptChannel: 'online' as const,
-      capabilities: resolveAgentCapabilities(),
-      promptReadContext: { source, snapshot },
-    };
-
-    await expect(catalog.readCanonicalContent(input)).rejects.toThrow(
-      'worker/system-prompt.md.hbs',
+    ).not.toContain('# Inline terminal actions in Desktop chat');
+    expect((await catalog.renderSharedBaseParts({ ...input, agentName: 'bunny' }, 'bunny')).core).toBe(
+      '',
     );
-    expect(source.read).toHaveBeenCalledWith(snapshot, 'worker/PERSONA-en.md');
-    expect(source.read).toHaveBeenCalledWith(snapshot, 'worker/PERSONA.md');
   });
 
-  it('reads every built-in template from the immutable context supplied for one render', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'local-runtime-v2-agent-prompt-context-'));
-    fixtureDirectories.push(root);
-    await mkdir(join(root, 'worker'), { recursive: true });
-    await writeFile(join(root, 'builtin-agents.json'), '["worker"]');
-    await writeFile(join(root, 'worker', 'PERSONA.md'), 'Static identity only');
-
-    const v1 = promptReadContext('version-1');
-    const v2 = promptReadContext('version-2');
-    const reader = promptReader({
-      'version-1': promptFiles('v1'),
-      'version-2': promptFiles('v2'),
-    });
-    const catalog = new BuiltinAgentCatalog({ assetsDir: root, promptFileReader: reader });
-    const input = {
-      agentName: 'worker',
-      surface: 'interactive' as const,
-      appMode: 'coding' as const,
-      locale: 'en-US',
-      promptChannel: 'online' as const,
-      capabilities: resolveAgentCapabilities(),
-    };
-
-    const first = await catalog.render({ ...input, promptReadContext: v1 });
-    const second = await catalog.render({ ...input, promptReadContext: v2 });
-
-    expect(first).toMatchObject({
-      persona: 'v1 persona',
-      corePrompt: 'v1 system\n\nv1 base\n\nv1 worker base',
-      surfacePrompt: 'v1 root surface',
-    });
-    expect(second).toMatchObject({
-      persona: 'v2 persona',
-      corePrompt: 'v2 system\n\nv2 base\n\nv2 worker base',
-      surfacePrompt: 'v2 root surface',
-    });
-    expect(reader.read.mock.calls.filter(([context]) => context === v1)).not.toHaveLength(0);
-    expect(reader.read.mock.calls.filter(([context]) => context === v2)).not.toHaveLength(0);
-    expect(
-      reader.read.mock.calls
-        .filter(([context]) => context === v1)
-        .every(([context]) => context === v1),
-    ).toBe(true);
-  });
 });
 
 describe('BuiltinAgentCatalog recoverable deletion ownership', () => {
@@ -1294,12 +1151,12 @@ describe('BuiltinAgentCatalog session surfaces', () => {
     }
     expect(productSkill).toMatch(/官方|authoritative/i);
     expect(productSkill).toMatch(/核实顺序|verification workflow|official source discovery/i);
-    expect(productSkill).toContain('https://agent.minimax.cn/docs/llms.txt');
+    expect(productSkill).toContain('https://code.minimax.cn/docs/llms.txt');
     expect(productSkill).toContain('https://platform.minimax.cn/docs/llms.txt');
-    expect(productSkill).toContain('https://agent.minimax.io/docs/llms.txt');
+    expect(productSkill).toContain('https://code.minimax.io/docs/llms.txt');
     expect(productSkill).toContain('https://platform.minimax.io/docs/llms.txt');
-    expect(productSkill).toContain('https://agent.minimax.cn/docs/changelog.md');
-    expect(productSkill).toContain('https://agent.minimax.io/docs/changelog.md');
+    expect(productSkill).toContain('https://code.minimax.cn/docs/changelog.md');
+    expect(productSkill).toContain('https://code.minimax.io/docs/changelog.md');
     expect(productSkill).toMatch(/current-region Desktop changelog[\s\S]*latest-version/i);
     expect(productSkill).toMatch(/version\/date[\s\S]*download links/i);
     expect(productSkill).not.toMatch(/latest\.yml|latest-mac\.yml/i);
@@ -1307,10 +1164,10 @@ describe('BuiltinAgentCatalog session surfaces', () => {
     expect(productSkill).not.toMatch(/https:\/\/agent\.minimaxi\.com|process\.platform/);
     expect(productSkill).not.toContain('web_fetch');
     expect(productSkill).not.toMatch(
-      /国内 Changelog[^\n]*https:\/\/agent\.minimax\.cn\/docs\/changelog(?!\.md)/i,
+      /国内 Changelog[^\n]*https:\/\/code\.minimax\.cn\/docs\/changelog(?!\.md)/i,
     );
     expect(productSkill).not.toMatch(
-      /海外 Changelog[^\n]*https:\/\/agent\.minimax\.io\/docs\/changelog(?!\.md)/i,
+      /海外 Changelog[^\n]*https:\/\/code\.minimax\.io\/docs\/changelog(?!\.md)/i,
     );
     expect(productSkill).not.toMatch(/\b(?:test|staging|inside)\b/i);
     expect(productSkill).not.toMatch(/最新版本\s*[:：]\s*v?\d/i);
@@ -1318,58 +1175,11 @@ describe('BuiltinAgentCatalog session surfaces', () => {
   });
 });
 
-describe('BuiltinAgentCatalog Desktop V2 prompt profile', () => {
-  it.each(['coding', 'work'] as const)(
-    'reads %s and child context from one remote version',
-    async (appMode) => {
-      const files = (version: string) => ({
-        [`_v2/${appMode}/SYSTEM.md.hbs`]: `${version} ${appMode} {{#if memory.enabled}}memory{{/if}}`,
-        '_v2/worker.md.hbs': `${version} worker`,
-        '_v2/AGENT_CONTEXT.md.hbs': `${version} shared context`,
-      });
-      const reader = promptReader({ a: files('a'), b: files('b') });
-      const catalog = new BuiltinAgentCatalog({ promptFileReader: reader });
-      const input = {
-        agentName: 'mavis',
-        surface: 'interactive' as const,
-        promptProfile: 'desktop' as const,
-        appMode,
-        locale: 'en',
-        promptChannel: 'online' as const,
-        capabilities: resolveAgentCapabilities(),
-        memoryEnabled: true,
-      };
-      const a = promptReadContext('a');
-      const b = promptReadContext('b');
-      const first = await catalog.render({ ...input, promptReadContext: a });
-      expect(first.corePrompt).toBe(`a ${appMode} memory`);
-      expect(first.promptSnapshot?.template).toBe(files('a')[`_v2/${appMode}/SYSTEM.md.hbs`]);
-      expect((await catalog.render({ ...input, promptReadContext: b })).corePrompt).toBe(
-        `b ${appMode} memory`,
-      );
-      expect((await catalog.render({ ...input, promptReadContext: a })).corePrompt).toBe(
-        first.corePrompt,
-      );
-      const child = await catalog.render({
-        ...input,
-        agentName: 'worker',
-        surface: 'task-child',
-        promptReadContext: a,
-      });
-      expect(child.corePrompt).toContain('a worker');
-      expect(child.corePrompt).toContain('a shared context');
-      expect(child.surfacePrompt).toContain('a shared context');
-      expect(reader.read.mock.calls.every(([, key]) => key.startsWith('_v2/'))).toBe(true);
-    },
-  );
-});
-
 describe('BuiltinAgentCatalog TUI prompt profile', () => {
   it.each(['coding', 'work'] as const)(
-    'uses the complete TUI template independently of the %s mode and Desktop snapshot',
+    'uses the complete TUI template independently of the %s mode',
     async (appMode) => {
-      const reader = promptReader({ desktop: {} });
-      const catalog = new BuiltinAgentCatalog({ promptFileReader: reader });
+      const catalog = new BuiltinAgentCatalog();
       const input = {
         agentName: 'mavis',
         surface: 'cli' as const,
@@ -1380,7 +1190,6 @@ describe('BuiltinAgentCatalog TUI prompt profile', () => {
         capabilities: resolveAgentCapabilities(),
         memoryEnabled: false,
         cronEnabled: false,
-        promptReadContext: promptReadContext('desktop'),
       };
       const enabled = await catalog.render(input);
       const child = await catalog.render({ ...input, surface: 'task-child' });
@@ -1392,7 +1201,6 @@ describe('BuiltinAgentCatalog TUI prompt profile', () => {
       expect(enabled.corePrompt).not.toContain('## Media Output');
       expect(enabled.surfacePrompt).toBe('');
       expect(child.surfacePrompt).toContain('hidden TUI child Agent');
-      expect(reader.read).not.toHaveBeenCalled();
     },
   );
 
@@ -1569,8 +1377,11 @@ describe('BuiltinAgentCatalog citation surfaces', () => {
       for (const prompt of [work.corePrompt, coding.corePrompt]) {
         const headings = [...prompt.matchAll(/^# (.+)$/gmu)].map((match) => match[1]);
         expect(headings).toEqual([
+          // Desktop coding and work share the first-screen Execution Principles section.
+          'Execution Principles',
           'Harness',
           'Core Judgment',
+          'Context management',
           ...(memoryEnabled ? ['Memory'] : []),
           'Communication & Delivery',
         ]);
@@ -1621,9 +1432,11 @@ describe('BuiltinAgentCatalog citation surfaces', () => {
         expect(preambleSection).toContain('Speak at phase boundaries, not every step');
         expect(preambleSection).toContain('Keep routine retries and plumbing internal');
         expect(preambleSection).toContain('Never repeat openings or prior conclusions');
-        expect(preambleSection).toContain('Avoid (step-by-step or trial-and-error noise)');
+        expect(preambleSection).not.toContain('Avoid (step-by-step or trial-and-error noise)');
         expect(preambleSection).not.toContain('8–12 words for quick updates');
-        expect(prompt).toContain('move promptly to your first tool action');
+        expect(prompt).toContain(
+          'define scope, deliverable, and validation once for complex tasks before breaking down the work',
+        );
         expect(prompt).not.toContain('Task Routing');
       }
 
@@ -1655,7 +1468,11 @@ describe('BuiltinAgentCatalog citation surfaces', () => {
         expect(prompt).not.toContain('### Web Citation Placement');
         expect(prompt).not.toContain("one semantic citation link at that block's end is enough");
         expect(prompt).not.toContain('## Tool source citations');
-        expect(prompt).not.toContain('Before finishing');
+        // Guards the legacy MCP/App provenance paragraph removed with the citation unification;
+        // the first-screen principle legitimately opens a rule with "Before finishing".
+        expect(prompt).not.toContain(
+          'Before finishing the response, verify that every MCP or App source',
+        );
         expect(prompt).not.toContain('Available fetched source');
         expect(prompt.match(/File:/gu)).toHaveLength(1);
       }
@@ -1730,7 +1547,7 @@ describe('BuiltinAgentCatalog prompt modes', () => {
     expect(new Set(rendered.map((item) => item.promptSnapshot?.template)).size).toBe(3);
   });
 
-  it('freezes every mode before first render, including initially disabled Memory and Workflow text', async () => {
+  it('freezes every mode before first render, including initially disabled Memory text', async () => {
     const root = await mkdtemp(join(tmpdir(), 'prompt-mode-frozen-'));
     fixtureDirectories.push(root);
     await cp(await new BuiltinAgentCatalog().resolveAssetsDir(), root, { recursive: true });
@@ -1740,12 +1557,6 @@ describe('BuiltinAgentCatalog prompt modes', () => {
       promptMode: 'tui',
       capabilities: resolveAgentCapabilities(),
     });
-    const source = (await catalog.frozenPromptSource())!;
-    const snapshot = await source.capture();
-    const workflowKey = 'workflow/plan-mode/agent-entry.md';
-    const workflow = await source.read(snapshot, workflowKey);
-    await writeFile(join(root, workflowKey), 'changed workflow');
-    expect(await source.read(await source.capture(), workflowKey)).toEqual(workflow);
     await writeFile(join(root, '_v2/work/SYSTEM.md.hbs'), 'Changed Work prompt');
     const input = {
       ...common,
@@ -1812,25 +1623,17 @@ describe('BuiltinAgentCatalog PTC section', () => {
     },
   ];
 
-  it('lists only the enabled built-in tools and keeps the wall-clock hint', async () => {
+  it('lists only the enabled built-in tools and points at run_code for the timeout rules', async () => {
     const catalog = new BuiltinAgentCatalog();
     expect(await catalog.renderPtcSection(tui)).toBe(
       [
         '# Tool calls in this turn (PTC)',
-        "Only `run_code` and the visible control tools are top-level in this turn. The tools listed at the start of `run_code`'s description are called only inside `run_code` as `await tools.<name>(args)`; calling them directly is rejected.",
-        '- `tools.grep` for file-content search, not `grep` or `rg` in `tools.bash`.',
-        '- `tools.glob` for file-name or path search, not `find` or `ls -R` in `tools.bash`.',
-        '- `tools.read` to read files, not `cat`, `head` or `sed -n` in `tools.bash`; use `r.data.content` for the raw text.',
-        '- `tools.edit` for targeted changes.',
-        '- `tools.write` for new files or rewrites.',
-        '- `tools.bash` only for builds, tests, git and other shell work.',
-        '- Gather context in as few `run_code` calls as possible: put every independent read and search you already know you need into one `Promise.all`; reads and searches run at the same time. Shell commands run one at a time, so reads and searches through `tools.bash` do not run in parallel.',
-        '- A `run_code` program stops after 120 seconds by default. For a longer program, pass `timeout_ms` to `run_code` itself, next to `code` and `description`, e.g. `{ code, description, timeout_ms: 600000 }` for 10 minutes (at most 3,600,000). `tools.bash` has its own `timeout_ms` for one command. A `tools.bash` `timeout_ms` longer than the time left extends the program to fit it, within the same 3,600,000 ms limit. Or use `run_in_background: true`.',
+        "Only `run_code` and the visible control tools are top-level in this turn; tools listed at the start of `run_code`'s description run only inside `run_code` as `await tools.<name>(args)`.",
+        '- Use `tools.read` (`r.data.content` holds raw text), `tools.grep`, `tools.glob`, `tools.edit`, and `tools.write` for file operations; reserve `tools.bash` for builds, tests, git, and shell processes.',
+        "- Inspect unknown context immediately, batch independent reads/searches in `Promise.all`, pass multi-line text via `run_code`'s `inputs` object. Follow `run_code`'s description for return shapes and `timeout_ms` rules.",
       ].join('\n'),
     );
-    // Without bash every half sentence that names tools.bash stays out: the
-    // dedicated-tool lines fall back to their plain wording, with no blank
-    // line or trailing space left by the inline blocks.
+    // Without bash every half sentence that names tools.bash stays out.
     expect(
       await catalog.renderPtcSection({
         ...tui,
@@ -1841,22 +1644,18 @@ describe('BuiltinAgentCatalog PTC section', () => {
     ).toBe(
       [
         '# Tool calls in this turn (PTC)',
-        "Only `run_code` and the visible control tools are top-level in this turn. The tools listed at the start of `run_code`'s description are called only inside `run_code` as `await tools.<name>(args)`; calling them directly is rejected.",
-        '- `tools.grep` for file-content search.',
-        '- `tools.glob` for file-name or path search.',
-        '- `tools.read` to read files; use `r.data.content` for the raw text.',
-        '- `tools.edit` for targeted changes.',
-        '- `tools.write` for new files or rewrites.',
-        '- Gather context in as few `run_code` calls as possible: put every independent read and search you already know you need into one `Promise.all`; reads and searches run at the same time.',
-        '- A `run_code` program stops after 120 seconds by default. For a longer program, pass `timeout_ms` to `run_code` itself, next to `code` and `description`, e.g. `{ code, description, timeout_ms: 600000 }` for 10 minutes (at most 3,600,000).',
+        "Only `run_code` and the visible control tools are top-level in this turn; tools listed at the start of `run_code`'s description run only inside `run_code` as `await tools.<name>(args)`.",
+        '- Use `tools.read` (`r.data.content` holds raw text), `tools.grep`, `tools.glob`, `tools.edit`, and `tools.write` for file operations.',
+        "- Inspect unknown context immediately, batch independent reads/searches in `Promise.all`, pass multi-line text via `run_code`'s `inputs` object. Follow `run_code`'s description for return shapes and `timeout_ms` rules.",
       ].join('\n'),
     );
     const readOnly = await catalog.renderPtcSection({
       ...tui,
       capabilities: resolveAgentCapabilities({ tools: ['read', 'grep'] }),
     });
-    expect(readOnly).toContain('- `tools.grep` for file-content search.');
-    expect(readOnly).toContain('- `tools.read` to read files');
+    expect(readOnly).toContain(
+      '- Use `tools.read` (`r.data.content` holds raw text) and `tools.grep` for file operations.',
+    );
     for (const absent of [
       'tools.glob',
       'tools.edit',
@@ -1865,27 +1664,29 @@ describe('BuiltinAgentCatalog PTC section', () => {
       'run_in_background',
     ])
       expect(readOnly).not.toContain(absent);
-    // Without bash the hint ends after the run_code example; the tools.bash sentences stay out.
+    // Nothing in a read-only Turn takes a body, so it gets no inputs clause.
+    expect(readOnly).not.toContain('inputs');
+    // The timeout rules stay authoritative in run_code's own description.
     expect(
       readOnly.endsWith(
-        '- A `run_code` program stops after 120 seconds by default. For a longer program, pass `timeout_ms` to `run_code` itself, next to `code` and `description`, e.g. `{ code, description, timeout_ms: 600000 }` for 10 minutes (at most 3,600,000).',
+        "Follow `run_code`'s description for return shapes and `timeout_ms` rules.",
       ),
     ).toBe(true);
   });
 
   it('names store only when the runtime really has a store', async () => {
     const catalog = new BuiltinAgentCatalog();
-    const storeLine =
-      '- Keep large intermediate data with `store` and return only what the next step needs. Re-read a file after changing it instead of using a stored copy.';
+    const storeClause =
+      ', and keep large intermediates in `store` (re-read files after edits)';
 
     const off = await catalog.renderPtcSection(tui);
     const on = await catalog.renderPtcSection({ ...tui, ptcStoreRequested: true });
 
-    expect(on).toContain(storeLine);
-    expect(off).not.toContain(storeLine);
+    expect(on).toContain(storeClause);
+    expect(off).not.toContain(storeClause);
     // `beta.ptcStore` off leaves the section exactly as it read before store/load
-    // existed: that one line is the whole difference, with no blank line left behind.
-    expect(on.split('\n').filter((line) => line !== storeLine).join('\n')).toBe(off);
+    // existed: that one clause is the whole difference.
+    expect(on.split(storeClause).join('')).toBe(off);
     expect(off).not.toContain('store');
   });
 
@@ -1996,6 +1797,111 @@ describe('Bash prompt contract across product surfaces', () => {
   );
 });
 
+// The first-screen Execution Principles section shared by Desktop coding and work, verbatim,
+// plus Context management and the four generalized Final response delivery invariants.
+const DESKTOP_PRINCIPLES_HEADING = '# Execution Principles';
+const DESKTOP_PRINCIPLES_RULES = [
+  '- **Observe before designing**: When workspace files, codebase state, environment details, or runtime behavior are unknown and quick to check, inspect them with tools right away instead of branching over hypotheticals or drafting implementations ahead in thought; for standalone conceptual questions that need no local inspection, answer directly.',
+  '- **Execute early, iterate from evidence**: When you have enough information to act, act—do not re-derive facts already established in the conversation or narrate options you will not pursue. When implementing or debugging, test one concrete minimal change or check against the real toolchain rather than mentally simulating compilers, runtimes, or edge cases. If an observation contradicts your hypothesis, revise the hypothesis instead of patching around symptoms.',
+  '- **Keep work idiomatic and leave working state intact**: Match surrounding conventions, write code comments only for constraints the code itself cannot show, and add new tests only when the project already has tests or the user asks—otherwise do not create unrequested test, report, or scaffolding files. Before running commands that change system state—restarts, deletes, or configuration edits—confirm the evidence actually supports that action, and keep a working deliverable intact while exploring further improvements.',
+];
+const DESKTOP_PLANNING_RULE =
+  '- Once you have inspected the relevant context, define scope, deliverable, and validation once for complex tasks before breaking down the work; do not force planning onto simple tasks.';
+const REMOVED_PLANNING_TAIL = 'before inspecting the environment or writing an initial file';
+const DESKTOP_FINAL_RESPONSE_GATES = [
+  '**Verify real execution and prove defect fixes discriminate**',
+  '**Assert real state transitions, not just exit codes**',
+  '**Cross-check primary inputs and never quietly shrink blocked work**',
+  '**Re-read the request before finalizing**',
+];
+const REMOVED_DISCIPLINE_HEADING = '# Thinking & Execution Discipline';
+
+describe('BuiltinAgentCatalog Desktop execution principles', () => {
+  // Desktop coding renders _v2/coding/SYSTEM.md.hbs and Desktop work renders _v2/work/SYSTEM.md.hbs.
+  // The locale is passed explicitly so the render never depends on the host environment.
+  const desktopBase = {
+    agentName: 'mavis',
+    surface: 'interactive' as const,
+    promptProfile: 'desktop' as const,
+    locale: 'en',
+    promptChannel: 'online' as const,
+    capabilities: resolveAgentCapabilities(),
+  };
+
+  it.each(['coding', 'work'] as const)(
+    'puts the three rules on the %s first screen: after persona, before the PTC section and # Harness',
+    async (appMode) => {
+      const catalog = new BuiltinAgentCatalog();
+      const input = { ...desktopBase, appMode };
+      const section = await catalog.renderPtcSection(input);
+      const { corePrompt } = await catalog.render({ ...input, ptc: { section } });
+
+      for (const rule of DESKTOP_PRINCIPLES_RULES) {
+        expect(corePrompt).toContain(rule);
+        expect(corePrompt.split('\n').filter((line) => line === rule)).toHaveLength(1);
+      }
+      expect(corePrompt.match(/# Execution Principles/gu)).toHaveLength(1);
+      expect(corePrompt).not.toContain(REMOVED_DISCIPLINE_HEADING);
+      const principles = corePrompt.indexOf(DESKTOP_PRINCIPLES_HEADING);
+      expect(principles).toBeGreaterThan(corePrompt.indexOf('You run inside MiniMax Code'));
+      expect(principles).toBeLessThan(corePrompt.indexOf('# Tool calls in this turn (PTC)'));
+      expect(principles).toBeLessThan(corePrompt.indexOf('# Harness'));
+    },
+  );
+
+  it.each([
+    ['coding', false],
+    ['coding', true],
+    ['work', false],
+    ['work', true],
+  ] as const)(
+    'renders %s with persona off and PTC %s under Handlebars strict mode',
+    async (appMode, ptcOn) => {
+      const catalog = new BuiltinAgentCatalog();
+      const input = {
+        ...desktopBase,
+        appMode,
+        capabilities: resolveAgentCapabilities({ persona: { enabled: false } }),
+      };
+      const rendered = await catalog.render(
+        ptcOn ? { ...input, ptc: { section: await catalog.renderPtcSection(input) } } : input,
+      );
+
+      expect(rendered.corePrompt.startsWith(DESKTOP_PRINCIPLES_HEADING)).toBe(true);
+      for (const rule of DESKTOP_PRINCIPLES_RULES) expect(rendered.corePrompt).toContain(rule);
+      expect(rendered.corePrompt).not.toContain(REMOVED_DISCIPLINE_HEADING);
+      expect(rendered.corePrompt).not.toContain('You run inside MiniMax Code');
+      expect(rendered.corePrompt.includes('# Tool calls in this turn (PTC)')).toBe(ptcOn);
+    },
+  );
+
+  it.each(['coding', 'work'] as const)(
+    'keeps the shortened Core Judgment planning rule in %s and drops the duplicated tail',
+    async (appMode) => {
+      const catalog = new BuiltinAgentCatalog();
+      const { corePrompt } = await catalog.render({ ...desktopBase, appMode });
+
+      expect(corePrompt).toContain(DESKTOP_PLANNING_RULE);
+      expect(corePrompt).not.toContain(REMOVED_PLANNING_TAIL);
+    },
+  );
+
+  it.each(['coding', 'work'] as const)(
+    'includes Context management and the four generalized Final response gates in %s',
+    async (appMode) => {
+      const catalog = new BuiltinAgentCatalog();
+      const { corePrompt } = await catalog.render({ ...desktopBase, appMode });
+
+      expect(corePrompt).toContain('# Context management\n');
+      expect(corePrompt).toContain('you do not need to wrap up early or hand off mid-task');
+      expect(corePrompt).toContain('automatically resume the conversation on completion');
+      for (const gate of DESKTOP_FINAL_RESPONSE_GATES) {
+        expect(corePrompt).toContain(gate);
+      }
+    },
+  );
+});
+
 describe('BuiltinAgentCatalog preload skills', () => {
   async function workerDefinition(agentMd: string) {
     const root = await mkdtemp(join(tmpdir(), 'local-runtime-v2-agent-preload-skills-'));
@@ -2062,7 +1968,9 @@ describe('BuiltinAgentCatalog Bunny verdict gate switch', () => {
     const preFeature = renderBunnyMemorySections(
       renderBunnyHelperAgentSections(template.replace(VERDICT_GATE_SPAN, ''), false),
       false,
-    );
+    )
+      .replace(/\{if zh_locale\}([\s\S]*?)\{end zh_locale\}/gu, '$1')
+      .replace(/\{if non_zh_locale\}[\s\S]*?\{end non_zh_locale\}/gu, '');
     expect(seed).toBe(preFeature);
     expect(seed).not.toMatch(/verdict_gate|verdict_discipline/u);
   });
@@ -2096,4 +2004,113 @@ describe('BuiltinAgentCatalog Bunny verdict gate switch', () => {
       expect(seed.includes('{verdict_discipline}')).toBe(on);
     },
   );
+});
+
+describe('BuiltinAgentCatalog bunny persona localization', () => {
+  it('returns English bunny description by default and for en locales while tracking both default descriptions', async () => {
+    const catalog = new BuiltinAgentCatalog();
+    const defDefault = await catalog.readDefinition('bunny');
+    expect(defDefault.identity.description).toBe(
+      'Collaboration steward: understands goals, dispatches tasks, follows up, and verifies results',
+    );
+    expect(defDefault.identity.description).not.toMatch(/[\u4e00-\u9fff]/u);
+    expect(defDefault.defaultDescriptions).toEqual(
+      expect.arrayContaining([
+        'Collaboration steward: understands goals, dispatches tasks, follows up, and verifies results',
+        '协作管家：理解目标、任务调度、跟进和核对结果',
+      ]),
+    );
+
+    const defsEn = await catalog.listDefinitions('en-US');
+    const bunnyEn = defsEn.find((item) => item.name === 'bunny');
+    expect(bunnyEn?.identity.description).toBe(defDefault.identity.description);
+  });
+
+  it('returns Chinese bunny description for zh locales', async () => {
+    const catalog = new BuiltinAgentCatalog();
+    const defZh = await catalog.readDefinition('bunny', 'zh-CN');
+    expect(defZh.identity.description).toBe('协作管家：理解目标、任务调度、跟进和核对结果');
+
+    const defsZh = await catalog.listDefinitions('zh');
+    const bunnyZh = defsZh.find((item) => item.name === 'bunny');
+    expect(bunnyZh?.identity.description).toBe('协作管家：理解目标、任务调度、跟进和核对结果');
+  });
+});
+
+describe('BuiltinAgentCatalog TUI execution principles', () => {
+  it('omits Web Research when features.webSearch is off, preserves Web Research verbatim when on, and includes Context management and Final response invariants', async () => {
+    const catalog = new BuiltinAgentCatalog();
+    const baseInput = {
+      agentName: 'mavis',
+      surface: 'cli' as const,
+      appMode: 'coding' as const,
+      promptProfile: 'tui' as const,
+      locale: 'en',
+      promptChannel: 'online' as const,
+    };
+    const noSearchInput = {
+      ...baseInput,
+      capabilities: resolveAgentCapabilities({ features: { webSearch: false } }),
+    };
+    const withSearchInput = {
+      ...baseInput,
+      capabilities: resolveAgentCapabilities({ features: { webSearch: true } }),
+    };
+
+    const template = (await catalog.readCanonicalTemplate(noSearchInput)).systemPrompt;
+    const section = await catalog.renderPtcSection(noSearchInput);
+    const renderedNoSearch = await catalog.render({ ...noSearchInput, ptc: { section } }, template);
+    const renderedWithSearch = await catalog.render(
+      { ...withSearchInput, ptc: { section: await catalog.renderPtcSection(withSearchInput) } },
+      (await catalog.readCanonicalTemplate(withSearchInput)).systemPrompt,
+    );
+
+    const principlesIdx = renderedNoSearch.corePrompt.indexOf('# Execution Principles');
+    const ptcIdx = renderedNoSearch.corePrompt.indexOf('# Tool calls in this turn (PTC)');
+    const harnessIdx = renderedNoSearch.corePrompt.indexOf('# Harness');
+    const contextMgmtIdx = renderedNoSearch.corePrompt.indexOf('# Context management');
+
+    expect(principlesIdx).toBeGreaterThan(0);
+    expect(principlesIdx).toBeLessThan(ptcIdx);
+    expect(ptcIdx).toBeLessThan(harnessIdx);
+    expect(contextMgmtIdx).toBeGreaterThan(renderedNoSearch.corePrompt.indexOf('# Core Judgment'));
+
+    // Full no-search benchmark / offline coding turns must not receive # Web Research
+    expect(renderedNoSearch.corePrompt).not.toContain('# Web Research');
+    expect(renderedNoSearch.corePrompt).not.toContain('\n\n\n');
+
+    // Web-enabled turns keep the original # Web Research body untouched
+    expect(renderedWithSearch.corePrompt).toContain('# Web Research');
+    expect(renderedWithSearch.corePrompt).toContain(
+      'Applies only when the task needs information from the web. It does not change how you work with',
+    );
+    expect(renderedWithSearch.corePrompt).toContain('"Sources" list of the URLs you used.');
+
+    for (const expected of [
+      '**Observe before designing**',
+      '**Execute early, iterate from evidence**',
+      '**Keep changes idiomatic and leave working state intact**',
+      'you do not need to wrap up early or hand off mid-task',
+      'check your last paragraph',
+      'automatically resume the conversation on completion',
+      '**Speak at phase boundaries, not every step**',
+      '**Verify real execution and prove defect fixes discriminate**',
+      '**Assert real state transitions, not just exit codes**',
+      '**Cross-check primary inputs and never quietly shrink blocked work**',
+      '**Re-read the request before finalizing**',
+    ]) {
+      expect(renderedNoSearch.corePrompt).toContain(expected);
+    }
+
+    for (const caseSpecific of [
+      '# Thinking & Execution Discipline',
+      'Python 3.10 vs 3.11+',
+      'coordinate tables',
+      'stroke geometry',
+      'resumed state flag',
+      'active-instance sample counts',
+    ]) {
+      expect(renderedNoSearch.corePrompt).not.toContain(caseSpecific);
+    }
+  });
 });

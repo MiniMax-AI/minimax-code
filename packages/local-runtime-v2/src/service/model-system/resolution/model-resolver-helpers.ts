@@ -1,3 +1,6 @@
+import { Buffer } from 'node:buffer';
+import { promisify } from 'node:util';
+import { gzip as gzipCallback } from 'node:zlib';
 import type { IAgentConfig } from '@mavis/protocol';
 import { withMiniMaxCodeUserAgent } from '@mavis/shared';
 import {
@@ -20,6 +23,11 @@ const TURN_ID_HEADER = 'X-Mavis-Turn-Id';
  * upstreams never see it.
  */
 const TURN_PHASE_HEADER = 'X-Mavis-Turn-Phase';
+
+/** Minimum serialized UTF-8 byte size (> 32 KiB) before managed request-body gzip is considered. */
+const MANAGED_REQUEST_GZIP_MIN_BYTES = 32 * 1024;
+const MANAGED_REQUEST_GZIP_LEVEL = 3;
+const gzipAsync = promisify(gzipCallback);
 
 export function turnPhaseHeaderFor(route: ModelCallRoute): { readonly turnPhaseHeader?: string } {
   return route === 'managed_token_plan' ? { turnPhaseHeader: TURN_PHASE_HEADER } : {};
@@ -191,4 +199,163 @@ function mergedRequestHeaders(request: Parameters<typeof fetch>[0], init?: Reque
   const headers = new Headers(request instanceof Request ? request.headers : undefined);
   new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
   return headers;
+}
+
+function isManagedRequestGzipEnabled(explicitSetting?: boolean): boolean {
+  if (explicitSetting === false) return false;
+  if (isTruthyEnvFlag(process.env.MCODE_DISABLE_LLM_REQUEST_GZIP)) return false;
+  const envToggle = process.env.MCODE_LLM_REQUEST_GZIP ?? process.env.MAVIS_LLM_REQUEST_GZIP;
+  if (isFalsyEnvFlag(envToggle)) return false;
+  if (explicitSetting === true || isTruthyEnvFlag(envToggle)) return true;
+  return true;
+}
+
+/**
+ * Wraps a managed biz-gateway `fetch` with default outbound `gzip` compression
+ * and `HTTP 415` fallback:
+ *
+ * - Requests with compressible bodies `> 32 KiB` compress asynchronously via
+ *   Node `zlib.gzip` (level 3) and send `Content-Encoding: gzip` from the first
+ *   request without requiring a plaintext capability handshake.
+ * - If a compressed request receives `HTTP 415`, that origin is pinned to
+ *   plaintext for this rejected-origins set and the in-memory plaintext request
+ *   is re-sent once. Other status codes (including `HTTP 400`) are returned
+ *   as-is without falling back or disabling `gzip`.
+ */
+export function createManagedRequestGzipFetch(input: {
+  readonly fetchImpl?: LLMModelConfig['fetch'];
+  readonly enabled?: boolean;
+  readonly minBytes?: number;
+  readonly rejectedOrigins?: Set<string>;
+}): NonNullable<LLMModelConfig['fetch']> {
+  const baseFetch = input.fetchImpl ?? fetch;
+  const rejectedOrigins = input.rejectedOrigins ?? new Set<string>();
+  const minBytes = input.minBytes ?? MANAGED_REQUEST_GZIP_MIN_BYTES;
+
+  return async (request, init) => {
+    const origin = isManagedRequestGzipEnabled(input.enabled) ? requestOrigin(request) : undefined;
+    if (!origin || rejectedOrigins.has(origin)) return baseFetch(request, init);
+
+    const signal = requestSignal(request, init);
+    signal?.throwIfAborted();
+
+    const headers = mergedRequestHeaders(request, init);
+    const candidate = selectCompressibleCandidate({
+      headers,
+      init,
+      minBytes,
+    });
+    if (!candidate) {
+      return baseFetch(request, init);
+    }
+
+    return sendCompressedWithPlaintextFallback({
+      baseFetch,
+      request,
+      init,
+      headers,
+      candidate,
+      origin,
+      signal,
+      rejectedOrigins,
+    });
+  };
+}
+
+function selectCompressibleCandidate(input: {
+  readonly headers: Headers;
+  readonly init: RequestInit | undefined;
+  readonly minBytes: number;
+}): { readonly byteLength: number; readonly gzipInput: string | Uint8Array } | undefined {
+  if (input.headers.has('content-encoding')) return undefined;
+  const candidate = readCompressibleBody(input.init);
+  return candidate && candidate.byteLength > input.minBytes ? candidate : undefined;
+}
+
+async function sendCompressedWithPlaintextFallback(input: {
+  readonly baseFetch: NonNullable<LLMModelConfig['fetch']>;
+  readonly request: Parameters<typeof fetch>[0];
+  readonly init: RequestInit | undefined;
+  readonly headers: Headers;
+  readonly candidate: { readonly byteLength: number; readonly gzipInput: string | Uint8Array };
+  readonly origin: string;
+  readonly signal: AbortSignal | null | undefined;
+  readonly rejectedOrigins: Set<string>;
+}): Promise<Response> {
+  const { baseFetch, request, init, headers, candidate, origin, signal, rejectedOrigins } = input;
+  const compressed = await gzipAsync(candidate.gzipInput, { level: MANAGED_REQUEST_GZIP_LEVEL });
+  signal?.throwIfAborted();
+  if (compressed.byteLength >= candidate.byteLength) {
+    return baseFetch(request, init);
+  }
+
+  const retryRequest = request instanceof Request ? request.clone() : request;
+  const compressedHeaders = new Headers(headers);
+  compressedHeaders.set('Content-Encoding', 'gzip');
+  compressedHeaders.delete('content-length');
+
+  const response = await baseFetch(request, {
+    ...init,
+    headers: compressedHeaders,
+    body: new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength),
+  });
+  if (response.status !== 415) {
+    return response;
+  }
+
+  rejectedOrigins.add(origin);
+  await discardResponseBody(response);
+  signal?.throwIfAborted();
+  return baseFetch(retryRequest, init);
+}
+
+function requestOrigin(request: Parameters<typeof fetch>[0]): string | undefined {
+  let rawUrl: string;
+  if (typeof request === 'string') {
+    rawUrl = request;
+  } else if (request instanceof URL) {
+    rawUrl = request.href;
+  } else {
+    rawUrl = request.url;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readCompressibleBody(
+  init: RequestInit | undefined,
+): { readonly byteLength: number; readonly gzipInput: string | Uint8Array } | undefined {
+  const body = init?.body;
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string') {
+    return { byteLength: Buffer.byteLength(body, 'utf8'), gzipInput: body };
+  }
+  if (body instanceof ArrayBuffer) {
+    return { byteLength: body.byteLength, gzipInput: new Uint8Array(body) };
+  }
+  if (ArrayBuffer.isView(body)) {
+    return {
+      byteLength: body.byteLength,
+      gzipInput: new Uint8Array(body.buffer, body.byteOffset, body.byteLength),
+    };
+  }
+  return undefined;
+}
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
+}
+
+function isFalsyEnvFlag(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return (
+    normalized === '0' || normalized === 'false' || normalized === 'no' || normalized === 'off'
+  );
 }

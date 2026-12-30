@@ -31,7 +31,7 @@ interface ResultItem {
   text_response?: string;
   has_image_output?: boolean;
   error_msg?: string;
-  err_code?: string;
+  err_code?: string | number;
   // v5 AIGC watermark — mcp returns OSS keys for clean + visible bytes
   // it has already PUT to the public bucket. cloud-runtime forwards
   // them to archon-server `/api/v1/drive/aigc/register` so the chat-side
@@ -48,6 +48,7 @@ interface PerRequestStatus {
   status: 'downloaded' | 'failed' | 'missing';
   bytes?: number;
   error?: string;
+  err_code?: ResultItem['err_code'];
   text_response?: string;
 }
 
@@ -197,6 +198,7 @@ export class MatrixImageSynthesizeTool implements ToolImpl<
       if (idx === null || idx < 0 || idx >= perRequest.length) continue;
       const slot = perRequest[idx]!;
       slot.status = 'failed';
+      if (item.err_code !== undefined) slot.err_code = item.err_code;
       const code = item.err_code ? ` [${item.err_code}]` : '';
       slot.error = (item.error_msg ?? 'unknown server error') + code;
     }

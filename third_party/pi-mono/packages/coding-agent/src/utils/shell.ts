@@ -298,8 +298,16 @@ const killUnix = (targetPid, signal) => {
   }
 };
 
+const resolveGuardianWindowsSystemRoot = (env = process.env) => {
+  const sysKey = Object.keys(env).find((key) => key.toLowerCase() === "systemroot");
+  const winKey = Object.keys(env).find((key) => key.toLowerCase() === "windir");
+  const sysRoot = sysKey ? env[sysKey]?.trim() : undefined;
+  const winDir = winKey ? env[winKey]?.trim() : undefined;
+  return (sysRoot || winDir) || undefined;
+};
+
 const taskkill = (targetPid, force) => {
-  const root = process.env.SystemRoot || process.env.windir;
+  const root = resolveGuardianWindowsSystemRoot();
   const executable = root ? win32.join(root, "System32", "taskkill.exe") : "taskkill.exe";
   try {
     const child = spawn(executable, [...(force ? ["/F"] : []), "/T", "/PID", String(targetPid)], {
@@ -504,10 +512,16 @@ function waitForGuardianMessage(
  * cleanup handler to run; only ever elapses for processes that ignore SIGTERM,
  * since the caller cancels the escalation once the process actually exits.
  */
-export function resolveWindowsTaskkillPath(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveWindowsSystemRoot(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	const systemRootKey = Object.keys(env).find((key) => key.toLowerCase() === "systemroot");
 	const windirKey = Object.keys(env).find((key) => key.toLowerCase() === "windir");
-	const windowsRoot = (systemRootKey ? env[systemRootKey] : undefined) ?? (windirKey ? env[windirKey] : undefined);
+	const sysRoot = systemRootKey ? env[systemRootKey]?.trim() : undefined;
+	const winDir = windirKey ? env[windirKey]?.trim() : undefined;
+	return (sysRoot || winDir) || undefined;
+}
+
+export function resolveWindowsTaskkillPath(env: NodeJS.ProcessEnv = process.env): string {
+	const windowsRoot = resolveWindowsSystemRoot(env);
 	return windowsRoot ? win32.join(windowsRoot, "System32", "taskkill.exe") : "taskkill.exe";
 }
 

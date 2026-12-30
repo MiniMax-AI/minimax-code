@@ -12,14 +12,7 @@ import {
 } from '../../service/channel-system/index.js';
 
 /** The IM conversation a permission card may be rendered to. */
-interface BunnyPermissionAskOrigin {
-  readonly platform: string;
-  readonly clientName: string;
-  readonly chatId: string;
-  readonly senderId: string;
-  readonly chatType: string;
-  readonly threadId?: string;
-}
+type BunnyPermissionAskOrigin = NonNullable<ReturnType<typeof readReplyAddress>>;
 
 /** What the bridge needs to route one Bunny ask. */
 export interface BunnyPermissionAskRoute {
@@ -45,6 +38,7 @@ interface AskingSession {
   readonly agentName: string;
   readonly archived?: boolean;
   readonly title?: string | null;
+  readonly parentSessionId?: string | null;
 }
 
 export interface BunnyPermissionAskOriginPorts {
@@ -79,18 +73,44 @@ export interface BunnyPermissionAskOriginPorts {
  * rather than guessed. Nothing here approves anything — the user still decides, and
  * the reply settles the asking Session's own request.
  */
+const MAX_ANCESTOR_DEPTH = 8;
+
 export function createBunnyPermissionAskOrigin(ports: BunnyPermissionAskOriginPorts) {
   return async (input: {
     readonly sessionId: string;
     readonly turnId?: string;
   }): Promise<BunnyPermissionAskRoute | undefined> => {
-    const task = await ports.tasks.get(input.sessionId);
-    if (isAssignedByBunny(task) && !task.completion) {
-      return taskRoute(ports, input.sessionId, task);
+    const owning = await findOwningBunnyTask(ports, input.sessionId);
+    if (owning) {
+      return taskRoute(ports, owning.sessionId, owning.task);
     }
     if (!input.turnId) return undefined;
     return mainSessionRoute(ports, input.sessionId, input.turnId);
   };
+}
+
+/**
+ * Resolves the open Bunny-assigned task that owns `sessionId`: either the task
+ * Session itself or an ancestor task Session when a subagent under a Bunny task
+ * asks for approval. Ordinary Mavis Sessions and their subagents never match.
+ */
+async function findOwningBunnyTask(
+  ports: BunnyPermissionAskOriginPorts,
+  sessionId: string,
+): Promise<{ readonly sessionId: string; readonly task: AskingTask } | undefined> {
+  const visited = new Set<string>();
+  let currentId: string | undefined = sessionId;
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && currentId; depth += 1) {
+    if (visited.has(currentId)) return undefined;
+    visited.add(currentId);
+    const task = await ports.tasks.get(currentId);
+    if (isAssignedByBunny(task) && !task.completion) {
+      return { sessionId: currentId, task };
+    }
+    const session = await ports.sessions.get(currentId);
+    currentId = session?.parentSessionId ?? undefined;
+  }
+  return undefined;
 }
 
 /** A task's card goes to the chat it was dispatched from, and names the task. */
@@ -169,14 +189,5 @@ function originOf(
     );
     return undefined;
   }
-  const address = readReplyAddress(channel);
-  if (!address) return undefined;
-  return {
-    platform: address.platform,
-    clientName: address.clientName,
-    chatId: address.chatId,
-    senderId: address.senderId,
-    chatType: address.chatType,
-    ...(address.threadId ? { threadId: address.threadId } : {}),
-  };
+  return readReplyAddress(channel);
 }

@@ -67,6 +67,7 @@ export interface LocalModelRefCapabilities extends IModelCapabilities {
 export interface ByokThinkingProtocol {
   readonly effort: string;
   readonly enabled?: boolean;
+  readonly providerDefault?: true;
   readonly piLevel: PiThinkingLevel;
   readonly thinkingLevelMap: ThinkingLevelMap;
   readonly requestPatch: Record<string, unknown>;
@@ -483,6 +484,61 @@ function resolveDisabledThinkingProtocol(
   return { ...base, requestPatch: { reasoning: { effort: 'none' } } };
 }
 
+function resolveProviderDefaultThinkingProtocol(
+  api: Api,
+  effort: string,
+  modelId: unknown,
+): ModelThinkingProtocolConfig | undefined {
+  if (!isProviderDefaultThinkingEffort(effort)) return undefined;
+  const piLevel: PiThinkingLevel = 'high';
+  const base = {
+    effort,
+    enabled: true,
+    providerDefault: true as const,
+    piLevel,
+    thinkingLevelMap: {},
+  } satisfies Omit<
+    ModelThinkingProtocolConfig,
+    'requestPatch' | 'forceAdaptiveThinking' | 'completionsThinkingFormat'
+  >;
+  if (api === 'anthropic-messages') {
+    const usesDefaultThinking = isDefaultThinkingModelId(modelId);
+    return {
+      ...base,
+      forceAdaptiveThinking: true,
+      requestPatch: {
+        ...(usesDefaultThinking ? { thinking: undefined } : { thinking: { type: 'adaptive' } }),
+        output_config: undefined,
+      },
+    };
+  }
+  if (api === 'openai-completions') {
+    return {
+      ...base,
+      completionsThinkingFormat: 'openai',
+      requestPatch: { reasoning_effort: undefined },
+    };
+  }
+  if (api === 'google-generative-ai') {
+    return {
+      ...base,
+      requestPatch: {
+        config: {
+          thinkingConfig: {
+            includeThoughts: true,
+            thinkingLevel: undefined,
+            thinkingBudget: undefined,
+          },
+        },
+      },
+    };
+  }
+  return {
+    ...base,
+    requestPatch: { reasoning: undefined },
+  };
+}
+
 export function resolveModelThinkingProtocol(
   api: Api,
   value: unknown,
@@ -496,6 +552,9 @@ export function resolveModelThinkingProtocol(
 
   const disabledProtocol = resolveDisabledThinkingProtocol(api, effort);
   if (disabledProtocol) return disabledProtocol;
+
+  const providerDefaultProtocol = resolveProviderDefaultThinkingProtocol(api, effort, modelId);
+  if (providerDefaultProtocol) return providerDefaultProtocol;
 
   // Level names are case-insensitive (`LOW` is `low`); `effort` keeps the authored text.
   const level = effort.toLowerCase();
@@ -666,9 +725,15 @@ export function normalizeModelThinkingEffort(value: unknown): string | undefined
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+const PROVIDER_DEFAULT_THINKING_EFFORT = 'default';
+
 export function isThinkingEffortDisabled(value: unknown): boolean {
   const effort = normalizeModelThinkingEffort(value)?.toLowerCase();
   return effort === 'none' || effort === 'off';
+}
+
+function isProviderDefaultThinkingEffort(value: unknown): boolean {
+  return normalizeModelThinkingEffort(value)?.toLowerCase() === PROVIDER_DEFAULT_THINKING_EFFORT;
 }
 
 /** Request-local auxiliary policy; never changes the saved conversation selection. */
@@ -720,7 +785,7 @@ function canDisableModelThinking(
 
 function minimumEnabledEffort(options: readonly string[], fixedEffort: string | undefined) {
   const enabled = options.filter(
-    (effort) => !isThinkingEffortDisabled(effort) && effort !== 'default',
+    (effort) => !isThinkingEffortDisabled(effort) && !isProviderDefaultThinkingEffort(effort),
   );
   const minimum = sortThinkingEffortOptions(enabled)[0];
   return minimum ?? (isThinkingEffortDisabled(fixedEffort) ? undefined : fixedEffort);

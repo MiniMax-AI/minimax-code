@@ -15,20 +15,33 @@ export function bindBunnyMemoryTriggers(options: {
   nowMs?: () => number;
   warn: (error: unknown) => void;
   /**
-   * Whether Bunny memory runs (`bunny.memory.enabled`, also false while the Bunny beta switch is
-   * off). Off pauses the idle timer and automatic capture and lint; no memory is deleted, and the
-   * next Bunny event re-arms once it is on.
+   * Whether Bunny's 30-minute idle upkeep timer runs (`isBunnyEnabledInConfig`).
    */
   enabled?: () => boolean;
   /**
-   * Other upkeep run in the same idle window, after memory: the space context tidy. It keeps
-   * its own once-a-day gate, and close stops it before draining.
+   * Whether legacy Bunny memory (`capture` / `lint` and `bunny/memory/` file reconciliation) runs.
+   * Defaults to `enabled` for standalone memory trigger tests; production passes
+   * `isBunnyMemoryEnabledInConfig` (permanently `false`) so legacy `MEMORY.md` and
+   * memory cursor rows stay completely untouched while `afterLint` upkeep runs.
+   */
+  memoryEnabled?: () => boolean;
+  /** Optional external store for the persisted 30-minute idle scheduler job ID when legacy memory is off. */
+  idleJobIdStore?: {
+    get(): string | undefined | Promise<string | undefined>;
+    set(id: string): void | Promise<void>;
+  };
+  /** Optional extra user activity timestamp (e.g. questionnaire answers and permission approvals). */
+  lastUserActivityAtMs?: () => number;
+  /**
+   * Other upkeep run in the same 30-minute idle window: `BunnySpaceTidyService` followed by
+   * `BunnyProactiveScanService`.
    */
   afterLint?: { run(): Promise<unknown>; stop(): void };
 }) {
   const { service, scheduler } = options;
   const nowMs = options.nowMs ?? Date.now;
   const enabled = options.enabled ?? (() => true);
+  const memoryEnabled = options.memoryEnabled ?? enabled;
   let timer: string | undefined;
   let closed = false;
   let ready = false;
@@ -45,27 +58,39 @@ export function bindBunnyMemoryTriggers(options: {
       }
     })();
   };
-  const lastUserAt = () =>
-    service.source
-      .candidates()
-      .filter(
-        (row) => !row.archived && row.sessionType === 'root' && row.agentName === BUNNY_AGENT_NAME,
-      )
-      .map((row) => service.source.latestUser(row.sessionId)?.atMs ?? 0)
-      .sort((a, b) => b - a)[0] ?? 0;
-  const arm = () => {
+  const lastUserAt = () => {
+    const fromMessages =
+      service.source
+        .candidates()
+        .filter(
+          (row) => !row.archived && row.sessionType === 'root' && row.agentName === BUNNY_AGENT_NAME,
+        )
+        .map((row) => service.source.latestUser(row.sessionId)?.atMs ?? 0)
+        .sort((a, b) => b - a)[0] ?? 0;
+    const fromState = options.lastUserActivityAtMs?.() ?? 0;
+    return Math.max(fromMessages, fromState);
+  };
+  const persistIdleJobId = (id: string) => {
+    if (memoryEnabled()) {
+      enqueue(() => service.store.withLock(() => service.store.setIdleJobId(id)));
+    } else if (options.idleJobIdStore) {
+      enqueue(async () => {
+        await options.idleJobIdStore?.set(id);
+      });
+    }
+  };
+  const arm = (minRunAtMs = 0) => {
     if (!ready || closed || !scheduler || !enabled()) return;
     const schedule = {
       kind: 'once' as const,
-      runAtMs: Math.max(nowMs() + MIN_DELAY_MS, lastUserAt() + IDLE_MS),
+      runAtMs: Math.max(nowMs() + MIN_DELAY_MS, lastUserAt() + IDLE_MS, minRunAtMs),
     };
-    // Memory upkeep is background work: a timer failure must not abort runtime startup.
+    // Background upkeep: a timer failure must not abort runtime startup.
     try {
       if (timer && scheduler.get(timer)) scheduler.reschedule(timer, schedule);
       else {
         timer = scheduler.schedule(HANDLER, schedule);
-        const id = timer;
-        enqueue(() => service.store.withLock(() => service.store.setIdleJobId(id)));
+        persistIdleJobId(timer);
       }
     } catch (error) {
       options.warn(error);
@@ -80,14 +105,23 @@ export function bindBunnyMemoryTriggers(options: {
         arm();
         return;
       }
-      // Once a day: lint first drains all unprocessed main and task messages, then consolidates.
-      try {
-        await service.lint();
-      } catch {
-        // The memory service reported the failure and backs off before its next run.
+      if (memoryEnabled()) {
+        // Legacy once-a-day memory lint when explicitly enabled.
+        try {
+          await service.lint();
+        } catch {
+          // The memory service reported the failure and backs off before its next run.
+        }
       }
-      // After memory, so the two never run models at once; it reports its own failures.
-      await options.afterLint?.run();
+      // Runs SpaceTidy + ProactiveScan serially on the background channel.
+      const outcome = await options.afterLint?.run();
+      const nextCheckAtMs =
+        outcome && typeof outcome === 'object'
+          ? (outcome as { readonly nextCheckAtMs?: unknown }).nextCheckAtMs
+          : undefined;
+      if (typeof nextCheckAtMs === 'number' && Number.isFinite(nextCheckAtMs)) {
+        arm(nextCheckAtMs);
+      }
     });
   });
   /** Activity in Bunny's main conversation re-arms the idle timer. */
@@ -98,7 +132,7 @@ export function bindBunnyMemoryTriggers(options: {
       /* Other conversations are not a Bunny idle boundary. */
       return;
     }
-    // The first main conversation of a run that started without one prepares memory here.
+    // The first main conversation of a run that started without one prepares upkeep here.
     if (ready) arm();
     else
       enqueue(async () => {
@@ -107,7 +141,6 @@ export function bindBunnyMemoryTriggers(options: {
       });
   }
   const unsubscribe = options.events.subscribe((event) => {
-    // An archived main conversation stays a capture source: the next daily upkeep reads it.
     if (
       enabled() &&
       (event.type === 'session.start' ||
@@ -120,11 +153,13 @@ export function bindBunnyMemoryTriggers(options: {
   let preparing: Promise<void> | undefined;
   const prepare = (): Promise<void> => {
     preparing ??= (async () => {
-      // Memory is a degradable Bunny capability: invalid or unreadable memory files must not
-      // fail runtime startup. Rendering, saves and background upkeep retry on their next use.
       try {
-        await service.store.withLock(() => service.store.reconcile());
-        timer = await service.store.idleJobId();
+        if (memoryEnabled()) {
+          await service.store.withLock(() => service.store.reconcile());
+          timer = await service.store.idleJobId();
+        } else if (options.idleJobIdStore) {
+          timer = await options.idleJobIdStore.get();
+        }
       } catch (error) {
         options.warn(error);
       }
@@ -133,10 +168,15 @@ export function bindBunnyMemoryTriggers(options: {
     return preparing;
   };
   return {
-    /** Reconciles memory and reads the armed idle timer; runs once. */
+    /** Reconciles state and reads the armed idle timer; runs once. */
     ready: prepare,
     start: () => {
-      arm();
+      if (ready) arm();
+      else
+        enqueue(async () => {
+          await prepare();
+          arm();
+        });
     },
     close: async () => {
       closed = true;
@@ -144,7 +184,9 @@ export function bindBunnyMemoryTriggers(options: {
       service.stop();
       options.afterLint?.stop();
       await pending;
-      await service.store.withLock(async () => undefined);
+      if (memoryEnabled()) {
+        await service.store.withLock(async () => undefined);
+      }
     },
     /** Developer replay entry: no UI-visible cron definition is created. */
     run: (kind: 'capture' | 'lint', sessionId?: string) =>

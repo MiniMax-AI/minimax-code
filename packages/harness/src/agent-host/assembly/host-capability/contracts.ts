@@ -16,6 +16,8 @@ export interface HostCapabilityAdapter {
   resolveBindingSurface?(surface: HostCapabilitySurface): HostCapabilitySurface;
   /** Exact input contract when a compact target validates more than its outer schema. */
   describeInput?(target: RuntimeTool): RuntimeTool['def']['schema'];
+  /** List the required Skills in the deferred catalog in place of individual tool names. */
+  readonly discoverViaSkill?: boolean;
   /** Host-owned public tool factory, called only after Binding admission; omitted means gateway. */
   exposeTool?(binding: HostCapabilityReferenceTarget): RuntimeTool;
 }

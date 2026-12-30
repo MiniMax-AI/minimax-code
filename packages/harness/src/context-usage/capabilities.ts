@@ -89,7 +89,7 @@ export function createContextUsageCapabilities(
       return {
         llm: {
           ...input.llm,
-          // count_tokens shares the turn's observed fetch so a 401 refreshes the account token.
+          // count_tokens shares the turn's resolved fetch (managed gzip + 401 OAuth token refresh).
           streamFn: tracker.wrapStreamFn(input.llm.streamFn, input.llm.fetch),
         },
         eventWriter: withContextUsageEventWriter(input.eventWriter, tracker),

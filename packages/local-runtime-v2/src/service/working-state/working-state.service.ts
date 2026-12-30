@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNotNull, isNull, lte, not, type SQL } from 'drizzle-orm';
-import type { BunnyDb } from '../../infra/db/bunny-store.js';
+import { and, asc, eq, inArray, isNotNull, isNull, lte, not, sql, type SQL } from 'drizzle-orm';
+import type { BunnyDb, BunnyTx } from '../../infra/db/bunny-store.js';
 import { logger } from '../../infra/logging/logger.js';
 import {
   bunnyWorkingStateEntries as workingStateEntries,
@@ -8,13 +8,14 @@ import {
 } from '../../infra/db/schema/bunny-store.js';
 import {
   WORKING_STATE_STATUSES,
-  type WorkingStateActor,
+  type LedgerChange,
   type WorkingStateAddInput,
   type WorkingStateAuthor,
   type WorkingStateDeltaInput,
   type WorkingStateDeltaLines,
   type WorkingStateDeltaResult,
   type WorkingStateEntry,
+  type WorkingStateHandoff,
   type WorkingStateHeaderSection,
   type WorkingStateKind,
   type WorkingStateListFilter,
@@ -32,6 +33,7 @@ import {
 import {
   closeNoteText,
   expiry,
+  explicitWorkingStateScope,
   invalid,
   notActive,
   notFound,
@@ -49,14 +51,6 @@ import {
   type WorkingStateRow as Row,
 } from './entries.js';
 import { renderWorkingStateDelta, renderWorkingStateHeader } from './render.js';
-
-/** One recorded ledger change; `operationId` makes a replayed compactor write a no-op. */
-interface LedgerChange {
-  readonly action: 'add' | 'supersede' | 'close' | 'expire' | 'confirm';
-  readonly actor: WorkingStateActor;
-  readonly nowMs: number;
-  readonly operationId?: string;
-}
 
 type ReviewedField = 'text' | 'replaces' | 'note';
 
@@ -92,6 +86,10 @@ export class WorkingStateService {
   private readonly newId: () => string;
   private cancelTimer: (() => void) | undefined;
   private closed = false;
+  private readonly changes = new WeakMap<
+    WorkingStateDb,
+    { entryId: string; action: LedgerChange['action'] }[]
+  >();
 
   constructor(private readonly options: WorkingStateOptions) {
     this.db = options.db;
@@ -105,6 +103,15 @@ export class WorkingStateService {
 
   get(id: string): WorkingStateEntry {
     return toWorkingStateEntry(this.row(this.db, id), this.nowMs());
+  }
+
+  getVisible(id: string): WorkingStateEntry | undefined {
+    const row = this.db
+      .select()
+      .from(workingStateEntries)
+      .where(and(visibleWorkingStateEntry, eq(workingStateEntries.id, id)))
+      .get();
+    return row && toWorkingStateEntry(row, this.nowMs());
   }
 
   /**
@@ -162,26 +169,33 @@ export class WorkingStateService {
     return entry;
   }
 
-  /** The old entry becomes superseded; a new entry of the same kind and scope replaces it. */
+  /** The old entry becomes superseded; a new entry of the same kind replaces it (keeping or migrating scope). */
   async update(
     input: WorkingStateUpdateInput,
     actor: 'front' | 'user',
     signal?: AbortSignal,
   ): Promise<WorkingStateEntry> {
     const text = workingStateText(input.text);
+    const precheckCurrent = this.activeRow(this.db, input.id);
     // Normalized against the entry's kind before review, as `add` does: what is sent is what
-    // would be stored, and a `replaces` the kind cannot hold fails here without going out.
+    // would be stored, and a `replaces` or `scope` the entry cannot hold fails here without going out.
     const replaces =
       input.replaces === undefined
         ? undefined
-        : replacesText(this.activeRow(this.db, input.id).kind, input.replaces);
+        : replacesText(precheckCurrent.kind, input.replaces);
+    const requestedScope =
+      input.scope === undefined
+        ? undefined
+        : explicitWorkingStateScope(precheckCurrent.kind, input.scope);
     await this.reviewBeforeWrite('update', actor, { text, replaces }, signal);
     const entry = this.transaction((tx) => {
       const current = this.activeRow(tx, input.id);
+      const nextScope =
+        requestedScope === undefined ? current.scope : requireKnownSpace(tx, requestedScope);
       const now = this.nowMs();
       const next = this.insert(tx, {
         kind: current.kind,
-        scope: current.scope,
+        scope: nextScope,
         text,
         replaces: replaces === undefined ? current.replaces : replaces,
         expiresAtMs:
@@ -237,6 +251,12 @@ export class WorkingStateService {
       );
     });
     return entry;
+  }
+
+  /** Pre-reviews the close note stored when `assignment_create.closes_question_ids` settles inside `openInSpace`. */
+  async reviewDispatchCloseNote(rawNote: string, signal?: AbortSignal): Promise<void> {
+    const reviewedNote = closeNoteText(rawNote);
+    await this.reviewBeforeWrite('close', 'front', { note: reviewedNote }, signal);
   }
 
   /** The user accepts an inferred entry as theirs: the "推断" mark goes, the content stays. */
@@ -301,6 +321,7 @@ export class WorkingStateService {
     return renderWorkingStateHeader(readWorkingStateEntries(this.db, this.nowMs()), {
       nowMs: this.nowMs(),
       budgetTokens: Number.POSITIVE_INFINITY,
+      includeStale: true,
     }).text;
   }
 
@@ -309,11 +330,18 @@ export class WorkingStateService {
    * means no baseline: full state). The caller records `delivered` only after the block
    * is in history (9.4).
    */
-  renderDelta(delivered?: ReadonlyMap<string, string>): WorkingStateDeltaLines {
+  renderDelta(
+    delivered?: ReadonlyMap<string, string>,
+    options?: { readonly fullBudgetTokens?: number; readonly handoff?: WorkingStateHandoff },
+  ): WorkingStateDeltaLines {
     this.sweepExpired();
     return renderWorkingStateDelta(readWorkingStateEntries(this.db, this.nowMs()), {
       nowMs: this.nowMs(),
       delivered,
+      ...(options?.fullBudgetTokens === undefined
+        ? {}
+        : { fullBudgetTokens: options.fullBudgetTokens }),
+      ...(options?.handoff ? { handoff: options.handoff } : {}),
       withdrawn: readWithdrawnWorkingStateEntries(this.db),
     });
   }
@@ -512,7 +540,7 @@ export class WorkingStateService {
       cancel = this.timer(COMPACTOR_REVIEW_DEADLINE_MS, resolve);
     });
     try {
-      return await gate.checkAll(texts, { locate: false, until, onLateRefusal });
+      return await gate.checkAll(texts, { until, onLateRefusal });
     } finally {
       cancel();
     }
@@ -589,7 +617,22 @@ export class WorkingStateService {
   }
 
   private transaction<T>(run: (tx: WorkingStateDb) => T): T {
-    return this.db.transaction((tx) => run(tx), { behavior: 'immediate' });
+    const changes: { entryId: string; action: LedgerChange['action'] }[] = [];
+    const result = this.db.transaction(
+      (tx) => {
+        if (this.options.onChanged) this.changes.set(tx, changes);
+        return run(tx);
+      },
+      { behavior: 'immediate' },
+    );
+    for (const { entryId, action } of changes) {
+      try {
+        this.options.onChanged?.(entryId, action);
+      } catch (error) {
+        this.options.warn?.(error);
+      }
+    }
+    return result;
   }
 
   private row(db: WorkingStateDb, id: string): Row {
@@ -663,30 +706,16 @@ export class WorkingStateService {
     patch: Partial<Pick<Row, 'status' | 'closeReason' | 'closeNote' | 'closedAtMs'>>,
     change: LedgerChange,
   ): WorkingStateEntry {
-    const row = tx
-      .update(workingStateEntries)
-      .set({
-        ...patch,
-        updatedBy: change.actor,
-        updatedAtMs: Math.max(change.nowMs, current.updatedAtMs),
-      })
-      .where(eq(workingStateEntries.id, current.id))
-      .returning()
-      .get();
-    this.event(tx, current.id, change);
-    return toWorkingStateEntry(row, change.nowMs);
+    this.changes.get(tx)?.push({ entryId: current.id, action: change.action });
+    return toWorkingStateEntry(
+      transitionWorkingStateRowInTx(tx, current, patch, change),
+      change.nowMs,
+    );
   }
 
   private event(tx: WorkingStateDb, entryId: string, change: LedgerChange): void {
-    tx.insert(workingStateEvents)
-      .values({
-        entryId,
-        action: change.action,
-        actor: change.actor,
-        operationId: change.operationId ?? null,
-        createdAtMs: change.nowMs,
-      })
-      .run();
+    this.changes.get(tx)?.push({ entryId, action: change.action });
+    recordWorkingStateEventInTx(tx, entryId, change);
   }
 
   /** One timer for the nearest future expiry; the sweep re-arms it. */
@@ -717,6 +746,42 @@ export class WorkingStateService {
   }
 }
 
+function recordWorkingStateEventInTx(
+  tx: WorkingStateDb,
+  entryId: string,
+  change: LedgerChange,
+): void {
+  tx.insert(workingStateEvents)
+    .values({
+      entryId,
+      action: change.action,
+      actor: change.actor,
+      operationId: change.operationId ?? null,
+      createdAtMs: change.nowMs,
+    })
+    .run();
+}
+
+function transitionWorkingStateRowInTx(
+  tx: WorkingStateDb,
+  current: Row,
+  patch: Partial<Pick<Row, 'status' | 'closeReason' | 'closeNote' | 'closedAtMs'>>,
+  change: LedgerChange,
+): Row {
+  const row = tx
+    .update(workingStateEntries)
+    .set({
+      ...patch,
+      updatedBy: change.actor,
+      updatedAtMs: Math.max(change.nowMs, current.updatedAtMs),
+    })
+    .where(eq(workingStateEntries.id, current.id))
+    .returning()
+    .get();
+  recordWorkingStateEventInTx(tx, current.id, change);
+  return row;
+}
+
 /** Drops the handoff mark of every hidden entry the new header does not carry. */
 function clearWithdrawnHandoffMarks(tx: WorkingStateDb, carried: readonly string[]): void {
   tx.update(workingStateEntries)
@@ -729,4 +794,221 @@ function clearWithdrawnHandoffMarks(tx: WorkingStateDb, carried: readonly string
       ),
     )
     .run();
+}
+
+/**
+ * Closes active `open_question` entries named by `assignment_create.closes_question_ids` inside
+ * the same `bunny.sqlite` transaction as task admission, after `reviewDispatchCloseNote` checked
+ * the note. Duplicate, missing, non-question, hidden or already-closed IDs are silently ignored.
+ */
+export function closeQuestionsOnDispatchInTx(
+  tx: WorkingStateDb,
+  input: {
+    readonly questionIds: readonly string[];
+    readonly closeNote: string;
+    readonly nowMs: number;
+  },
+): readonly string[] {
+  const note = closeNoteText(input.closeNote);
+  const uniqueIds = [...new Set(input.questionIds.map((id) => id.trim()).filter(Boolean))];
+  const closedIds: string[] = [];
+  for (const id of uniqueIds) {
+    const row = tx
+      .select()
+      .from(workingStateEntries)
+      .where(and(eq(workingStateEntries.id, id), visibleWorkingStateEntry))
+      .get();
+    if (!row || row.kind !== 'open_question') continue;
+    if (toWorkingStateEntry(row, input.nowMs).status !== 'active') continue;
+    transitionWorkingStateRowInTx(
+      tx,
+      row,
+      {
+        status: 'done',
+        closeReason: 'answered',
+        closeNote: note,
+        closedAtMs: input.nowMs,
+      },
+      {
+        action: 'close',
+        actor: 'front',
+        nowMs: input.nowMs,
+      },
+    );
+    closedIds.push(row.id);
+  }
+  return closedIds;
+}
+
+/**
+ * Reopens `open_question` rows that {@link closeQuestionsOnDispatchInTx} closed when the
+ * subsequent initial turn submission throws before the task is live, leaving alone any row
+ * touched concurrently after `closedAtMs`.
+ */
+export function reopenQuestionsOnFailedDispatch(
+  db: BunnyDb,
+  input: {
+    readonly questionIds: readonly string[];
+    readonly expectedCloseNote: string;
+    readonly closedAtMs: number;
+  },
+): readonly string[] {
+  const note = closeNoteText(input.expectedCloseNote);
+  const uniqueIds = [...new Set(input.questionIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  return db.transaction((tx) => {
+    const reopenedIds: string[] = [];
+    for (const id of uniqueIds) {
+      const row = tx
+        .select()
+        .from(workingStateEntries)
+        .where(and(eq(workingStateEntries.id, id), visibleWorkingStateEntry))
+        .get();
+      if (
+        !row ||
+        row.kind !== 'open_question' ||
+        row.status !== 'done' ||
+        row.closeReason !== 'answered' ||
+        row.closeNote !== note ||
+        row.closedAtMs !== input.closedAtMs
+      ) {
+        continue;
+      }
+      tx.update(workingStateEntries)
+        .set({
+          status: 'active',
+          closeReason: null,
+          closeNote: null,
+          closedAtMs: null,
+        })
+        .where(eq(workingStateEntries.id, row.id))
+        .run();
+      tx.delete(workingStateEvents)
+        .where(
+          and(
+            eq(workingStateEvents.entryId, row.id),
+            eq(workingStateEvents.action, 'close'),
+            eq(workingStateEvents.actor, 'front'),
+            eq(workingStateEvents.createdAtMs, input.closedAtMs),
+          ),
+        )
+        .run();
+      reopenedIds.push(row.id);
+    }
+    return reopenedIds;
+  });
+}
+
+/**
+ * Atomically migrates active `space:<sourceSpaceId>` working-state entries to
+ * `space:<targetSpaceId>` inside the caller's space-merge SQLite transaction (`R29`).
+ * Modifies only `scope`, `updatedAtMs`, and `updatedBy = 'system'`; stores no new text.
+ */
+export function migrateActiveSpaceWorkingStateInTx(
+  tx: BunnyTx,
+  sourceSpaceId: string,
+  targetSpaceId: string,
+  nowMs: number,
+): readonly string[] {
+  const sourceScope = `space:${sourceSpaceId}`;
+  const targetScope = `space:${targetSpaceId}`;
+  const activeIds = tx
+    .select({ id: workingStateEntries.id })
+    .from(workingStateEntries)
+    .where(
+      and(
+        eq(workingStateEntries.scope, sourceScope),
+        eq(workingStateEntries.status, 'active'),
+      ),
+    )
+    .orderBy(asc(workingStateEntries.createdAtMs), asc(workingStateEntries.id))
+    .all()
+    .map((row) => row.id);
+  if (activeIds.length > 0) {
+    tx.update(workingStateEntries)
+      .set({
+        scope: targetScope,
+        updatedAtMs: nowMs,
+        updatedBy: 'system',
+      })
+      .where(
+        and(
+          eq(workingStateEntries.scope, sourceScope),
+          eq(workingStateEntries.status, 'active'),
+        ),
+      )
+      .run();
+  }
+  return activeIds;
+}
+
+export interface DevWorkingStateEntrySeed {
+  readonly id: string;
+  readonly kind: WorkingStateKind;
+  readonly scope: string;
+  readonly text: string;
+  readonly status: 'active' | 'superseded' | 'done';
+  readonly closeReason?: 'done' | 'answered' | 'withdrawn' | 'expired' | null;
+  readonly closedAtMs?: number | null;
+  readonly reviewHiddenAtMs?: number | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+
+/** Dev/test-only verification fixture: rewinds working-state timestamps without modifying text. */
+export function rewindDevWorkingStateTimestamps(db: BunnyDb, deltaMs: number): void {
+  db.update(workingStateEntries)
+    .set({
+      createdAtMs: sql`MAX(1, ${workingStateEntries.createdAtMs} - ${deltaMs})`,
+      updatedAtMs: sql`MAX(1, ${workingStateEntries.updatedAtMs} - ${deltaMs})`,
+      closedAtMs: sql`CASE WHEN ${workingStateEntries.closedAtMs} IS NOT NULL THEN MAX(1, ${workingStateEntries.closedAtMs} - ${deltaMs}) ELSE NULL END`,
+    })
+    .run();
+}
+
+/** Dev/test-only verification fixture: deletes specified working-state rows by ID. */
+export function deleteDevWorkingStateEntries(db: BunnyDb, ids: readonly string[]): void {
+  if (ids.length === 0) return;
+  db.delete(workingStateEntries)
+    .where(inArray(workingStateEntries.id, [...ids]))
+    .run();
+}
+
+/** Dev/test-only verification fixture: seeds synthetic working-state rows in non-prod test builds. */
+export function seedDevWorkingStateEntries(
+  db: BunnyDb,
+  seeds: readonly DevWorkingStateEntrySeed[],
+): void {
+  for (const item of seeds) {
+    db.insert(workingStateEntries)
+      .values({
+        id: item.id,
+        kind: item.kind,
+        scope: item.scope,
+        text: item.text,
+        status: item.status,
+        closeReason: item.closeReason ?? null,
+        closedAtMs: item.closedAtMs ?? null,
+        reviewHiddenAtMs: item.reviewHiddenAtMs ?? null,
+        author: 'user',
+        inferred: false,
+        updatedBy: 'user',
+        createdAtMs: item.createdAtMs,
+        updatedAtMs: item.updatedAtMs,
+      })
+      .onConflictDoUpdate({
+        target: workingStateEntries.id,
+        set: {
+          kind: item.kind,
+          scope: item.scope,
+          text: item.text,
+          status: item.status,
+          closeReason: item.closeReason ?? null,
+          closedAtMs: item.closedAtMs ?? null,
+          reviewHiddenAtMs: item.reviewHiddenAtMs ?? null,
+          updatedAtMs: item.updatedAtMs,
+        },
+      })
+      .run();
+  }
 }

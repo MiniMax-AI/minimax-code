@@ -1,8 +1,4 @@
-import {
-  defineRuntimeTool,
-  type AgentExtension,
-  type ModelContextAssemblyCtx,
-} from '@mavis/agent-runtime';
+import { defineRuntimeTool } from '@mavis/agent-runtime';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
 
@@ -249,30 +245,19 @@ type MiniAppInput = Static<typeof MiniAppActionInputSchema>;
 type MiniAppAction = MiniAppInput['action'];
 type MiniAppReportedAction = MiniAppAction | 'unknown';
 
-/** Creates the host extension only when a real Mini App lifecycle adapter is available. */
-export function createMiniAppControlExtension(lifecycle: MiniAppLifecycle): AgentExtension {
-  const tool = createMiniAppTool(lifecycle);
-  return {
-    id: 'miniapp-control',
-    description: 'Host-owned Mini App bootstrap and runtime lifecycle control.',
-    init(api) {
-      api.registerTool((context) => (exposesMiniAppControl(context) ? tool : null));
-    },
-  };
-}
-
 /**
  * The model-facing `miniapp` definition. Hosts without a Mini App runtime reuse
  * it for a refusal tool, so every surface lists the same name and schema.
  */
 export const MINIAPP_TOOL_DEFINITION = {
   name: 'miniapp',
+  loading: 'on_demand' as const,
   description:
     "Initialize, list, open, inspect, publish, restart, or stop a Mini App. Init scaffolds or binds the package root in the current Session workspace for authoring without publishing it. Open accepts an optional origin-relative path with a query string to select a page in the current Session's Mini App tab. Inspect returns the installed Mini App's source (official or local) and runtime state. Inspect reads the current or latest run and bounded Host diagnostics without starting the runtime; diagnostics are kept in Host memory and exclude business logs and raw stdout/stderr. Before editing an installed Mini App, inspect its source; official Plugin implementations do not support local editing or republishing. Use miniapp-creator for authoring and recovery guidance. Publish starts or replaces the runtime. Init is not required for a complete package directory. Restart restarts an installed runtime. Stop releases an installed runtime without deleting its Mini App package; use the Mini App Plugin's own Skills, MCP servers, and Connectors for business operations.",
   schema: MiniAppProviderInputSchema,
 } as const;
 
-function createMiniAppTool(lifecycle: MiniAppLifecycle) {
+export function createMiniAppTool(lifecycle: MiniAppLifecycle) {
   return defineRuntimeTool({
     ...MINIAPP_TOOL_DEFINITION,
     source: 'builtin',
@@ -498,15 +483,6 @@ function readMiniAppAction(input: unknown): MiniAppReportedAction {
   return typeof action === 'string' && (MINIAPP_ACTIONS as readonly string[]).includes(action)
     ? (action as MiniAppAction)
     : 'unknown';
-}
-
-/** Interactive turns get the `miniapp` control tool, except inside a session a Mini App started. */
-function exposesMiniAppControl(context: ModelContextAssemblyCtx): boolean {
-  // Such a session must not init / publish / open Mini Apps (including itself).
-  if (context.sessionOrigin?.miniApp) return false;
-  const config = readRecord(context.agentConfig);
-  const profile = readRecord(config.agent_profile);
-  return profile.surface === 'interactive';
 }
 
 function isKnownLifecycleError(error: unknown): error is {

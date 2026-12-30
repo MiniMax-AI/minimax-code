@@ -59,7 +59,7 @@ export function createServiceWorkspace(
 ): WorkspaceSystem {
   return initializeWorkspaceSystem({
     git: {
-      publishChanged: (payload) =>
+      publishChanged: (payload: any) =>
         writeGlobalEvent({ type: "workspace.git.changed", payload }),
     },
   });

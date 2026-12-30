@@ -60,6 +60,9 @@ function freezeState(input: CurrentEffectiveState): CurrentEffectiveState {
     unlinkAllowOnly: Object.freeze([...input.invocationPolicy.filesystem.unlinkAllowOnly]),
     denyRead: Object.freeze([...input.invocationPolicy.filesystem.denyRead]),
     denyWrite: Object.freeze([...input.invocationPolicy.filesystem.denyWrite]),
+    ...(input.invocationPolicy.filesystem.allowGitConfig !== undefined
+      ? { allowGitConfig: input.invocationPolicy.filesystem.allowGitConfig }
+      : {}),
   });
   return Object.freeze({
     effectiveGeneration: input.effectiveGeneration,
@@ -83,6 +86,9 @@ function freezeEffectivePolicy(input: SandboxEffectivePolicy): SandboxEffectiveP
       unlinkAllowOnly: Object.freeze([...input.filesystem.unlinkAllowOnly]),
       denyRead: Object.freeze([...input.filesystem.denyRead]),
       denyWrite: Object.freeze([...input.filesystem.denyWrite]),
+      ...(input.filesystem.allowGitConfig !== undefined
+        ? { allowGitConfig: input.filesystem.allowGitConfig }
+        : {}),
     }),
     network: Object.freeze({
       mode: input.network.mode,

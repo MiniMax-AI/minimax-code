@@ -27,6 +27,7 @@ import {
   type TuiCommand,
 } from '../../commands/catalog.js';
 import { resolveTuiComposerInputIntent } from '../../commands/input-intent.js';
+import { settleGoalLiveRunHint } from './goal-flow.js';
 import { formatTuiTerminalTitle } from '../../platform/terminal-title.js';
 import type { TuiProgramStatus } from '../../platform/terminal-program-status.js';
 import type { TuiPromptSuggestionStore } from '../../features/composer/prompt-suggestion.js';
@@ -71,12 +72,14 @@ export class TuiChromeFlow {
         readonly waiting: number;
       };
       readonly backgroundTaskCount?: () => number;
+      readonly notificationHandoffPending?: () => boolean;
       readonly attachmentCount: () => number;
       readonly expandedDraft: () => string;
       readonly inputCommands?: () => readonly TuiCommand[];
       readonly selectedModel: () => TuiModel | undefined;
       readonly selectedEffort?: () => string | undefined;
       readonly selectedAdvisor?: () => TuiAdvisor | undefined;
+      readonly advisorTimeoutMs?: () => number | undefined;
       readonly permissionMode: () => TuiPermissionModeSnapshot | undefined;
       readonly planMode?: () => TuiPlanModeSnapshot;
       /** Paired BTW side conversation, when one exists. */
@@ -162,15 +165,16 @@ export class TuiChromeFlow {
     if (this.options.isStopped()) return;
     const sessionId = snapshot.session?.sessionId;
     if (this.llmRetry && this.llmRetry.sessionId !== sessionId) this.llmRetry = undefined;
+    const noRunLive = !snapshot.cancelling && !snapshot.retiringTurnId && !this.options.liveRunId(snapshot);
     if (
-      !snapshot.cancelling &&
-      !snapshot.retiringTurnId &&
-      !this.options.liveRunId(snapshot) &&
+      noRunLive &&
       (this.transientHint === 'Stopping the current response. Your draft is preserved.' ||
         this.transientHint === 'Runtime is still stopping; your draft is preserved.')
     ) {
       this.setHint(undefined);
     }
+    const settledGoalHint = noRunLive ? settleGoalLiveRunHint(this.transientHint) : undefined;
+    if (settledGoalHint) this.transientHint = settledGoalHint;
     const currentLiveRunId = this.options.liveRunId(snapshot);
     const runtimeProjection = this.options.runProjection();
     const connection = this.options.connection();
@@ -211,6 +215,9 @@ export class TuiChromeFlow {
       selectedModel: this.options.selectedModel(),
       selectedEffort: this.options.selectedEffort?.(),
       selectedAdvisor: this.options.selectedAdvisor?.(),
+      ...(this.options.advisorTimeoutMs
+        ? { advisorTimeoutMs: this.options.advisorTimeoutMs() }
+        : {}),
       permissionMode: this.options.permissionMode(),
       planMode: this.options.planMode?.() ?? {
         displayMode: snapshot.session?.interactionMode === 'plan' ? 'plan' : 'default',
@@ -230,7 +237,9 @@ export class TuiChromeFlow {
       currentLiveRunId,
       runtimeStoppingRunId: runtimeProjection.stoppingRuntimeTurnId,
       runtimeQueuedCount,
-      runtimeQueueHandoffPending: runtimeProjection.queueHandoffPending,
+      runtimeQueueHandoffPending:
+        runtimeProjection.queueHandoffPending ||
+        (this.options.notificationHandoffPending?.() ?? false),
       interaction: agentInteraction,
       compacting: this.compacting,
       retrying: this.isLlmRetrying(),

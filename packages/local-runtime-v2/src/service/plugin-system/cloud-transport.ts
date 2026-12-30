@@ -1,6 +1,22 @@
 import { open } from 'node:fs/promises';
 
 import { getRuntimeRegion } from '@mavis/config';
+import {
+  ACCOUNT_ON_HOLD_CODE,
+  accountHoldDisplayEndAt,
+  accountOnHoldToolText,
+  isAccountOnHoldPayload,
+  readAccountHoldWindowFromPayload,
+} from '@mavis/agent-tools/desktop';
+
+import {
+  accountHoldOf,
+  accountHoldSenderOf,
+  type AccountHoldSender,
+  type LocalRuntimeAccountHold,
+} from '../account-hold/index.js';
+import type { LocalRuntimeAuthContext } from '../../infra/config/auth-context.js';
+import { resolveRuntimeApiLang } from '../../infra/config/locale.js';
 
 import { writeFileChunkFully } from './file-chunk-writer.js';
 import { PLUGIN_PACKAGE_V1_LIMITS } from './plugin/package/package-contract.js';
@@ -18,10 +34,44 @@ const YY_SUFFIX = 'ooui';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
 
-interface PluginSystemCloudAuthContext {
+interface PluginSystemCloudAuthContext extends LocalRuntimeAuthContext {
   readonly accessToken?: string;
   readonly realUserID?: string;
   readonly loginEpoch?: string;
+}
+
+const CLOUD_API_BASE = '/minimax-cloud/api/v1';
+const MARKETPLACE_PLUGINS_PATH = `${CLOUD_API_BASE}/marketplace/plugins`;
+const PLUGIN_ACTION_SEGMENTS = 2;
+
+/**
+ * The six request classes the server intercepts for an account on hold:
+ * install / enable / disable / uninstall (`POST …/plugins/:name/:action`),
+ * download authorization, and the Connector tool call. Every marketplace and
+ * installed-state route is a GET and stays untouched.
+ *
+ * This list mirrors the server's interception table in archon_biz
+ * `internal/middleware/account_hold_routes.go`, which rejects write methods by default and
+ * only lets through an explicit allowlist. That allowlist contains none of the Plugin POSTs
+ * and none of `connectors/tools/call` (it only carries `connectors/connected-tools/list`, a
+ * read-semantics POST), so all six are rejected server-side. Read methods are let through
+ * there, which is why `GET …/plugins/full-state` passes both locally and on the server.
+ *
+ * The local list must stay a subset of the server's: blocking something the server would
+ * allow takes a capability away with no server round trip to correct it. Missing an entry
+ * only means the request is sent and refused there, which passive reporting picks up.
+ */
+function isAccountHoldBlockedPluginRequest(method: string, path: string): boolean {
+  if (method !== 'POST') return false;
+  const route = (path.split('?', 1)[0] ?? path).replace(/\/+$/u, '');
+  if (route === `${CLOUD_API_BASE}/connectors/tools/call`) return true;
+  const prefix = `${CLOUD_API_BASE}/plugins/`;
+  if (!route.startsWith(prefix)) return false;
+  const segments = route.slice(prefix.length).split('/');
+  if (segments.length === PLUGIN_ACTION_SEGMENTS && segments[0] && segments[1]) return true;
+  return (
+    segments.length === 4 && segments[1] === 'versions' && segments[3] === 'download-authorization'
+  );
 }
 
 export interface PluginSystemCloudTransportOptions {
@@ -40,6 +90,12 @@ export interface PluginSystemCloudTransportOptions {
   readonly nowMs?: () => number;
   readonly timeoutMs?: number;
   readonly downloadTimeoutMs?: number;
+  /**
+   * Passive account-hold reporting: handed the raw body of every answer so the
+   * account-hold service can recognise a rejection. Absent leaves today's
+   * behaviour unchanged.
+   */
+  readonly accountHoldReporter?: (body: unknown, sender?: AccountHoldSender) => void;
 }
 
 export interface PluginSystemCloudRequest {
@@ -55,6 +111,37 @@ export interface PluginSystemCloudRequest {
   readonly timeoutMs?: number;
 }
 
+/** 封控期不发会改云端状态或调 Connector 的请求；市场读接口照常。 */
+/** POST 才带 body；带上调用者的 user_id 供服务端识别。 */
+function buildRequestBody(
+  request: PluginSystemCloudRequest,
+  auth: { realUserID?: string } | undefined,
+): Record<string, unknown> | undefined {
+  if (request.method !== 'POST') return undefined;
+  return {
+    ...(request.body ?? {}),
+    ...(auth ? { common_param: { user_id: auth.realUserID } } : {}),
+  };
+}
+
+function assertNotOnHold(
+  request: PluginSystemCloudRequest,
+  authContext: ReturnType<typeof resolveAuthContext>,
+): void {
+  const hold = accountHoldOf(authContext);
+  if (hold && isAccountHoldBlockedPluginRequest(request.method, request.path)) {
+    throw accountOnHoldTransportError(hold);
+  }
+}
+
+/** 失败响应的包体只用来认 40321；读不出来就当没有。 */
+async function readTextQuietly(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch {
+    return '';
+  }
+}
 export class PluginSystemCloudTransportError extends Error {
   constructor(
     readonly code: string,
@@ -97,6 +184,9 @@ export class PluginSystemCloudTransport {
 
   async request(request: PluginSystemCloudRequest): Promise<unknown> {
     const rawAuthContext = resolveAuthContext(request, this.options.authContextGetter);
+    assertNotOnHold(request, rawAuthContext);
+    // 这次请求带的登录态：被动上报按它判断归属，切换账号后迟到的拒绝不会记到新账号上。
+    const sender = accountHoldSenderOf(rawAuthContext);
     const loginEpoch = rawAuthContext?.loginEpoch;
     const auth = readAuth(rawAuthContext, request.auth);
     const dispatchOnce = async (
@@ -107,17 +197,15 @@ export class PluginSystemCloudTransport {
       const route = buildRoute(request.path, request.query);
       const publicParams = buildPublicParams({
         now,
+        marketplace:
+          request.method === 'GET' &&
+          (request.path === MARKETPLACE_PLUGINS_PATH ||
+            request.path.startsWith(`${MARKETPLACE_PLUGINS_PATH}/`)),
         appVersion: this.appVersionOf(),
         userId: currentAuth?.realUserID,
       });
       const signedPath = appendQuery(route, publicParams);
-      const body =
-        request.method === 'POST'
-          ? {
-              ...(request.body ?? {}),
-              ...(currentAuth ? { common_param: { user_id: currentAuth.realUserID } } : {}),
-            }
-          : undefined;
+      const body = buildRequestBody(request, currentAuth);
       const bodyText = body ? JSON.stringify(body) : '';
       const signal = composeSignal(request.signal, request.timeoutMs ?? this.timeoutMs);
       const responsePromise = this.options.fetchImpl(joinUrl(this.options.baseUrl, signedPath), {
@@ -148,6 +236,7 @@ export class PluginSystemCloudTransport {
       throw transportFailure(error);
     }
     if (!response.ok) {
+      await this.refuseServerHold(response, sender);
       throw new PluginSystemCloudTransportError(
         'HTTP_ERROR',
         `Plugin Cloud request failed with HTTP ${response.status}`,
@@ -163,6 +252,9 @@ export class PluginSystemCloudTransport {
         'Plugin System Cloud response is not JSON',
       );
     }
+    this.reportAccountHold(payload, sender);
+    const holdError = serverAccountHoldError(payload);
+    if (holdError) throw holdError;
     assertBusinessSuccess(payload);
     return payload;
   }
@@ -186,6 +278,23 @@ export class PluginSystemCloudTransport {
     if (currentContext?.loginEpoch !== loginEpoch) return undefined;
     const currentAuth = readAuth(currentContext, request.auth);
     return currentAuth?.accessToken === previousAuth.accessToken ? undefined : currentAuth;
+  }
+
+  /**
+   * 非 2xx 响应：先被动上报，再看是不是服务端兜底的 40321。
+   * 本地标记过期时请求已经发出去了，这里不认出来，出口就会退化成通用错误。
+   */
+  private async refuseServerHold(response: Response, sender: AccountHoldSender): Promise<void> {
+    // 非 2xx 的响应文本只解析一次：上报和出口映射读同一份结果。
+    const payload = parseJsonQuietly(await readTextQuietly(response));
+    // 解析不出来（例如代理错误页）就不是一次封控应答，不上报。
+    if (payload !== undefined) this.reportAccountHold(payload, sender);
+    const holdError = serverAccountHoldError(payload);
+    if (holdError) throw holdError;
+  }
+
+  private reportAccountHold(payload: unknown, sender: AccountHoldSender): void {
+    this.options.accountHoldReporter?.(payload, sender);
   }
 
   /**
@@ -223,6 +332,38 @@ export class PluginSystemCloudTransport {
   }
 }
 
+/**
+ * 服务端回的 40321 兜底：本地标记过期时请求已经发出去了。
+ *
+ * 识别规则只有一份：`isAccountOnHoldPayload`。服务端产生封控拒绝的只有 biz-gateway 和
+ * archon_biz 两处中间件，两处都同时写顶层 `errorCode: 40321` 和 `account_hold` 对象；
+ * HTTP 200 的形态另带 `base_resp`，它的 `status_code` 是 1400011471 而不是 40321。
+ * 文案用服务端给的结束时间，读不到就退回不带结束时间的固定说明。
+ */
+function serverAccountHoldError(payload: unknown): PluginSystemCloudTransportError | undefined {
+  if (!isAccountOnHoldPayload(payload)) return undefined;
+  const endAt = readAccountHoldWindowFromPayload(payload)?.endAt;
+  return new PluginSystemCloudTransportError(ACCOUNT_ON_HOLD_CODE, accountOnHoldToolText(endAt));
+}
+
+function parseJsonQuietly(text: string): unknown {
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function accountOnHoldTransportError(
+  hold: LocalRuntimeAccountHold,
+): PluginSystemCloudTransportError {
+  return new PluginSystemCloudTransportError(
+    ACCOUNT_ON_HOLD_CODE,
+    accountOnHoldToolText(accountHoldDisplayEndAt(hold)),
+  );
+}
+
 function resolveAuthContext(
   request: PluginSystemCloudRequest,
   getter: () => PluginSystemCloudAuthContext | undefined,
@@ -232,10 +373,15 @@ function resolveAuthContext(
 
 function buildPublicParams(input: {
   now: number;
+  marketplace: boolean;
   appVersion?: string;
   userId?: string;
 }): Record<string, string | number> {
   const region = getRuntimeRegion();
+  const lang = resolveRuntimeApiLang(region);
+  // Marketplace tags prefer sys_language when zh and en disagree. Other APIs keep their legacy default.
+  const defaultSysLanguage = region === 'en' ? 'en' : 'zh';
+  const sysLanguage = input.marketplace ? lang : defaultSysLanguage;
   return {
     device_platform: 'web',
     biz_id: 3,
@@ -243,8 +389,8 @@ function buildPublicParams(input: {
     version_code: '22201',
     unix: input.now,
     timezone_offset: new Date(input.now).getTimezoneOffset() * -60,
-    sys_language: region === 'en' ? 'en' : 'zh',
-    lang: region === 'en' ? 'en' : 'zh',
+    sys_language: sysLanguage,
+    lang,
     device_id: 0,
     ...(input.userId ? { user_id: input.userId } : {}),
     client: 'desktop',

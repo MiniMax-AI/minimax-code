@@ -1,10 +1,18 @@
 import type { AppDb } from '../../../infra/db/client.js';
 import { sessions } from '../../../infra/db/schema/sessions.js';
-import { asc, desc, inArray, eq } from 'drizzle-orm';
-import { isBunnyAgentName } from '@mavis/shared/agent-avatar';
+import { and, asc, desc, inArray, eq } from 'drizzle-orm';
+import { BUNNY_AGENT_NAME, isBunnyAgentName } from '@mavis/shared/agent-avatar';
 import type { BunnyDb, BunnyTx } from '../../../infra/db/bunny-store.js';
-import { bunnyTaskTelemetry } from '../../../infra/db/schema/bunny-store.js';
-import type { AssignmentTaskHistoryWrite } from '../../session-system/index.js';
+import {
+  bunnyAssignmentTaskEvents,
+  bunnyAssignmentTasks,
+  bunnyTaskTelemetry,
+} from '../../../infra/db/schema/bunny-store.js';
+import {
+  ASSIGNMENT_DISPATCH_TRIGGERS,
+  ASSIGNMENT_EXEC_LOCATIONS,
+  type AssignmentTaskHistoryWrite,
+} from '../../session-system/index.js';
 import {
   incrementMetric,
   type MetricsClient,
@@ -13,29 +21,58 @@ import { bunnyTaskHistoryMetrics } from './assignment-metrics.js';
 
 type Row = typeof bunnyTaskTelemetry.$inferInsert;
 const CLOSE_STATES = new Set(['completed', 'cancelled', 'taken_over']);
-const REASONS = new Set(['review_passed', 'user_marked', 'cancelled', 'error']);
+const REASONS = new Set(['review_passed', 'user_marked', 'cancelled', 'error', 'taken_over', 'stalled']);
+const TRIGGERS = new Set<string>(ASSIGNMENT_DISPATCH_TRIGGERS.filter((t) => t !== 'unknown'));
+const EXEC_LOCATIONS = new Set<string>(ASSIGNMENT_EXEC_LOCATIONS);
+
+function openedTaskParams(p: Readonly<Record<string, unknown>>): Record<string, string> {
+  const params: Record<string, string> = {};
+  if (typeof p.trigger === 'string' && TRIGGERS.has(p.trigger)) params.trigger = p.trigger;
+  if (typeof p.execLocation === 'string' && EXEC_LOCATIONS.has(p.execLocation))
+    params.exec_location = p.execLocation;
+  if (typeof p.spaceId === 'string' && p.spaceId.trim()) params.space_id = p.spaceId.trim();
+  if (typeof p.dispatchTurnId === 'string' && p.dispatchTurnId.trim())
+    params.dispatch_turn_id = p.dispatchTurnId.trim();
+  return params;
+}
+
+const EVENT_NAME_BY_FACT_TYPE: Readonly<Record<string, string>> = {
+  'task.opened': 'bunny_task_create',
+  'task.closed': 'bunny_task_close',
+  'task.reopened': 'bunny_task_reopen',
+};
+
+function reopenedTaskParams(p: Readonly<Record<string, unknown>>): Record<string, string> {
+  return typeof p.turnId === 'string' && p.turnId.trim() ? { turn_id: p.turnId.trim() } : {};
+}
+
+function extraFactParams(
+  type: string,
+  payload: Readonly<Record<string, unknown>>,
+): Record<string, string> | undefined {
+  if (type === 'task.opened') return openedTaskParams(payload);
+  if (type === 'task.closed') return closedTaskParams(payload);
+  return reopenedTaskParams(payload);
+}
 
 /** Original persisted history identity and time; never renderer state or replay time. */
 function taskTelemetryRow(fact: AssignmentTaskHistoryWrite): Row | undefined {
-  if (!isBunnyAgentName(fact.assignerAgentName)) return;
-  if (fact.type !== 'task.opened' && fact.type !== 'task.closed') return;
-  const params: Record<string, string> = {
-    task_session_id: fact.sessionId,
-    assigner_session_id: fact.assignerSessionId,
-    assigner_agent_name: fact.assignerAgentName,
-  };
-  if (fact.type === 'task.closed') {
-    const close = closedTaskParams(fact.payload);
-    if (!close) return;
-    Object.assign(params, close);
-  }
+  const eventName = EVENT_NAME_BY_FACT_TYPE[fact.type];
+  if (!eventName || !isBunnyAgentName(fact.assignerAgentName)) return;
+  const extra = extraFactParams(fact.type, fact.payload);
+  if (!extra) return;
   return {
     eventId: `${fact.taskId}:${fact.type}:${fact.seq}:${fact.createdAtMs}`,
-    event: fact.type === 'task.opened' ? 'bunny_task_create' : 'bunny_task_close',
+    event: eventName,
     sessionId: fact.sessionId,
     seq: fact.seq,
     occurredAtMs: fact.createdAtMs,
-    params,
+    params: {
+      task_session_id: fact.sessionId,
+      assigner_session_id: fact.assignerSessionId,
+      assigner_agent_name: fact.assignerAgentName,
+      ...extra,
+    },
   };
 }
 
@@ -52,12 +89,35 @@ function closedTaskParams(
     user_turns: 'userTurns',
     user_message_count: 'userMessages',
     duration_ms: 'durationMs',
+    total_tokens: 'totalTokens',
+    token_delta: 'tokenDelta',
+    net_token_delta: 'netTokenDelta',
   })) {
     if (typeof p[key] === 'number' && Number.isFinite(p[key]) && p[key] >= 0)
       params[field] = String(p[key]);
   }
   if (typeof p.userTookOver === 'boolean') params.user_took_over = String(p.userTookOver);
   return params;
+}
+
+function resolveFirstBunnyTaskId(tx: BunnyTx): string | undefined {
+  const row = tx
+    .select({ taskId: bunnyAssignmentTaskEvents.taskId })
+    .from(bunnyAssignmentTaskEvents)
+    .innerJoin(
+      bunnyAssignmentTasks,
+      eq(bunnyAssignmentTasks.taskId, bunnyAssignmentTaskEvents.taskId),
+    )
+    .where(
+      and(
+        eq(bunnyAssignmentTaskEvents.type, 'task.opened'),
+        eq(bunnyAssignmentTasks.assignerAgentName, BUNNY_AGENT_NAME),
+      ),
+    )
+    .orderBy(asc(bunnyAssignmentTaskEvents.createdAtMs), asc(bunnyAssignmentTaskEvents.seq))
+    .limit(1)
+    .get();
+  return row?.taskId;
 }
 
 /** Same transaction as the task history. Failed analytics must not fail the task mutation. */
@@ -71,16 +131,27 @@ export function bunnyTaskHistoryObserver(
     count(tx, events);
     if (ownerKind !== 'electron') return;
     try {
-      const rows = events.flatMap((event) => taskTelemetryRow(event) ?? []);
+      const rows = events.flatMap((event) => {
+        const row = taskTelemetryRow(event);
+        return row ? [{ row, taskId: event.taskId }] : [];
+      });
       if (!rows.length) return;
-      for (const row of rows)
+      const firstBunnyTaskId = resolveFirstBunnyTaskId(tx);
+      for (const { row, taskId } of rows) {
+        if (firstBunnyTaskId) {
+          row.params.is_first_task = String(taskId === firstBunnyTaskId);
+        }
         row.params.agent_name =
           sessionDb
             ?.select({ name: sessions.agentName })
             .from(sessions)
             .where(eq(sessions.sessionId, row.sessionId))
             .get()?.name ?? 'default';
-      tx.insert(bunnyTaskTelemetry).values(rows).onConflictDoNothing().run();
+      }
+      tx.insert(bunnyTaskTelemetry)
+        .values(rows.map(({ row }) => row))
+        .onConflictDoNothing()
+        .run();
       const overflow = tx
         .select({ id: bunnyTaskTelemetry.eventId })
         .from(bunnyTaskTelemetry)

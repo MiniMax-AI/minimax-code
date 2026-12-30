@@ -63,9 +63,13 @@ export interface AgentHostTurnPluginAgent {
   readonly pluginRoot: string;
   readonly description: string;
   readonly displayName?: string;
+  readonly pluginIconUrl?: string;
+  readonly pluginDarkIconUrl?: string;
   /** Unsubstituted Markdown body. */
   readonly systemPrompt: string;
   readonly model?: string;
+  /** Follow tier; mutually exclusive with `model`. Absent = Auto. */
+  readonly modelMode?: 'follow';
   readonly effort?: string;
   readonly tools?: readonly string[];
   readonly disallowedTools?: readonly string[];
@@ -150,6 +154,8 @@ export interface AgentHostTurnRuntimeToolBinding {
 
 /** Immutable Plugin/App/MCP projection captured for exactly one v2 execution. */
 export interface AgentHostTurnCapabilityView {
+  /** A channel or cron turn addressed to a local main conversation can edit its document in the background. */
+  readonly canvasDocumentOnly?: boolean;
   readonly revision: string;
   readonly plugins: readonly AgentHostTurnPluginCapability[];
   readonly skills: readonly AgentHostTurnSkillCapability[];
@@ -197,13 +203,18 @@ interface InFlightTurn {
  * publish atomically for subsequently admitted turns.
  */
 export class AgentHostTurnCapabilityLifecycle {
+  private excludedPlugins?: (sessionId: string) => Promise<readonly string[]>;
   private provider: AgentHostTurnCapabilityProvider | undefined;
   private publicationGate: PublicationGate | undefined;
   private readonly inFlight = new Map<object, InFlightTurn>();
 
-  attach(provider: AgentHostTurnCapabilityProvider): AgentHostTurnPublicationPort {
+  attach(
+    provider: AgentHostTurnCapabilityProvider,
+    excludedPlugins?: (sessionId: string) => Promise<readonly string[]>,
+  ): AgentHostTurnPublicationPort {
     if (this.provider) throw new Error('AgentHost turn capability provider is already attached');
     this.provider = provider;
+    if (excludedPlugins) this.excludedPlugins = excludedPlugins;
     const activeTurnCount = () => this.inFlight.size;
     return {
       get activeTurnCount() {
@@ -224,13 +235,17 @@ export class AgentHostTurnCapabilityLifecycle {
       (turn) => turn.sessionId === input.sessionId,
     );
     if (provider) await provider.waitUntilReady({ allowPendingPublication });
+    const excluded =
+      provider && input.captureCapabilities !== false && this.excludedPlugins
+        ? await this.excludedPlugins(input.sessionId)
+        : [];
     await this.waitForPublication();
 
     // No await below this point: capture + registration is one JS critical section.
     input.beforeCapabilityCapture?.();
     const capabilities =
       provider && input.captureCapabilities !== false
-        ? provider.captureTurnCapabilities({ sessionId: input.sessionId })
+        ? omitPlugins(provider.captureTurnCapabilities({ sessionId: input.sessionId }), excluded)
         : undefined;
     if (capabilities) provider?.retainTurnCapabilities?.(capabilities);
     const token = {};
@@ -308,4 +323,26 @@ function createDeferredSignal(): { readonly promise: Promise<void>; readonly res
     resolve = accept;
   });
   return { promise, resolve };
+}
+
+function omitPlugins(
+  view: AgentHostTurnCapabilityView,
+  names: readonly string[],
+): AgentHostTurnCapabilityView {
+  if (!names.length || !view.plugins.some((plugin) => names.includes(plugin.name))) return view;
+  const keep = (entry: { readonly pluginName?: string }) =>
+    !entry.pluginName || !names.includes(entry.pluginName);
+  const removed = new Set(
+    view.runtimeToolBindings.filter((binding) => !keep(binding)).map((binding) => binding.tool),
+  );
+  return Object.freeze({
+    ...view,
+    plugins: Object.freeze(view.plugins.filter((plugin) => !names.includes(plugin.name))),
+    skills: Object.freeze(view.skills.filter(keep)),
+    runtimeTools: Object.freeze(view.runtimeTools.filter((tool) => !removed.has(tool))),
+    runtimeToolBindings: Object.freeze(view.runtimeToolBindings.filter(keep)),
+    hostBindings: Object.freeze((view.hostBindings ?? []).filter(keep)),
+    hooks: Object.freeze((view.hooks ?? []).filter(keep)),
+    agents: Object.freeze((view.agents ?? []).filter(keep)),
+  });
 }

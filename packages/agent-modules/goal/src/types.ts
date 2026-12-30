@@ -156,7 +156,7 @@ export type ThreadGoalKickoffState = 'pending' | 'enqueued' | 'consumed';
  */
 export interface ThreadGoalAttachment {
   /** `folder` only for an asset library folder (`driveNodeId` set, empty `filePath`). */
-  readonly type: 'file' | 'image';
+  readonly type: 'file' | 'image' | 'folder';
   readonly filePath: string;
   readonly fileName: string;
   readonly mimeType: string;
@@ -406,7 +406,7 @@ export interface ThreadGoalState {
    * is a durable schedule: the process re-reads it after a restart and
    * compensates for a recovery time that elapsed while it was offline.
    */
-  readonly usageRecoveryAtMs?: number | null;
+  readonly usageRecoveryAtMs: number | null;
   /**
    * Request accounting of a local Goal (`accountingVersion` 2): the durable
    * ledger of Goal main-execution LLM requests. Absent for states not read

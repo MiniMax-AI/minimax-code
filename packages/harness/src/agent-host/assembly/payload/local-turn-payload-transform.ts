@@ -1,7 +1,11 @@
 import { Buffer } from 'node:buffer';
 
 import { isDefaultThinkingModelId, type Api, type Model } from '@earendil-works/pi-ai';
-import type { LLMModelConfig } from '@mavis/agent-core/pi-turn-runner';
+import {
+  createRequestBodyTooLargeError,
+  isFetchAdmittedRequestPayload,
+  type LLMModelConfig,
+} from '@mavis/agent-core/pi-turn-runner';
 import { ThinkingLevel, ThinkingMode } from '@mavis/protocol';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 
@@ -17,6 +21,7 @@ import { resolveGatewayFileUploadEndpoint } from './file-api-endpoint.js';
 import { readTrustedAgentCoordination } from '../local-turn-tool-catalog-source.js';
 import {
   buildMessagesFileApiPatcher,
+  DEFAULT_FILE_API_TTL_SEC,
   type FileApiUploadStore,
   type FileApiUploadStoreSource,
   type MessagesFileApiPatcherLogger,
@@ -24,7 +29,6 @@ import {
 
 const OPENPLATFORM_THINKING_VARIANTS_CAPABILITY = 'openplatform_thinking_variants';
 const DEFAULT_FILE_API_REF_SCHEME = 'mm_file://';
-const DEFAULT_FILE_API_TTL_SEC = 43_200;
 
 export interface LocalTurnPayloadTransformOptions {
   /** Effective client byte budget; enforced after all payload transformations. */
@@ -331,22 +335,19 @@ async function patchMessagesPayload(
   return videoChanged || fileApiChanged || thinkingChanged;
 }
 
-/** The estimate used to trigger compaction is not the final request body. */
+/**
+ * The estimate used to trigger compaction is not the final request body.
+ * When `withStreamSimpleBodyAdmission` guards the outbound `fetch`, byte admission
+ * runs once on the SDK-serialized `init.body` and skips this pre-SDK `JSON.stringify`;
+ * direct `onPayload` callers and non-`fetch` transports keep this fallback gate.
+ */
 function assertRequestBodyFits(payload: Record<string, unknown>, limit: number | undefined): void {
-  if (limit === undefined) return;
+  if (limit === undefined || isFetchAdmittedRequestPayload(payload)) return;
   const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
   if (bytes <= limit) return;
   // `request_too_large` lets Pi's isContextOverflow recognise the local gate
   // like the provider rejection it pre-empts.
-  throw Object.assign(
-    new Error(
-      `Request body too large (request_too_large): ${bytes} bytes exceeds client limit ${limit} bytes.`,
-    ),
-    {
-      code: 'REQUEST_BODY_TOO_LARGE',
-      retryable: false,
-    },
-  );
+  throw createRequestBodyTooLargeError(bytes, limit);
 }
 
 function patchOutputFormatPayload(

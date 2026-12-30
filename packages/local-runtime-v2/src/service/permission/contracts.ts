@@ -1,5 +1,7 @@
+import { ACCOUNT_ON_HOLD_CODE } from '@mavis/agent-tools/desktop';
 import type { AgentMessageProtocol } from '@mavis/agent-core/protocol/agent-message';
 import type { RuntimeConversation } from '@mavis/conversation-contract';
+import type { LocalRuntimeRoutingContext } from '../../infra/config/routing-headers.js';
 import type { LocalRuntimeConfig } from '../../infra/config/types.js';
 import type { LocalRuntimeAuthContext } from '../model-system/index.js';
 import type { MetricsClient } from '../../infra/logging/metrics.js';
@@ -17,12 +19,15 @@ import type {
   ToolDenialSource,
 } from '@mavis/permission';
 import type { LocalSessionRecord } from '../../infra/conversation/session-record.js';
+import type { AccountHoldSender } from '../account-hold/index.js';
 
 export interface LocalPermissionCheckResult {
   behavior: PermissionBehavior;
   reason: string;
   /** 仅普通兜底审批允许 Hook 代用户回答；显式 ask 与安全审批不设置此标记。 */
   hookAutoApprovalEligible?: boolean;
+  /** 受保护运行时凭据写入等不可被「始终允许」静默放行的强制真人确认。 */
+  protectedRootAsk?: boolean;
   requestId?: string;
   ruleContents?: string[];
   ruleMatchers?: PermissionDecision['ruleMatchers'];
@@ -84,12 +89,28 @@ export interface LocalPermissionMessageSource {
   ): Promise<AgentMessageProtocol[]>;
 }
 
+/**
+ * 封控期不能切到智能授权。和 `PERMISSION_MODE_INVALID` 并列的本机接口错误码。
+ *
+ * 值的唯一来源是 `packages/agent-tools` 的 `ACCOUNT_ON_HOLD_CODE`：改码值时漏掉任何一处，
+ * 客户端就认不出封控拒绝，退回通用错误。
+ */
+export const ACCOUNT_ON_HOLD_PERMISSION_MODE_CODE = ACCOUNT_ON_HOLD_CODE;
+
+/** 给用户看的英文文案；TUI 和界面都显示这一句。 */
+export const ACCOUNT_ON_HOLD_PERMISSION_MODE_MESSAGE =
+  'Your account is on hold. Auto permission mode is unavailable during the hold.';
+
 export interface LocalPermissionServiceDeps {
   /** Explicit host startup policy; never read from permission request input. */
   skipWindowsHardSafetyChecks?: boolean;
   pluginHookPermissionStore?: LocalPluginHookPermissionCapability;
   configGetter: () => LocalRuntimeConfig;
   authContextGetter?: () => LocalRuntimeAuthContext | undefined;
+  /** 托管后端泳道；permission/check 这类托管请求按它带泳道头。 */
+  routingContextGetter?: () => LocalRuntimeRoutingContext | undefined;
+  /** 平台响应包体的被动封控上报；permission/check 被 40321 拒绝时本地记下起止时间。 */
+  accountHoldReporter?: (body: unknown, sender?: AccountHoldSender) => void;
   ruleStore: LocalPermissionRuleStore;
   getSessionById: (sessionId: string) => Promise<LocalSessionRecord | undefined>;
   getLocalAgent: (agentName: string) => Promise<{ defaultWorkspaceDir?: string } | undefined>;
@@ -97,6 +118,7 @@ export interface LocalPermissionServiceDeps {
   configUpdater: (body: Record<string, unknown>) => Promise<unknown>;
   /** Explicit shell family from the host executor; never inferred from command text. */
   shellFamily?: ShellFamily;
+  isShuttingDown?: () => boolean;
   metricsClient?: MetricsClient;
 }
 
@@ -109,6 +131,8 @@ export interface LocalPermissionService {
     effectivePolicyOwner?: 'engine' | 'core',
     resolvedPluginContext?: LocalPluginHookEffectivePermissions,
   ): Promise<LocalPermissionCheckResult>;
+  /** Resolves the session or agent workspace directory used to anchor relative write paths. */
+  resolveWorkingDirectory?(sessionId?: string, agentName?: string): Promise<string>;
   /** Host 绑定 Session 执行 Shell 的解析器；仅 Bash 权限决策读取。 */
   bindShellResolver(
     resolve: (sessionId: string) => Promise<'posix' | 'powershell' | undefined>,
@@ -127,6 +151,10 @@ export interface LocalPermissionHostHandle {
   pluginHookPermissionStore?: LocalPluginHookPermissionCapability;
   configGetter: () => LocalRuntimeConfig;
   authContextGetter?: () => LocalRuntimeAuthContext | undefined;
+  /** 托管后端泳道；permission/check 这类托管请求按它带泳道头。 */
+  routingContextGetter?: () => LocalRuntimeRoutingContext | undefined;
+  /** 平台响应包体的被动封控上报；permission/check 被 40321 拒绝时本地记下起止时间。 */
+  accountHoldReporter?: (body: unknown, sender?: AccountHoldSender) => void;
   permissionRules: LocalPermissionRuleStore;
   getSessionById: (sessionId: string) => Promise<LocalSessionRecord | undefined>;
   agentRoutes: {
@@ -136,5 +164,6 @@ export interface LocalPermissionHostHandle {
   messageStore?: LocalPermissionMessageSource;
   configUpdater: (body: Record<string, unknown>) => Promise<unknown>;
   shellFamily?: ShellFamily;
+  isShuttingDown?: () => boolean;
   metricsClient?: MetricsClient;
 }

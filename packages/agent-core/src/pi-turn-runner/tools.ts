@@ -14,8 +14,14 @@ import {
 } from '@earendil-works/pi-coding-agent/tools';
 import { createBashEnvSpawnHook, resolveBashEnvPolicy } from '../bash-subprocess-env.js';
 import type { TSchema } from '@sinclair/typebox';
-import { isTurnTerminatingToolResultDetails } from '../tools/turn-termination.js';
 import {
+  isTurnStoppingToolResultDetails,
+  isTurnTerminatingToolResultDetails,
+  isWaitingForUserToolResultDetails,
+} from '../tools/turn-termination.js';
+import {
+  markToolErrorKind,
+  readToolErrorKind,
   readToolRejectionReason,
   toolResultIsError,
   type ToolRejectionReason,
@@ -25,7 +31,11 @@ import type { RuntimeTool, ToolExecutionContext, ToolResult } from '../tools/ind
 import type { RuntimeToolSource } from '../tools/types.js';
 import type { turnState } from './turn.js';
 
-type SourcedAgentTool = AgentTool & { source?: RuntimeToolSource };
+type SourcedAgentTool = AgentTool & {
+  source?: RuntimeToolSource;
+  /** RuntimeTool.answersWithoutRunning: readable by Host hooks, inert to Pi. */
+  answersWithoutRunning?: true;
+};
 type ToolCallContextWithSource<TContext extends { toolCall: { name: string } }> = TContext & {
   toolCall: TContext['toolCall'] & { source?: RuntimeToolSource };
 };
@@ -195,6 +205,7 @@ export function newRuntimeTool<TCtx extends ToolExecutionContext>(
       : {}),
     executionMode: b.def.executionMode ?? 'sequential',
     ...(b.source !== undefined ? { source: b.source } : {}),
+    ...(b.answersWithoutRunning === true ? { answersWithoutRunning: true as const } : {}),
     async execute(
       toolCallId,
       params,
@@ -230,12 +241,14 @@ export function newRuntimeTool<TCtx extends ToolExecutionContext>(
       const rejection = readToolRejectionReason(result);
       if (rejection) onToolRejected?.(toolCallId, rejection);
       observer?.onResult(result);
+      const explicitErrorKind = readToolErrorKind(result);
       // `programmatic` is intentionally dropped here: model calls never carry it.
-      return {
+      const adapted: AgentToolResult<Record<string, unknown>> = {
         content: result.content as AgentToolResult<Record<string, unknown>>['content'],
         details: toolResultDetails(result.details, result.isError),
         ...(result.terminate !== undefined ? { terminate: result.terminate } : {}),
       };
+      return explicitErrorKind ? markToolErrorKind(adapted, explicitErrorKind) : adapted;
     },
   };
   return tool;
@@ -320,10 +333,13 @@ function toolResultErrorPatch(context: AfterToolCallContext): AfterToolCallResul
 }
 
 function isPtcOuterTermination(turn: turnState, context: AfterToolCallContext): boolean {
+  const details = context.result.details;
+  const stopsForUser =
+    isTurnStoppingToolResultDetails(details) && isWaitingForUserToolResultDetails(details);
   if (
     context.toolCall.name !== 'run_code' ||
     turn.input.toolConfig.ptcTools === undefined ||
-    !isTurnTerminatingToolResultDetails(context.result.details)
+    (!isTurnTerminatingToolResultDetails(details) && !stopsForUser)
   ) {
     return false;
   }

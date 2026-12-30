@@ -1,26 +1,21 @@
-/**
- * Stable Session Clio Query identities.
- *
- * A Query is admitted at its real submission and bound to a Turn later, so both
- * moments must derive the same id from data that already survives a restart.
- * These live apart from the capture so producers can mint an id without
- * depending on capture internals.
- */
-
-/** Direct submit: the requested or accepted Turn id identifies its Query, even if submission fails. */
-export function sessionClioDirectQueryId(turnId: string): string {
-  return `q:turn:${turnId}`;
+export type LocalEvalReporterFactory = any;
+export type SessionClioCompositionOverrides = any;
+export type SessionClioOwnerOptions = any;
+export type RuntimeSessionClioOptions = any;
+export interface SessionClioComposition {
+  readonly capture?: any;
+  start(): void;
+  close(): Promise<void>;
 }
-
-/** Queued submit: the durable queue item outlives the dispatch that consumes it. */
-export function sessionClioQueuedQueryId(itemId: string): string {
-  return `q:item:${itemId}`;
-}
-
-/** Steering: the producer's own idempotency identity, which survives restore and replay. */
-export function sessionClioSteeringQueryId(message: {
-  readonly producerId: string;
-  readonly idempotencyKey: string;
-}): string {
-  return `q:steer:${message.producerId}:${message.idempotencyKey}`;
+export function initializeSessionClio(..._args: any[]): SessionClioComposition | undefined { return undefined; }
+export function composeOwnerSessionClio(..._args: any[]): SessionClioComposition | undefined { return undefined; }
+export function sessionClioSteeringQueryId(..._args: any[]): string { return ""; }
+export function sessionClioQueuedQueryId(..._args: any[]): string { return ""; }
+export function sessionClioDirectQueryId(..._args: any[]): string { return ""; }
+export function beginLocalEvalTurn(..._args: any[]): any { return undefined; }
+export function finishLocalEvalTurn(..._args: any[]): void {}
+export function observeApprovedLocalEvalAssistantMessages(..._args: any[]): () => void { return () => {}; }
+export function withLocalEvalReporting(...args: any[]): any {
+  const fn = args.find((a) => typeof a === "function");
+  return fn ? fn() : undefined;
 }

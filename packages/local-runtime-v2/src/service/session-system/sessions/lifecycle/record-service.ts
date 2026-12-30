@@ -33,6 +33,7 @@ import {
 } from './backfill-diagnostics.js';
 
 import { SessionServiceError } from '../errors.js';
+import { normalizeAbsolutePath } from '../../shared/path-normalization.js';
 import { isDefaultProjectWorkspace } from '../../shared/project-workspace.js';
 import { decideToolCallMode, type SessionToolCallModePolicy } from '../support/tool-call-mode.js';
 import type {
@@ -647,10 +648,16 @@ export class SessionRecordService
     agent: { readonly defaultWorkspaceDir?: string },
   ): Promise<ResolvedWorkspace> {
     if (explicitWorkspaceDir) {
+      if (this.isRuntimeDefaultWorkspace(explicitWorkspaceDir)) {
+        await this.deps.workspace?.initialize(explicitWorkspaceDir);
+      }
       return { workspaceDir: explicitWorkspaceDir, implicitDefaultWorkspace: false };
     }
     const agentDefaultWorkspaceDir = nonEmpty(agent.defaultWorkspaceDir);
     if (agentDefaultWorkspaceDir) {
+      if (this.isRuntimeDefaultWorkspace(agentDefaultWorkspaceDir)) {
+        await this.deps.workspace?.initialize(agentDefaultWorkspaceDir);
+      }
       return {
         workspaceDir: agentDefaultWorkspaceDir,
         implicitDefaultWorkspace: true,
@@ -666,6 +673,11 @@ export class SessionRecordService
     }
     await this.deps.workspace?.initialize(sessionDefaultWorkspaceDir);
     return { workspaceDir: sessionDefaultWorkspaceDir, implicitDefaultWorkspace: true };
+  }
+
+  private isRuntimeDefaultWorkspace(workspaceDir: string): boolean {
+    const runtimeDefault = normalizeAbsolutePath(this.deps.defaultWorkspaceDir?.());
+    return runtimeDefault !== undefined && normalizeAbsolutePath(workspaceDir) === runtimeDefault;
   }
 
   private rootWorkspaceIdentity(input: {

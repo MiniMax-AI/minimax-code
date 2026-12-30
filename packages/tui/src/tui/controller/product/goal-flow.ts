@@ -1,4 +1,4 @@
-import type { TuiGoalPort } from '../../../runtime/port.js';
+import type { TuiGoalPort, TuiGoalResume } from '../../../runtime/port.js';
 import type { TuiThreadGoalEvent } from '../../../types/runtime-events.js';
 import {
   parseTuiThreadGoalCommand,
@@ -8,6 +8,7 @@ import { formatTuiActionFailure } from '../../../user-facing-failure.js';
 import type { TuiComposerDraft, TuiComposerDraftSnapshot } from '../../features/composer/draft.js';
 import {
   formatGoalCompletionReceipt,
+  formatGoalResumeReport,
   formatGoalSummary,
   type TuiGoalBanner,
 } from '../../features/goal/banner.js';
@@ -28,11 +29,28 @@ export interface TuiGoalFlowOptions {
   readonly setHint: (message: string | undefined) => void;
   readonly onChanged: () => void;
   /**
-   * Whether a response is still in flight for the active Session. Clearing or
-   * pausing a Goal only stops future continuations, so the hint says how to
-   * stop the current response instead of implying it already stopped.
+   * Attach the live view to the Goal Turn a resume started, so its output shows
+   * even when the Turn's start event was missed (a reconnecting event stream).
+   * Adoption is idempotent for a Turn that is already attached.
    */
+  readonly adoptRuntimeTurn?: (sessionId: string, turnId: string, acceptedAtMs: number) => void;
+  /** Whether a response is still in flight for the active Session. */
   readonly hasLiveRun?: () => boolean;
+  /**
+   * Whether that response is the Goal's own Turn. Pausing or clearing a Goal
+   * stops its own running Turn (GOAL-04), so only another response keeps
+   * running and gets the Esc hint, until it ends ({@link settleGoalLiveRunHint}).
+   */
+  readonly liveRunIsGoalTurn?: () => boolean;
+}
+
+/**
+ * A resume whose Goal Turn was queued behind work already running in the
+ * Session. Its report waits until that Goal Turn really starts (spec §13).
+ */
+interface PendingGoalResume {
+  readonly sessionId: string;
+  readonly goal: TuiGoalResume['goal'];
 }
 
 /** Suffix for Goal hints issued while a response is still running. */
@@ -42,6 +60,7 @@ export const TUI_GOAL_LIVE_RUN_HINT_SUFFIX =
 export class TuiGoalFlow {
   private refreshSequence = 0;
   private readonly announcedCompletedGoalIds = new Set<string>();
+  private pendingResume: PendingGoalResume | undefined;
 
   constructor(private readonly options: TuiGoalFlowOptions) {}
 
@@ -117,58 +136,157 @@ export class TuiGoalFlow {
         return 'consumed';
       }
       if (intent.kind === 'clear') {
+        // Deleting the Goal stops no Turn: a Goal Turn runs on as an ordinary one.
+        const keepsRunning = Boolean(this.options.hasLiveRun?.());
         await this.options.runtime.clearGoal(sessionId);
         if (this.canProjectOperation(sessionId, operationSequence)) {
           this.options.banner.setGoal(undefined);
-          this.options.setHint(this.withLiveRunNotice('Goal cleared.'));
-          this.options.onChanged();
         }
+        this.reportOperation(sessionId, withLiveRunNotice('Goal cleared.', keepsRunning));
         return 'consumed';
       }
       if (intent.kind === 'resume' && existing.status === 'budget_limited') {
+        // The resume failed: report it as an error (spec §13), not a warning.
         this.options.append(
-          'This Goal exhausted its execution budget. Clear it, then start a new Goal.',
-          'warning',
+          'This Goal reached its limits. Edit it with /goal edit to set new limits and continue.',
+          'error',
         );
         return 'consumed';
       }
-      const status = intent.kind === 'pause' ? 'paused' : 'active';
-      const updated = await this.options.runtime.patchGoal(sessionId, { status });
+      if (intent.kind === 'resume') {
+        await this.resumeAndReport(sessionId, () =>
+          this.canProjectOperation(sessionId, operationSequence),
+        );
+        return 'consumed';
+      }
+      const keepsRunning = this.responseOutlivesGoalStop();
+      const updated = await this.options.runtime.patchGoal(sessionId, { status: 'paused' });
       if (this.canProjectOperation(sessionId, operationSequence)) {
         this.options.banner.setGoal(updated);
-        this.options.setHint(
-          status === 'paused' ? this.withLiveRunNotice('Goal paused.') : 'Goal resumed.',
-        );
-        this.options.onChanged();
       }
+      this.reportOperation(sessionId, withLiveRunNotice('Goal paused.', keepsRunning));
       return 'consumed';
     } catch (error) {
-      this.appendFailure(error);
+      this.appendFailure(error, intent.kind === 'resume');
       return 'retained';
     }
   }
 
-  private withLiveRunNotice(message: string): string {
-    return this.options.hasLiveRun?.() ? `${message} ${TUI_GOAL_LIVE_RUN_HINT_SUFFIX}` : message;
+  /**
+   * Sampled before a pause: the Goal Turn it stops can still look live when
+   * Runtime answers, and a queued message that starts once it stops is new
+   * work, not the response the user saw running.
+   */
+  private responseOutlivesGoalStop(): boolean {
+    return Boolean(this.options.hasLiveRun?.()) && !this.options.liveRunIsGoalTurn?.();
   }
 
-  async resumeBlocked(): Promise<'not-blocked' | 'resumed' | 'failed'> {
-    const goal = this.options.banner.getGoal();
+  /**
+   * `/retry` on a stopped Goal is `/goal resume` (spec §13): it resumes that
+   * Goal and never starts an ordinary continuation that is not bound to it.
+   */
+  async resumeForRetry(): Promise<'not-applicable' | 'resumed' | 'failed'> {
     const sessionId = this.options.currentSessionId();
-    if (!goal || goal.status !== 'blocked' || !sessionId || goal.sessionId !== sessionId) {
-      return 'not-blocked';
-    }
+    if (!sessionId || !this.canResumeForRetry()) return 'not-applicable';
+    const sequence = ++this.refreshSequence;
     try {
-      const updated = await this.options.runtime.patchGoal(sessionId, { status: 'active' });
-      if (this.options.currentSessionId() === sessionId) {
-        this.options.banner.setGoal(updated);
-        this.options.setHint('Goal resumed.');
-        this.options.onChanged();
-      }
+      await this.resumeAndReport(sessionId, () => this.canProjectOperation(sessionId, sequence));
       return 'resumed';
     } catch (error) {
-      this.appendFailure(error);
+      this.appendFailure(error, true);
       return 'failed';
+    }
+  }
+
+  /** `/retry` resumes the current Session's stopped Goal (spec §13), whatever failed. */
+  canResumeForRetry(): boolean {
+    const goal = this.options.banner.getGoal();
+    const sessionId = this.options.currentSessionId();
+    return Boolean(
+      goal && sessionId && goal.sessionId === sessionId && RETRY_RESUMES_GOAL.has(goal.status),
+    );
+  }
+
+  /**
+   * Resume and say what really happened (spec §6, §13): `Goal resumed.` once a
+   * Goal Turn started, the wait text when the Goal waits, and where the Goal is
+   * when it was not resumed. A failed resume rejects and is reported by the
+   * caller.
+   *
+   * A Goal Turn queued behind work already running in the Session has not
+   * started yet: its report waits for the Goal events that show it start (see
+   * {@link settlePendingResume}). The resume itself publishes Goal events that
+   * can arrive before its answer, so the latest one and the answer's own Goal
+   * are settled at once in case the Goal Turn already began, waits or stopped.
+   */
+  private async resumeAndReport(sessionId: string, canProject: () => boolean): Promise<void> {
+    if (typeof this.options.runtime.resumeGoal !== 'function') {
+      const updated = await this.options.runtime.patchGoal(sessionId, { status: 'active' });
+      if (canProject()) this.options.banner.setGoal(updated);
+      this.reportOperation(sessionId, 'Goal resumed.');
+      return;
+    }
+    const resumed = await this.options.runtime.resumeGoal(sessionId);
+    if (this.options.currentSessionId() !== sessionId) return;
+    const latest = this.options.banner.getGoal();
+    if (canProject()) {
+      this.options.banner.setGoal(resumed.goal.status === 'complete' ? undefined : resumed.goal);
+    }
+    if (resumed.outcome === 'queued' && hasRequestAccounting(resumed.goal)) {
+      // What happened to the Goal may already be known: its events can arrive
+      // before this answer, and the answer's Goal is read after the hand-off.
+      // Settle from both at once; one older than the resume is ignored.
+      this.pendingResume = { sessionId, goal: resumed.goal };
+      if (latest?.goalId === resumed.goal.goalId) this.settlePendingResume(latest);
+      this.settlePendingResume(resumed.goal);
+      this.options.onChanged();
+      return;
+    }
+    this.pendingResume = undefined;
+    this.options.append(
+      formatGoalResumeReport(resumed),
+      resumed.outcome === 'not_resumed' ? 'warning' : undefined,
+    );
+    if (resumed.outcome === 'started' && resumed.turnId) {
+      this.options.adoptRuntimeTurn?.(sessionId, resumed.turnId, Date.now());
+    }
+    this.options.onChanged();
+  }
+
+  /**
+   * Finish the report of a queued resume from a newer state of its Goal. A
+   * Goal Turn reserves its first request before anything else happens to the
+   * Goal, and request counts move only for Goal main execution, so their
+   * growth since the resume means the Goal Turn started; its output already
+   * reaches the live view through the Session's own events. Before that, a
+   * wait reports its text, a stop reports where the Goal is, and an edit or
+   * another Goal ends the report silently.
+   */
+  private settlePendingResume(goal: TuiGoalResume['goal']): void {
+    const pending = this.pendingResume;
+    if (!pending || goal.sessionId !== pending.sessionId) return;
+    if (goal.goalId !== pending.goal.goalId) {
+      this.pendingResume = undefined;
+      return;
+    }
+    if (goal.updatedAt < pending.goal.updatedAt) return;
+    if (goalTurnStarted(pending.goal, goal)) {
+      this.pendingResume = undefined;
+      this.options.append(formatGoalResumeReport({ goal, outcome: 'started' }));
+      return;
+    }
+    if (goal.status !== 'active') {
+      this.pendingResume = undefined;
+      this.options.append(formatGoalResumeReport({ goal, outcome: 'not_resumed' }), 'warning');
+      return;
+    }
+    if (goal.updatedAt > pending.goal.updatedAt) {
+      this.pendingResume = undefined;
+      return;
+    }
+    if (goal.executionWait) {
+      this.pendingResume = undefined;
+      this.options.append(formatGoalResumeReport({ goal, outcome: 'waiting' }));
     }
   }
 
@@ -197,6 +315,7 @@ export class TuiGoalFlow {
 
   reset(): void {
     this.refreshSequence += 1;
+    this.pendingResume = undefined;
     this.options.banner.setGoal(undefined);
   }
 
@@ -204,6 +323,7 @@ export class TuiGoalFlow {
     if (event.sessionId !== this.options.currentSessionId()) return;
     this.refreshSequence += 1;
     if (event.type === 'thread_goal.updated') {
+      this.settlePendingResume(event.goal);
       if (event.goal.status === 'complete') {
         this.options.banner.setGoal(undefined);
         if (!this.announcedCompletedGoalIds.has(event.goal.goalId)) {
@@ -217,6 +337,7 @@ export class TuiGoalFlow {
       !this.options.banner.getGoal() ||
       this.options.banner.getGoal()?.goalId === event.goalId
     ) {
+      if (this.pendingResume?.goal.goalId === event.goalId) this.pendingResume = undefined;
       this.options.banner.setGoal(undefined);
     }
     this.options.onChanged();
@@ -285,14 +406,56 @@ export class TuiGoalFlow {
     return sequence === this.refreshSequence && this.options.currentSessionId() === sessionId;
   }
 
-  private appendFailure(error: unknown): void {
+  /**
+   * Confirm a pause or clear the user asked for. Both stop the running Goal
+   * Turn before Runtime answers, so the Goal events of that stop arrive first
+   * and advance the refresh sequence; only a Session switch drops the report.
+   */
+  private reportOperation(sessionId: string, hint: string): void {
+    if (this.options.currentSessionId() !== sessionId) return;
+    this.options.setHint(hint);
+    this.options.onChanged();
+  }
+
+  private appendFailure(error: unknown, resuming = false): void {
     this.options.append(
       formatTuiActionFailure(error, {
-        summary: "Couldn't update the Goal.",
+        summary: resuming ? "Couldn't resume the Goal." : "Couldn't update the Goal.",
         nextStep: 'Retry /goal after the Runtime recovers.',
         preservation: 'Your draft is preserved.',
       }),
       'error',
     );
   }
+}
+
+function hasRequestAccounting(goal: TuiGoalResume['goal']): boolean {
+  return goal.accountingVersion === 2;
+}
+
+/**
+ * Whether the Goal's main execution reserved or counted a request since the
+ * resume: only a Goal Turn started after it can do that.
+ */
+function goalTurnStarted(resumed: TuiGoalResume['goal'], now: TuiGoalResume['goal']): boolean {
+  if (!hasRequestAccounting(now)) return false;
+  const counted = (goal: TuiGoalResume['goal']) => goal.requestsUsed ?? 0;
+  const reserved = (goal: TuiGoalResume['goal']) => goal.reservedRequests ?? 0;
+  return counted(now) > counted(resumed) || reserved(now) > reserved(resumed);
+}
+
+/** Goal states `/retry` resumes instead of retrying the last message. */
+const RETRY_RESUMES_GOAL: ReadonlySet<string> = new Set(['paused', 'usage_limited', 'blocked']);
+
+function withLiveRunNotice(message: string, keepsRunning: boolean): string {
+  return keepsRunning ? `${message} ${TUI_GOAL_LIVE_RUN_HINT_SUFFIX}` : message;
+}
+
+/**
+ * A Goal hint that said a response keeps running, once no response is live:
+ * the Goal part stays, the Esc advice goes. Undefined for any other hint.
+ */
+export function settleGoalLiveRunHint(hint: string | undefined): string | undefined {
+  const notice = ` ${TUI_GOAL_LIVE_RUN_HINT_SUFFIX}`;
+  return hint?.endsWith(notice) ? hint.slice(0, -notice.length) : undefined;
 }

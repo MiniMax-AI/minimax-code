@@ -22,6 +22,7 @@ export type {
   UploadItem,
   WorkspaceLayout,
 } from './contracts.js';
+export type { ComputeShellFamily } from './core-tool-host.js';
 export {
   createComputeCoreTools,
   prepareComputeBashTools,
