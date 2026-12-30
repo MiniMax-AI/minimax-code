@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { scryptSync } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -53,7 +53,7 @@ export interface ProjectMcpDocument {
 }
 
 export function projectMcpDigest(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
+  return scryptSync(value, 'mcode-project-mcp-v1', 32, { N: 1024 }).toString('hex');
 }
 
 export async function resolveProjectWorkspaceRoot(workspaceRoot: string): Promise<string> {

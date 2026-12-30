@@ -351,8 +351,9 @@ describe('bash child calls', () => {
 
   it('preserves a command own <bash_status> output verbatim on the direct foreground path', async () => {
     const tool = new LocalBashTool(workspace, undefined, { mode: 'off' });
+    // Let Node flush the ~40 KiB POSIX stdout pipe before exiting with code 3.
     const command = nodeCommand(
-      `for(let i=0;i<400;i++) console.log('row-'+i+'-'+'x'.repeat(90)); console.log('<bash_status>user-payload</bash_status>'); process.exit(3)`,
+      `for(let i=0;i<400;i++) console.log('row-'+i+'-'+'x'.repeat(90)); console.log('<bash_status>user-payload</bash_status>'); process.exitCode = 3`,
     );
     const result = await tool.execute(CHILD, { command });
 
