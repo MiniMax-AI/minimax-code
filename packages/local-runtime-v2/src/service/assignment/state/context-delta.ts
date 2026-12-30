@@ -1,8 +1,8 @@
 import { spaceContextRevision, spaceContextSections } from '../../session-system/index.js';
 import {
-  CONTEXT_PREAMBLE_HEADING,
   contextGoalLine,
   contextRevisionLine,
+  resolveContextPreambleHeading,
 } from '../../coordinator-text/index.js';
 
 /** Baseline key prefix of one space's context.md: `space:<id>`. */
@@ -52,11 +52,23 @@ function spaceContextState(context: SpaceContextRead): string {
  */
 export function ownContextState(
   delivered: string | undefined,
-  written: { readonly summary: string; readonly revision: string },
+  written: { readonly summary: string; readonly revision: string; readonly goal?: string },
 ): string | undefined {
   const previous = parse(delivered);
-  if (!previous) return undefined;
-  return spaceContextState({ ...written, goal: previous.g });
+  if (!previous) {
+    return written.goal !== undefined
+      ? spaceContextState({
+          summary: written.summary,
+          revision: written.revision,
+          goal: written.goal,
+        })
+      : undefined;
+  }
+  return spaceContextState({
+    summary: written.summary,
+    revision: written.revision,
+    goal: written.goal ?? previous.g,
+  });
 }
 
 /**
@@ -139,7 +151,7 @@ function changedSections(
 function sectionHashes(summary: string): Record<string, string> {
   const hashes: Record<string, string> = {};
   for (const section of spaceContextSections(summary)) {
-    const heading = section.heading || CONTEXT_PREAMBLE_HEADING;
+    const heading = section.heading || resolveContextPreambleHeading();
     // A repeated heading is one section to the reader: hash the bodies together.
     const body = heading in hashes ? `${hashes[heading]}\n${section.body}` : section.body;
     hashes[heading] = spaceContextRevision(body);

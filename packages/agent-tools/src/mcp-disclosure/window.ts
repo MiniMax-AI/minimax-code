@@ -56,13 +56,31 @@ export interface FrozenToolSearchEntry extends McpToolEntry {
 /** How a tool differs from what the tool list and the catalog show; tools as shown have none. */
 export type ToolSearchWindowStatus = 'added' | 'removed' | 'changed';
 
+/** Where a tool the model knows of belongs, as far as a notice can state it. */
+export interface ToolSearchProvenance {
+  /** The tool's server, when known; a removed tool keeps the one it was announced with. */
+  readonly server?: string | undefined;
+  /** Every Plugin Skill gating the tool; more than one means it belongs to no single group. */
+  readonly skills?: readonly string[] | undefined;
+}
+
+/**
+ * A set of tools a notice names in one line: an MCP server, a Plugin Skill, or the
+ * Computer Use tools (no server, no Skill, one shared `computer_` name prefix).
+ */
+export type ToolSearchGroup =
+  | { readonly kind: 'server'; readonly name: string }
+  | { readonly kind: 'skill'; readonly name: string }
+  | { readonly kind: 'computer' };
+
+/** Computer Use tools, which belong together by name only. */
+const COMPUTER_TOOL_PREFIX = 'computer_';
+
 /** One tool's difference. The signature (its current definition) tells a second change apart. */
-export interface ToolSearchDeviation {
+export interface ToolSearchDeviation extends ToolSearchProvenance {
   readonly status: ToolSearchWindowStatus;
   /** Absent for removed tools. */
   readonly signature?: string;
-  /** The tool's server, when known; a removed tool keeps the one it was announced with. */
-  readonly server?: string;
 }
 
 /** Every tool that differs from what the tool list and the catalog show, by name. */
@@ -86,8 +104,8 @@ export interface ToolSearchToldState {
 export interface ToolSearchWindowInput {
   readonly current?: ToolSearchWindow;
   readonly told: ToolSearchToldState;
-  /** Tools a sent notice announced as added in the current window, with their servers. */
-  readonly addedInWindow: ReadonlyMap<string, string | undefined>;
+  /** Tools a sent notice announced as added in the current window, with where they belong. */
+  readonly addedInWindow: ReadonlyMap<string, ToolSearchProvenance>;
   /** Tools a sent notice announced as changed in the current window. */
   readonly changedInWindow: ReadonlySet<string>;
 }
@@ -116,8 +134,8 @@ export interface ToolAvailabilityNotice {
   /** Present tools outside the window (listed like catalog lines). */
   readonly added: readonly McpToolEntry[];
   readonly unavailable: readonly string[];
-  /** Servers with no tool left this Turn and several unavailable: their `unavailable` names. */
-  readonly unavailableServers: ReadonlyMap<string, readonly string[]>;
+  /** Groups with no tool left this Turn and several unavailable: their `unavailable` names. */
+  readonly unavailableGroups: ReadonlyMap<ToolSearchGroup, readonly string[]>;
   /** Parameters differ from what the catalog or an earlier notice showed. */
   readonly changed: readonly string[];
   /**
@@ -125,6 +143,11 @@ export interface ToolAvailabilityNotice {
    * window restarted, also those told as changed (the new window shows them as they are).
    */
   readonly availableAgain: readonly string[];
+  /**
+   * Groups every tool of which is back as shown this Turn, with the `availableAgain`
+   * names they stand for; a group with one tool still gone or changed stays listed by name.
+   */
+  readonly availableAgainGroups: ReadonlyMap<ToolSearchGroup, readonly string[]>;
   /**
    * Announced as changed in this window and back to their catalog definition
    * since the last told state: a definition the model loaded after the change no
@@ -229,13 +252,15 @@ export function toolAvailabilityNotice(
     [...(last ?? [])]
       .flatMap(([name, entry]) => (statuses.includes(entry.status) && asShown(name) ? [name] : []))
       .sort();
+  const availableAgain = back(changedInWindow ? ['removed'] : ['removed', 'changed']);
   return {
     deviation,
     added: outside,
     unavailable,
-    unavailableServers: wholeServersGone(unavailable, deviation, entries),
+    unavailableGroups: wholeGroupsGone(unavailable, deviation, entries),
     changed: named('changed'),
-    availableAgain: back(changedInWindow ? ['removed'] : ['removed', 'changed']),
+    availableAgain,
+    availableAgainGroups: wholeGroupsBack(availableAgain, deviation, entries),
     // Announced as changed in this window and as shown now, unless the last known
     // notice already said so (it did not list them).
     reverted: [...(changedInWindow ?? [])]
@@ -245,28 +270,117 @@ export function toolAvailabilityNotice(
 }
 
 /**
- * The servers none of whose tools is present, each with its unavailable tools (two or more).
- * A live tool counts under its server and its name prefix, so a server known by
- * either never reads as wholly gone while one of its tools is present.
+ * The group a tool belongs to: its Plugin Skill, else its server, else Computer Use —
+ * as `catalog.ts` groups it (`budgetedGroups` puts a tool with `discoverySkills` in the
+ * Plugin Skill section before any server group). A tool gated by several Skills belongs
+ * to no single group, so a notice names it.
+ *
+ * Present tools and tools that left the inventory share this one rule: both read
+ * `(name, provenance)`, so a tool keeps its group across the Turn it disappears in.
  */
-function wholeServersGone(
+function groupOf(
+  name: string,
+  provenance: ToolSearchProvenance | undefined,
+): ToolSearchGroup | undefined {
+  const skills = provenance?.skills ?? [];
+  if (skills.length > 1) return undefined;
+  const skill = skills[0];
+  if (skill !== undefined) return { kind: 'skill', name: skill };
+  const server = provenance?.server ?? mcpServerOfToolName(name);
+  if (server !== undefined) return { kind: 'server', name: server };
+  return name.startsWith(COMPUTER_TOOL_PREFIX) ? { kind: 'computer' } : undefined;
+}
+
+/** One key per group, so a Map groups tools by it. */
+function groupKey(group: ToolSearchGroup): string {
+  return group.kind === 'computer' ? 'computer' : `${group.kind}:${group.name}`;
+}
+
+/**
+ * The groups none of whose tools is present, each with its unavailable tools (two or more).
+ * A live tool counts under its server and its name prefix, under any Skill gating it and
+ * under the Computer Use prefix, so a group known by either never reads as wholly gone
+ * while one of its tools is present.
+ */
+function wholeGroupsGone(
   unavailable: readonly string[],
   deviation: ToolSearchDeviations,
   entries: readonly McpToolEntry[],
-): ReadonlyMap<string, readonly string[]> {
-  const live = new Set(
+): ReadonlyMap<ToolSearchGroup, readonly string[]> {
+  const liveServers = new Set(
     entries.flatMap((entry) => [
       serverOfToolEntry(entry),
       mcpServerOfToolName(entry.tool.def.name),
     ]),
   );
-  const gone = new Map<string, string[]>();
+  const liveSkills = new Set(entries.flatMap((entry) => entry.tool.def.discoverySkills ?? []));
+  const liveComputer = entries.some((entry) =>
+    entry.tool.def.name.startsWith(COMPUTER_TOOL_PREFIX),
+  );
+  const gone = new Map<string, { group: ToolSearchGroup; names: string[] }>();
   for (const name of unavailable) {
-    const server = deviation.get(name)?.server;
-    if (server === undefined || live.has(server)) continue;
-    gone.set(server, [...(gone.get(server) ?? []), name]);
+    const group = groupOf(name, deviation.get(name));
+    if (!group) continue;
+    const live =
+      group.kind === 'server'
+        ? liveServers.has(group.name)
+        : group.kind === 'skill'
+          ? liveSkills.has(group.name)
+          : liveComputer;
+    if (live) continue;
+    const key = groupKey(group);
+    const bucket = gone.get(key) ?? { group, names: [] };
+    bucket.names.push(name);
+    gone.set(key, bucket);
   }
-  return new Map([...gone].filter(([, names]) => names.length > 1));
+  return new Map(
+    [...gone.values()]
+      .filter(({ names }) => names.length > 1)
+      .map(({ group, names }) => [group, names] as const),
+  );
+}
+
+/**
+ * The groups every tool of which is back as shown this Turn, each with the tools that
+ * came back (two or more). A group counts only when every tool this window knows of in it
+ * is present, out of the deviation and in `availableAgain`: then "all N tools of <group>
+ * are available again" says exactly what a call would do. A group with one tool still
+ * gone or changed stays listed by name. A tool gated by several Skills belongs to no
+ * group, so while one such tool is not back as shown, no Skill group it gates reads as
+ * wholly back either.
+ */
+function wholeGroupsBack(
+  availableAgain: readonly string[],
+  deviation: ToolSearchDeviations,
+  entries: readonly McpToolEntry[],
+): ReadonlyMap<ToolSearchGroup, readonly string[]> {
+  if (availableAgain.length < 2) return new Map();
+  const back = new Set(availableAgain);
+  const present = new Map(entries.map((entry) => [entry.tool.def.name, entry]));
+  const groups = new Map<string, { group: ToolSearchGroup; names: string[]; whole: boolean }>();
+  /** Skills a tool that is not back as shown still gates. */
+  const blockedSkills = new Set<string>();
+  for (const name of new Set([...present.keys(), ...deviation.keys()])) {
+    const shown = present.get(name);
+    const asShown = back.has(name) && shown !== undefined && !deviation.has(name);
+    const skills = shown?.tool.def.discoverySkills ?? deviation.get(name)?.skills;
+    if (!asShown && skills) for (const skill of skills) blockedSkills.add(skill);
+    const group = groupOf(name, shown ? toolSearchProvenance(shown) : deviation.get(name));
+    if (!group) continue;
+    const key = groupKey(group);
+    const bucket = groups.get(key) ?? { group, names: [], whole: true };
+    bucket.names.push(name);
+    if (!asShown) bucket.whole = false;
+    groups.set(key, bucket);
+  }
+  return new Map(
+    [...groups.values()]
+      .filter(
+        ({ group, names, whole }) =>
+          whole && names.length > 1 && !(group.kind === 'skill' && blockedSkills.has(group.name)),
+      )
+      .map(({ group, names }) => [group, names] as const),
+  );
 }
 
 /**
@@ -284,21 +398,32 @@ function outsideStatus(
 /**
  * The deviation of a tool that disappeared. Its server is the frozen entry's, or
  * the one a notice announced it with; the name prefix only when neither is known.
+ * Its Skills are the frozen entry's, or the ones a notice announced it with.
  */
 function removedDeviation(
   name: string,
   frozen: McpToolEntry | undefined,
-  announcedServer: string | undefined,
+  announced: ToolSearchProvenance | undefined,
 ): ToolSearchDeviation {
   const server = frozen
     ? serverOfToolEntry(frozen)
-    : (announcedServer ?? mcpServerOfToolName(name));
-  return { status: 'removed', ...(server === undefined ? {} : { server }) };
+    : (announced?.server ?? mcpServerOfToolName(name));
+  const skills = frozen?.tool.def.discoverySkills ?? announced?.skills;
+  return {
+    status: 'removed',
+    ...(server === undefined ? {} : { server }),
+    ...(skills === undefined ? {} : { skills }),
+  };
 }
 
-function withServer(entry: McpToolEntry): Pick<ToolSearchDeviation, 'server'> {
+/** Where a tool in the inventory belongs, for a deviation that keeps it. */
+export function toolSearchProvenance(entry: McpToolEntry): ToolSearchProvenance {
   const server = serverOfToolEntry(entry);
-  return server === undefined ? {} : { server };
+  const skills = entry.tool.def.discoverySkills;
+  return {
+    ...(server === undefined ? {} : { server }),
+    ...(skills === undefined ? {} : { skills }),
+  };
 }
 
 /**
@@ -336,9 +461,9 @@ export function continueToolSearchWindow(
       if (!frozen) {
         outside.push(entry);
         const status = outsideStatus(session.told.snapshot?.get(name), signature);
-        deviation.set(name, { status, signature, ...withServer(entry) });
+        deviation.set(name, { status, signature, ...toolSearchProvenance(entry) });
       } else if (frozen.signature !== signature) {
-        deviation.set(name, { status: 'changed', signature, ...withServer(entry) });
+        deviation.set(name, { status: 'changed', signature, ...toolSearchProvenance(entry) });
       }
     }
   }
@@ -368,7 +493,7 @@ export function continueToolSearchWindow(
   // Catalog tools and tools a sent notice added: the model knows of them.
   for (const name of new Set([...window.deferred.keys(), ...session.addedInWindow.keys()])) {
     if (present.has(name) || window.inline.has(name)) continue;
-    const announced = session.told.snapshot?.get(name)?.server ?? session.addedInWindow.get(name);
+    const announced = session.told.snapshot?.get(name) ?? session.addedInWindow.get(name);
     deviation.set(name, removedDeviation(name, window.deferred.get(name), announced));
     registry.set(name, unavailableTool(window.deferred.get(name)?.tool, name, false));
   }

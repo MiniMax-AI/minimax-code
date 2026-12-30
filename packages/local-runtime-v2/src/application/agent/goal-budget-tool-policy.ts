@@ -1,3 +1,4 @@
+import { unwrapMcpInvokeCall } from '@mavis/agent-tools';
 import { resolveUpdateGoalMode } from '@mavis/goal';
 
 import type { LocalTurnToolPolicyGuard } from '../../service/turn-system/index.js';
@@ -6,8 +7,12 @@ import type { LocalTurnToolPolicyGuard } from '../../service/turn-system/index.j
 export function createGoalBudgetToolPolicyGuard(): LocalTurnToolPolicyGuard {
   return {
     async beforeToolCall(input) {
-      if (input.toolContext.toolCall.name !== 'update_goal') return undefined;
-      const args = readRecord(input.toolContext.args);
+      const unwrapped = unwrapMcpInvokeCall(
+        input.toolContext.toolCall.name,
+        input.toolContext.args,
+      );
+      if (unwrapped.toolName !== 'update_goal') return undefined;
+      const args = readRecord(unwrapped.args);
       if (resolveUpdateGoalMode(args) !== 'token_budget') return undefined;
       if (input.genuineUserQueryText.length > 0) return undefined;
       return {

@@ -1,4 +1,3 @@
-import type { PromptReadScope } from '@mavis/agent-runtime';
 import type {
   AgentExecutionSnapshot,
   AgentHostUserInput,
@@ -6,20 +5,27 @@ import type {
   SessionContext,
 } from '@mavis/harness';
 import type { QueueModelOverride, TaskSessionBinding } from '../../../session-system/index.js';
+import { isCoordinatorProfile } from './agent-config/profile-coordination.js';
 
 /** The per-Turn facts the host needs beyond its own capability state. */
 export interface NamespacedSkillGateInput {
-  readonly session: Pick<SessionContext, 'sessionKind' | 'memoryPolicy'>;
+  readonly session: Pick<
+    SessionContext,
+    'sessionKind' | 'sessionType' | 'parentSessionId' | 'visibility' | 'purpose' | 'memoryPolicy'
+  >;
   readonly resourceAgentName: string;
   readonly excludeAgentResources?: boolean;
   readonly agentMemoryEnabled?: boolean;
 }
 
-/** The `RuntimeSkillGates` fields the namespace Skills are decided by. */
+/** The `RuntimeSkillGates` fields the namespace and desktop Skills are decided by. */
 export interface NamespacedSkillGates {
   readonly desktopManageAvailable: boolean;
+  readonly inlineActionsAvailable?: boolean;
   readonly cronToolsAvailable: boolean;
   readonly memoryToolsAvailable: boolean;
+  readonly websiteToolsAvailable: boolean;
+  readonly genUiToolsAvailable: boolean;
 }
 
 /** Host-owned availability facts the Skill catalog scope is assembled from. */
@@ -54,7 +60,11 @@ export function namespacedSkillScope(
     ...(profile?.excludeAgentResources ? { excludeAgentResources: true } : {}),
     agentMemoryEnabled: (profile?.memoryReadAgentNames.length ?? 0) > 0,
   });
-  return gates ?? {};
+  if (!gates) return {};
+  // 子任务的回复不作为对话显示，协调者（Bunny）主对话走 send_to_user 也不出 GenUI 卡片：
+  // show_widget 被屏蔽，visualize 技能也就不能给。
+  const hideGenUi = profile?.surface === 'task-child' || isCoordinatorProfile(profile);
+  return hideGenUi ? { ...gates, genUiToolsAvailable: false } : gates;
 }
 
 /** Neutral profile renderer supplied by the Agent owner at composition time. */
@@ -64,7 +74,6 @@ export interface LocalAgentProfileSource {
     readonly agent: AgentExecutionSnapshot;
     readonly isSessionFirstTurn: boolean;
     readonly agentBinding?: TaskSessionBinding;
-    readonly promptRead?: PromptReadScope;
     /**
      * The Session's `toolCallMode` is `ptc`, the same fact the tool catalog
      * reads as agentConfig.ptc_enabled; the profile then renders the PTC

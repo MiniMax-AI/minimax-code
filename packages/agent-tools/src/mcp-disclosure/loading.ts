@@ -92,6 +92,7 @@ export function buildToolLoadingCatalog<T extends RuntimeTool>(
       topKDefault: options?.topKDefault ?? 5,
       topKMax: options?.topKMax ?? 20,
       ...(input.ptc ? { ptc: true } : {}),
+      ...(input.ptc && input.ptcDataTypes ? { ptcDataTypes: input.ptcDataTypes } : {}),
       ...(options?.exactSelect ? { exactSelect: true } : {}),
       ...(directCall ? { directCall: true } : {}),
       // A removed tool's stand-in is declared but not callable: not "already available".

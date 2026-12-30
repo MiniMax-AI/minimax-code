@@ -99,6 +99,8 @@ export function createAgentConfig(scope: {
     hostCapabilityNeedsTools?: boolean;
     /** Coordinator scope with a grant frozen for this Turn: only the @Plugin reminder wording. */
     computerUseGrantable?: boolean;
+    /** Trusted profile that blocks operator tools: only the @Plugin reminder wording. */
+    operatorToolsBlocked?: boolean;
     desktopPluginSkills: readonly { readonly pluginName: string; readonly name: string }[];
     ptc_enabled?: boolean;
     /** Read by the tool catalog: the default workspace has no project-level PTC scripts. */
@@ -159,6 +161,10 @@ export function createAgentConfig(scope: {
     isCoordinatorProfile(profile)
   ) {
     agentConfig.computerUseGrantable = true;
+  }
+  // The profile's own declaration, the same one the tool catalog filters on.
+  if (trustedProfileCoordination(profile)?.blockOperatorTools === true) {
+    agentConfig.operatorToolsBlocked = true;
   }
   if (input.session.isDefaultWorkspace) agentConfig.isDefaultWorkspace = true;
   return agentConfig;

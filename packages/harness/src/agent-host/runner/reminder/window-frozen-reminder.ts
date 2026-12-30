@@ -1,6 +1,7 @@
 import type {
   PiBeforeLlmCallHook,
   PiBeforeLlmCallHookDecision,
+  PiBeforeLlmCallHookInput,
   RunTurnInput,
 } from '@mavis/agent-core/pi-turn-runner';
 
@@ -22,6 +23,31 @@ export interface PreparedWindowReminder {
   readonly beforeUserMessages: NonNullable<RunTurnInput['beforeUserMessages']>;
   /** Run in order after compaction: request copy filtering first, then restoration. */
   readonly hooks: readonly PiBeforeLlmCallHook[];
+}
+
+/**
+ * Final-request admission of one hidden marker: whether the request still fits
+ * with the marker appended. Every durable reminder measures through this, so a
+ * reminder that shares the window with the Memory summary and the PTC catalog
+ * cannot admit itself against a request view its siblings already grew.
+ */
+export type WindowReminderAdmission = (
+  input: PiBeforeLlmCallHookInput,
+  marker: PiBeforeLlmCallHookInput['messages'][number],
+) => boolean;
+
+/**
+ * The hidden message a window-frozen reminder places: never displayed, and
+ * frozen for one context window so the copy in context stays byte-identical.
+ */
+export function createWindowFrozenMarker(customType: string, content: string) {
+  return {
+    role: 'custom' as const,
+    customType,
+    content,
+    display: false as const,
+    timestamp: Date.now(),
+  };
 }
 
 /**
@@ -57,6 +83,8 @@ export async function prepareWindowFrozenReminder(input: {
   readonly onInjected?: () => void;
 }): Promise<PreparedWindowReminder> {
   const { customType, hookInput, usageAnchor } = input;
+  const admits: WindowReminderAdmission = (candidate, marker) =>
+    fitsReminderInFinalRequest(candidate, marker, usageAnchor);
   const keepOne = createKeepWindowCopyHook(customType);
   const carried = carriesInWindow(customType, hookInput.canonicalMessages);
   // Without access no copy may reach the model, whatever the window already
@@ -72,12 +100,7 @@ export async function prepareWindowFrozenReminder(input: {
       beforeUserMessages: [],
       hooks: [
         keepOne,
-        createRestoreHook(
-          customType,
-          input.loadContentWhenRestoring,
-          usageAnchor,
-          input.onInjected,
-        ),
+        createRestoreHook(customType, input.loadContentWhenRestoring, admits, input.onInjected),
       ],
     };
   }
@@ -93,7 +116,7 @@ export async function prepareWindowFrozenReminder(input: {
       hooks: nothingPlacedHooks({
         customType,
         loadContentWhenRestoring: input.loadContentWhenRestoring,
-        usageAnchor,
+        admits,
         onInjected: input.onInjected,
         canonicalMessages: hookInput.canonicalMessages,
       }),
@@ -108,13 +131,13 @@ export async function prepareWindowFrozenReminder(input: {
   const restore = createRestoreHook(
     customType,
     input.loadContentWhenRestoring ?? replayPlaced,
-    usageAnchor,
+    admits,
     input.onInjected,
   );
   // A window that already carries a copy keeps it frozen; nothing is placed.
   if (carried) return { beforeUserMessages: [], hooks: [keepOne, restore] };
-  const marker = createMarker(customType, ready);
-  const fits = fitsReminderInFinalRequest(hookInput, marker, usageAnchor);
+  const marker = createWindowFrozenMarker(customType, ready);
+  const fits = admits(hookInput, marker);
   if (fits) input.onInjected?.();
   return { beforeUserMessages: fits ? [marker] : [], hooks: [keepOne, restore] };
 }
@@ -166,18 +189,18 @@ function createKeepWindowCopyHook(customType: string): PiBeforeLlmCallHook {
  * apart.
  */
 function restoreDecision(input: {
-  readonly hookInput: Parameters<PiBeforeLlmCallHook>[0];
+  readonly hookInput: PiBeforeLlmCallHookInput;
   readonly customType: string;
   readonly resolved: WindowReminderContent;
-  readonly usageAnchor: ContextUsageAnchorState;
+  readonly admits: WindowReminderAdmission;
   readonly onInjected: (() => void) | undefined;
 }): PiBeforeLlmCallHookDecision | undefined {
-  const { hookInput, customType, resolved, usageAnchor, onInjected } = input;
+  const { hookInput, customType, resolved, admits, onInjected } = input;
   // Access can be lost between placing a copy and restoring it.
   if (resolved.status === 'withdrawn') return withdrawAllDecision(customType, hookInput.messages);
   if (resolved.status !== 'ready') return undefined;
-  const marker = createMarker(customType, resolved.content);
-  if (!fitsReminderInFinalRequest(hookInput, marker, usageAnchor)) return undefined;
+  const marker = createWindowFrozenMarker(customType, resolved.content);
+  if (!admits(hookInput, marker)) return undefined;
   onInjected?.();
   return {
     type: 'appendMessage',
@@ -192,24 +215,14 @@ function restoreDecision(input: {
 function createRestoreHook(
   customType: string,
   resolveContent: () => WindowReminderContent | Promise<WindowReminderContent>,
-  usageAnchor: ContextUsageAnchorState,
+  admits: WindowReminderAdmission,
   onInjected: (() => void) | undefined,
 ): PiBeforeLlmCallHook {
   return async (input) => {
     // The window still carries a copy: nothing to restore.
     if (carriesInWindow(customType, input.canonicalMessages)) return undefined;
     const resolved = await resolveContent();
-    return restoreDecision({ hookInput: input, customType, resolved, usageAnchor, onInjected });
-  };
-}
-
-function createMarker(customType: string, content: string) {
-  return {
-    role: 'custom' as const,
-    customType,
-    content,
-    display: false as const,
-    timestamp: Date.now(),
+    return restoreDecision({ hookInput: input, customType, resolved, admits, onInjected });
   };
 }
 
@@ -228,7 +241,7 @@ function createMarker(customType: string, content: string) {
 function nothingPlacedHooks(input: {
   readonly customType: string;
   readonly loadContentWhenRestoring: (() => Promise<WindowReminderContent>) | undefined;
-  readonly usageAnchor: ContextUsageAnchorState;
+  readonly admits: WindowReminderAdmission;
   readonly onInjected: (() => void) | undefined;
   readonly canonicalMessages: readonly unknown[];
 }): readonly PiBeforeLlmCallHook[] {
@@ -241,30 +254,47 @@ function nothingPlacedHooks(input: {
     createCompactionRestoreHook({
       customType: input.customType,
       loadContentWhenRestoring: input.loadContentWhenRestoring,
-      usageAnchor: input.usageAnchor,
-      onInjected: input.onInjected,
+      admits: input.admits,
       preparedBoundary: latestCompactionBoundary(input.canonicalMessages),
+      ...(input.onInjected ? { onInjected: input.onInjected } : {}),
     }),
   ];
 }
 
-function createCompactionRestoreHook(input: {
+/**
+ * Restores a reminder in the window a compaction inside this Turn rebuilds.
+ *
+ * Only a compaction that happened after `prepare` is worth a read: without one
+ * the window still holds the prefix this Turn started with, and inserting a copy
+ * mid-window would move it. Each new boundary is read once, whatever the read
+ * returns, so a still-empty source is not read again on every request of the
+ * same window.
+ *
+ * `shouldSkip` lets a caller answer from the window alone before anything is
+ * read or marked: a window that already carries the reminder in another shape
+ * keeps exactly what it has, and that boundary stays unhandled so a later
+ * compaction can still try again.
+ */
+export function createCompactionRestoreHook(input: {
   readonly customType: string;
-  readonly loadContentWhenRestoring: () => Promise<WindowReminderContent>;
-  readonly usageAnchor: ContextUsageAnchorState;
-  readonly onInjected: (() => void) | undefined;
+  readonly loadContentWhenRestoring: () => WindowReminderContent | Promise<WindowReminderContent>;
   readonly preparedBoundary: string | undefined;
+  readonly admits: WindowReminderAdmission;
+  readonly shouldSkip?: (hookInput: PiBeforeLlmCallHookInput) => boolean;
+  readonly onInjected?: () => void;
 }): PiBeforeLlmCallHook {
-  const { customType, loadContentWhenRestoring, usageAnchor, onInjected, preparedBoundary } = input;
+  const { customType, loadContentWhenRestoring, preparedBoundary, admits, shouldSkip, onInjected } =
+    input;
   const handled = new Set<string | undefined>();
   return async (hookInput) => {
     const boundary = latestCompactionBoundary(hookInput.canonicalMessages);
     if (boundary === preparedBoundary || handled.has(boundary)) return undefined;
+    if (shouldSkip?.(hookInput)) return undefined;
     // Marked before the read, so one boundary is read once whether it comes
     // back ready, none or withdrawn.
     handled.add(boundary);
     const resolved = await loadContentWhenRestoring();
-    return restoreDecision({ hookInput, customType, resolved, usageAnchor, onInjected });
+    return restoreDecision({ hookInput, customType, resolved, admits, onInjected });
   };
 }
 
@@ -275,7 +305,7 @@ function createCompactionRestoreHook(input: {
  * happened in between. The markers are the ones `latestIndexInWindow`
  * already treats as starting a fresh context.
  */
-function latestCompactionBoundary(messages: readonly unknown[]): string | undefined {
+export function latestCompactionBoundary(messages: readonly unknown[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!isRecord(message)) continue;

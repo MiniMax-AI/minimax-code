@@ -75,6 +75,7 @@ export function applyAskGate(
 ): LocalPermissionCheckResult {
   if (mode !== 'bypassPermissions') return verdict;
   if (verdict.behavior !== 'ask') return verdict;
+  if (verdict.protectedRootAsk === true) return verdict;
   // Preserve `rewrittenInput` (e.g. `rm` → `mavis-trash` rewrite) so
   // the downstream tool call still receives the safer payload. Drop
   // `ruleContents` — they are an ask-card UI concern and have no

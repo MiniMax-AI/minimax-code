@@ -8,7 +8,7 @@ export interface LocalSubagentRoleDefinition {
 export const SUBAGENT_ROLES = {
   explore: {
     whenToUse:
-      'Read-only mapping for unfamiliar, cross-file, or evidence-heavy questions; it can use Bash for read-only Git and code investigation, but cannot create or edit files.',
+      'Locate code and collect evidence with read-only Git and code investigation; cannot create or edit files. Use verifier for code review, audits, and acceptance checks.',
   },
   worker: {
     whenToUse:
@@ -16,7 +16,7 @@ export const SUBAGENT_ROLES = {
   },
   verifier: {
     whenToUse:
-      'Independently validate an existing deliverable and report findings; no project-file changes. Temporary validation artifacts require an explicitly designated temporary location.',
+      'Independently review code, audit, or validate an existing deliverable against acceptance criteria and report evidence-backed findings; no project-file changes. Temporary validation artifacts require an explicitly designated temporary location.',
   },
 } as const satisfies Record<CanonicalSubagentRole, LocalSubagentRoleDefinition>;
 

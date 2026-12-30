@@ -573,6 +573,7 @@ export function createTuiApplicationSessionFeatures(options: {
   readonly bunny: boolean;
   readonly onChanged: () => void;
   readonly hasLiveRun: () => boolean;
+  readonly adoptRuntimeTurn?: (sessionId: string, turnId: string, acceptedAtMs: number) => void;
 }) {
   const activateSessionById = (sessionId: string) =>
     options.sessionFlow().activateSessionById(sessionId);
@@ -607,6 +608,7 @@ export function createTuiApplicationSessionFeatures(options: {
     onBackgroundTasksChanged: options.onBackgroundTasksChanged,
     machineStatus: options.machineStatus,
     bunny: options.bunny,
+    ...(options.adoptRuntimeTurn ? { adoptRuntimeTurn: options.adoptRuntimeTurn } : {}),
     onChanged: options.onChanged,
     onError: (error) =>
       options.append(
@@ -638,10 +640,18 @@ export async function pasteFocusedComponentFromClipboard(options: {
   readonly requestRender: () => void;
 }): Promise<void> {
   const target = options.getFocusedComponent();
+  const pasteText =
+    target && 'pasteText' in target && typeof target.pasteText === 'function'
+      ? (target.pasteText as (text: string) => void)
+      : undefined;
   const handleInput = target?.handleInput;
-  if (!target || !handleInput) return;
+  if (!target || (!pasteText && !handleInput)) return;
   const text = await options.readClipboardText().catch(() => null);
   if (!text || options.getFocusedComponent() !== target) return;
-  handleInput.call(target, `\x1b[200~${text}\x1b[201~`);
+  if (pasteText) {
+    pasteText.call(target, text);
+  } else {
+    handleInput!.call(target, `\x1b[200~${text}\x1b[201~`);
+  }
   options.requestRender();
 }

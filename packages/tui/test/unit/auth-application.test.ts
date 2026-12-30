@@ -12,6 +12,7 @@ import { McodeAuthApplication } from '../../src/auth/application.js';
 
 function sharedCore(status: 'anonymous' | 'authenticated' | 'logout_pending' = 'anonymous') {
   return {
+    getAccessToken: vi.fn(),
     getStatus: vi.fn(async () => ({
       status,
       generation: status === 'authenticated' ? 1 : 0,
@@ -159,11 +160,11 @@ describe('McodeAuthApplication', () => {
     ['cn', 'dev', 'https://matrix-test.example.invalid'],
     ['cn', 'test', 'https://matrix-test.example.invalid'],
     ['cn', 'staging', 'https://matrix-pre.example.invalid'],
-    ['cn', 'prod', 'https://agent.minimax.cn'],
+    ['cn', 'prod', 'https://code.minimax.cn'],
     ['en', 'dev', 'https://matrix-overseas-test.example.invalid'],
     ['en', 'test', 'https://matrix-overseas-test.example.invalid'],
     ['en', 'staging', 'https://matrix-overseas-pre.example.invalid'],
-    ['en', 'prod', 'https://agent.minimax.io'],
+    ['en', 'prod', 'https://code.minimax.io'],
   ] as const)(
     'logs out %s/%s with the matching browser logout page',
     async (region, buildEnv, origin) => {
@@ -197,7 +198,7 @@ describe('McodeAuthApplication', () => {
       state: 'already-signed-out',
       message: 'Already signed out of MiniMax.',
       logoutUrl:
-        'https://agent.minimax.cn/auth/logout?logout_redirect_uri=https%3A%2F%2Fagent.minimax.cn',
+        'https://code.minimax.cn/auth/logout?logout_redirect_uri=https%3A%2F%2Fcode.minimax.cn',
     });
     expect(core.logout).toHaveBeenCalledWith({ revoke: true });
   });
@@ -216,7 +217,7 @@ describe('McodeAuthApplication', () => {
       state: 'signed-out',
       message: expect.stringContaining('Server revocation is pending'),
       logoutUrl:
-        'https://agent.minimax.io/auth/logout?logout_redirect_uri=https%3A%2F%2Fagent.minimax.io',
+        'https://code.minimax.io/auth/logout?logout_redirect_uri=https%3A%2F%2Fcode.minimax.io',
     });
   });
 

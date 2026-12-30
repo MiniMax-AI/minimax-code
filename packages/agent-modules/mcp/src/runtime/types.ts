@@ -10,6 +10,9 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { McpAuthRequiredError, McpRequestAuthorizer } from './auth.js';
+import type { McpPrivateNetworkPolicy } from './transport/network-guard.js';
+
+export type StdioEnvPolicy = 'inherit' | 'minimal';
 
 export interface StdioTransportConfig {
   type: 'stdio';
@@ -18,6 +21,8 @@ export interface StdioTransportConfig {
   env?: Record<string, string>;
   /** Optional process working directory. Existing MCP sources retain the home-directory default. */
   cwd?: string;
+  /** Base host environment policy; defaults to `'inherit'` for user/builtin compatibility. */
+  envPolicy?: StdioEnvPolicy;
 }
 
 export interface HttpTransportConfig {
@@ -26,6 +31,8 @@ export interface HttpTransportConfig {
   headers?: Record<string, string>;
   /** Prevent package-configured headers from following a cross-origin redirect. */
   protectHeadersOnRedirect?: boolean;
+  /** Enforce private-network / loopback / cloud-metadata restrictions on requests and redirects. */
+  privateNetworkPolicy?: McpPrivateNetworkPolicy;
 }
 
 export interface SseTransportConfig {
@@ -34,6 +41,8 @@ export interface SseTransportConfig {
   headers?: Record<string, string>;
   /** Prevent package-configured headers from following a cross-origin redirect. */
   protectHeadersOnRedirect?: boolean;
+  /** Enforce private-network / loopback / cloud-metadata restrictions on requests and redirects. */
+  privateNetworkPolicy?: McpPrivateNetworkPolicy;
 }
 
 export type TransportConfig = StdioTransportConfig | HttpTransportConfig | SseTransportConfig;

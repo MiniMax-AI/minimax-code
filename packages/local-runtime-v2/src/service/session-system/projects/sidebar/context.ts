@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { SidebarQueryError, type SidebarQuery } from './contracts.js';
+import { SidebarQueryError, type SidebarProjectOrder, type SidebarQuery } from './contracts.js';
 
 function stringSet(values: readonly string[] | undefined): string[] {
   if (values === undefined) return [];
@@ -28,6 +28,11 @@ function activityDays(value: number | undefined): number | null {
   if (![1, 3, 7].includes(value))
     throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Invalid activity window');
   return value;
+}
+function projectOrder(value: string | undefined): SidebarProjectOrder {
+  if (value === undefined) return 'manual';
+  if (value === 'manual' || value === 'activity') return value;
+  throw new SidebarQueryError('SIDEBAR_INVALID_FILTER', 'Unknown project order');
 }
 function normalizeInputs(input: SidebarQuery) {
   const filter = input.filter ?? {};
@@ -88,7 +93,20 @@ export function normalizeSidebarQuery(
   const hash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
   const queryNowMs = queryTime(input, hash, nowMs);
   const context = encodeObject({ v: 1, hash, nowMs: queryNowMs });
-  return { ...normalized, bunnyCreatedIds, hash, context, nowMs: queryNowMs };
+  return {
+    ...normalized,
+    // Left out of the context: the session pages of a project list share its context whichever
+    // order it is in, and a project cursor names its order itself (`projectCursorKind`).
+    projectOrder: projectOrder(input.projectOrder),
+    bunnyCreatedIds,
+    hash,
+    context,
+    nowMs: queryNowMs,
+  };
+}
+/** The cursor kind of a project page: a cursor only continues the order it was read in. */
+export function projectCursorKind(order: SidebarProjectOrder): string {
+  return order === 'activity' ? 'projects-by-activity' : 'projects';
 }
 export type NormalizedSidebarQuery = ReturnType<typeof normalizeSidebarQuery>;
 export function encodeObject(value: object): string {
@@ -104,13 +122,15 @@ function decodeObject(value: string, key = 'SIDEBAR_INVALID_CURSOR'): Record<str
   }
   throw new SidebarQueryError(key, 'Invalid query cursor');
 }
+const projectTuple = (last: unknown[]) =>
+  last.length === 4 &&
+  last.every(Number.isSafeInteger) &&
+  [0, 1].includes(Number(last[0])) &&
+  Number(last[3]) > 0;
 const tupleValidators: Record<string, (last: unknown[]) => boolean> = {
   agents: (last) => last.length === 1 && typeof last[0] === 'string',
-  projects: (last) =>
-    last.length === 4 &&
-    last.every(Number.isSafeInteger) &&
-    [0, 1].includes(Number(last[0])) &&
-    Number(last[3]) > 0,
+  projects: projectTuple,
+  'projects-by-activity': projectTuple,
   sessions: (last) =>
     last.length === 3 &&
     Number.isSafeInteger(last[0]) &&

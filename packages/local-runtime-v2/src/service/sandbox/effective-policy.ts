@@ -24,17 +24,20 @@ const HOST_ROOT: readonly SandboxPolicyPathRoot[] = ['host-root'];
 
 /** Pure product-policy compiler. Invocation-specific paths remain symbolic. */
 export function compileSandboxEffectivePolicy(config: SandboxConfig): SandboxEffectivePolicy {
-  const scopes = compileFilesystemScopes(config.filesystem.policy.mode);
+  const mode = config.filesystem.policy.mode;
+  const scopes = compileFilesystemScopes(mode);
   const networkMode = config.network.policy.mode;
+  const allowGitConfig = mode === 'read_only' ? false : (config.filesystem.allowGitConfig ?? true);
 
   return {
     enabled: config.enabled,
     filesystem: {
-      mode: config.filesystem.policy.mode,
+      mode,
       allowWrite: [...scopes.allowWrite],
       unlinkAllowOnly: [...scopes.unlinkAllowOnly],
       denyRead: [...config.filesystem.denyRead],
       denyWrite: [...config.filesystem.denyWrite],
+      allowGitConfig,
     },
     network: {
       mode: networkMode,
@@ -65,6 +68,7 @@ export function withReadOnlyFilesystem(policy: SandboxEffectivePolicy): SandboxE
       mode: 'read_only',
       allowWrite: [...scopes.allowWrite],
       unlinkAllowOnly: [...scopes.unlinkAllowOnly],
+      allowGitConfig: false,
     },
   };
 }

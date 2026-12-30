@@ -1,9 +1,14 @@
 import type {
   PiBeforeLlmCallHook,
+  PiBeforeLlmCallHookInput,
   PiTurnRunnerLogger,
   RunTurnInput,
 } from '@mavis/agent-core/pi-turn-runner';
 import { createExecutionBudgetReminder } from '../../runner/reminder/execution-budget-reminder.js';
+import {
+  preparePluginAgentsRosterReminder,
+  type PluginAgentsRosterTurn,
+} from '../../runner/reminder/plugin-agents-roster-reminder.js';
 import type {
   BackgroundCadenceReminder,
   ExecutionBudgetReminderAdmission,
@@ -24,6 +29,11 @@ export interface TurnReminderInput {
   /** Lightweight mode drops memory from the provider context entirely. */
   readonly lightweightMode: boolean;
   /**
+   * What this Turn does with the `<plugin-agents>` roster; absent on a Turn the
+   * roster never leaves its assembly prefix.
+   */
+  readonly pluginAgentsRoster?: PluginAgentsRosterTurn | undefined;
+  /**
    * Sessions that opt out of execution reminders get neither the budget nor the
    * background marker. The Memory summary is context, not an execution reminder,
    * so they keep it.
@@ -43,8 +53,9 @@ export interface PreparedTurnReminders {
  * them, so none can starve another. The order fixes where the markers sit
  * relative to each other, identically in the request and in history: the
  * restored Memory summary comes first because it is context for everything
- * after it, and the budget admission measures the request before the
- * background marker is registered.
+ * after it, the roster copy follows the two window-frozen context markers, and
+ * the budget admission measures the request before the background marker is
+ * registered.
  */
 export async function prepareTurnReminders(
   input: TurnReminderInput,
@@ -60,9 +71,25 @@ export async function prepareTurnReminders(
     input.lightweightMode || !options.ptcScriptCatalogReminder
       ? { beforeUserMessages: [], hooks: [] }
       : await options.ptcScriptCatalogReminder.prepare({ hookInput: input.background.hookInput });
+  // The roster is context, not an execution reminder: it rides with the two
+  // window-frozen context markers and stays out of the suppression below.
+  const pluginAgents = preparePluginAgentsRosterReminder({
+    turn: input.pluginAgentsRoster,
+    hookInput: withPreparedBeforeUserMessages(input.background.hookInput, [
+      ...memorySummary.beforeUserMessages,
+      ...ptcScripts.beforeUserMessages,
+    ]),
+    ...(options.canAppendExecutionBudgetReminder
+      ? { canAppend: options.canAppendExecutionBudgetReminder }
+      : {}),
+  });
   const context = {
-    beforeUserMessages: [...memorySummary.beforeUserMessages, ...ptcScripts.beforeUserMessages],
-    hooks: [...memorySummary.hooks, ...ptcScripts.hooks],
+    beforeUserMessages: [
+      ...memorySummary.beforeUserMessages,
+      ...ptcScripts.beforeUserMessages,
+      ...pluginAgents.beforeUserMessages,
+    ],
+    hooks: [...memorySummary.hooks, ...ptcScripts.hooks, ...pluginAgents.hooks],
   };
   if (input.suppressed) return context;
   const background = await options.backgroundCadenceReminder?.prepare(input.background);
@@ -80,4 +107,23 @@ export async function prepareTurnReminders(
       ...(background ? [background.hook] : []),
     ],
   };
+}
+
+/**
+ * The request view the roster admission has to measure.
+ *
+ * The Memory summary and the PTC catalog are already admitted for this Turn, so
+ * their hidden messages are part of the request the roster would join. Measuring
+ * the raw hook input let each of the three pass alone and still send a request
+ * that overflows the provider input limit together.
+ *
+ * `canonicalMessages` stays untouched: the window boundary and the announcement
+ * scan must keep reading the durable history this Turn started with.
+ */
+function withPreparedBeforeUserMessages(
+  hookInput: PiBeforeLlmCallHookInput,
+  prepared: NonNullable<RunTurnInput['beforeUserMessages']>,
+): PiBeforeLlmCallHookInput {
+  if (prepared.length === 0) return hookInput;
+  return { ...hookInput, messages: [...hookInput.messages, ...prepared] };
 }

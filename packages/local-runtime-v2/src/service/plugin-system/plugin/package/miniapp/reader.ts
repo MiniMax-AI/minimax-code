@@ -1,3 +1,5 @@
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
 import {
   canonicalizePluginRoot,
   isRecord,
@@ -19,9 +21,10 @@ const MCODE_V2_FIELDS = new Set(['schemaVersion', 'miniApp']);
 export async function readOptionalMiniAppContribution(
   packageRoot: string,
   mcpServerNames: readonly string[],
+  onUnreadableDeclaration: () => void,
 ): Promise<MiniAppContribution | undefined> {
   const root = await canonicalizePluginRoot(packageRoot, { rejectSymlink: true });
-  const packageJson = await readOptionalPackageJson(root);
+  const packageJson = await readOptionalPackageJson(root, onUnreadableDeclaration);
   if (!packageJson || packageJson.mcode === undefined) return undefined;
   const manifestRelativePath = readMiniAppMcode(packageJson.mcode);
   const { path: manifestPath, value } = await readMiniAppJson(root, manifestRelativePath);
@@ -45,12 +48,27 @@ async function readMiniAppJson(root: CanonicalPluginRoot, relativePath: string) 
 
 async function readOptionalPackageJson(
   root: CanonicalPluginRoot,
+  onUnreadableDeclaration: () => void,
 ): Promise<Record<string, unknown> | undefined> {
   try {
     return (await readPluginJsonObject(root, PACKAGE_JSON_PATH, { portable: true })).value;
   } catch (error) {
-    if (error instanceof PluginReaderError) return undefined;
-    throw error;
+    if (!(error instanceof PluginReaderError)) throw error;
+    // The portable reader also maps permission failures and dangling links to PATH_NOT_FOUND.
+    if (error.code === 'PLUGIN_PATH_NOT_FOUND' && (await isPackageJsonMissing(root))) {
+      return undefined;
+    }
+    onUnreadableDeclaration();
+    return undefined;
+  }
+}
+
+async function isPackageJsonMissing(root: CanonicalPluginRoot): Promise<boolean> {
+  try {
+    await lstat(path.join(root.path, PACKAGE_JSON_PATH));
+    return false;
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException).code === 'ENOENT';
   }
 }
 

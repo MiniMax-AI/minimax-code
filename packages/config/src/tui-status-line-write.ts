@@ -25,7 +25,10 @@ export async function writeTuiStatusLineSetting(
       stale: 10_000,
       retries: { retries: 20, factor: 1, minTimeout: 5, maxTimeout: 25 },
     });
-    const parsed: unknown = yaml.load(await fs.readFile(targetPath, 'utf8'));
+    // Permission repair and the read must be covered by the same lock as the rename.
+    await fs.chmod(targetPath, 0o600);
+    const raw = await fs.readFile(targetPath, 'utf8');
+    const parsed: unknown = raw.trim() === '' ? undefined : yaml.load(raw);
     const document = parsed ?? {};
     if (!isRecord(document)) throw new Error('Invalid config document');
     const tui = document.tui ?? {};

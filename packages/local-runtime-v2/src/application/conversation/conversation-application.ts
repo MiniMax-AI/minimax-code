@@ -1,75 +1,100 @@
-import { toUserModelSelection } from "./model-selection.js";
+import { toUserModelSelection } from './model-selection.js';
 import type {
-  AbortSessionInput as AbortSessionReq,
-  AbortSessionResult as AbortSessionResp,
-  ContinueTurnInput as ContinueTurnReq,
-  EnqueueMessageInput as EnqueueMessageReq,
-  EnqueueMessageResult as EnqueueMessageResp,
+  AbortSessionReq,
+  AbortSessionResp,
+  CancelPromptSuggestionReq,
+  CancelPromptSuggestionResp,
+  ContinueTurnReq,
+  EnqueueMessageReq,
+  EnqueueMessageResp,
+  GetPromptSuggestionReq,
+  GetPromptSuggestionResp,
   ModelSelectionInput,
-  RequestCompactionInput as RequestCompactionReq,
-  RequestCompactionResult as RequestCompactionResp,
-  InspectTurnContinuationInput as InspectTurnContinuationReq,
-  InspectTurnContinuationResult as InspectTurnContinuationResp,
-  ResumeSessionInput as ResumeSessionReq,
-  SendMessageInput as SendMessageReq,
-  SteerSessionInput as SteerSessionReq,
-  SteerSessionResult as SteerSessionResp,
+  RequestCompactionReq,
+  RequestCompactionResp,
+  InspectTurnContinuationReq,
+  InspectTurnContinuationResp,
+  ResumeSessionReq,
+  SendMessageReq,
+  SteerSessionReq,
+  SteerSessionResp,
   SessionStreamErrorBody,
   SessionStreamFrameView,
-} from "@mavis/protocol/local";
-import { TurnContinuationState as TurnContinuationStateView } from "@mavis/protocol/local";
-import type {
-  ProcessLocalContext,
-  ProcessLocalStreamResult,
-} from "@mavis/conversation-contract";
-import type {
-  ConversationSteerInput,
-  ConversationSteerResult,
-} from "@mavis/conversation-contract";
-import { normalizeAbortSource } from "@mavis/agent-core/pi-turn-runner";
-import { isServerOwnedTurnId } from "@mavis/shared/turn-identity";
+} from '@mavis/protocol/local';
+import { TurnContinuationState as TurnContinuationStateView } from '@mavis/protocol/local';
+import type { ProcessLocalContext, ProcessLocalStreamResult } from '@mavis/conversation-contract';
+import type { ConversationSteerInput, ConversationSteerResult } from '@mavis/conversation-contract';
+import { isServerOwnedTurnId } from '@mavis/shared/turn-identity';
 
 import {
   isSameSessionAgentName,
   QueueServiceError,
+  reportStartedTurn,
+  stopUserInput,
   type CommittedQueueCapability,
   type ResumeSessionInput,
   type SessionFrame,
   type SessionStatus,
+  type UserInputInbox,
   type UserMessageAttachment,
-} from "../../service/session-system/index.js";
+} from '../../service/session-system/index.js';
 import type {
   AgentHostInputAttachment,
+  AgentHostUserInput,
   RequestCompactionResult,
   TurnOutputContract,
   TurnService,
   TurnSystemOwner,
-} from "../../service/turn-system/index.js";
-import { DEFAULT_RETRY_CONTINUATION_PROMPT } from "../../service/turn-system/index.js";
+} from '../../service/turn-system/index.js';
+import {
+  BunnyContextResetError,
+  DEFAULT_RETRY_CONTINUATION_PROMPT,
+} from '../../service/turn-system/index.js';
 import {
   AttachmentRegistrationError,
   attachmentRegistrationResponse,
   materializeLocalAttachmentInputs,
   type LocalAttachmentRegistrationPort,
-} from "./attachment-registration.js";
+} from './attachment-registration.js';
 import type {
   DirectSendDelivery,
   DirectSendInput,
-} from "./direct-send-delivery.js";
-import type { TurnContinuationDelivery } from "./turn-continuation-delivery.js";
-import { ApplicationError, turnAdmissionError } from "./errors.js";
-import type { QueueSteerWorkflow } from "./queue-steer-workflow.js";
-import { queueServiceApplicationError } from "./queue-service-error.js";
+  DirectSendResult,
+} from './direct-send-delivery.js';
 import {
-  countApplicationMetric,
-  type ApplicationMetricsClient,
-} from "../session/metrics.js";
+  buildSessionAbortInput,
+  prepareAbortSession,
+  type TurnContinuationDelivery,
+} from './turn-continuation-delivery.js';
+import { ApplicationError } from './errors.js';
+import { toGenUiInputFacts, type GenUiAdmissionFacts } from './gen-ui-input.js';
+import {
+  compactionRejectionError,
+  sessionNotFound,
+  submissionApplicationError,
+} from './turn-rejection-errors.js';
+import {
+  queuedDedupeKey,
+  queuedSendDedupeKey,
+  runUserMessage,
+  userMessageDedupeKey,
+} from './user-input-relay.js';
+import { outputContractField } from './output-contract.js';
+import type { QueueSteerWorkflow } from './queue-steer-workflow.js';
+import { queueServiceApplicationError } from './queue-service-error.js';
+import { countApplicationMetric, type ApplicationMetricsClient } from '../session/metrics.js';
 import {
   mapV2TurnStreamResult,
   openV2SessionStream,
-} from "./session-stream-delivery.js";
+  type SessionStreamWireOptions,
+} from './session-stream-delivery.js';
+import { openUndeliveredSideMessageAction } from './undelivered-side-message-send.js';
+import type { UndeliveredSideMessages } from './undelivered-side-messages.js';
+class WorkspaceInitialSnapshotGateError extends Error {}
+const WORKSPACE_INITIAL_SNAPSHOT_FAILED = 'WORKSPACE_INITIAL_SNAPSHOT_FAILED';
+const WORKSPACE_INITIAL_SNAPSHOT_FAILED_MESSAGE = 'Workspace snapshot failed';
 
-export interface ConversationSendMessageRequest extends SendMessageReq {
+export interface ConversationSendMessageRequest extends SendMessageReq, GenUiAdmissionFacts {
   /** Readable projection supplied by the process-local composer; content retains transport identity. */
   readonly displayContent?: string;
   /** Process-local caller's Unix-ms deadline; its cancellation owner still enforces it. */
@@ -82,21 +107,25 @@ export interface ConversationSendMessageRequest extends SendMessageReq {
   readonly outputSchema?: Readonly<Record<string, unknown>>;
 }
 export interface ConversationSendOptions {
-  readonly pausedQueueAction?: "keep" | "clear";
+  readonly pausedQueueAction?: 'keep' | 'clear';
 }
 export interface ConversationApplicationOptions {
   readonly directSend: DirectSendDelivery;
   readonly continuation: TurnContinuationDelivery;
   readonly turn: Pick<
     TurnService,
-    | "submit"
-    | "abort"
-    | "requestCompaction"
-    | "dispatchSessionQueue"
-    | "dispatchQueue"
-    | "inspectContinuation"
+    | 'submit'
+    | 'abort'
+    | 'requestCompaction'
+    | 'dispatchSessionQueue'
+    | 'dispatchQueue'
+    | 'inspectContinuation'
+    | 'promptSuggestion'
   >;
-  readonly queue: Pick<CommittedQueueCapability, "clearUserManageable">;
+  readonly queue: Pick<CommittedQueueCapability, 'clearUserManageable' | 'snapshot'>;
+  readonly sideChats: {
+    relation(sessionId: string): { readonly mainSessionId: string } | undefined;
+  };
   readonly stream: {
     resume(input: ResumeSessionInput): AsyncIterableIterator<SessionFrame>;
   };
@@ -105,11 +134,6 @@ export interface ConversationApplicationOptions {
       | {
           readonly agentName: string;
           readonly status: SessionStatus;
-          /** Read only to gate Slash Review, which is coding-mode only. */
-          readonly appMode?: "coding" | "work";
-          readonly sessionType?: "root" | "branch";
-          readonly sessionKind?: string;
-          readonly parentSessionId?: string | null;
         }
       | undefined
     >;
@@ -118,11 +142,22 @@ export interface ConversationApplicationOptions {
   readonly threadGoal: {
     pauseActiveForAbort(sessionId: string): Promise<void>;
   };
-  readonly steer: (
-    input: ConversationSteerInput,
-  ) => Promise<ConversationSteerResult>;
-  readonly queueSteer: Pick<QueueSteerWorkflow, "execute">;
-  readonly turnInspection?: NonNullable<TurnSystemOwner["inspection"]>;
+  readonly steer: (input: ConversationSteerInput) => Promise<ConversationSteerResult>;
+  readonly queueSteer: Pick<QueueSteerWorkflow, 'execute'>;
+  readonly undeliveredMessages?: UndeliveredSideMessages;
+  readonly turnInspection?: NonNullable<TurnSystemOwner['inspection']>;
+  /**
+   * The user submitted a message to this Session. Called for every accepted
+   * submission, including one that only joined the Queue: a paused Queue starts
+   * no Turn, so the Turn-started signal alone would miss it.
+   */
+  readonly noteUserMessageAccepted?: (sessionId: string) => Promise<void>;
+  /**
+   * Where a user's message to a coordinator's main conversation goes before the rest of its entry
+   * runs (event-driven spec 5): read at each submission, so a host that binds it later is
+   * honoured. Absent, every submission takes the path it always took.
+   */
+  readonly userInputInbox?: () => UserInputInbox | undefined;
   readonly metrics?: ApplicationMetricsClient;
 }
 
@@ -131,40 +166,59 @@ export class ConversationApplication {
   constructor(private readonly options: ConversationApplicationOptions) {}
 
   getActiveTurn(sessionId: string) {
-    return (
-      this.options.turnInspection?.activeTurn(sessionId) ??
-      Promise.resolve(undefined)
-    );
+    return this.options.turnInspection?.activeTurn(sessionId) ?? Promise.resolve(undefined);
   }
 
   steer(input: ConversationSteerInput): Promise<ConversationSteerResult> {
-    return this.options.steer(input);
+    // Typing into a running Turn from the command line or an editor is the user's own input too
+    // (spec 5.1): the same hand-over as the desktop send, keyed by the steer's own identity. The
+    // Runtime's own producers steer through the ingress, never through this entry.
+    return this.userMessage(
+      input.sessionId,
+      `user_message:${input.sessionId}:steer:${input.idempotencyKey}`,
+      input,
+      async () => {
+        const result = await this.options.steer(input);
+        // Started a Turn with the message, or queued it to run as one; joining one is neither.
+        if (result.mode === 'activated' || result.mode === 'queued')
+          reportStartedTurn(input.sessionId, result.turnId);
+        return result;
+      },
+    );
   }
 
-  async steerSession(
-    _ctx: ProcessLocalContext,
-    req: SteerSessionReq,
-  ): Promise<SteerSessionResp> {
-    const result = await this.options.queueSteer.execute({
-      sessionId: req.id,
-      ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+  steerSession(_ctx: ProcessLocalContext, req: SteerSessionReq): Promise<SteerSessionResp> {
+    // Sending a queued message now is the user's own input reaching the Session (spec 5.1).
+    return this.userMessage(req.id, queuedSendDedupeKey(req), req, async () => {
+      const result = await this.options.queueSteer.execute({
+        sessionId: req.id,
+        ...(req.queueItemId ? { queueItemId: req.queueItemId } : {}),
+      });
+      return { success: true, queueItemId: result.queueItemId, turnId: result.turnId };
     });
-    return {
-      success: true,
-      queueItemId: result.queueItemId,
-      turnId: result.turnId,
-    };
   }
 
-  async sendMessage(
+  sendMessage(
     ctx: ProcessLocalContext,
     req: ConversationSendMessageRequest,
     options: ConversationSendOptions = {},
-  ): Promise<
-    ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>
-  > {
+  ): Promise<ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>> {
+    const send = () => this.sendMessageNow(ctx, req, options);
+    // Discarding an undelivered message sends nothing: a control action, not input.
+    if (requireNonEmpty(req.discardMessageId)) return send();
+    return this.userMessage(req.id, userMessageDedupeKey(req), req, send);
+  }
+
+  private async sendMessageNow(
+    ctx: ProcessLocalContext,
+    req: ConversationSendMessageRequest,
+    options: ConversationSendOptions,
+  ): Promise<ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>> {
     const gateError = await this.sendMessageGateError(req, options);
     if (gateError) return gateError;
+    const { undeliveredMessages, directSend } = this.options;
+    const action = await openUndeliveredSideMessageAction(req, undeliveredMessages, directSend);
+    if (action) return action;
     let prepared: PreparedDirectSendInput;
     try {
       prepared = await toDirectSendInput(req, this.options.attachmentRegistration);
@@ -175,13 +229,16 @@ export class ConversationApplication {
       }
       throw error;
     }
-    const submission = prepared.submission;
+    const submission = prepared.submission && {
+      ...prepared.submission,
+      provenance: remoteControlProvenance(ctx, prepared.submission.provenance),
+    };
     if (!submission) {
       await prepared.discardCreated();
       return streamOpenError(
         400,
-        "local_message_content_required",
-        "Local message content or attachments are required.",
+        'local_message_content_required',
+        'Local message content or attachments are required.',
       );
     }
     try {
@@ -189,10 +246,17 @@ export class ConversationApplication {
         ...submission,
         ...(options.pausedQueueAction ? { resumePausedQueue: true } : {}),
       });
-      if (!result.accepted) await prepared.discardCreated();
-      return mapV2TurnStreamResult(result);
+      await this.afterDirectSend(req.id, result, prepared);
+      return mapV2TurnStreamResult(result, streamWireOptions(req));
     } catch (error) {
       await prepared.discardCreated();
+      if (error instanceof WorkspaceInitialSnapshotGateError) {
+        return streamOpenError(
+          500,
+          WORKSPACE_INITIAL_SNAPSHOT_FAILED,
+          WORKSPACE_INITIAL_SNAPSHOT_FAILED_MESSAGE,
+        );
+      }
       throw error;
     }
   }
@@ -200,22 +264,12 @@ export class ConversationApplication {
   private async sendMessageGateError(
     req: ConversationSendMessageRequest,
     options: ConversationSendOptions,
-  ): Promise<
-    | ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>
-    | undefined
-  > {
+  ): Promise<ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody> | undefined> {
     const deadlineError = executionDeadlineAdmissionError(req, options);
     if (deadlineError) {
-      return streamOpenError(
-        deadlineError.status,
-        deadlineError.key,
-        deadlineError.message,
-      );
+      return streamOpenError(deadlineError.status, deadlineError.key, deadlineError.message);
     }
-    if (
-      options.pausedQueueAction === "clear" ||
-      req.clientIntent === "paused-queue-clear"
-    ) {
+    if (options.pausedQueueAction === 'clear' || req.clientIntent === 'paused-queue-clear') {
       try {
         await this.options.queue.clearUserManageable(req.id);
       } catch (error) {
@@ -229,81 +283,67 @@ export class ConversationApplication {
     if (req.turnId && isServerOwnedTurnId(req.turnId)) {
       return streamOpenError(
         400,
-        "local_turn_id_reserved",
-        "The requested Turn identity is reserved for an internal workflow.",
+        'local_turn_id_reserved',
+        'The requested Turn identity is reserved for an internal workflow.',
       );
     }
     return this.reviewGateError(req);
   }
 
   /**
-   * Slash Review admission checks. v1 enforced both in `routes/sessions.ts`
-   * before the turn was admitted; the Agent owner cutover retired that route,
-   * so they live here now.
+   * Slash Review admission check. v1 enforced it in `routes/sessions.ts` before
+   * the turn was admitted; the Agent owner cutover retired that route, so it
+   * lives here now.
    */
-  private async reviewGateError(
+  private reviewGateError(
     req: SendMessageReq,
-  ): Promise<
-    | ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>
-    | undefined
-  > {
-    const error = await this.reviewAdmissionError(req);
-    return error
-      ? streamOpenError(error.status, error.key, error.message)
-      : undefined;
-  }
-
-  private async reviewAdmissionError(
-    req: Pick<SendMessageReq, "id" | "reviewRequest">,
-  ): Promise<ApplicationError | undefined> {
-    if (!req.reviewRequest) return undefined;
-    if (req.reviewRequest.scope !== "local_changes") {
-      return new ApplicationError(
-        400,
-        "local_review_scope_unsupported",
-        'Only reviewRequest.scope="local_changes" is supported.',
-      );
-    }
-    const session = await this.options.sessionReader.find(req.id);
-    if (session && (session.appMode ?? "coding") !== "coding") {
-      return new ApplicationError(
-        400,
-        "local_review_coding_mode_required",
-        "Built-in code review is only available in coding mode.",
-      );
-    }
-    return undefined;
+  ): ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody> | undefined {
+    const error = reviewAdmissionError(req);
+    return error ? streamOpenError(error.status, error.key, error.message) : undefined;
   }
 
   async resumeSession(
     _ctx: ProcessLocalContext,
     req: ResumeSessionReq,
-  ): Promise<
-    ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>
-  > {
-    return this.withSessionLifecycle("resume", async () => {
+  ): Promise<ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>> {
+    return this.withSessionLifecycle('resume', async () => {
+      const activeSide = this.options.sideChats.relation(req.id) !== undefined;
       const session = await this.options.sessionReader.find(req.id);
       if (!session) {
-        return streamOpenError(
-          404,
-          "local_session_not_found",
-          `Session not found: ${req.id}`,
-        );
+        return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
       }
       const frames = this.options.stream.resume({
         sessionId: req.id,
-        ...(req.afterMsgId ? { afterMsgId: req.afterMsgId } : {}),
-        ...(req.afterCursor ? { afterCursor: req.afterCursor } : {}),
-        waitForTerminal: shouldWaitForTerminal(
-          req.drainQueued === true || req.continuePausedQueue === true,
-          session.status,
-        ),
+        ...resumeAnchors(req, activeSide),
+        waitForTerminal: activeSide
+          ? async (lastTerminalTurnId) => {
+              const pending = await this.options.queue.snapshot(req.id);
+              const current = await this.options.sessionReader.find(req.id);
+              if (!current) return false;
+              if (
+                shouldWaitForTerminal(
+                  req.drainQueued === true ||
+                    req.continuePausedQueue === true ||
+                    (pending.pendingCount > 0 && !pending.pause),
+                  current.status,
+                )
+              )
+                return true;
+              // Admission precedes Session started, but terminal projection also
+              // precedes lease release. Only wait for a Turn whose terminal was
+              // not already captured at the subscription's replay boundary.
+              const activeTurn = await this.getActiveTurn(req.id);
+              return activeTurn !== undefined && activeTurn.turnId !== lastTerminalTurnId;
+            }
+          : shouldWaitForTerminal(
+              req.drainQueued === true || req.continuePausedQueue === true,
+              session.status,
+            ),
       });
       try {
         if (req.continuePausedQueue) {
           const result = await this.options.turn.dispatchSessionQueue(req.id);
-          if (result.status !== "started")
-            throw queueContinueApplicationError(result, req.id);
+          if (result.status !== 'started') throw queueContinueApplicationError(result, req.id);
         } else if (req.drainQueued) {
           await this.options.turn.dispatchQueue(req.id);
         }
@@ -311,7 +351,7 @@ export class ConversationApplication {
         await frames.return?.();
         throw error;
       }
-      return openV2SessionStream(frames);
+      return openV2SessionStream(frames, streamWireOptions(req));
     });
   }
 
@@ -319,68 +359,133 @@ export class ConversationApplication {
     _ctx: ProcessLocalContext,
     req: InspectTurnContinuationReq,
   ): Promise<InspectTurnContinuationResp> {
-    if (!(await this.options.sessionReader.find(req.id)))
-      throw sessionNotFound(req.id);
+    if (!(await this.options.sessionReader.find(req.id))) throw sessionNotFound(req.id);
     const result = await this.options.turn.inspectContinuation(req.id);
     return { state: turnContinuationStateView(result.state) };
   }
 
   async continueTurn(
-    _ctx: ProcessLocalContext,
+    ctx: ProcessLocalContext,
     req: ContinueTurnReq,
-  ): Promise<
-    ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>
-  > {
+  ): Promise<ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody>> {
     if (!(await this.options.sessionReader.find(req.id))) {
-      return streamOpenError(
-        404,
-        "local_session_not_found",
-        `Session not found: ${req.id}`,
-      );
+      return streamOpenError(404, 'local_session_not_found', `Session not found: ${req.id}`);
     }
-    return mapV2TurnStreamResult(await this.options.continuation.open(req.id));
+    return mapV2TurnStreamResult(
+      await this.options.continuation.open(
+        req.id,
+        ...(fromRemoteControl(ctx) ? [{ remoteControl: true }] : []),
+      ),
+      streamWireOptions(req),
+    );
   }
 
-  async abortSession(
+  /**
+   * Cancels the optional next-message suggestion for one exact settled Turn.
+   * It never aborts the main agent Turn, and a stale Turn id cannot cancel a
+   * newer Turn of the same Session.
+   */
+  async cancelPromptSuggestion(
     _ctx: ProcessLocalContext,
-    req: AbortSessionReq,
-  ): Promise<AbortSessionResp> {
-    const abortSource = normalizeAbortSource(req.reason);
-    const result = await this.withSessionLifecycle("abort", async () => {
-      if (!(await this.options.sessionReader.find(req.id)))
-        throw sessionNotFound(req.id);
+    req: CancelPromptSuggestionReq,
+  ): Promise<CancelPromptSuggestionResp> {
+    const turnId = req.turnId.trim();
+    if (!turnId)
+      throw new ApplicationError(
+        400,
+        'local_prompt_suggestion_turn_required',
+        `turn_id is required to cancel a prompt suggestion: ${req.id}`,
+      );
+    // The tombstone is recorded even when nothing is in flight, so a cancel that
+    // beats its own schedule still blocks that late schedule.
+    return { cancelled: this.options.turn.promptSuggestion?.cancel(req.id, turnId) === true };
+  }
+
+  /**
+   * Restores the optional next-message suggestion for one exact settled Turn.
+   * This is a pure read of an existing result: it issues no model request and
+   * spends no quota. An empty suggestion is a normal response, not an error, so
+   * the status explains every case where nothing is returned.
+   */
+  async getPromptSuggestion(
+    _ctx: ProcessLocalContext,
+    req: GetPromptSuggestionReq,
+  ): Promise<GetPromptSuggestionResp> {
+    const turnId = req.turnId.trim();
+    if (!turnId)
+      throw new ApplicationError(
+        400,
+        'local_prompt_suggestion_turn_required',
+        `turn_id is required to read a prompt suggestion: ${req.id}`,
+      );
+    if (!(await this.options.sessionReader.find(req.id))) throw sessionNotFound(req.id);
+    const result = this.options.turn.promptSuggestion?.read(req.id, turnId);
+    // Absent suggestion is expressed by omission, so the wire shape never
+    // implies an available suggestion the runtime refused to return.
+    return {
+      status: result?.status ?? 'absent',
+      ...(result?.suggestion
+        ? {
+            suggestion: result.suggestion,
+            promptVersion: result.promptVersion,
+            generatedAt: result.generatedAt,
+            elapsedMs: result.elapsedMs,
+            usage: result.usage
+              ? {
+                  inputTokens: result.usage.inputTokens,
+                  outputTokens: result.usage.outputTokens,
+                }
+              : undefined,
+          }
+        : {}),
+    };
+  }
+
+  async abortSession(_ctx: ProcessLocalContext, req: AbortSessionReq): Promise<AbortSessionResp> {
+    const prepared = prepareAbortSession(req);
+    // A user stop lands when its Goal pause has run: the Goal is paused and the
+    // stop cascade owns the background work, even while the Turn still closes.
+    let stopLanded = false;
+    const result = await this.withSessionLifecycle('abort', async () => {
+      if (!(await this.options.sessionReader.find(req.id))) throw sessionNotFound(req.id);
       if ((await this.getActiveTurn(req.id))?.ownedByOtherRuntime) {
         // Only the Runtime holding the lease can stop this Turn. Leaving the
         // Session is a no-op here; an explicit stop must not report success or
-        // pause a Goal that the other Runtime is still driving.
-        if (abortSource === "session_leave") return { status: "not-running" as const };
+        // pause a Goal that the other Runtime is still driving. Archiving differs
+        // on purpose (SessionLifecycleApplication.pauseActiveGoalForArchive): it
+        // ends the Session for the user, so it pauses the Goal whoever runs it.
+        if (prepared.abortSource === 'session_leave') return { status: 'not-running' as const };
         throw turnOwnedByOtherRuntimeError();
       }
-      return this.options.turn.abort({
-        sessionId: req.id,
-        ...(req.turnId ? { turnId: req.turnId } : {}),
-        reason: req.reason ?? "user",
-        ...(abortSource === "user_stop" || abortSource === "session_leave"
-          ? {
-              onAccepted: () => this.pauseActiveGoalForAbort(req.id),
-            }
-          : {}),
-      });
+      // A stop of the Session that names no Turn also reaches the user's input still waiting for the
+      // inbox Worker: it never starts, as with a Turn submission stopped before it begins (spec 5).
+      if (!req.turnId) stopUserInput(this.options.userInputInbox?.(), req.id);
+      return this.options.turn.abort(
+        buildSessionAbortInput({
+          req,
+          prepared,
+          onAcceptedGoalPause: async () => {
+            await this.pauseActiveGoalForAbort(req.id);
+            stopLanded = true;
+          },
+        }),
+      );
     });
     if (
-      result.status === "aborted" ||
-      result.status === "released" ||
-      result.status === "not-running"
+      result.status === 'aborted' ||
+      result.status === 'released' ||
+      result.status === 'not-running' ||
+      // The Turn keeps closing after the wait; the stop itself has landed, and
+      // the Turn's terminal event reports the close (see CONTEXT.md, 正在停止).
+      (result.status === 'abort-timeout' && stopLanded)
     ) {
       return { success: true };
     }
-    const timeout = result.status === "abort-timeout";
+    const timeout = result.status === 'abort-timeout';
     throw new ApplicationError(
       409,
-      timeout ? "local_turn_abort_timeout" : "local_turn_not_active",
-      timeout
-        ? "Abort was signalled but the Turn is still closing"
-        : "Turn is not active",
+      timeout ? 'local_turn_abort_timeout' : 'local_turn_not_active',
+      timeout ? 'Abort was signalled but the Turn is still closing' : 'Turn is not active',
     );
   }
 
@@ -392,25 +497,73 @@ export class ConversationApplication {
     }
   }
 
-  async enqueueMessage(
-    _ctx: ProcessLocalContext,
-    req: EnqueueMessageReq,
+  /**
+   * A side message that only joined the Queue is accepted too, and starts no Turn
+   * that could report the user came back. Attachments the send did not keep are
+   * released here as well.
+   */
+  private async afterDirectSend(
+    sessionId: string,
+    result: DirectSendResult,
+    prepared: PreparedDirectSendInput,
+  ): Promise<void> {
+    if (result.accepted) await this.noteUserMessageAccepted(sessionId);
+    if (!keepsCreatedAttachments(result)) await prepared.discardCreated();
+  }
+
+  /**
+   * A message the user submitted means the user is attending this Session again,
+   * so a pending Token Plan auto-resume plan must not outlive it. Best effort:
+   * the submitted message is authoritative either way.
+   */
+  private async noteUserMessageAccepted(sessionId: string): Promise<void> {
+    try {
+      await this.options.noteUserMessageAccepted?.(sessionId);
+    } catch {
+      // The submission stands; dropping a pending plan is a side effect.
+    }
+  }
+
+  /**
+   * The rest of an entry for the user's message (event-driven spec 5): a coordinator's main
+   * conversation has its inbox's Worker run it in that Session's order; every other Session, or a
+   * host without an inbox, runs it at once. Its answer or error comes back unchanged.
+   */
+  private userMessage<T>(
+    sessionId: string,
+    dedupeKey: string,
+    request: object,
+    entry: () => Promise<T>,
+  ): Promise<T> {
+    return runUserMessage(
+      this.options.userInputInbox?.(),
+      { sessionId, dedupeKey, request },
+      entry,
+    );
+  }
+
+  enqueueMessage(ctx: ProcessLocalContext, req: EnqueueMessageReq): Promise<EnqueueMessageResp> {
+    return this.userMessage(req.id, queuedDedupeKey(req), req, () =>
+      this.enqueueMessageNow(ctx, req),
+    );
+  }
+
+  private async enqueueMessageNow(
+    ctx: ProcessLocalContext,
+    req: EnqueueMessageReq & GenUiAdmissionFacts,
   ): Promise<EnqueueMessageResp> {
-    const reviewAdmissionError = await this.reviewAdmissionError(req);
-    if (reviewAdmissionError) throw reviewAdmissionError;
+    const reviewError = reviewAdmissionError(req);
+    if (reviewError) throw reviewError;
     let result;
     let discardCreated = async (): Promise<void> => undefined;
     try {
-      const input = await toEnqueueMessageInput(
-        req,
-        this.options.attachmentRegistration,
-      );
+      const input = await toEnqueueMessageInput(req, this.options.attachmentRegistration);
       discardCreated = input.discardCreated;
       result = await this.options.turn.submit({
         sessionId: input.sessionId,
         allowQueue: true,
         input: input.input,
-        provenance: enqueueMessageProvenance(req),
+        provenance: remoteControlProvenance(ctx, enqueueMessageProvenance(req)),
         ...enqueueSubmissionMetadata(input),
       });
     } catch (error) {
@@ -421,73 +574,71 @@ export class ConversationApplication {
       await discardCreated();
       throw submissionApplicationError(result.reason, req.id);
     }
-    if (result.mode !== "queued") {
-      throw new Error("Queue-enabled submit returned a non-queued result");
+    if (result.mode !== 'queued') {
+      throw new Error('Queue-enabled submit returned a non-queued result');
     }
-    return {
-      itemId: result.queue.itemId,
-      status: "queued",
-      position: result.queue.position,
-    };
+    if (!result.queue.replayed) reportStartedTurn(req.id, result.turnId);
+    // A Queue entry starts no Turn, so nothing else tells the Runtime the user
+    // is attending this Session again.
+    await this.noteUserMessageAccepted(req.id);
+    return { itemId: result.queue.itemId, status: 'queued', position: result.queue.position };
   }
 
   async requestCompaction(
     _ctx: ProcessLocalContext,
     req: RequestCompactionReq,
   ): Promise<RequestCompactionResp> {
-    return this.countBuiltinCommand("compact", async () => {
+    return this.countBuiltinCommand('compact', async () => {
       validateCompactionName(req);
       await validateCompactionSession(req, this.options.sessionReader);
       const result = await this.options.turn.requestCompaction({
         sessionId: req.id,
         ...(req.reason ? { reason: req.reason } : {}),
-        ...(req.customInstructions
-          ? { customInstructions: req.customInstructions }
-          : {}),
+        ...(req.customInstructions ? { customInstructions: req.customInstructions } : {}),
       });
       return compactionResponse(result, req.id);
     });
   }
 
   private async withSessionLifecycle<T>(
-    action: "resume" | "abort",
+    action: 'resume' | 'abort',
     run: () => T | Promise<T>,
   ): Promise<T> {
     try {
       const result = await run();
-      countApplicationMetric(this.options.metrics, "session_lifecycle_total", {
+      countApplicationMetric(this.options.metrics, 'session_lifecycle_total', {
         action,
-        status: lifecycleSucceeded(result) ? "ok" : "error",
+        status: lifecycleSucceeded(result) ? 'ok' : 'error',
       });
       return result;
     } catch (error) {
-      countApplicationMetric(this.options.metrics, "session_lifecycle_total", {
+      countApplicationMetric(this.options.metrics, 'session_lifecycle_total', {
         action,
-        status: "error",
+        status: 'error',
       });
       throw error;
     }
   }
 
   private async countBuiltinCommand<T>(
-    command: "compact",
+    command: 'compact',
     operation: () => Promise<T>,
   ): Promise<T> {
-    countApplicationMetric(this.options.metrics, "builtin_command_total", {
+    countApplicationMetric(this.options.metrics, 'builtin_command_total', {
       command,
-      status: "started",
+      status: 'started',
     });
     try {
       const result = await operation();
-      countApplicationMetric(this.options.metrics, "builtin_command_total", {
+      countApplicationMetric(this.options.metrics, 'builtin_command_total', {
         command,
-        status: "succeeded",
+        status: 'succeeded',
       });
       return result;
     } catch (error) {
-      countApplicationMetric(this.options.metrics, "builtin_command_total", {
+      countApplicationMetric(this.options.metrics, 'builtin_command_total', {
         command,
-        status: "failed",
+        status: 'failed',
       });
       throw error;
     }
@@ -496,43 +647,50 @@ export class ConversationApplication {
 
 function queueContinueApplicationError(
   result: Exclude<
-    Awaited<ReturnType<TurnService["dispatchSessionQueue"]>>,
-    { readonly status: "started" }
+    Awaited<ReturnType<TurnService['dispatchSessionQueue']>>,
+    { readonly status: 'started' }
   >,
   sessionId: string,
 ): ApplicationError {
-  if (result.status === "rejected")
-    return compactionRejectionError(result.reason, sessionId);
-  if (result.status === "not-claimed") {
+  if (result.status === 'rejected') return compactionRejectionError(result.reason, sessionId);
+  if (result.status === 'not-claimed') {
     return new ApplicationError(
       409,
-      "local_queue_continue_not_claimed",
-      "The paused Queue head is no longer available",
+      'local_queue_continue_not_claimed',
+      'The paused Queue head is no longer available',
     );
   }
   return new ApplicationError(
     409,
-    "local_queue_continue_not_ready",
-    "The paused Queue head could not be started",
+    'local_queue_continue_not_ready',
+    'The paused Queue head could not be started',
   );
 }
 
-function shouldWaitForTerminal(
-  drainQueued: boolean | undefined,
-  status: SessionStatus,
-): boolean {
-  return drainQueued === true || status === "started";
+function resumeAnchors(
+  req: ResumeSessionReq,
+  activeSide: boolean,
+): Pick<ResumeSessionInput, 'afterMsgId' | 'afterCursor' | 'replayFromStart'> {
+  return {
+    ...(req.afterMsgId ? { afterMsgId: req.afterMsgId } : {}),
+    ...(req.afterCursor ? { afterCursor: req.afterCursor } : {}),
+    ...(activeSide && !req.afterMsgId && !req.afterCursor ? { replayFromStart: true } : {}),
+  };
+}
+
+function shouldWaitForTerminal(drainQueued: boolean | undefined, status: SessionStatus): boolean {
+  return drainQueued === true || status === 'started';
 }
 
 function turnContinuationStateView(
-  state: Awaited<ReturnType<TurnService["inspectContinuation"]>>["state"],
+  state: Awaited<ReturnType<TurnService['inspectContinuation']>>['state'],
 ) {
   switch (state) {
-    case "available":
+    case 'available':
       return TurnContinuationStateView.Available;
-    case "running":
+    case 'running':
       return TurnContinuationStateView.Running;
-    case "waiting-for-user":
+    case 'waiting-for-user':
       return TurnContinuationStateView.WaitingForUser;
     default:
       return TurnContinuationStateView.Unavailable;
@@ -546,11 +704,17 @@ export function createConversationApplication(
 }
 
 function requireNonEmpty(value: string | undefined): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== 'string') return undefined;
   return value.trim().length === 0 ? undefined : value;
 }
 
-async function toDirectSendInput(
+/** Admissions and recorded undelivered rows keep attachments; a duplicate reuses the original's. */
+function keepsCreatedAttachments(result: DirectSendResult): boolean {
+  if (!result.accepted) return 'undelivered' in result && result.undelivered !== undefined;
+  return !('outcome' in result && result.outcome === 'duplicate');
+}
+
+export async function toDirectSendInput(
   req: ConversationSendMessageRequest,
   registration: LocalAttachmentRegistrationPort,
 ): Promise<PreparedDirectSendInput> {
@@ -566,17 +730,10 @@ async function toDirectSendInput(
     req.content,
     attachments.length > 0,
   );
-  const retryContinuation = clientIntent === "retry-continuation";
-  const text = directSendText(
-    req.content,
-    retryContinuation,
-    attachments.length > 0,
-  );
+  const retryContinuation = clientIntent === 'retry-continuation';
+  const text = directSendText(req.content, retryContinuation, attachments.length > 0);
   if (text === undefined) {
-    return {
-      submission: undefined,
-      discardCreated: materialized.discardCreated,
-    };
+    return { submission: undefined, discardCreated: materialized.discardCreated };
   }
   return {
     submission: {
@@ -584,9 +741,7 @@ async function toDirectSendInput(
       input: toAgentHostUserInput(req, text, attachments),
       ...executionOptions,
       provenance: messageProvenance(req),
-      ...(req.displayContent !== undefined
-        ? { displayContent: req.displayContent }
-        : {}),
+      ...(req.displayContent !== undefined ? { displayContent: req.displayContent } : {}),
       ...(materialized.displayAttachments.length > 0
         ? { displayAttachments: materialized.displayAttachments }
         : {}),
@@ -610,10 +765,7 @@ function directExecutionOptions(req: ConversationSendMessageRequest) {
 }
 
 function executionDeadlineAdmissionError(
-  req: Pick<
-    ConversationSendMessageRequest,
-    "executionDeadlineAtMs" | "clientIntent"
-  >,
+  req: Pick<ConversationSendMessageRequest, 'executionDeadlineAtMs' | 'clientIntent'>,
   options: ConversationSendOptions = {},
 ): ApplicationError | undefined {
   const deadline = req.executionDeadlineAtMs;
@@ -621,221 +773,39 @@ function executionDeadlineAdmissionError(
   if (!Number.isSafeInteger(deadline) || deadline <= 0) {
     return new ApplicationError(
       400,
-      "local_execution_deadline_invalid",
-      "executionDeadlineAtMs must be a positive safe integer in Unix milliseconds.",
+      'local_execution_deadline_invalid',
+      'executionDeadlineAtMs must be a positive safe integer in Unix milliseconds.',
     );
   }
   if (
     options.pausedQueueAction !== undefined ||
-    ["paused-queue-clear", "paused-queue-keep", "composer-steer"].includes(
-      req.clientIntent ?? "",
-    )
+    ['paused-queue-clear', 'paused-queue-keep', 'composer-steer'].includes(req.clientIntent ?? '')
   ) {
     return new ApplicationError(
       400,
-      "local_turn_invalid_input",
-      "Execution deadlines require an immediate Turn without steering or paused Queue intents.",
+      'local_turn_invalid_input',
+      'Execution deadlines require an immediate Turn without steering or paused Queue intents.',
     );
   }
   return undefined;
 }
 
-function outputContractField(
-  req: Pick<ConversationSendMessageRequest, "outputFormat" | "outputSchema">,
-): { readonly outputContract?: TurnOutputContract } {
-  if (req.outputFormat !== undefined && req.outputSchema !== undefined) {
-    throw new ApplicationError(
-      400,
-      "local_output_format_conflict",
-      "outputFormat and outputSchema cannot be used together.",
-    );
-  }
-  if (req.outputSchema !== undefined) {
-    return {
-      outputContract: {
-        type: "json_schema" as const,
-        schema: snapshotLegacyOutputSchema(req.outputSchema),
-      },
-    };
-  }
-  if (req.outputFormat === undefined) return {};
-  if (!isPlainRecord(req.outputFormat)) {
-    throw invalidOutputFormat(
-      "outputFormat must be an object with a supported type.",
-    );
-  }
-  if (req.outputFormat.type === "json_object") {
-    assertExactKeys(req.outputFormat, ["type"], "json_object outputFormat");
-    return { outputContract: { type: "json_object" as const } };
-  }
-  if (req.outputFormat.type === "json_schema") {
-    assertExactKeys(
-      req.outputFormat,
-      ["type", "schema"],
-      "json_schema outputFormat",
-    );
-    return {
-      outputContract: {
-        type: "json_schema" as const,
-        schema: snapshotJsonSchemaObject(
-          req.outputFormat.schema,
-          "outputFormat.schema",
-        ),
-      },
-    };
-  }
-  throw invalidOutputFormat(
-    "outputFormat.type must be json_object or json_schema.",
-  );
-}
-
-function snapshotLegacyOutputSchema(
-  value: Readonly<Record<string, unknown>>,
-): Readonly<Record<string, unknown>> {
-  if (!isPlainRecord(value)) {
-    throw invalidOutputFormat("outputSchema must be a JSON Schema object.");
-  }
-  // Keep the legacy Host snapshot semantics, including optional undefined values.
-  // Detach before attachment registration; Host validation still runs downstream.
-  try {
-    return structuredClone(value);
-  } catch {
-    throw invalidOutputFormat("outputSchema must support structured cloning.");
-  }
-}
-
-function snapshotJsonSchemaObject(
-  value: unknown,
-  field: string,
-): Readonly<Record<string, unknown>> {
-  if (!isPlainRecord(value)) {
-    throw invalidOutputFormat(`${field} must be a JSON Schema object.`);
-  }
-  return snapshotJsonValue(value, field, new Set()) as Readonly<
-    Record<string, unknown>
-  >;
-}
-
-function snapshotJsonValue(
-  value: unknown,
-  path: string,
-  ancestors: Set<object>,
-): unknown {
-  if (value === null || typeof value === "string" || typeof value === "boolean")
-    return value;
-  if (typeof value === "number") {
-    if (Number.isFinite(value)) return value;
-    throw invalidOutputFormat(`${path} must contain only finite JSON numbers.`);
-  }
-  if (typeof value !== "object") {
-    throw invalidOutputFormat(
-      `${path} must contain only JSON-compatible values.`,
-    );
-  }
-  return snapshotJsonComposite(value, path, ancestors);
-}
-
-function snapshotJsonComposite(
-  value: object,
-  path: string,
-  ancestors: Set<object>,
-): unknown {
-  if (ancestors.has(value)) {
-    throw invalidOutputFormat(`${path} must not contain circular references.`);
-  }
-  ancestors.add(value);
-  try {
-    return Array.isArray(value)
-      ? snapshotJsonArray(value, path, ancestors)
-      : snapshotJsonRecord(value, path, ancestors);
-  } finally {
-    ancestors.delete(value);
-  }
-}
-
-function snapshotJsonArray(
-  value: readonly unknown[],
-  path: string,
-  ancestors: Set<object>,
-): readonly unknown[] {
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    throw invalidOutputFormat(`${path} must not contain symbol properties.`);
-  }
-  const snapshot = Array.from({ length: value.length }, (_, index) => {
-    if (!Object.prototype.hasOwnProperty.call(value, index)) {
-      throw invalidOutputFormat(
-        `${path}[${String(index)}] must not be an array hole.`,
-      );
-    }
-    return snapshotJsonValue(
-      value[index],
-      `${path}[${String(index)}]`,
-      ancestors,
-    );
-  });
-  return Object.freeze(snapshot);
-}
-
-function snapshotJsonRecord(
-  value: object,
-  path: string,
-  ancestors: Set<object>,
-): Readonly<Record<string, unknown>> {
-  if (!isPlainRecord(value)) {
-    throw invalidOutputFormat(`${path} must contain only plain JSON objects.`);
-  }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    throw invalidOutputFormat(`${path} must not contain symbol properties.`);
-  }
-  const snapshot: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    Object.defineProperty(snapshot, key, {
-      value: snapshotJsonValue(child, `${path}.${key}`, ancestors),
-      enumerable: true,
-      configurable: false,
-      writable: false,
-    });
-  }
-  return Object.freeze(snapshot);
-}
-
-function assertExactKeys(
-  value: Readonly<Record<string, unknown>>,
-  allowedKeys: readonly string[],
-  field: string,
-): void {
-  if (Object.keys(value).some((key) => !allowedKeys.includes(key))) {
-    throw invalidOutputFormat(`${field} contains unsupported fields.`);
-  }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value))
-    return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
-function invalidOutputFormat(message: string): ApplicationError {
-  return new ApplicationError(400, "local_output_format_invalid", message);
-}
-
 function messageProvenance(
   req: Pick<
     ConversationSendMessageRequest,
-    "id" | "reviewRequest" | "clientIntent" | "executionDiagnostics"
+    'id' | 'reviewRequest' | 'clientIntent' | 'executionDiagnostics'
   >,
-): DirectSendInput["provenance"] {
-  if (req.clientIntent === "cloud-handoff") {
+): DirectSendInput['provenance'] {
+  if (req.clientIntent === 'cloud-handoff') {
     return {
-      source: "api",
+      source: 'api',
       routingFingerprint: `cloud_handoff:${req.id}`,
-      sourceContext: { cloudHandoff: { trigger: "slash" } },
+      sourceContext: { cloudHandoff: { trigger: 'slash' } },
     };
   }
   if (!req.reviewRequest) {
     return {
-      source: "api",
+      source: 'api',
       routingFingerprint: `api:${req.id}`,
       ...(req.executionDiagnostics === true
         ? { sourceContext: { executionDiagnostics: true } }
@@ -843,28 +813,42 @@ function messageProvenance(
     };
   }
   return {
-    source: "code_review",
+    source: 'code_review',
     routingFingerprint: `code_review:${req.id}`,
     sourceContext: {
-      ...(req.executionDiagnostics === true
-        ? { executionDiagnostics: true }
-        : {}),
+      ...(req.executionDiagnostics === true ? { executionDiagnostics: true } : {}),
       review: {
-        trigger: "slash",
-        scope: "local_changes",
+        trigger: 'slash',
+        scope: 'local_changes',
       },
     },
   };
 }
 
-function enqueueMessageProvenance(
-  req: EnqueueMessageReq,
-): DirectSendInput["provenance"] {
-  if (req.reviewRequest || req.clientIntent === "cloud-handoff")
-    return messageProvenance(req);
+/**
+ * Marks a message a paired phone sent over Remote Control (the bridge sets this header, see
+ * http/app.ts): nobody at this computer answers questions such as the background desktop card.
+ */
+function fromRemoteControl(ctx: ProcessLocalContext): boolean {
+  return (ctx as { readonly fromRemoteControl?: boolean }).fromRemoteControl === true;
+}
+
+function remoteControlProvenance(
+  ctx: ProcessLocalContext,
+  provenance: DirectSendInput['provenance'],
+): DirectSendInput['provenance'] {
+  if (!fromRemoteControl(ctx)) return provenance;
   return {
-    source: "api",
-    routingFingerprint: `api:${req.id}:${req.clientRequestId ?? "queue"}`,
+    ...provenance,
+    sourceContext: { ...provenance.sourceContext, remoteControl: true },
+  };
+}
+
+function enqueueMessageProvenance(req: EnqueueMessageReq): DirectSendInput['provenance'] {
+  if (req.reviewRequest || req.clientIntent === 'cloud-handoff') return messageProvenance(req);
+  return {
+    source: 'api',
+    routingFingerprint: `api:${req.id}:${req.clientRequestId ?? 'queue'}`,
   };
 }
 
@@ -878,7 +862,7 @@ function directSendText(
   retryContinuation: boolean,
   hasAttachments: boolean,
 ): string | undefined {
-  const text = content ?? "";
+  const text = content ?? '';
   if (text.trim().length > 0 || hasAttachments) return text;
   return retryContinuation ? DEFAULT_RETRY_CONTINUATION_PROMPT : undefined;
 }
@@ -888,8 +872,8 @@ function normalizedRetryClientIntent(
   content: string | undefined,
   hasAttachments: boolean,
 ): string | undefined {
-  if (clientIntent !== "retry-continuation") return clientIntent;
-  return content?.trim() || hasAttachments ? "retry-message" : clientIntent;
+  if (clientIntent !== 'retry-continuation') return clientIntent;
+  return content?.trim() || hasAttachments ? 'retry-message' : clientIntent;
 }
 
 function toAgentHostUserInput(
@@ -899,8 +883,11 @@ function toAgentHostUserInput(
 ) {
   return {
     text,
+    ...(req.computerUse ? { computerUse: structuredClone(req.computerUse) } : {}),
+    ...toGenUiInputFacts(req.genUi, req),
     ...(attachments.length > 0 ? { attachments } : {}),
     ...(req.model ? { model: toUserModelSelection(req.model) } : {}),
+    ...(req.computerUse ? { computerUse: { enable: req.computerUse.enable } } : {}),
   };
 }
 
@@ -910,6 +897,8 @@ interface ConversationEnqueueInput {
     readonly text: string;
     readonly attachments?: readonly AgentHostInputAttachment[];
     readonly model?: ModelSelectionInput;
+    readonly computerUse?: { readonly enable: boolean };
+    readonly genUi?: AgentHostUserInput['genUi'];
   };
   readonly displayAttachments?: readonly UserMessageAttachment[];
   readonly clientRequestId?: string;
@@ -920,24 +909,26 @@ interface ConversationEnqueueInput {
 
 function enqueueSubmissionMetadata(input: ConversationEnqueueInput) {
   return {
-    ...(input.clientRequestId
-      ? { clientRequestId: input.clientRequestId }
-      : {}),
+    ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
     ...(input.clientIntent ? { clientIntent: input.clientIntent } : {}),
     ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
     delivery: {
-      ...(input.displayAttachments
-        ? { displayAttachments: input.displayAttachments }
-        : {}),
+      ...(input.displayAttachments ? { displayAttachments: input.displayAttachments } : {}),
     },
   };
 }
 
+function toComputerUseInput(
+  computerUse: EnqueueMessageReq['computerUse'],
+): { readonly computerUse: { readonly enable: boolean } } | undefined {
+  return computerUse ? { computerUse: { enable: computerUse.enable } } : undefined;
+}
+
 async function toEnqueueMessageInput(
-  req: EnqueueMessageReq,
+  req: EnqueueMessageReq & GenUiAdmissionFacts,
   registration: LocalAttachmentRegistrationPort,
 ): Promise<ConversationEnqueueInput> {
-  const content = req.content ?? "";
+  const content = req.content ?? '';
   validateReservedQueueIdentity(req);
   const materialized = await materializeLocalAttachmentInputs(registration, {
     sessionId: req.id,
@@ -945,11 +936,7 @@ async function toEnqueueMessageInput(
   });
   const attachments = materialized.executionAttachments;
   if (content.trim().length === 0 && attachments.length === 0) {
-    throw new ApplicationError(
-      400,
-      "local_queue_invalid",
-      "Queue message is invalid",
-    );
+    throw new ApplicationError(400, 'local_queue_invalid', 'Queue message is invalid');
   }
   return {
     sessionId: req.id,
@@ -957,6 +944,8 @@ async function toEnqueueMessageInput(
       text: content,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(req.model ? { model: toUserModelSelection(req.model) } : {}),
+      ...toComputerUseInput(req.computerUse),
+      ...toGenUiInputFacts(req.genUi, req),
     },
     ...(materialized.displayAttachments.length > 0
       ? { displayAttachments: materialized.displayAttachments }
@@ -972,32 +961,28 @@ function validateReservedQueueIdentity(req: EnqueueMessageReq): void {
   if (req.clientRequestId && isServerOwnedTurnId(req.clientRequestId)) {
     throw new ApplicationError(
       400,
-      "local_client_request_id_reserved",
-      "The Queue request identity is reserved for an internal workflow.",
+      'local_client_request_id_reserved',
+      'The Queue request identity is reserved for an internal workflow.',
     );
   }
 }
 
 function validateCompactionName(req: RequestCompactionReq): void {
   if (!requireNonEmpty(req.name)) {
-    throw new ApplicationError(400, "VALIDATION_ERROR", "name is required");
+    throw new ApplicationError(400, 'VALIDATION_ERROR', 'name is required');
   }
 }
 
 async function validateCompactionSession(
   req: RequestCompactionReq,
-  sessionReader: ConversationApplicationOptions["sessionReader"],
+  sessionReader: ConversationApplicationOptions['sessionReader'],
 ): Promise<void> {
   const session = await sessionReader.find(req.id);
   if (!session) throw sessionNotFound(req.id);
   // The caller-supplied Agent name is a page identity, never the owner of
   // record. A main-owned primary Session is still the same Agent as mavis.
   if (!isSameSessionAgentName(session.agentName, req.name)) {
-    throw new ApplicationError(
-      403,
-      "FORBIDDEN",
-      "sessionId does not belong to this agent",
-    );
+    throw new ApplicationError(403, 'FORBIDDEN', 'sessionId does not belong to this agent');
   }
 }
 
@@ -1005,10 +990,9 @@ function compactionResponse(
   result: RequestCompactionResult,
   sessionId: string,
 ): RequestCompactionResp {
-  if (!result.accepted)
-    throw compactionRejectionError(result.reason, sessionId);
+  if (!result.accepted) throw compactionRejectionError(result.reason, sessionId);
   const outcome = result.outcome;
-  if (outcome.status === "completed") {
+  if (outcome.status === 'completed') {
     return {
       success: true,
       sessionId,
@@ -1019,36 +1003,31 @@ function compactionResponse(
       tokensAfter: outcome.tokensAfter,
     };
   }
-  if (outcome.status === "unchanged") {
-    throw new ApplicationError(400, "NOTHING_TO_COMPACT", "Nothing to compact");
+  if (outcome.status === 'unchanged') {
+    throw new ApplicationError(400, 'NOTHING_TO_COMPACT', 'Nothing to compact');
   }
-  if (outcome.status === "failed") {
-    const message =
-      outcome.error instanceof Error
-        ? outcome.error.message
-        : String(outcome.error);
-    throw new ApplicationError(500, "local_compaction_failed", message);
+  if (outcome.status === 'failed') {
+    const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+    // Bunny context reset spec 5.4: a file that could not be written has its own prompt.
+    if (
+      outcome.error instanceof BunnyContextResetError &&
+      outcome.error.category === 'write_failed'
+    ) {
+      throw new ApplicationError(500, 'local_bunny_reset_write_failed', message);
+    }
+    throw new ApplicationError(500, 'local_compaction_failed', message);
   }
   throw new ApplicationError(
     409,
-    "local_compaction_aborted",
-    outcome.reason ?? "Compaction aborted",
+    'local_compaction_aborted',
+    outcome.reason ?? 'Compaction aborted',
   );
 }
 
 function lifecycleSucceeded(result: unknown): boolean {
-  if (!result || typeof result !== "object") return true;
-  if ("status" in result)
-    return result.status === "aborted" || result.status === "released";
+  if (!result || typeof result !== 'object') return true;
+  if ('status' in result) return result.status === 'aborted' || result.status === 'released';
   return true;
-}
-
-function sessionNotFound(sessionId: string): ApplicationError {
-  return new ApplicationError(
-    404,
-    "local_session_not_found",
-    `Session not found: ${sessionId}`,
-  );
 }
 
 /** Reuses the existing busy key so every client already recognizes it. */
@@ -1061,8 +1040,7 @@ function turnOwnedByOtherRuntimeError(): ApplicationError {
 }
 
 function enqueueApplicationError(error: unknown): unknown {
-  if (error instanceof QueueServiceError)
-    return queueServiceApplicationError(error);
+  if (error instanceof QueueServiceError) return queueServiceApplicationError(error);
   if (error instanceof AttachmentRegistrationError) {
     const mapped = attachmentRegistrationResponse(error);
     return new ApplicationError(mapped.status, mapped.key, mapped.message);
@@ -1070,9 +1048,7 @@ function enqueueApplicationError(error: unknown): unknown {
   return error;
 }
 
-function sendMessagePreparationError(
-  error: unknown,
-): ApplicationError | undefined {
+function sendMessagePreparationError(error: unknown): ApplicationError | undefined {
   if (error instanceof ApplicationError) return error;
   if (!(error instanceof AttachmentRegistrationError)) return undefined;
   const mapped = attachmentRegistrationResponse(error);
@@ -1084,162 +1060,31 @@ function streamOpenError(
   key: string,
   message: string,
 ): ProcessLocalStreamResult<SessionStreamFrameView, SessionStreamErrorBody> {
-  return {
-    ok: false,
-    status,
-    body: { sseErrorCode: 0, code: status, key, message },
-  };
+  return { ok: false, status, body: { sseErrorCode: 0, code: status, key, message } };
 }
 
-function submissionApplicationError(
-  reason:
-    | "invalid-session"
-    | "invalid-input"
-    | "active-turn"
-    | "compaction-active"
-    | "session-deleting"
-    | "session-mutating"
-    | "priority-blocked"
-    | "ingress-conflict"
-    | `policy:${string}`
-    | "duplicate",
-  sessionId: string,
-): ApplicationError {
-  if (reason === "invalid-input") {
-    return new ApplicationError(
-      400,
-      "local_queue_invalid",
-      "Queue message is invalid",
-    );
-  }
-  return compactionRejectionError(reason, sessionId);
+/** Wire options of a stream opened by this request; each stream keeps its own budget. */
+function streamWireOptions(
+  req: Pick<SendMessageReq | ResumeSessionReq | ContinueTurnReq, 'toolResultInlineBytes'>,
+): SessionStreamWireOptions {
+  return req.toolResultInlineBytes === undefined
+    ? {}
+    : { toolResultInlineBytes: req.toolResultInlineBytes };
 }
 
-function compactionRejectionError(
-  ...args: Parameters<typeof genericRejectionError>
-): ApplicationError {
-  const admissionError = turnAdmissionError(args[0]);
-  return admissionError
-    ? new ApplicationError(
-        admissionError.status,
-        admissionError.key,
-        admissionError.message,
-      )
-    : genericRejectionError(...args);
-}
-
-function genericRejectionError(
-  reason:
-    | "invalid-session"
-    | "active-turn"
-    | "compaction-active"
-    | "session-deleting"
-    | "session-mutating"
-    | "priority-blocked"
-    | "ingress-conflict"
-    | `policy:${string}`
-    | "duplicate"
-    | "invalid-input",
-  sessionId: string,
-): ApplicationError {
-  if (reason === "invalid-session") return sessionNotFound(sessionId);
-  if (reason === "invalid-input") {
-    return new ApplicationError(
-      400,
-      "local_turn_invalid_input",
-      "Turn input is invalid",
-    );
-  }
-  if (reason === "priority-blocked") {
-    return new ApplicationError(
-      409,
-      "local_session_has_queued_messages",
-      "An earlier queued message has priority",
-    );
-  }
-  if (reason === "ingress-conflict") {
-    return new ApplicationError(
-      409,
-      "local_turn_ingress_conflict",
-      "Turn ingress conflicts",
-    );
-  }
-  const planError = planRejectionError(reason);
-  if (planError) return planError;
-  if (reason === "duplicate") {
-    return new ApplicationError(
-      409,
-      "local_turn_duplicate",
-      "Turn was already accepted",
-    );
-  }
-  if (reason === "session-deleting") {
-    return new ApplicationError(
-      409,
-      "local_session_deleting",
-      "Session is being deleted",
-    );
-  }
-  if (reason === "session-mutating") {
-    return new ApplicationError(
-      409,
-      "local_session_mutating",
-      "Session conversation is being changed",
-    );
-  }
-  if (reason === "compaction-active") {
-    return new ApplicationError(
-      409,
-      "local_session_compacting",
-      "Session compaction is active",
-    );
-  }
-  return new ApplicationError(
-    409,
-    "local_session_busy",
-    "Session already has an active Turn. Retry with queueing enabled to deliver it later.",
-  );
-}
-
-function planRejectionError(
-  reason:
-    | "invalid-session"
-    | "active-turn"
-    | "compaction-active"
-    | "session-deleting"
-    | "session-mutating"
-    | "priority-blocked"
-    | "ingress-conflict"
-    | `policy:${string}`
-    | "duplicate"
-    | "invalid-input",
+/**
+ * The conversation's create-time app mode does not gate Review: the client offers `/review`
+ * by the current global mode, and the Review child Session always runs in coding mode.
+ */
+export function reviewAdmissionError(
+  req: Pick<SendMessageReq, 'reviewRequest'>,
 ): ApplicationError | undefined {
-  if (reason === "policy:plan:lifecycle-active") {
+  if (!req.reviewRequest) return undefined;
+  if (req.reviewRequest.scope !== 'local_changes') {
     return new ApplicationError(
-      409,
-      "local_plan_lifecycle_active",
-      "Plan review processing must finish before this request can run",
-    );
-  }
-  if (reason === "policy:plan:questionnaire-active") {
-    return new ApplicationError(
-      409,
-      "local_plan_questionnaire_active",
-      "Resolve the pending questionnaire before entering Plan Mode",
-    );
-  }
-  if (reason === "policy:plan:entry-disabled") {
-    return new ApplicationError(
-      409,
-      "local_plan_entry_disabled",
-      "New Plan Mode entry is temporarily disabled",
-    );
-  }
-  if (reason === "policy:plan:mode-conflict") {
-    return new ApplicationError(
-      409,
-      "local_plan_mode_conflict",
-      "Session mode changed before Plan Mode entry",
+      400,
+      'local_review_scope_unsupported',
+      'Only reviewRequest.scope="local_changes" is supported.',
     );
   }
   return undefined;

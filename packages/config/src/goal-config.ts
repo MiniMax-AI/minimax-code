@@ -19,7 +19,7 @@ export interface GoalConfig {
   budget: {
     /** Optional worker token cap for Goals without a per-Goal token budget. */
     defaultTokens?: number;
-    /** Optional worker Turn cap. */
+    /** Optional cap on a Goal's work requests (logical LLM requests of its main execution). */
     defaultMainTurns?: number;
     /** Optional active execution-time cap. */
     defaultActiveSeconds?: number;

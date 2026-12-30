@@ -6,6 +6,11 @@ import type {
 } from '../contracts.js';
 import { conclusionNotRecorded, isVerdictGated } from '../verdict/verdict-gate.js';
 
+/** 失败通知可能按同一请求或错误去重，结案始终只认实际交付的轮次。 */
+export function conclusionKey(sessionId: string, turnId: string, state: string) {
+  return `${sessionId}:${turnId}:${state}`;
+}
+
 /** One conclusion of a batch, checked and shaped before anything is written. */
 export interface PreparedConclusion {
   readonly result: AssignmentConclusion;
@@ -33,12 +38,28 @@ export interface ConclusionPorts {
     assignment: SessionAssignment,
     userAskedRecheck: boolean,
   ) => string | undefined;
-  readonly facts: Pick<AssignmentOptions['facts'], 'lastTurn' | 'hasRunningBackgroundTask'>;
+  readonly facts: Pick<
+    AssignmentOptions['facts'],
+    'lastTurn' | 'hasRunningBackgroundTask' | 'hasUndeliveredBackgroundTask'
+  >;
 }
 
 /** An error carrying the code the assignment tools report it under. */
 function coded(message: string, code: string): Error {
   return Object.assign(new Error(message), { code });
+}
+
+export async function hasPendingTaskBackgroundWork(
+  facts: Pick<
+    AssignmentOptions['facts'],
+    'hasRunningBackgroundTask' | 'hasUndeliveredBackgroundTask'
+  >,
+  sessionId: string,
+): Promise<boolean> {
+  return (
+    (await facts.hasRunningBackgroundTask?.(sessionId)) === true ||
+    (await facts.hasUndeliveredBackgroundTask?.(sessionId)) === true
+  );
 }
 
 /**
@@ -47,19 +68,22 @@ function coded(message: string, code: string): Error {
  * The verdict gate owns a gated task's conclusion: the old path never writes it, and never
  * redelivers its report either, since the review that matters is the review task's.
  *
- * A task whose own background commands or subagents are still running is not done either:
- * its review ends without closing it, and their results reach the task, which finishes its
- * work and reports again.
+ * A task whose own non-shell background subagents are still running or have undelivered terminal
+ * notifications is not done either: its review ends without closing it, and their results reach
+ * the task, which finishes its work and reports again.
  */
 export async function reviewConclusionHeld(
   assignment: SessionAssignment,
   success: boolean,
   sessionId: string,
-  facts: Pick<AssignmentOptions['facts'], 'hasRunningBackgroundTask'>,
+  facts: Pick<
+    AssignmentOptions['facts'],
+    'hasRunningBackgroundTask' | 'hasUndeliveredBackgroundTask'
+  >,
 ): Promise<boolean> {
   if (isVerdictGated(assignment)) return true;
   if (!success) return false;
-  return (await facts.hasRunningBackgroundTask?.(sessionId)) === true;
+  return hasPendingTaskBackgroundWork(facts, sessionId);
 }
 
 /**
@@ -93,8 +117,11 @@ export async function prepareConclusion(
   return {
     result: {
       sessionId: task.sessionId,
-      reportKey: `${task.sessionId}:${turn.turnId}:${turn.state}`,
+      workspaceDir: task.workspaceDir,
+      executorRuntimeId: assignment.executorRuntimeId,
+      reportKey: conclusionKey(task.sessionId, turn.turnId, turn.state),
       summary,
+      ...(assignment.assignedAt === undefined ? {} : { assignedAt: assignment.assignedAt }),
       // Carried through rather than re-derived: only the caller knows whether the user asked.
       ...(item.userAskedRecheck === true ? { userAskedRecheck: true as const } : {}),
       ...(item.deliverables ? { deliverables: [...item.deliverables] } : {}),
@@ -113,8 +140,8 @@ export async function prepareConclusion(
     // closeGated writes no reReviewed mark, and the same task concluded with the switch on would
     // carry one. It also keeps an already-closed task benign there instead of a failed write.
     gated: isVerdictGated(assignment),
-    // A task whose own background commands or subagents are still running is not done,
+    // A task whose own non-shell background subagents are still running or undelivered is not done,
     // whichever path would close it: its result reaches the task, not the conclusion.
-    backgroundRunning: (await ports.facts.hasRunningBackgroundTask?.(task.sessionId)) === true,
+    backgroundRunning: await hasPendingTaskBackgroundWork(ports.facts, task.sessionId),
   };
 }

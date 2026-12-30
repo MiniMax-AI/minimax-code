@@ -237,18 +237,26 @@ export function isFolderNode(node: DriveNode): boolean {
   return node.node_type === DRIVE_NODE_TYPE_FOLDER;
 }
 
+export type DriveMessageSanitizer = (raw: string | undefined) => string | undefined;
+
 /** Business failures arrive as a successful response with a non-zero `base_resp.status_code`. */
-export function throwIfDriveBusinessFailure(response: Record<string, unknown>): void {
+export function throwIfDriveBusinessFailure(
+  response: Record<string, unknown>,
+  serverMessage?: string,
+  sanitizeMessage?: DriveMessageSanitizer,
+): void {
   const baseResp = response.base_resp;
   if (!baseResp || typeof baseResp !== 'object' || Array.isArray(baseResp)) return;
   const record = baseResp as { status_code?: unknown; status_msg?: unknown };
   const statusCode = toDriveNumber(record.status_code);
   if (statusCode === undefined || statusCode === 0) return;
-  const message =
+  const rawMsg =
     typeof record.status_msg === 'string' && record.status_msg.trim()
       ? record.status_msg.trim()
-      : 'Space request failed';
-  throw spaceErrorFromBusinessStatus(statusCode, message);
+      : undefined;
+  const cleanMsg = sanitizeMessage ? sanitizeMessage(rawMsg) : rawMsg;
+  const message = cleanMsg && cleanMsg.trim() ? cleanMsg.trim() : 'Space request failed';
+  throw spaceErrorFromBusinessStatus(statusCode, message, serverMessage);
 }
 
 /** Accept a JSON number or a decimal string (i64 fields). */
@@ -339,7 +347,10 @@ export function parseDeletePreview(response: Record<string, unknown>): DriveDele
   };
 }
 
-export function parseBatchItemResults(response: Record<string, unknown>): DriveBatchItemResult[] {
+export function parseBatchItemResults(
+  response: Record<string, unknown>,
+  sanitizeMessage?: DriveMessageSanitizer,
+): DriveBatchItemResult[] {
   const raw = Array.isArray(response.results) ? response.results : [];
   return raw.map((value) => {
     const item = (value ?? {}) as Record<string, unknown>;
@@ -347,7 +358,11 @@ export function parseBatchItemResults(response: Record<string, unknown>): DriveB
     if (!nodeId) throw invalidResponse('results[].node_id is missing');
     const statusCode = toDriveNumber(item.status_code);
     const name = stringField(item.name);
-    const statusMsg = stringField(item.status_msg);
+    const rawStatusMsg = stringField(item.status_msg);
+    const statusMsg =
+      statusCode !== undefined && statusCode !== 0 && sanitizeMessage
+        ? sanitizeMessage(rawStatusMsg)
+        : rawStatusMsg;
     return {
       node_id: nodeId,
       ...(name ? { name } : {}),
@@ -357,11 +372,14 @@ export function parseBatchItemResults(response: Record<string, unknown>): DriveB
   });
 }
 
-export function parseBatchDeleteResult(response: Record<string, unknown>): DriveBatchDeleteResult {
+export function parseBatchDeleteResult(
+  response: Record<string, unknown>,
+  sanitizeMessage?: DriveMessageSanitizer,
+): DriveBatchDeleteResult {
   const fileCount = toDriveNumber(response.affected_file_count);
   const sizeBytes = toDriveNumber(response.affected_size_bytes);
   return {
-    results: parseBatchItemResults(response),
+    results: parseBatchItemResults(response, sanitizeMessage),
     affected_websites: Array.isArray(response.affected_websites)
       ? response.affected_websites.map(parseDriveNode)
       : [],

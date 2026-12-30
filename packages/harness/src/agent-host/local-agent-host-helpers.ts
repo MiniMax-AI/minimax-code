@@ -3,10 +3,16 @@ import type { PiTurnTiming } from '@mavis/agent-core/pi-turn-runner';
 
 import type { AgentHostDependencies, AgentHostRunInput } from './contracts.js';
 import { assertAgentHostCapabilityAvailable } from './empty-dependencies.js';
-import type { AgentEventContext } from './events/contracts.js';
+import type { AgentEventContext, AgentEventDelivery } from './events/contracts.js';
+import { commitHostAbortedTerminal } from './events/turn-commit-pipeline.js';
+import { BackgroundTurnPreparationAbortedError } from './preparation/turn-preflight.js';
 import type { AgentExecutionSnapshot } from './preparation/contracts.js';
 import { resolveTurnWakeReasons } from './preparation/turn-wake-reasons.js';
-import type { AgentHostScopedTurnControl, AgentHostTurnOutcome } from './runner/contracts.js';
+import type {
+  AgentHostScopedTurnControl,
+  AgentHostTurnOutcome,
+  LocalTurnExecutionInput,
+} from './runner/contracts.js';
 import type { TurnYieldControl, TurnYieldKernel } from './turn-yield/turn-yield-control.js';
 
 /**
@@ -114,6 +120,20 @@ export function flattenFailure(error: unknown): readonly unknown[] {
   return error instanceof AggregateError ? error.errors.flatMap(flattenFailure) : [error];
 }
 
+export function settlePreflightFailure(input: {
+  readonly error: unknown;
+  readonly context: AgentEventContext;
+  readonly control: AgentHostScopedTurnControl;
+  readonly signal: AbortSignal;
+  readonly events: AgentEventDelivery;
+  readonly fail: (error: unknown) => Promise<never>;
+}): Promise<AgentHostTurnOutcome> {
+  if (input.error instanceof BackgroundTurnPreparationAbortedError) {
+    return commitHostAbortedTerminal(input);
+  }
+  return input.fail(input.error);
+}
+
 export function throwFailures(failures: readonly unknown[], message: string): never {
   const unique = [...new Set(failures)];
   if (unique.length === 1) throw unique[0];
@@ -176,6 +196,34 @@ async function runSequential<T>(
   if (value === undefined) return;
   await visit(value);
   await runSequential(values, visit, index + 1);
+}
+
+export function executionModelFields(
+  sessions: AgentHostDependencies['sessions'],
+  { session, preparation }: Pick<LocalTurnExecutionInput, 'session' | 'preparation'>,
+): Pick<LocalTurnExecutionInput, 'session' | 'preparation' | 'steeringModelChanged'> {
+  if (session.sessionKind !== 'conversation') return { session, preparation };
+  // The runtime provider can omit the source prefix used by the model picker.
+  const configured = preparation.agentConfig.model as
+    | { provider?: string; model_id?: string }
+    | undefined;
+  const provider = configured?.provider ?? preparation.llm.model.provider;
+  const id = configured?.model_id ?? preparation.llm.model.id;
+  return {
+    session,
+    preparation,
+    steeringModelChanged: async (selection) => {
+      // Only activation can complete a partial choice from the runtime default.
+      const providerId = selection?.providerId?.trim();
+      const modelId = selection?.modelId?.trim();
+      if (providerId || modelId) return providerId !== provider || modelId !== id;
+      const selected = (await sessions.get(session.sessionId))?.effectiveModel;
+      // Preserve a Turn override and ignore the first automatic pin of its default.
+      return Boolean(
+        selected && selected !== session.effectiveModel && selected !== `${provider}/${id}`,
+      );
+    },
+  };
 }
 
 export function scopeTurnControl<TAgent extends AgentExecutionSnapshot>(

@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 
 import type { AppDb } from '../../../../infra/db/client.js';
 import { sessions } from '../../../../infra/db/schema/sessions.js';
+import { invalidateVerifiedForkPrefix } from './boundary-queries/prefix-watermark.js';
 
 /** What decides which observers see a Session's message writes; fixed when the Session is created. */
 export interface MessageWriteSession {
@@ -60,12 +61,14 @@ export class MessageWriteObservers {
   }
 
   written(tx: AppDb, sessionId: string, messageId: string): void {
+    invalidateVerifiedForkPrefix(tx, sessionId);
     for (const listener of this.listeners.get(sessionId) ?? []) listener(messageId);
     for (const observer of this.of(tx, sessionId)) observer.written(tx, { sessionId, messageId });
   }
 
   deleted(tx: AppDb, deletion: MessageRowsDeletion): void {
     if (deletion.messageIds?.length === 0) return;
+    invalidateVerifiedForkPrefix(tx, deletion.sessionId);
     for (const listener of this.listeners.get(deletion.sessionId) ?? []) {
       if (deletion.messageIds) {
         for (const messageId of deletion.messageIds) listener(messageId);

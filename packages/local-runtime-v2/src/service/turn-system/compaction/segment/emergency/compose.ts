@@ -1,6 +1,6 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 
-import { EMERGENCY_SAFETY_SUMMARY_NOTE } from '../../../../coordinator-text/index.js';
+import { resolveEmergencySafetySummaryNote } from '../../../../coordinator-text/index.js';
 import type {
   SegmentHeaderMaterial,
   SegmentRebuildShares,
@@ -141,7 +141,7 @@ export function assembleEmergencySegment(input: {
     counter: input.counter,
     formatTime: input.formatTime,
     incidents: fitIncidents([input.incident, ...input.carried.incidents], input.counter),
-    ...(safety ? { noSummaryNote: EMERGENCY_SAFETY_SUMMARY_NOTE } : {}),
+    ...(safety ? { noSummaryNote: resolveEmergencySafetySummaryNote() } : {}),
     noteUnreadable: true,
   });
   const firstTurnEntry = input.entries.findIndex((entry) => entry.place === 'turn');

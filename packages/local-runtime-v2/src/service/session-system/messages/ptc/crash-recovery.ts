@@ -40,7 +40,8 @@ export interface PtcCrashRecoveryResult {
 }
 
 export interface PtcCrashRecoveryOptions {
-  readonly messages: Pick<MessageRepository, 'list' | 'upsert'>;
+  readonly messages: Pick<MessageRepository, 'list' | 'upsert'> &
+    Partial<Pick<MessageRepository, 'listTurn'>>;
   readonly history: Pick<SessionSystemCanonicalHistoryProvider, 'readActive' | 'append'>;
 }
 
@@ -188,6 +189,61 @@ type SessionRecovery =
   /** Active history had a pending round, but writing the synthetic closure failed transiently. */
   | { readonly outcome: 'append_error' };
 
+const RECOVERY_TAIL_MESSAGE_LIMIT = 50;
+
+function extractRowTurnId(row: DisplayMessageRecord): string | undefined {
+  for (const candidate of [row.turnId, row.turn_id, row.meta?.turnId]) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+  }
+  return undefined;
+}
+
+function collectCandidateRecoveryTurnIds(
+  tail: readonly DisplayMessageRecord[],
+  terminalFacts: readonly PtcCrashRecoveryTerminalFact[],
+): string[] {
+  const turnIds = new Set<string>();
+  for (const fact of terminalFacts) {
+    if (fact.turnId) turnIds.add(fact.turnId);
+  }
+  for (const row of tail) {
+    const turnId = extractRowTurnId(row);
+    if (turnId) turnIds.add(turnId);
+  }
+  return [...turnIds];
+}
+
+function mergeDistinctDisplayMessages(
+  batches: readonly (readonly DisplayMessageRecord[])[],
+): DisplayMessageRecord[] {
+  const merged = new Map<string, DisplayMessageRecord>();
+  let fallbackIndex = 0;
+  for (const rows of batches) {
+    for (const row of rows) {
+      const key =
+        typeof row.msg_id === 'string' && row.msg_id.length > 0
+          ? row.msg_id
+          : `__anon_${String((fallbackIndex += 1))}`;
+      if (!merged.has(key)) merged.set(key, row);
+    }
+  }
+  return [...merged.values()];
+}
+
+async function loadRecoveryDisplayMessages(
+  messages: PtcCrashRecoveryOptions['messages'],
+  sessionId: string,
+  terminalFacts: readonly PtcCrashRecoveryTerminalFact[],
+): Promise<readonly DisplayMessageRecord[]> {
+  const tail = (await messages.list(sessionId, { limit: RECOVERY_TAIL_MESSAGE_LIMIT })).messages;
+  if (typeof messages.listTurn !== 'function') return tail;
+  const listTurn = messages.listTurn.bind(messages);
+  const turnIds = collectCandidateRecoveryTurnIds(tail, terminalFacts);
+  if (turnIds.length === 0) return tail;
+  const turnBatches = await Promise.all(turnIds.map((turnId) => listTurn(sessionId, turnId)));
+  return mergeDistinctDisplayMessages([...turnBatches, tail]);
+}
+
 async function recoverSessionPtcCrashState(
   options: PtcCrashRecoveryOptions,
   input: {
@@ -197,8 +253,12 @@ async function recoverSessionPtcCrashState(
     readonly failOnAppendError: boolean;
   },
 ): Promise<SessionRecovery> {
-  const listed = await options.messages.list(input.sessionId);
-  const parents = findPtcParents(listed.messages);
+  const recoveryMessages = await loadRecoveryDisplayMessages(
+    options.messages,
+    input.sessionId,
+    input.terminalFacts,
+  );
+  const parents = findPtcParents(recoveryMessages);
   if (parents.length === 0) return { outcome: 'no_ptc_parent' };
   const activeMessages = await readActiveMessagesForRecovery(options.history, input.sessionId);
   if (!activeMessages) return { outcome: 'history_error' };
@@ -208,13 +268,13 @@ async function recoverSessionPtcCrashState(
   const matchedTurn = resolveMatchedRecoveryTurn(parents, pendingRound, input.terminalFacts);
   if (!matchedTurn) return { outcome: 'unmatched' };
   const { turnId, parentIds, completedAtMs } = resolveRecoveryCompletion(matchedTurn, input);
-  const detailsByParent = collectPtcDetails(listed.messages, parentIds);
+  const detailsByParent = collectPtcDetails(recoveryMessages, parentIds);
 
   if (pendingRound.abandoned) {
     const closedCards = await persistRecoveredDisplayFacts(options.messages, {
       sessionId: input.sessionId,
       turnId,
-      messages: listed.messages,
+      messages: recoveryMessages,
       parentIds,
       detailsByParent,
     });
@@ -235,7 +295,7 @@ async function recoverSessionPtcCrashState(
     await persistRecoveredDisplayFacts(options.messages, {
       sessionId: input.sessionId,
       turnId,
-      messages: listed.messages,
+      messages: recoveryMessages,
       parentIds,
       detailsByParent,
     });

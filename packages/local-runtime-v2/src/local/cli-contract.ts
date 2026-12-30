@@ -1,3 +1,16 @@
+import type {
+  GetPendingQuestionnaireResp,
+  ReplyPermissionReq,
+} from '@mavis/protocol/local';
+import {
+  PermissionReply,
+  QuestionnairePurpose,
+  QuestionnaireReopenReason,
+  QuestionnaireSelectionMode,
+  QuestionnaireStatus,
+} from '@mavis/protocol/local';
+import type { LocalRuntimeApplication } from '../application/session/process-local-application-contract.js';
+
 /** The Session facts a dispatched-task read carries, structurally typed. */
 interface CliDispatchedTaskSessionRecord {
   readonly sessionId: string;
@@ -129,4 +142,159 @@ export interface CliDispatchedTaskSession {
   readonly updatedAtMs: number;
   readonly status: string;
   readonly errorMessage?: string;
+}
+
+export type RuntimeProcessDrainResult =
+  | {
+      readonly accepted: true;
+      readonly activeTurnCount: number;
+      readonly pendingAdmissionCount: number;
+      readonly activeBackgroundTaskCount: number;
+      readonly idle: Promise<void>;
+    }
+  | {
+      readonly accepted: false;
+      readonly activeTurnCount: number;
+      readonly pendingAdmissionCount: number;
+      readonly activeBackgroundTaskCount: number;
+    };
+
+export interface RuntimeProcessLifecycle {
+  beginDrain(): {
+    readonly activeTurnCount: number;
+    readonly pendingAdmissionCount: number;
+    readonly activeBackgroundTaskCount?: number;
+    readonly idle: Promise<void>;
+  };
+  tryBeginDrainIfIdle():
+    | {
+        readonly acquired: false;
+        readonly activeTurnCount: number;
+        readonly pendingAdmissionCount: number;
+        readonly activeBackgroundTaskCount?: number;
+      }
+    | {
+        readonly acquired: true;
+        readonly drain: {
+          readonly activeTurnCount: number;
+          readonly pendingAdmissionCount: number;
+          readonly activeBackgroundTaskCount?: number;
+          readonly idle: Promise<void>;
+        };
+      };
+}
+
+export function toPermissionDecision(
+  reply: ReplyPermissionReq['reply'],
+): 'allowAlways' | 'allowOnce' | 'deny' {
+  switch (reply) {
+    case PermissionReply.AllowOnce:
+      return 'allowOnce';
+    case PermissionReply.AllowAlways:
+      return 'allowAlways';
+    case PermissionReply.Deny:
+      return 'deny';
+    default:
+      throw new Error(`Unsupported permission reply: ${String(reply)}`);
+  }
+}
+
+export type QuestionnaireApplicationRequest = NonNullable<
+  Awaited<ReturnType<NonNullable<LocalRuntimeApplication['questionnaires']>['getPending']>>
+>;
+
+type QuestionnaireRequestView = NonNullable<GetPendingQuestionnaireResp['request']>;
+
+export function toQuestionnaireRequestView(
+  request: QuestionnaireApplicationRequest,
+): QuestionnaireRequestView {
+  return {
+    schemaVersion: request.schemaVersion,
+    id: request.id,
+    ...(request.title ? { title: request.title } : {}),
+    ...(request.tool
+      ? {
+          tool: {
+            messageId: request.tool.message_id,
+            callId: request.tool.call_id,
+          },
+        }
+      : {}),
+    ...(request.requester ? { requester: { ...request.requester } } : {}),
+    presentation: { ...request.presentation },
+    steps: request.steps.map(toQuestionnaireStepView),
+    ...(request.expiresAt !== undefined ? { expiresAt: request.expiresAt } : {}),
+    ...(request.purpose === 'goal' ? { purpose: QuestionnairePurpose.Goal } : {}),
+    ...(request.status ? { status: toQuestionnaireStatus(request.status) } : {}),
+    ...(request.createdAt !== undefined ? { createdAt: request.createdAt } : {}),
+    mode: request.mode ?? 'questionnaire',
+    ...(request.modePayload
+      ? { modePayload: toQuestionnaireModePayloadView(request.modePayload) }
+      : {}),
+    ...toQuestionnaireLifecycleView(request),
+  };
+}
+
+function toQuestionnaireLifecycleView(
+  request: QuestionnaireApplicationRequest,
+): Partial<QuestionnaireRequestView> {
+  return {
+    ...(request.responseMode ? { responseMode: request.responseMode } : {}),
+    ...(request.countdownSeconds !== undefined
+      ? { countdownSeconds: request.countdownSeconds }
+      : {}),
+    ...(request.syncWaiting !== undefined ? { syncWaiting: request.syncWaiting } : {}),
+    ...(request.originTurnRunning !== undefined
+      ? { originTurnRunning: request.originTurnRunning }
+      : {}),
+    ...(request.answeredAt !== undefined ? { answeredAt: request.answeredAt } : {}),
+    ...(request.injectedAt !== undefined ? { injectedAt: request.injectedAt } : {}),
+    ...(request.reopenReason === 'content_recall'
+      ? { reopenReason: QuestionnaireReopenReason.ContentRecall }
+      : {}),
+    ...(request.prefillAnswers ? { prefillAnswers: request.prefillAnswers } : {}),
+  };
+}
+
+function toQuestionnaireStepView(
+  step: QuestionnaireApplicationRequest['steps'][number],
+): QuestionnaireRequestView['steps'][number] {
+  return {
+    ...step,
+    selectionMode:
+      step.selectionMode === 'multiple'
+        ? QuestionnaireSelectionMode.Multiple
+        : QuestionnaireSelectionMode.Single,
+    options: step.options.map((option) => ({
+      ...option,
+      ...(option.image ? { image: { ...option.image } } : {}),
+    })),
+    ...(step.image ? { image: { ...step.image } } : {}),
+  };
+}
+
+function toQuestionnaireModePayloadView(
+  modePayload: NonNullable<QuestionnaireApplicationRequest['modePayload']>,
+): NonNullable<QuestionnaireRequestView['modePayload']> {
+  return {
+    ...modePayload,
+    ...(modePayload.planReview ? { planReview: { ...modePayload.planReview } } : {}),
+  };
+}
+
+export function toQuestionnaireStatus(
+  status: 'pending' | 'answered' | 'expired' | 'superseded' | 'dismissed',
+): (typeof QuestionnaireStatus)[keyof typeof QuestionnaireStatus] {
+  switch (status) {
+    case 'pending':
+      return QuestionnaireStatus.Pending;
+    case 'answered':
+      return QuestionnaireStatus.Answered;
+    case 'expired':
+      return QuestionnaireStatus.Expired;
+    case 'superseded':
+      return QuestionnaireStatus.Superseded;
+    case 'dismissed':
+      return QuestionnaireStatus.Dismissed;
+  }
 }

@@ -1,7 +1,7 @@
 import { Type, type TObject } from '@sinclair/typebox';
 import { markToolRejection, type ToolDefinition, type ToolResult } from '@mavis/agent-core/tools';
 
-import { BUILTIN_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
+import { MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES } from '../shared/builtin-tool-namespaces.js';
 import { CRON_FIXED_SESSION_ID } from '../shared/cron-schedule-input.js';
 
 export const CRON_TOOL_NAMES: readonly string[] = [
@@ -16,11 +16,15 @@ export const CRON_TOOL_NAMES: readonly string[] = [
  * Tools that exist only while the mavis capability is on. Disabling mavis,
  * disallowing the `mavis` tool, or running a built-in subagent removes all of
  * them together.
+ *
+ * The namespaced tools come from `MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES`, not
+ * from every namespace: the `website` tools follow `websiteToolsAvailable`
+ * alone and stay available with mavis off.
  */
 export const MAVIS_CAPABILITY_TOOL_NAMES: readonly string[] = [
   'mavis',
   'session_create',
-  ...BUILTIN_NAMESPACED_TOOL_NAMES,
+  ...MAVIS_CAPABILITY_NAMESPACED_TOOL_NAMES,
   ...CRON_TOOL_NAMES,
 ];
 
@@ -82,16 +86,23 @@ const schedule = Type.Optional(nonblank('Five-field cron expression for a recurr
  * 精度就已丢失,字符串化等于把错误的 ID 送到后端查无此行,比现在这个响亮的
  * schema 报错更糟。这类值原样交回校验层。
  */
-function normalizeNumericId(args: unknown, idField: string): unknown {
+function normalizeNumericIds(args: unknown, fields: readonly string[]): unknown {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
   const record = args as Record<string, unknown>;
-  const id = record[idField];
-  if (typeof id !== 'number' || !Number.isSafeInteger(id)) return args;
-  return { ...record, [idField]: String(id) };
+  let patched: Record<string, unknown> | undefined;
+  for (const field of fields) {
+    const id = record[field];
+    if (typeof id === 'number' && Number.isSafeInteger(id)) {
+      patched ??= { ...record };
+      patched[field] = String(id);
+    }
+  }
+  return patched ?? args;
 }
 
-function cronPrepareArguments(idField: 'cron_id' | 'task_id') {
-  return (args: unknown) => normalizeNumericId(args, idField);
+function cronPrepareArguments(idField: 'cron_id' | 'task_id', ...extraIdFields: string[]) {
+  const fields = [idField, ...extraIdFields];
+  return (args: unknown) => normalizeNumericIds(args, fields);
 }
 
 /**
@@ -102,7 +113,7 @@ function cronPrepareArguments(idField: 'cron_id' | 'task_id') {
  */
 const SCHEDULED_HIGH_RISK_WRITE_GATE =
   'For a task that will archive all of a project’s chats, remove a project from ' +
-  'the sidebar, delete a sidebar section, enable or disable a plugin or uninstall a ' +
+  'the sidebar, delete a sidebar section, enable or disable a plugin or a skill, or uninstall a ' +
   'plugin, the user must have named both the object and the operation and the prompt ' +
   'must copy their words verbatim; when they were vague, ask with `ask_user` and ' +
   '`async: false` first, and never turn a vague request into a specific operation on ' +
@@ -218,7 +229,10 @@ export function cronToolDefinitions(idField: 'cron_id' | 'task_id'): readonly To
       description: `Update or pause/resume a scheduled task. ${
         idField === 'cron_id' ? 'Self-reminder sessions, models and workspaces stay fixed. ' : ''
       }Run immediately from the scheduling UI.`,
-      prepareArguments: cronPrepareArguments(idField),
+      prepareArguments:
+        idField === 'task_id'
+          ? cronPrepareArguments(idField, 'project_id')
+          : cronPrepareArguments(idField),
       schema: Type.Object(
         {
           ...identity,
@@ -238,7 +252,14 @@ export function cronToolDefinitions(idField: 'cron_id' | 'task_id'): readonly To
                   }),
                 ),
               }
-            : {}),
+            : {
+                project_id: Type.Optional(
+                  Type.String({
+                    description:
+                      'Target project ID from project_list (as a string). Omit to keep the current project; empty string "" clears the project assignment. Applies to the task and new sessions it creates; does not move an already-bound conversation.',
+                  }),
+                ),
+              }),
           schedule,
           timezone,
           enabled,
@@ -283,11 +304,10 @@ export function withCoordinatorCronSpace(def: ToolDefinition): ToolDefinition {
 
 export const LocalSelfReminderToolDef = {
   name: 'self_reminder',
-  // Grouped with the scheduled tasks so loading `cron-manage` brings its
-  // rules along, but kept default-loading: the system reminder tells the model
-  // to call it directly, so the Skill gate must not stand in front of it.
-  namespace: 'cron',
-  loading: 'default',
+  // On demand and unnamespaced, desktop and cloud alike: a tool_search hit loads
+  // its parameters and the call runs without first reading `cron-manage`. A
+  // trusted coordinator still gets it inline (`shapeCoordinatorTools`).
+  loading: 'on_demand',
   description:
     'Set or cancel a single follow-up check for external work in this conversation. Use only when no completion notification is available; never just to wait for a user reply. Only one unfinished reminder is allowed; another set returns SELF_REMINDER_EXISTS without changing it. Cancel when follow-up is no longer needed. For user-requested scheduled tasks, discover cron_create with tool_search.',
   schema: Type.Object(

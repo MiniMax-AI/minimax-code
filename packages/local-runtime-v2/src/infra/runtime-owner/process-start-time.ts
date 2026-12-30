@@ -1,4 +1,5 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
@@ -39,8 +40,17 @@ export interface ProcessStartProbe {
 export async function readProcessStartToken(pid: number): Promise<ProcessStartProbe> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return { unavailable: 'invalid-pid' };
   try {
-    if (process.platform === 'linux') return await readLinuxStartProbe(pid);
-    if (process.platform === 'darwin') return await readDarwinStartProbe(pid);
+    if (process.platform === 'linux') {
+      const stat = await readFile(`/proc/${String(pid)}/stat`, 'utf8');
+      return parseLinuxStartProbe(stat, await readLinuxBootId());
+    }
+    if (process.platform === 'darwin') {
+      const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart='], {
+        timeout: PROBE_TIMEOUT_MS,
+        env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
+      });
+      return parseDarwinStartProbe(stdout);
+    }
     // Windows exposes start times through GetProcessTimes only, which needs a native
     // binding this package does not ship; spawning PowerShell on every lease check would
     // cost more boot latency than the PID-reuse risk it removes.
@@ -51,8 +61,33 @@ export async function readProcessStartToken(pid: number): Promise<ProcessStartPr
   }
 }
 
-async function readLinuxStartProbe(pid: number): Promise<ProcessStartProbe> {
-  const stat = await readFile(`/proc/${String(pid)}/stat`, 'utf8');
+/**
+ * Synchronous companion to {@link readProcessStartToken} for `DatabaseClient` startup
+ * compaction checks so PID reuse never permanently stalls `.compact-ready` database swaps.
+ */
+export function readProcessStartTokenSync(pid: number): ProcessStartProbe {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { unavailable: 'invalid-pid' };
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+      return parseLinuxStartProbe(stat, readLinuxBootIdSync());
+    }
+    if (process.platform === 'darwin') {
+      const stdout = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+        encoding: 'utf8',
+        timeout: PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
+      });
+      return parseDarwinStartProbe(stdout);
+    }
+    return { unavailable: `unsupported-platform:${process.platform}` };
+  } catch (error) {
+    return { unavailable: `probe-failed:${errorCode(error) ?? 'UNKNOWN'}` };
+  }
+}
+
+function parseLinuxStartProbe(stat: string, bootId: string): ProcessStartProbe {
   // The comm field is parenthesized and may itself contain spaces or ')', so fields are
   // counted from the last ')' instead of splitting the whole line.
   const fields = stat
@@ -63,7 +98,7 @@ async function readLinuxStartProbe(pid: number): Promise<ProcessStartProbe> {
   if (starttime === undefined || !/^\d+$/u.test(starttime)) {
     return { unavailable: 'unparsable-proc-stat' };
   }
-  return { token: `linux:${await readLinuxBootId()}:${starttime}` };
+  return { token: `linux:${bootId}:${starttime}` };
 }
 
 async function readLinuxBootId(): Promise<string> {
@@ -77,11 +112,16 @@ async function readLinuxBootId(): Promise<string> {
   }
 }
 
-async function readDarwinStartProbe(pid: number): Promise<ProcessStartProbe> {
-  const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart='], {
-    timeout: PROBE_TIMEOUT_MS,
-    env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
-  });
+function readLinuxBootIdSync(): string {
+  try {
+    const bootId = readFileSync(LINUX_BOOT_ID_PATH, 'utf8').trim();
+    return bootId.length > 0 ? bootId : 'unknown-boot';
+  } catch {
+    return 'unknown-boot';
+  }
+}
+
+function parseDarwinStartProbe(stdout: string): ProcessStartProbe {
   const match = DARWIN_LSTART_PATTERN.exec(stdout.trim());
   if (!match) return { unavailable: 'unparsable-ps-lstart' };
   const month = MONTHS.indexOf(match[1] ?? '');

@@ -11,6 +11,8 @@ import {
   resizeImage,
 } from '@earendil-works/pi-coding-agent/image-resize';
 import {
+  hasExternalRequestMediaRefs,
+  immediateSendBatchId,
   isLLMContextOverflowMessage,
   isLLMImageLimitMessage,
   isLLMRequestTooLargeMessage,
@@ -19,13 +21,18 @@ import {
   resolveMaxImagesPerRequest,
   type RequestImage,
 } from '@mavis/agent-core/pi-turn-runner';
-import { type ProgrammaticImageEncoding, recordImageEncodedContent } from '@mavis/agent-core/tools';
+import {
+  isTurnClosedByTerminatingToolsAt,
+  type ProgrammaticImageEncoding,
+  recordImageEncodedContent,
+} from '@mavis/agent-core/tools';
 
 import {
   acquireImageDecode,
   type ImageDecodeDeferral,
   isImageDecodeDeferral,
 } from './image-decode-gate.js';
+import { isOutputLimitCutOff } from './output-limit.js';
 
 /** Strictest known per-image provider limit, in base64 bytes. */
 export const PROVIDER_IMAGE_MAX_BASE64_BYTES = 5 * 1024 * 1024;
@@ -45,7 +52,10 @@ export interface RequestMediaBudget {
 
 /**
  * Budget from the model's declared image limit and the host's request body
- * limit, so each API is controlled by its own model configuration.
+ * limit, so each API is controlled by its own model configuration. Routes that
+ * externalize media into short `mm_file://` references on the wire skip the
+ * pre-transform base64 byte ceiling and rely on `maxImages` plus the final
+ * post-transform JSON body gate.
  */
 export function resolveRequestMediaBudget(input: {
   readonly model: Model<Api>;
@@ -54,7 +64,9 @@ export function resolveRequestMediaBudget(input: {
   const bodyBytes = input.maxSerializedInputBytes ?? DEFAULT_REQUEST_BODY_BYTES;
   return {
     maxImages: resolveMaxImagesPerRequest(input.model),
-    maxImageBytes: Math.floor(bodyBytes * IMAGE_SHARE_OF_REQUEST_BODY),
+    maxImageBytes: hasExternalRequestMediaRefs(input.model)
+      ? Number.POSITIVE_INFINITY
+      : Math.floor(bodyBytes * IMAGE_SHARE_OF_REQUEST_BODY),
   };
 }
 
@@ -66,24 +78,172 @@ export function halfRequestMediaBudget(budget: RequestMediaBudget): RequestMedia
   };
 }
 
+type ImageProtectionTier = 0 | 1 | 2;
+
+function isCompactionBoundaryMessage(message: AgentMessage): boolean {
+  return (
+    (message as { readonly role?: string }).role === 'compactionSummary' ||
+    Boolean(Reflect.get(message, 'archonCompaction'))
+  );
+}
+
+function isSettledAssistantTurnEnd(message: AgentMessage): boolean {
+  // An output-limit cut-off response (thinking-only stopReason === 'length') is
+  // followed by an in-turn recovery continuation prompt, not a new user Turn.
+  if (message.role !== 'assistant' || isOutputLimitCutOff(message)) return false;
+  const content = (message as { readonly content?: unknown }).content;
+  if (!Array.isArray(content)) return true;
+  return !content.some(
+    (block) =>
+      Boolean(block) &&
+      typeof block === 'object' &&
+      (block as { readonly type?: unknown }).type === 'toolCall',
+  );
+}
+
+function settledTurnWindowStart(
+  messages: readonly AgentMessage[],
+  index: number,
+): number | undefined {
+  const message = messages[index];
+  if (!message) return undefined;
+  if (isCompactionBoundaryMessage(message) || isSettledAssistantTurnEnd(message)) {
+    return index + 1;
+  }
+  if (!isTurnClosedByTerminatingToolsAt(messages, index)) return undefined;
+  let end = index + 1;
+  while (end < messages.length && messages[end]?.role === 'toolResult') {
+    end += 1;
+  }
+  return end;
+}
+
+/**
+ * Message index opening the active Turn, derived statelessly from `messages`.
+ *
+ * Completed Turns end at the last settled assistant reply (one without tool
+ * calls) or compaction boundary. Within the active window after that boundary:
+ * - If a tool loop has begun (`assistant` with `toolCall`), the Turn opened at
+ *   the latest `user` message preceding that first tool-calling assistant, so
+ *   mid-turn `custom` reminders and steered `user` messages never split the
+ *   Turn or orphan its opening user attachments.
+ * - Otherwise the latest `user` message (plus any preceding siblings sharing
+ *   its `immediateSendBatchId`) opened the Turn.
+ * - Synthetic histories with no `user` message in the active window return
+ *   `messages.length` so every image is treated as Tier 0 historical media.
+ */
+function carriesTurnUserProvenance(message: AgentMessage): boolean {
+  return (
+    Object.hasOwn(message, 'genuineUserQueryText') ||
+    Object.hasOwn(message, 'canonicalTextRange') ||
+    immediateSendBatchId(message) !== undefined
+  );
+}
+
+/**
+ * Walks back across consecutive `user` messages of the same unsettled Turn
+ * (immediate-send batches and pre-tool-call preemption steers after an earlier
+ * settled Turn or carrying Host Turn provenance), while leaving synthetic
+ * multi-user arrays without Turn provenance or assistant boundaries untouched.
+ */
+function rewindAcrossSameTurnUsers(
+  messages: readonly AgentMessage[],
+  windowStart: number,
+  openingUser: number,
+): number {
+  const current = messages[openingUser];
+  if (!current) return openingUser;
+  const allowUnsettledChain = windowStart > 0 || carriesTurnUserProvenance(current);
+  if (!allowUnsettledChain) return openingUser;
+  let cursor = openingUser;
+  while (cursor > windowStart) {
+    const previous = messages[cursor - 1];
+    if (!previous || (previous.role !== 'user' && previous.role !== 'custom')) break;
+    if (previous.role === 'user' && !isCompactionBoundaryMessage(previous)) {
+      cursor -= 1;
+      continue;
+    }
+    cursor -= 1;
+  }
+  while (cursor < openingUser && messages[cursor]?.role !== 'user') {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function findActiveTurnStartIndex(messages: readonly AgentMessage[]): number {
+  let windowStart = 0;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const settledNext = settledTurnWindowStart(messages, index);
+    if (settledNext !== undefined) {
+      windowStart = settledNext;
+      break;
+    }
+  }
+
+  let firstToolAssistant = -1;
+  for (let index = windowStart; index < messages.length; index += 1) {
+    if (messages[index]?.role === 'assistant') {
+      firstToolAssistant = index;
+      break;
+    }
+  }
+
+  const searchEnd = firstToolAssistant >= 0 ? firstToolAssistant - 1 : messages.length - 1;
+  let openingUser = -1;
+  for (let index = searchEnd; index >= windowStart; index -= 1) {
+    const candidate = messages[index];
+    if (candidate && candidate.role === 'user' && !isCompactionBoundaryMessage(candidate)) {
+      openingUser = index;
+      break;
+    }
+  }
+  const openingMessage = openingUser >= 0 ? messages[openingUser] : undefined;
+  if (!openingMessage) return messages.length;
+
+  return rewindAcrossSameTurnUsers(messages, windowStart, openingUser);
+}
+
+function protectionTierOf(image: RequestImage, activeTurnStart: number): ImageProtectionTier {
+  if (image.messageIndex < activeTurnStart) return 0;
+  return image.role === 'user' ? 2 : 1;
+}
+
 /**
  * Images this request sends and the ones it replaces with a placeholder.
  *
- * Images are replayed in history order. Once the kept images exceed either
- * limit of `budget`, the oldest are dropped until both fall to half of it; the
- * newest image is always kept unless it alone exceeds the per-image limit.
- * Replay depends only on the messages, so a longer history drops a superset of
- * what a shorter one dropped and the request prefix stays byte-identical
- * between drops, which keeps the provider prompt cache.
+ * Stateless three-tier eviction preserves both within-Turn prefix stability
+ * and current-Turn visual context:
+ * - Tier 0 (earlier Turns): evicted down to `low` (`halfRequestMediaBudget`)
+ *   once `budget` is crossed, so subsequent steps hit the prompt cache. If
+ *   clearing Tier 0 brings the remaining active-Turn images within `budget`,
+ *   eviction stops without touching the active Turn.
+ * - Tier 1 (active-Turn tool results): evicted down to `low` only when the
+ *   active Turn alone exceeds `budget`, sparing Tier 2 user attachments and
+ *   the newest image just added.
+ * - Tier 2 (active-Turn user attachments): evicted only as a last resort when
+ *   active-Turn user attachments plus the newest image still exceed `budget`.
  */
 export function selectRequestImages(
   messages: readonly AgentMessage[],
   budget: RequestMediaBudget,
 ): { readonly kept: RequestImage[]; readonly dropped: RequestImage[] } {
   const low = halfRequestMediaBudget(budget);
+  const activeTurnStart = findActiveTurnStartIndex(messages);
   const kept: RequestImage[] = [];
   const dropped: RequestImage[] = [];
   let keptBytes = 0;
+
+  const exceeds = (target: RequestMediaBudget): boolean =>
+    kept.length > target.maxImages || keptBytes > target.maxImageBytes;
+
+  const dropAt = (index: number): void => {
+    const [removed] = kept.splice(index, 1);
+    if (!removed) return;
+    keptBytes -= countedBytes(removed);
+    dropped.push(removed);
+  };
+
   for (const image of listRequestImages(messages)) {
     const bytes = countedBytes(image);
     if (bytes > PROVIDER_IMAGE_MAX_BASE64_BYTES) {
@@ -92,11 +252,37 @@ export function selectRequestImages(
     }
     kept.push(image);
     keptBytes += bytes;
-    if (kept.length <= budget.maxImages && keptBytes <= budget.maxImageBytes) continue;
-    while (kept.length > 1 && (kept.length > low.maxImages || keptBytes > low.maxImageBytes)) {
-      const oldest = kept.shift()!;
-      keptBytes -= countedBytes(oldest);
-      dropped.push(oldest);
+    if (!exceeds(budget)) continue;
+
+    // 1. Evict Tier 0 (historical turns) down to the half-watermark `low`.
+    while (kept.length > 1 && exceeds(low)) {
+      const head = kept[0];
+      if (!head || protectionTierOf(head, activeTurnStart) !== 0) break;
+      dropAt(0);
+    }
+    if (!exceeds(budget)) continue;
+
+    // 2. Active turn alone exceeds `budget`: evict older Tier 1 (active-turn
+    //    tool images) down to `low`, sparing Tier 2 user attachments and the
+    //    newest image at `kept.length - 1`.
+    while (kept.length > 1 && exceeds(low)) {
+      let tier1Index = -1;
+      for (let i = 0; i < kept.length - 1; i += 1) {
+        const candidate = kept[i];
+        if (candidate && protectionTierOf(candidate, activeTurnStart) === 1) {
+          tier1Index = i;
+          break;
+        }
+      }
+      if (tier1Index < 0) break;
+      dropAt(tier1Index);
+    }
+    if (!exceeds(budget)) continue;
+
+    // 3. Last resort (single turn's user attachments alone exceed `budget`):
+    //    trim oldest remaining entries only as far as `budget`, keeping newest.
+    while (kept.length > 1 && exceeds(budget)) {
+      dropAt(0);
     }
   }
   return { kept, dropped };

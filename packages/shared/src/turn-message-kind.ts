@@ -33,3 +33,24 @@ export function isTurnLifecycleMessageKind(
 ): kind is TurnLifecycleMessageKind {
   return kind !== undefined && TURN_LIFECYCLE_MESSAGE_KIND_SET.has(kind);
 }
+
+/**
+ * Whether a materialised assistant message is the closing frame of an abandoned
+ * streaming attempt rather than a completed model response.
+ *
+ * `EventBridge` closes an abandoned attempt with `finish_reason: 'length'` and
+ * no `usage`. Every real reply carries provider usage, even one that stopped on
+ * the length limit or failed, so the pair survives serialisation and storage
+ * without a new wire field.
+ */
+export function isAbandonedStreamClosingMessage(message: unknown): boolean {
+  if (typeof message !== 'object' || message === null) return false;
+  const record = message as Record<string, unknown>;
+  if (record.role === 'user') return false;
+  const finishReason = record.finish_reason ?? record.finishReason;
+  return (
+    typeof finishReason === 'string' &&
+    finishReason.toLowerCase() === 'length' &&
+    record.usage === undefined
+  );
+}

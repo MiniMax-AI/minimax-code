@@ -1,7 +1,11 @@
 import type { Api, AssistantMessage, Model, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import {
   composeStreamFn,
+  LLM_FIRST_EVENT_TIMEOUT_MS,
+  LLM_REQUEST_TIMEOUT_MS,
+  LLM_STREAM_IDLE_TIMEOUT_MS,
   parseContentReviewError,
+  resolveLLMStreamTimeouts,
   resolveRequestMediaSupport,
   withLLMRetry,
   type LLMUsageRecorder,
@@ -30,6 +34,8 @@ import {
 } from '../agent/goal-evaluator-verifier.js';
 import type { AdvisorCallMaterial, AdvisorCaptureStore } from './advisor-capture.js';
 import {
+  buildAdvisorConsultationMessages,
+  estimateAdvisorSessionAnchorTokens,
   markTranscriptCachePrefix,
   serializeAdvisorTranscript,
   type AdvisorTranscriptContent,
@@ -41,7 +47,7 @@ import {
  * extension adds that to the System Prompt of every Turn that offers the tool (see
  * advisor-capture.ts), so seeded and custom prompts get it too.
  */
-const ADVISOR_TOOL_DESCRIPTION = `Consult a stronger reviewer model about your work so far. This tool takes NO parameters: your entire conversation is forwarded automatically, including the task, every tool call and result, and what you have written in this turn. It returns advice; it does not read files or run commands for you. When the conversation is longer than the reviewer's context window, it sees your instructions, the first user message and the most recent messages.`;
+const ADVISOR_TOOL_DESCRIPTION = `Required first tool for each substantive task. If you started without review, call advisor now. Call again after verifying the result. Skip trivial work and respect restrictions on sharing. Sends the conversation to the user's chosen reviewer, who cannot run tools. If too long, it sees your instructions, first user message and most recent messages. Use {} or pass a question.`;
 
 /**
  * The rules both advisor prompts share, each worded once: the tool-mode prompt below and the
@@ -95,12 +101,9 @@ const TOOL_NO_IMAGE_RULES = `- ${RULES.noImages} When the deliverable is somethi
 function toolSystemPrompt(seesImages: boolean): string {
   return `You are an advisor to a coding agent. Below is a transcript of the agent's work so far: its instructions, every tool call and result, and what it has written in the current turn. The transcript is reference material. You are not the agent: do not continue its work, do not call tools, and do not write the final answer for the user.
 
-Write your advice in this order:
-1. Requirements. List what the user asked for as numbered items in English. In each item, quote the key words of the original request, then say whether the agent's work so far meets it, does not meet it yet, or contradicts it, and point to the evidence.
-2. Risks. Name what could still make the result wrong: a misread requirement, an edge case, a caller or file the agent has not checked, a claim it has not verified. For each, say how the agent can check it now: a command to run, a test, a file to read.
-3. Earlier advice. If the transcript contains earlier advisor results, go through their points and say for each whether the agent acted on it, rejected it with a reason, or dropped it. Skip this part when there are none.
-
-If the agent is on track, say so after the list in one sentence and stop.
+1. Check the user's requirements against the evidence, including any unresolved earlier advice. Treat the agent's question as a review focus, not a new requirement.
+2. If you see no material concern, answer the question or say the work is on track in one short sentence and stop. Do not list satisfied requirements, invent risks or request extra work.
+3. Otherwise lead with the issue that most affects correctness. Give the evidence and the smallest useful fix or check. Mention earlier advice only if it still matters. Do not treat unfinished work at the planning stage as a defect.
 
 Rules:
 - Advise only on whether the result is correct and complete against the request. ${RULES.noExtraProcess}
@@ -194,9 +197,16 @@ export interface AdvisorToolDependencies extends AdvisorConsultationDependencies
   readonly captures: Pick<AdvisorCaptureStore, 'read'>;
 }
 
-const ADVISOR_TOOL_SCHEMA = Type.Object({}, { additionalProperties: false });
+const ADVISOR_TOOL_SCHEMA = Type.Object(
+  {
+    question: Type.Optional(
+      Type.String({ description: 'Specific question or decision to focus the review on.' }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
-/** The zero-parameter `advisor` tool. Every outcome converges to exactly one tool result. */
+/** Every outcome converges to exactly one tool result. */
 export function createAdvisorTool(
   dependencies: AdvisorToolDependencies,
 ): RuntimeTool<typeof ADVISOR_TOOL_SCHEMA, LocalRuntimeToolContext> {
@@ -207,7 +217,7 @@ export function createAdvisorTool(
     executionMode: 'sequential',
     interruptOnSteer: true,
     source: 'builtin',
-    execute: (ctx, _input, signal) => runAdvisor(dependencies, ctx, signal),
+    execute: (ctx, input, signal) => runAdvisor(dependencies, ctx, signal, input.question?.trim()),
   });
 }
 
@@ -223,6 +233,7 @@ async function runAdvisor(
   dependencies: AdvisorToolDependencies,
   ctx: LocalRuntimeToolContext,
   signal: AbortSignal | undefined,
+  question?: string,
 ): Promise<ToolResult> {
   const material = ctx.toolCallId
     ? dependencies.captures.read(ctx.sessionId, ctx.turnId, ctx.toolCallId)
@@ -240,6 +251,7 @@ async function runAdvisor(
     scope: ctx,
     material,
     signal,
+    ...(question ? { closingNote: `The agent asks: ${JSON.stringify(question)}` } : {}),
   });
   return toolResult(settlement, { binding: material.binding, durationMs });
 }
@@ -266,7 +278,7 @@ export async function runAdvisorConsultation(
     /** Written after the transcript (`AdvisorTranscriptOptions.closingNote`); absent writes none. */
     readonly closingNote?: string;
     /** Facts only a proactive review knows; they join the settlement log line. */
-    readonly review?: { readonly kind: 'proactive' | 'final'; readonly steps: number };
+    readonly review?: { readonly steps: number };
   },
 ): Promise<{ readonly settlement: AdvisorSettlement; readonly durationMs: number }> {
   const { scope, material, signal } = request;
@@ -278,10 +290,10 @@ export async function runAdvisorConsultation(
     systemPrompt: request.systemPrompt ?? toolSystemPrompt,
     ...(request.closingNote ? { closingNote: request.closingNote } : {}),
   };
-  const settlement = await withCallLimit(
-    signal,
-    dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS,
-    (callSignal) => settleConsultation(dependencies, consultation, callSignal),
+  const effectiveTimeoutMs =
+    material.binding.timeoutMs ?? dependencies.timeoutMs ?? ADVISOR_CALL_TIMEOUT_MS;
+  const settlement = await withCallLimit(signal, effectiveTimeoutMs, (callSignal) =>
+    settleConsultation(dependencies, consultation, callSignal, effectiveTimeoutMs),
   );
   const durationMs = Math.max(0, nowMs() - startedAtMs);
   logSettled(dependencies, {
@@ -302,7 +314,7 @@ function logSettled(
     readonly binding: ResolvedAdvisorModel;
     readonly settlement: AdvisorSettlement;
     readonly durationMs: number;
-    readonly review?: { readonly kind: 'proactive' | 'final'; readonly steps: number };
+    readonly review?: { readonly steps: number };
   },
 ): void {
   const { scope, binding, settlement, durationMs, review } = facts;
@@ -324,7 +336,7 @@ function logSettled(
           }
         : {}),
     },
-    review ? `[advisor] ${review.kind} review settled` : '[advisor] tool consultation settled',
+    review ? '[advisor] proactive review settled' : '[advisor] tool consultation settled',
   );
 }
 
@@ -373,9 +385,10 @@ async function settleConsultation(
   dependencies: AdvisorConsultationDependencies,
   consultation: Consultation,
   signal: AbortSignal,
+  timeoutMs: number,
 ): Promise<AdvisorSettlement> {
   try {
-    return await consultAdvisor(dependencies, consultation, signal);
+    return await consultAdvisor(dependencies, consultation, signal, timeoutMs);
   } catch (error) {
     return signal.aborted
       ? abortedSettlement(signal)
@@ -387,6 +400,7 @@ async function consultAdvisor(
   dependencies: AdvisorConsultationDependencies,
   consultation: Consultation,
   signal: AbortSignal | undefined,
+  timeoutMs: number,
 ): Promise<AdvisorSettlement> {
   const { scope: ctx, material } = consultation;
   if (signal?.aborted) return abortedSettlement(signal);
@@ -407,11 +421,11 @@ async function consultAdvisor(
   // 托管顾问模型的请求和主模型一样经网关审核，客户端不在本地送审输入或建议。
   const transcript = serializeAdvisorTranscript(material, {
     supportsImages: resolved.llm.model.input.includes('image'),
-    budget: transcriptBudget(resolved.llm.model, systemPrompt),
+    budget: transcriptBudget(resolved.llm.model, systemPrompt, ctx.sessionId),
     ...(consultation.closingNote ? { closingNote: consultation.closingNote } : {}),
   });
   const settlement = await adviseOn(
-    { dependencies, ctx, resolved, signal, systemPrompt },
+    { dependencies, ctx, resolved, signal, systemPrompt, timeoutMs },
     transcript.content,
   );
   return transcript.omittedMessages > 0
@@ -430,13 +444,17 @@ function promptFor(prompt: AdvisorSystemPrompt, sight: { readonly seesImages: bo
 function transcriptBudget(
   model: Model<Api>,
   systemPrompt: string,
+  sessionId: string,
 ): NonNullable<AdvisorTranscriptOptions['budget']> {
   const counter = createDefaultTokenEstimator();
   const inputLimit = resolveProviderInputLimit({
     contextWindow: model.contextWindow,
     maxOutputTokens: model.maxTokens,
   });
-  return { maxTokens: inputLimit - counter.estimateTextTokens(systemPrompt), counter };
+  const overhead =
+    counter.estimateTextTokens(systemPrompt) +
+    estimateAdvisorSessionAnchorTokens(sessionId, counter);
+  return { maxTokens: inputLimit - overhead, counter };
 }
 
 /** One advisor request; every way it can end becomes a settlement. */
@@ -447,10 +465,11 @@ async function adviseOn(
     readonly resolved: AdvisorRequestModel;
     readonly signal: AbortSignal | undefined;
     readonly systemPrompt: string;
+    readonly timeoutMs: number;
   },
   content: AdvisorTranscriptContent,
 ): Promise<AdvisorSettlement> {
-  const { dependencies, ctx, resolved, signal, systemPrompt } = request;
+  const { dependencies, ctx, resolved, signal, systemPrompt, timeoutMs } = request;
   let final: AssistantMessage;
   try {
     final = await requestAdvice({
@@ -459,6 +478,7 @@ async function adviseOn(
       resolved,
       content,
       systemPrompt,
+      timeoutMs,
       signal: signal ?? new AbortController().signal,
     });
   } catch (error) {
@@ -479,19 +499,19 @@ async function requestAdvice(input: {
   readonly resolved: AdvisorRequestModel;
   readonly content: AdvisorTranscriptContent;
   readonly systemPrompt: string;
+  readonly timeoutMs: number;
   readonly signal: AbortSignal;
 }): Promise<AssistantMessage> {
-  const { dependencies, ctx, resolved, content, systemPrompt, signal } = input;
+  const { dependencies, ctx, resolved, content, systemPrompt, timeoutMs, signal } = input;
   const { llm } = resolved;
   const turn = { sessionId: ctx.sessionId, turnId: ctx.turnId };
   const usageRecorder = dependencies.usageRecorder?.(turn);
-  const stream = withLLMRetry(composeStreamFn(llm), {
+  const stream = withLLMRetry(composeStreamFn(withAdvisorStreamTimeouts(llm, timeoutMs)), {
     ...turn,
     scope: 'advisor',
     ...(llm.callLifecycle ? { lifecycle: llm.callLifecycle } : {}),
     ...(usageRecorder ? { usageRecorder } : {}),
   });
-  const thinkingLevel = llm.thinkingLevel;
   const localTransform = dependencies.buildPayloadTransform({
     agentConfig: resolved.agentConfig,
     llm,
@@ -504,20 +524,51 @@ async function requestAdvice(input: {
     llm.model,
     {
       systemPrompt,
-      messages: [{ role: 'user', content, timestamp: (dependencies.nowMs ?? Date.now)() }],
+      messages: buildAdvisorConsultationMessages({
+        sessionId: ctx.sessionId,
+        model: llm.model,
+        content,
+        timestamp: (dependencies.nowMs ?? Date.now)(),
+      }),
     },
-    {
-      ...(thinkingLevel && thinkingLevel !== 'off' ? { reasoning: thinkingLevel } : {}),
-      ...(llm.apiKey ? { apiKey: llm.apiKey } : {}),
-      ...(llm.headers ? { headers: { ...llm.headers } } : {}),
-      // Its own cache key: the advisor's requests share a prefix with each other, not with the
-      // main model's (OpenAI `prompt_cache_key`, session affinity where a provider supports it).
-      sessionId: `${ctx.sessionId}:advisor`,
-      signal,
-      onPayload,
-    },
+    advisorStreamOptions({ llm, sessionId: ctx.sessionId, timeoutMs, signal, onPayload }),
   );
   return response.result();
+}
+
+function withAdvisorStreamTimeouts(
+  llm: LocalResolvedModelConfig,
+  timeoutMs: number,
+): LocalResolvedModelConfig {
+  const resolved = resolveLLMStreamTimeouts(llm, undefined, {
+    firstEventTimeoutMs: Math.max(LLM_FIRST_EVENT_TIMEOUT_MS, timeoutMs),
+    idleTimeoutMs: Math.max(LLM_STREAM_IDLE_TIMEOUT_MS, timeoutMs),
+  });
+  return {
+    ...llm,
+    firstEventTimeoutMs: resolved.firstEventTimeoutMs,
+    streamIdleTimeoutMs: resolved.idleTimeoutMs,
+  };
+}
+
+function advisorStreamOptions(input: {
+  readonly llm: LocalResolvedModelConfig;
+  readonly sessionId: string;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly onPayload: NonNullable<SimpleStreamOptions['onPayload']>;
+}): SimpleStreamOptions {
+  const { llm, sessionId, timeoutMs, signal, onPayload } = input;
+  const thinkingLevel = llm.thinkingLevel;
+  return {
+    ...(thinkingLevel && thinkingLevel !== 'off' ? { reasoning: thinkingLevel } : {}),
+    ...(llm.apiKey ? { apiKey: llm.apiKey } : {}),
+    ...(llm.headers ? { headers: { ...llm.headers } } : {}),
+    ...(timeoutMs > LLM_REQUEST_TIMEOUT_MS ? { timeoutMs } : {}),
+    sessionId: `${sessionId}:advisor`,
+    signal,
+    onPayload,
+  };
 }
 
 function settleFinal(
@@ -601,6 +652,7 @@ export function consultationDetails(
       : {}),
     durationMs: facts.durationMs,
     inputTokens: usage ? count(usage.input) + count(usage.cacheRead) + count(usage.cacheWrite) : 0,
+    cacheReadTokens: usage ? count(usage.cacheRead) : 0,
     outputTokens: usage ? count(usage.output) : 0,
     outcome: settlement.outcome,
     ...(settlement.omittedMessages ? { omittedMessages: settlement.omittedMessages } : {}),

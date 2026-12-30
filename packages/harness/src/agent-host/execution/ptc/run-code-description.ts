@@ -1,5 +1,7 @@
 import {
+  PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS,
   PTC_DEFAULT_WALL_CLOCK_MS,
+  PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS,
   PTC_MAX_WALL_CLOCK_MS,
   type RuntimeTool,
 } from '@mavis/agent-core/tools';
@@ -18,16 +20,14 @@ export const TIMEOUT_MS_EXAMPLE = 600_000;
 
 /**
  * Shown in the run_code description and in every wall_clock_exceeded result.
- * Says whose argument timeout_ms is: in smoke runs the model set only a
- * tools.bash timeout and the program still stopped at the default. run_code and
- * tools.bash each take a timeout_ms (both milliseconds); the tools.bash one
- * extends the program (Agent Core batch clock), within the same maximum.
- *
- * Holds on every PTC Turn: a tools.bash child never moves to the background
- * (Agent Core gives program children allowBashAutoPromotion: false), even
- * where a direct call would.
+ * Says whose argument timeout_ms is: run_code and tools.bash each take a
+ * timeout_ms (both milliseconds); omitting tools.bash timeout_ms implicitly
+ * extends the program up to 10 minutes, a longer tools.bash timeout_ms extends
+ * it within the 1-hour batch cap, and eligible long foreground commands yield
+ * to a managed background task instead of being killed when the Turn admits
+ * native task_output.
  */
-export const WALL_CLOCK_HINT = `A program stops after ${PTC_DEFAULT_WALL_CLOCK_MS / 1000} seconds by default. For a longer program, pass timeout_ms to run_code itself, next to code and description, e.g. { code, description, timeout_ms: ${TIMEOUT_MS_EXAMPLE} } for ${TIMEOUT_MS_EXAMPLE / 60_000} minutes (at most ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')}). tools.bash has its own timeout_ms for one command. A tools.bash timeout_ms longer than the time left extends the program to fit it, within the same ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')} ms limit. Or use run_in_background: true.`;
+export const WALL_CLOCK_HINT = `A program stops after ${PTC_DEFAULT_WALL_CLOCK_MS / 1000} seconds by default. For a longer program, pass timeout_ms to run_code itself, next to code and description, e.g. { code, description, timeout_ms: ${TIMEOUT_MS_EXAMPLE} } for ${TIMEOUT_MS_EXAMPLE / 60_000} minutes (at most ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')}). tools.bash has its own timeout_ms for one command: when neither run_code nor tools.bash sets timeout_ms, a foreground tools.bash extends the program up to ${PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS / 60_000} minutes (${PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS.toLocaleString('en-US')} ms, or the host foreground limit when lower), and an explicit longer tools.bash timeout_ms extends the program to fit it within the ${PTC_MAX_WALL_CLOCK_MS.toLocaleString('en-US')} ms limit (or the host foreground limit). Where the host enables foreground Bash auto-promotion in run_code, a foreground tools.bash command still running at that window (unless given an explicit short timeout_ms <= ${PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS.toLocaleString('en-US')}) yields to a managed background task without restarting (returning data.status === "background" and taskId; check data.status before reading files it writes); otherwise pass run_in_background: true.`;
 
 /**
  * What `store` and `load` do, in place of "no persistent state". Shown only
@@ -37,7 +37,7 @@ export const WALL_CLOCK_HINT = `A program stops after ${PTC_DEFAULT_WALL_CLOCK_M
  * run_code calls.
  */
 export const STORE_HINT =
-  'No wait_code. Variables do not persist between run_code calls; store(key, value, desc) keeps a JSON-serializable value for later run_code calls in this session, with an optional one-line desc of what it is for, and load(key) returns a copy, or undefined if missing. Values stored in a call are saved when it finishes, including when it throws; if it is stopped or times out they are discarded. Stored values last until the app restarts.';
+  'Variables do not persist between run_code calls; store(key, value, desc) keeps a JSON-serializable value for later run_code calls in this session, with an optional one-line desc of what it is for, and load(key) returns a copy, or undefined if missing. Values stored in a call are saved when it finishes, including when it throws; if it is stopped or times out they are discarded. Stored values last until the app restarts.';
 
 /**
  * Says which child calls really overlap; the old "scheduling still follows
@@ -87,14 +87,17 @@ export function batchExampleParagraph(childTools: readonly RuntimeTool[]): reado
 /**
  * Advice, not a rule: source length is not budgeted, so nothing refuses a long
  * body. Chunking one shows progress earlier, and reading existing content from
- * a file avoids sending it again. Intentionally gated on `read` + `write` so
- * read-only subagents do not pay for file-writing literal guidance every Turn.
+ * a file avoids sending it again. The `inputs` half removes the escaping
+ * problem itself: text passed as `inputs.<key>` crosses the outer tool call as
+ * plain JSON and never becomes a JavaScript literal. Gated on `write` / `edit`
+ * / `bash` — the three children that take a body — so a read-only subagent
+ * does not pay for file-writing guidance every Turn.
  */
-const LONG_BODY_ADVICE = `For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals end at the first unescaped backtick and evaluate \${...}; when embedding file text with backticks or \${ in a regular template literal, escape them as \\\` and \\\${ (not in String.raw, which keeps backslashes) or join an array of JSON strings with "\\n".`;
+const LONG_BODY_ADVICE = `For multi-line file writes, edit snippets, or shell scripts, especially text containing quotes, backticks, \${...}, or backslashes, put the raw strings in run_code's top-level inputs object and read inputs.<key> in code (e.g. await tools.write({ path: "a.md", content: inputs.doc })) instead of escaping long literals inside code. For long documents, consider writing in chunks for earlier visible progress; read existing content from files instead of embedding it again. Save reusable test or verification scripts to a temporary file on first use and patch only the lines that change with tools.edit instead of regenerating the full script in later calls. Separate broad directory or package-location probes from build, test, or training commands: narrow paths with tools.glob/tools.grep first, cap exploratory shell probes with a short explicit timeout_ms (<=120000 hard timeout) so they cannot consume the 10-minute foreground wait window, or pass run_in_background: true for known long scans. In JavaScript string literals, single-quoted and double-quoted strings cannot span lines, Python triple quotes do not exist, and template literals end at the first unescaped backtick and evaluate \${...} (not in String.raw, which keeps backslashes).`;
 
 export function longBodyAdviceParagraph(childTools: readonly RuntimeTool[]): readonly string[] {
   const names = new Set(childTools.map((tool) => tool.def.name));
-  return names.has('read') && names.has('write') ? [LONG_BODY_ADVICE] : [];
+  return names.has('write') || names.has('edit') || names.has('bash') ? [LONG_BODY_ADVICE] : [];
 }
 
 /**
@@ -122,8 +125,25 @@ type DescriptionFallbackReason = keyof typeof DESCRIPTION_FALLBACKS;
  */
 function fillDescription<T>(args: unknown): T {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args as T;
-  const reason = missingDescriptionReason((args as Record<string, unknown>).description);
-  return (reason ? { ...args, description: DESCRIPTION_FALLBACKS[reason] } : args) as T;
+  const record = normalizeInputs(args as Record<string, unknown>);
+  const reason = missingDescriptionReason(record.description);
+  return (reason ? { ...record, description: DESCRIPTION_FALLBACKS[reason] } : record) as T;
+}
+
+/**
+ * `inputs: null` and `inputs: undefined` are how a model writes "no inputs",
+ * exactly as `path: null` writes "no path". The key itself has to go, not just
+ * its value: Pi's `validateToolArguments` validates a `structuredClone` of
+ * the arguments, and TypeBox still refuses an object that keeps an own
+ * `inputs: undefined` property with "Expected object". The rest sibling below
+ * is what removes the own key. A wrong type (array, string, number, boolean)
+ * is left alone, so the schema refuses it and the model sees a type error.
+ */
+function normalizeInputs(record: Record<string, unknown>): Record<string, unknown> {
+  if (!('inputs' in record)) return record;
+  const { inputs, ...rest } = record;
+  if (inputs === null || inputs === undefined) return rest;
+  return record;
 }
 
 /**

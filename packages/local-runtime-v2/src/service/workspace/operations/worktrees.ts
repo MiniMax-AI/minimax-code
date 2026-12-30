@@ -1,8 +1,20 @@
-import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { mkdir, realpath, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 
-import type { GitWorktreeInfo, GitWorktreesInfo } from '../contracts.js';
+import type {
+  GitWorktreeInfo,
+  GitWorktreesInfo,
+  WorkspaceWorktreeCreateOptions,
+  WorkspaceWorktreeCreateResult,
+} from '../contracts.js';
+import { generateDefaultWorktreeBranch } from '../worktree-branch.js';
 import { git } from './git-process.js';
+import {
+  addWorktreeWithNewBranch,
+  canonicalWorktreePath as canonicalPath,
+  parseWorktreePorcelain,
+  type WorktreePorcelainEntry,
+} from './worktree-registry.js';
 
 export async function listWorkspaceGitWorktrees(
   workspace: string,
@@ -29,7 +41,7 @@ export async function listWorkspaceGitWorktrees(
       error: result.stderr || result.stdout || 'Failed to inspect Git worktrees',
     };
   }
-  const entries = parseWorktreeEntries(result.stdout);
+  const entries = parseWorktreePorcelain(result.stdout);
   const mainWorktreePath = options.usePrimaryWorktree ? entries[0]?.worktree : root;
   const activeWorktreePath = await canonicalPath(workspace);
   const managedParent = await resolveManagedParent(mainWorktreePath);
@@ -45,23 +57,106 @@ export async function listWorkspaceGitWorktrees(
   };
 }
 
-type WorktreeEntry = Record<string, string>;
+export async function createWorkspaceGitWorktree(
+  workspace: string,
+  options: WorkspaceWorktreeCreateOptions = {},
+): Promise<WorkspaceWorktreeCreateResult> {
+  const rootResult = await readGitRoot(workspace);
+  if (!rootResult.root) return { success: false, status: 400, error: rootResult.error };
+  const plan = await prepareWorktreeCreatePlan(rootResult.root, options);
+  if (!plan.plan) return { success: false, status: 400, error: plan.error };
+  const result = await addWorktreeWithNewBranch({
+    repoDir: rootResult.root,
+    branch: plan.plan.branch,
+    targetDir: plan.plan.target,
+    base: plan.plan.base,
+  });
+  return createWorktreeResult(result, plan.plan);
+}
 
-function parseWorktreeEntries(output: string): WorktreeEntry[] {
-  return output
-    .split(/\n\n+/u)
-    .map((block) =>
-      Object.fromEntries(
-        block
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => {
-            const [key, ...rest] = line.split(' ');
-            return [key, rest.join(' ')];
-          }),
-      ),
-    )
-    .filter((entry) => Boolean(entry.worktree));
+type WorktreeEntry = WorktreePorcelainEntry;
+
+interface GitRootResult {
+  root?: string;
+  error: string;
+}
+
+interface WorktreeCreatePlan {
+  branch: string;
+  target: string;
+  base: string;
+}
+
+async function readGitRoot(workspace: string): Promise<GitRootResult> {
+  const result = await git(['rev-parse', '--show-toplevel'], workspace);
+  if (result.code !== 0) {
+    return { error: result.stderr || result.stdout || 'Not a git repository' };
+  }
+  return { root: result.stdout.trim(), error: 'Not a git repository' };
+}
+
+async function prepareWorktreeCreatePlan(
+  root: string,
+  options: WorkspaceWorktreeCreateOptions,
+): Promise<{ plan?: WorktreeCreatePlan; error?: string }> {
+  const branch = options.branch?.trim() || generateDefaultWorktreeBranch();
+  if (!(await isValidWorktreeBranch(root, branch))) return { error: 'Invalid worktree branch' };
+  const dirName = normalizeWorktreeDirName(options.dirName, branch);
+  if (!dirName) return { error: 'Invalid worktree dirName' };
+  const target = await resolveManagedWorktreeTarget(root, dirName);
+  if (!target) return { error: 'Invalid worktree dirName' };
+  return { plan: { branch, target, base: options.base?.trim() || 'HEAD' } };
+}
+
+async function isValidWorktreeBranch(root: string, branch: string): Promise<boolean> {
+  if (branch.startsWith('-') || branch.startsWith('@') || branch.includes('\0')) return false;
+  const result = await git(['check-ref-format', `refs/heads/${branch}`], root);
+  return result.code === 0;
+}
+
+function normalizeWorktreeDirName(dirName: string | undefined, branch: string): string | undefined {
+  const value = dirName?.trim() || branch.replace(/[^a-zA-Z0-9._-]+/gu, '-');
+  if (
+    !value ||
+    value === '.' ||
+    value === '..' ||
+    isAbsolute(value) ||
+    value !== basename(value) ||
+    value.includes('\\')
+  )
+    return undefined;
+  return value;
+}
+
+async function resolveManagedWorktreeTarget(
+  root: string,
+  dirName: string,
+): Promise<string | undefined> {
+  const managedParent = resolve(join(root, '.worktrees'));
+  try {
+    await mkdir(managedParent, { recursive: true });
+    const [realRoot, realParent] = await Promise.all([realpath(root), realpath(managedParent)]);
+    if (!isPathInside(realRoot, realParent)) return undefined;
+    const target = resolve(realParent, dirName);
+    return isPathInside(realParent, target) && target !== realParent ? target : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function createWorktreeResult(
+  result: Awaited<ReturnType<typeof git>>,
+  plan: WorktreeCreatePlan,
+): WorkspaceWorktreeCreateResult {
+  if (result.code === 0) {
+    return {
+      success: true,
+      worktreeDir: plan.target,
+      branch: plan.branch,
+      resolvedBase: plan.base,
+    };
+  }
+  return { success: false, error: result.stderr || result.stdout || 'Failed to create worktree' };
 }
 
 async function toWorktreeInfo(
@@ -102,14 +197,6 @@ async function resolveManagedParent(
     return await realpath(join(mainWorktreePath, '.worktrees'));
   } catch {
     return undefined;
-  }
-}
-
-async function canonicalPath(target: string): Promise<string> {
-  try {
-    return await realpath(target);
-  } catch {
-    return resolve(target);
   }
 }
 

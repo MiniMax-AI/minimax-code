@@ -6,13 +6,13 @@ import type { TuiTokenPlanQuota, TuiTokenPlanSummary } from '../runtime/port.js'
 
 const MATRIX_ORIGINS: Readonly<Record<MavisRegion, Record<MavisBuildEnv, string>>> = {
   cn: {
-    prod: 'https://agent.minimaxi.com',
+    prod: 'https://code.minimax.cn',
     staging: 'https://matrix-pre.example.invalid',
     test: 'https://matrix-test.example.invalid',
     dev: 'https://matrix-test.example.invalid',
   },
   en: {
-    prod: 'https://agent.minimax.io',
+    prod: 'https://code.minimax.io',
     staging: 'https://matrix-overseas-pre.example.invalid',
     test: 'https://matrix-overseas-test.example.invalid',
     dev: 'https://matrix-overseas-test.example.invalid',
@@ -28,16 +28,6 @@ const DEFAULT_TIMEOUT_MS = 3_000;
 const DEFAULT_MEMBERSHIP_CACHE_TTL_MS = 30_000;
 const DEFAULT_QUOTA_CACHE_TTL_MS = 5_000;
 const NEED_LOGIN_ERROR_CODE = 1_000_048;
-
-// Requests below carry `yy` / `x-timestamp` / `x-signature` client attribution
-// headers built from two inline literals.
-//
-// Those literals tag a request as coming from a first-party MiniMax client. They are
-// shared across clients and are not credentials or a security boundary: request
-// authorization is the `Authorization: Bearer` token sent on the same request.
-//
-// Changing either value requires a coordinated server-side rollout, so treat them as
-// wire-protocol constants.
 
 const OPEN_PLATFORM_ORIGINS: Readonly<Record<MavisRegion, Record<MavisBuildEnv, string>>> = {
   cn: {
@@ -528,9 +518,12 @@ export class TuiMatrixAccountClient {
     signal?: AbortSignal,
   ): Promise<TuiTokenPlanQuota | undefined> {
     const origin = OPEN_PLATFORM_ORIGINS[this.options.region][this.options.buildEnv];
+    const url = new URL(TOKEN_PLAN_REMAINS_PATH, origin);
+    url.searchParams.set('business', 'Agent');
+    url.searchParams.set('device_platform', 'mcode');
     const scopedSignal = createScopedSignal(signal, this.timeoutMs);
     try {
-      const response = await this.fetchImpl(`${origin}${TOKEN_PLAN_REMAINS_PATH}`, {
+      const response = await this.fetchImpl(url.toString(), {
         method: 'GET',
         headers: {
           Accept: 'application/json',

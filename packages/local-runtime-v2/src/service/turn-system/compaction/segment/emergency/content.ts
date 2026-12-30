@@ -1,7 +1,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 
 import {
-  MEDIA_PLACEHOLDER_WEIGHT,
+  resolveMediaPlaceholderWeight,
   mediaPlaceholderText,
   movedFilePath,
   movedToolMediaPlaceholder,
@@ -162,7 +162,7 @@ function mediaWeighedAsText(message: AgentMessage): AgentMessage {
   return {
     ...message,
     content: content.map((block) =>
-      isMedia(block) ? { type: 'text', text: MEDIA_PLACEHOLDER_WEIGHT } : block,
+      isMedia(block) ? { type: 'text', text: resolveMediaPlaceholderWeight() } : block,
     ),
   } as AgentMessage;
 }

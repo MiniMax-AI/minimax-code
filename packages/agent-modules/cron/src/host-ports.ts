@@ -29,7 +29,12 @@ export type Role = (typeof Role)[keyof typeof Role];
 export type MessageSource =
   | 'api'
   | 'channel:feishu'
+  | 'channel:qq'
   | 'channel:telegram'
+  | 'channel:wecom'
+  | 'channel:dingtalk'
+  | 'channel:slack'
+  | 'channel:discord'
   | 'cron'
   | 'cron-report'
   | 'communication'

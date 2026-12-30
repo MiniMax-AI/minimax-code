@@ -2,7 +2,8 @@
  * Authorized fetch layer for HTTP / SSE MCP transports (plan §4.2).
  *
  * Follows redirects hop by hop (`redirect: 'manual'`) so the Bearer token and every injected
- * header are sent only to the MCP server origin. With an authorizer it also classifies 401 /
+ * header are sent only to the MCP server origin, and validates every request and redirect hop
+ * against `privateNetworkPolicy` when configured. With an authorizer it also classifies 401 /
  * 403(insufficient_scope) responses from the MCP origin, replays once with a fresh token, and
  * reports authorization failures without relying on exception propagation: eventsource flattens
  * SSE GET exceptions into strings and reconnects, so SSE GETs get the rejection response back.
@@ -15,6 +16,7 @@ import {
   type McpAuthRequiredListener,
   type McpRequestAuthorizer,
 } from '../auth.js';
+import { assertMcpTransportUrlAllowed, type McpPrivateNetworkPolicy } from './network-guard.js';
 
 const MAX_REDIRECTS = 10;
 
@@ -25,6 +27,8 @@ export interface AuthorizedFetchOptions {
   originHeaders?: Record<string, string>;
   authorizer?: McpRequestAuthorizer;
   onAuthRequired?: McpAuthRequiredListener;
+  /** Blocks loopback, private, link-local, and metadata destinations on every hop. */
+  privateNetworkPolicy?: McpPrivateNetworkPolicy;
 }
 
 interface ReplayableRequest {
@@ -45,7 +49,7 @@ export function createAuthorizedFetch(options: AuthorizedFetchOptions): typeof f
   const mcpOrigin = options.serverUrl.origin;
   const originHeaders = options.originHeaders ?? {};
   const injectedNames = Object.keys(originHeaders).map((name) => name.toLowerCase());
-  const { authorizer, fetchImpl } = options;
+  const { authorizer, fetchImpl, privateNetworkPolicy } = options;
 
   const send = async (
     request: ReplayableRequest,
@@ -54,6 +58,7 @@ export function createAuthorizedFetch(options: AuthorizedFetchOptions): typeof f
     let { url, method, body } = request;
     const baseHeaders = new Headers(request.headers);
     for (let redirects = 0; ; redirects += 1) {
+      await assertMcpTransportUrlAllowed(url, privateNetworkPolicy);
       const headers = new Headers(baseHeaders);
       headers.delete('authorization');
       for (const name of injectedNames) headers.delete(name);

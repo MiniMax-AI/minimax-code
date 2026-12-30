@@ -130,34 +130,52 @@ function withoutToolCalls(
 
 /**
  * Drops source-only Background state: typed cadence reminders, read settlements,
- * automatic Background Turns (back to the last settled record) and the cadence
- * checkpoint inside a compaction summary. A copy is not Bunny's main
- * conversation, so it also drops the delta blocks (spec 9.4).
+ * unanswered automatic Background wake-ups (plus any unsettled tail before or
+ * after them), `backgroundTaskOrigin` metadata on automatic wake-ups whose Turn
+ * already has settled Assistant output, and the cadence checkpoint inside a
+ * compaction summary. A copy is not Bunny's main conversation, so it also drops
+ * the delta blocks (spec 9.4).
  */
 export function withoutSourceBackgroundReminders<T extends HistoryRecord>(
   records: readonly T[],
 ): readonly T[] {
   const retained: T[] = [];
-  const suppressedTurnIds = new Set<string>();
-  for (const record of records) {
-    if (suppressedTurnIds.has(record.turn_id)) continue;
-    if (
-      isTypedBackgroundReminder(record.message) ||
-      isBackgroundTaskReadSettlement(record.message) ||
-      isStateDeltaMessage(record.message)
-    ) {
-      continue;
-    }
+  const unansweredTurnIds = new Set<string>();
+  for (const [index, record] of records.entries()) {
+    if (shouldDropSourceRecord(record, unansweredTurnIds)) continue;
     if (!isAutomaticBackgroundReminder(record.message)) {
       retained.push(withoutSourceBackgroundCheckpoint(record));
       continue;
     }
-    while (retained.at(-1)?.turn_id === record.turn_id && !isSettledHistoryPrefix(retained)) {
-      retained.pop();
+    trimUnsettledTurnTail(retained, record.turn_id);
+    if (hasSettledAssistantReplyInTurn(records, index, record.turn_id)) {
+      retained.push(withoutSourceBackgroundOrigin(record));
+      continue;
     }
-    suppressedTurnIds.add(record.turn_id);
+    unansweredTurnIds.add(record.turn_id);
   }
   return retained;
+}
+
+function shouldDropSourceRecord(
+  record: HistoryRecord,
+  unansweredTurnIds: ReadonlySet<string>,
+): boolean {
+  const { message } = record;
+  if (unansweredTurnIds.has(record.turn_id)) {
+    if (message.role === 'assistant' || message.role === 'toolResult') return true;
+  }
+  return (
+    isTypedBackgroundReminder(message) ||
+    isBackgroundTaskReadSettlement(message) ||
+    isStateDeltaMessage(message)
+  );
+}
+
+function trimUnsettledTurnTail<T extends HistoryRecord>(retained: T[], turnId: string): void {
+  while (retained.at(-1)?.turn_id === turnId && !isSettledHistoryPrefix(retained)) {
+    retained.pop();
+  }
 }
 
 export function isTypedBackgroundReminder(message: HistoryRecordMessage): boolean {
@@ -170,6 +188,39 @@ export function isTypedBackgroundReminder(message: HistoryRecordMessage): boolea
 
 function isAutomaticBackgroundReminder(message: HistoryRecordMessage): boolean {
   return message.role === 'user' && readBackgroundTaskOriginMetadata(message) !== undefined;
+}
+
+function hasSettledAssistantReplyInTurn(
+  records: readonly HistoryRecord[],
+  fromIndex: number,
+  turnId: string,
+): boolean {
+  const turnSuffix = records
+    .slice(fromIndex + 1)
+    .filter(
+      (record) =>
+        record.turn_id === turnId &&
+        !isTypedBackgroundReminder(record.message) &&
+        !isBackgroundTaskReadSettlement(record.message) &&
+        !isStateDeltaMessage(record.message),
+    );
+  return withoutUnpairedToolCalls(turnSuffix).some((record) => record.message.role === 'assistant');
+}
+
+function withoutSourceBackgroundOrigin<T extends HistoryRecord>(record: T): T {
+  const message: Record<string, unknown> = { ...record.message };
+  Reflect.deleteProperty(message, 'backgroundTaskOrigin');
+  const hostMetadata = message['hostMetadata'];
+  if (isRecord(hostMetadata) && Object.hasOwn(hostMetadata, 'backgroundTaskOrigin')) {
+    const retainedHostMetadata = { ...hostMetadata };
+    Reflect.deleteProperty(retainedHostMetadata, 'backgroundTaskOrigin');
+    if (Object.keys(retainedHostMetadata).length === 0) {
+      Reflect.deleteProperty(message, 'hostMetadata');
+    } else {
+      message['hostMetadata'] = retainedHostMetadata;
+    }
+  }
+  return { ...record, message: message as T['message'] };
 }
 
 function withoutSourceBackgroundCheckpoint<T extends HistoryRecord>(record: T): T {

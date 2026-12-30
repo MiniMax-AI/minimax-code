@@ -1,5 +1,6 @@
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { resolveBunnyHomeDir } from '@mavis/shared/local-runtime-paths';
-import { readdirSync, readFileSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -27,7 +28,21 @@ export const SPACE_META_FILE = 'meta.json';
 /** Every task's files: `<sid8>-<slug>/` folders and `<sid8>-<slug>.link.json` pointers. */
 export const SPACE_ARTIFACTS_DIR = 'artifacts';
 /** Files the user imports into a space, under `artifacts/`. */
-export const SPACE_IMPORTS_DIR = '上下文';
+const SPACE_IMPORTS_DIR = '上下文';
+const SPACE_IMPORTS_DIR_EN = 'Imports';
+
+/**
+ * Picks the imports folder name for `spaceDir`: reuses whichever folder (`上下文` or `Imports`)
+ * already exists on disk so switching languages does not split one item across two folders.
+ */
+export function resolveSpaceImportsDir(spaceDir: string, locale?: string | null): string {
+  const artifactsDir = path.join(spaceDir, SPACE_ARTIFACTS_DIR);
+  const preferred = isBunnyEnglishLocale(locale) ? SPACE_IMPORTS_DIR_EN : SPACE_IMPORTS_DIR;
+  const alternate = preferred === SPACE_IMPORTS_DIR_EN ? SPACE_IMPORTS_DIR : SPACE_IMPORTS_DIR_EN;
+  if (existsSync(path.join(artifactsDir, preferred))) return preferred;
+  if (existsSync(path.join(artifactsDir, alternate))) return alternate;
+  return preferred;
+}
 /** Where a new space directory is built before it is renamed into place. */
 export const SPACE_STAGING_PREFIX = '.staging-';
 export const BUNNY_DATABASE_DIR = 'data';

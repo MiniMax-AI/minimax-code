@@ -211,15 +211,15 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
     unavailableReason: 'The current Session has no parent.',
   },
   {
-    name: 'btw',
-    aliases: ['side'],
+    name: 'side',
+    aliases: ['btw'],
     description: 'Ask a side question without interrupting the running task',
     category: 'Session',
     discoverability: 'contextual',
     // Deliberately not `runAvailability: 'idle'`. Asking a side question while
     // the main task runs is the primary use case, and a catalog command is
-    // excluded from steer/queue staging, so `/btw ...` cannot be sent to the
-    // running Turn by mistake.
+    // excluded from steer/queue staging, so `/side ...` / `/btw ...` cannot be
+    // sent to the running Turn by mistake.
     argumentHint: '[question]',
     visibleWhen: (context) => context.hasSession,
     unavailableReason: 'Open a Session before starting a side conversation.',
@@ -374,14 +374,13 @@ const COMMAND_SOURCES: readonly TuiCommandSource[] = [
   },
   {
     name: 'checkin',
-    description: 'Claim the daily MiniMax account reward',
+    description: 'Show where to claim daily check-in Credits in Desktop or Web',
     category: 'Application',
-    readiness: 'controller',
-    preparingHint: 'Checking daily reward…',
+    readiness: 'immediate',
   },
   {
     name: 'settings',
-    description: 'Configure TUI mode, suggestions, and other on/off preferences',
+    description: 'Configure TUI mode, suggestions, subagent concurrency, and other preferences',
     category: 'Application',
   },
   {

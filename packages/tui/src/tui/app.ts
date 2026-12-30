@@ -1,4 +1,4 @@
-import { readConversationStopConfig } from '@mavis/config';
+import { getConfig, readConversationStopConfig, resolveAdvisorTimeoutMs } from '@mavis/config';
 
 import { disposeComponents } from './rendering/component.js';
 import {
@@ -151,6 +151,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
   ];
   const bashFlow = new TuiBashFlow({
     transcript,
+    dataDir: options.dataDir,
     onChanged: () => {
       followChatBottom();
       if (!stopped) {
@@ -208,6 +209,15 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
   const runProjection = new TuiRunProjection();
   const { latestRuntimeTurnId, liveRunId } = createTuiRunIdentity(controller, runProjection);
   const hasLiveRun = () => Boolean(liveRunId() || controller.hasInProcessRun());
+  // Goal Turns are Runtime Turns; a response this TUI sent is never one. Runtime
+  // names the Goal Turn a pause or clear stops, however this TUI came to show
+  // the live Turn (its start event, opening a running Session, a reconnect).
+  const liveRunIsGoalTurn = () => {
+    const sessionId = controller.snapshot().session?.sessionId;
+    return Boolean(
+      sessionId && !controller.hasInProcessRun() && options.runtime.runningGoalTurnId(sessionId),
+    );
+  };
   const isTuiActive = (): boolean => started && !stopped && !suspended;
   let shouldResumeDraftAfterLogin = () => false;
   const { layout, surfaceHost, fullscreenLayout, themeRendering, interactionSurface } =
@@ -230,6 +240,9 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     });
   followChatBottom = () => layout.followBottom();
   renderer.setFullscreenLayoutRoot(fullscreenLayout);
+  // The library panel mounts on the surface host, which is composed after the Bunny space
+  // flow. `openSession` is created further down, so the handover reads it through a binding
+  // filled in there rather than capturing it before it exists.
   let openBunnyLibrarySession: ((sessionId: string) => Promise<void>) | undefined;
   const bunnyLibraryFlow = bunnyPort
     ? new TuiBunnyLibraryFlow({
@@ -265,6 +278,8 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     bunny: defaultAgentName === BUNNY_TUI_AGENT_NAME,
     onChanged: updateChromeAndRequestRender,
     hasLiveRun,
+    adoptRuntimeTurn: (sessionId, turnId, acceptedAtMs) =>
+      runtimeEventFlow.adoptRuntimeTurn(sessionId, turnId, acceptedAtMs),
   });
   const goalComposition = createTuiGoalComposition({
     editAttachmentPlaceholders: () => sessionMutationFlow.retainedEditAttachments(),
@@ -279,9 +294,12 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     chrome: () => chromeFlow,
     isStopped: () => stopped,
     hasLiveRun,
+    liveRunIsGoalTurn,
     updateChrome: () => updateChrome(controller.snapshot()),
     onEditorChanged: () => activeRunFlow?.onEditorChanged(),
     requestRender: () => (started && !stopped ? tui.requestRender() : undefined),
+    adoptRuntimeTurn: (sessionId, turnId, acceptedAtMs) =>
+      runtimeEventFlow.adoptRuntimeTurn(sessionId, turnId, acceptedAtMs),
   });
   const composerDraft = goalComposition.composerDraft;
   widgets.imagePreview.setAttachmentSource(() => [
@@ -345,6 +363,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
   const featureFlow = new TuiFeatureFlow({
     runtime: options.runtime,
     version: options.version,
+    ...(options.region ? { region: options.region } : {}),
     planMode: () => planModeFlow.snapshot(),
     controller,
     surface: interactionSurface,
@@ -714,10 +733,25 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     readPtcSetting && writePtcSetting
       ? { read: () => readPtcSetting(), write: (enabled: boolean) => writePtcSetting(enabled) }
       : undefined;
+  const readSubagentConcurrency = options.runtime.getSubagentConcurrencyLimit?.bind(
+    options.runtime,
+  );
+  const writeSubagentConcurrency = options.runtime.setSubagentConcurrencyLimit?.bind(
+    options.runtime,
+  );
+  const subagentConcurrencySetting =
+    readSubagentConcurrency && writeSubagentConcurrency
+      ? {
+          read: () => readSubagentConcurrency(),
+          write: (limit: number) => writeSubagentConcurrency(limit),
+        }
+      : undefined;
   commandFlow = new TuiCommandFlow({
     bashFlow,
     workspaceDir: options.workspaceDir,
+    ...(options.region ? { region: options.region } : {}),
     ...(commandContributions.length > 0 ? { contributions: commandContributions } : {}),
+    // Same condition as `/space`: only a TUI whose default Agent is Bunny has `/new-bunny`.
     ...(bunnyPort
       ? {
           bunnyContextReset: resolveTuiBunnyContextResetPort(options.runtime, defaultAgentName),
@@ -747,6 +781,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       : {}),
     ...(advisorSetting ? { advisorSetting } : {}),
     ...(ptcSetting ? { ptcSetting } : {}),
+    ...(subagentConcurrencySetting ? { subagentConcurrencySetting } : {}),
     ...(options.auth ? { auth: options.auth } : {}),
     openExternalTarget: options.openExternalTarget,
     interactionFlow,
@@ -974,6 +1009,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
       ? {
           agentCounts: () => delegationFlow.agentCounts(),
           backgroundTaskCount: () => delegationFlow.backgroundTaskCount(),
+          notificationHandoffPending: () => delegationFlow.hasNotificationHandoffPending(),
         }
       : {}),
     attachmentCount: () =>
@@ -984,6 +1020,13 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     selectedModel: () => featureFlow.selectedModel(),
     selectedEffort: () => featureFlow.selectedEffort(),
     selectedAdvisor: () => featureFlow.selectedAdvisor(),
+    advisorTimeoutMs: () => {
+      try {
+        return resolveAdvisorTimeoutMs(getConfig());
+      } catch {
+        return undefined;
+      }
+    },
     permissionMode: () => permissionModeFlow.snapshot(),
     planMode: () => planModeFlow.snapshot(),
     sideConversation: () => sessionFlow.sideConversationSnapshot(),
@@ -1100,6 +1143,7 @@ export function createTuiApp(options: CreateTuiAppOptions): TuiApp {
     transcript,
     ready,
     firstFrame: renderer.firstFrame,
+    showAccountHoldNotice: (message) => appendLocalCell(message, 'warning'),
     stopped: stoppedPromise,
     getSurface: () => layout.getSurface(),
     start() {

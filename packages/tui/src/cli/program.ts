@@ -1,19 +1,21 @@
 import { resolve } from 'node:path';
 import { Command, InvalidArgumentError, type Option } from 'commander';
 import type { MavisRegion } from '@mavis/config';
+import type { LoginAccountHoldCheck } from './auth-command.js';
 import { parsePluginSelector } from '@mavis/shared';
 import { TuiContributionRegistry } from '../contributions/index.js';
 import type { RawTuiExecOptions } from '../headless/invocation.js';
 import {
+  applyAcpCliContract,
   applyExecCliContract,
   applyExecReviewCliContract,
   applyInteractiveCliContract,
   applyProfileCliOption,
-  applyPtcCliOptions,
   inheritProfileOption,
   inheritPtcOption,
   rejectUnsupportedProfileOption,
   resolveInteractiveLaunchRequest,
+  type RawTuiAcpOptions,
   type RawTuiInteractiveOptions,
   type TuiInteractiveLaunchRequest,
 } from './contract.js';
@@ -24,21 +26,25 @@ import {
   MCODE_PROVIDER_API_FORMATS,
   type McodeProviderApiFormat,
 } from '../provider/contract.js';
-import type { McodePluginCliRequest, McodePluginMarketplace } from '../plugin/contract.js';
+import {
+  normalizeMcodePluginMarketplace,
+  type McodePluginCliRequest,
+  type McodePluginMarketplace,
+} from '../plugin/contract.js';
 import { resolveTuiManagedBackendLane } from './environment.js';
 import { setSelectedTuiCliProfile } from '../runtime/data-dir.js';
 import {
-  applySystemPromptCliOptions,
   inheritSystemPromptOptions,
   rejectUnsupportedSystemPromptOptions,
   resolveSystemPromptOverrides,
   SYSTEM_PROMPT_OPTION_NAMES,
-  type RawSystemPromptOptions,
   type SystemPromptOverrides,
 } from './system-prompt-options.js';
 import type { McodeTelemetryCliAction } from './telemetry-command.js';
 
 export type { TuiInteractiveLaunchRequest } from './contract.js';
+
+const PLUGIN_MARKETPLACE_HELP = 'official, local, or an added marketplace name';
 
 export interface TuiCliCommandContribution {
   readonly id: string;
@@ -60,8 +66,13 @@ export interface CreateTuiProgramOptions {
     systemPromptOverrides?: SystemPromptOverrides,
     ptc?: boolean,
     profile?: string,
+    config?: string,
   ) => Promise<void>;
-  runLogin: (region?: MavisRegion, openBrowser?: boolean, lane?: string) => Promise<void>;
+  runLogin: (
+    region?: MavisRegion,
+    openBrowser?: boolean,
+    accountHoldCheck?: LoginAccountHoldCheck,
+  ) => Promise<void>;
   runLogout: (region?: MavisRegion) => Promise<void>;
   runUpdate: () => Promise<void>;
   runProvider?: (request: McodeProviderCliRequest, lane?: string) => Promise<void>;
@@ -71,6 +82,7 @@ export interface CreateTuiProgramOptions {
   exposeManagedBackendLane?: boolean;
   /** False in a package without the advisor (`beta.advisor`): `--advisor` is not registered. */
   exposeAdvisor?: boolean;
+  /** Registers the Bunny CLI shortcut; every distribution ships the Bunny Agent. */
   exposeBunny?: boolean;
   resolveLane?: typeof resolveTuiManagedBackendLane;
   allowStartupEnvironmentSelection?: boolean;
@@ -140,7 +152,6 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       options.launchTui(withLane({ initialPrompt: '/init', workspaceDir: resolve(directory) })),
     );
 
-
   const exec = program.command('exec').description('Run one prompt without starting the TUI');
   applyExecCliContract(exec, { exposeAdvisor: options.exposeAdvisor }).action(
     (prompt: string | undefined, commandOptions: RawTuiExecOptions) => {
@@ -162,31 +173,26 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       : options.runExec(undefined, reviewOptions);
   });
 
-  const acp = applyProfileCliOption(
-    applyPtcCliOptions(
-      applySystemPromptCliOptions(
-        program
-          .command('acp')
-          .description('Run MiniMax Code as an Agent Client Protocol server over stdio'),
-      ),
-    ),
-  )
-    .allowExcessArguments(false)
-    .action(
-      (commandOptions: RawSystemPromptOptions & { readonly ptc?: boolean }, command: Command) => {
-        const runAcp = requireAcpRunner(options);
-        const systemPromptOverrides = resolveSystemPromptOverrides(
-          inheritSystemPromptOptions(command, commandOptions),
-        );
-        const ptc = inheritPtcOption(command, commandOptions);
-        if (activeProfile !== undefined) {
-          return runAcp(activeLane, systemPromptOverrides, ptc, activeProfile);
-        }
-        if (ptc !== undefined) return runAcp(activeLane, systemPromptOverrides, ptc);
-        if (systemPromptOverrides) return runAcp(activeLane, systemPromptOverrides);
-        return activeLane ? runAcp(activeLane) : runAcp();
-      },
+  const acp = applyAcpCliContract(
+    program
+      .command('acp')
+      .description('Run MiniMax Code as an Agent Client Protocol server over stdio'),
+  ).action((commandOptions: RawTuiAcpOptions, command: Command) => {
+    const runAcp = requireAcpRunner(options);
+    const systemPromptOverrides = resolveSystemPromptOverrides(
+      inheritSystemPromptOptions(command, commandOptions),
     );
+    const ptc = inheritPtcOption(command, commandOptions);
+    if (commandOptions.config !== undefined) {
+      return runAcp(activeLane, systemPromptOverrides, ptc, activeProfile, commandOptions.config);
+    }
+    if (activeProfile !== undefined) {
+      return runAcp(activeLane, systemPromptOverrides, ptc, activeProfile);
+    }
+    if (ptc !== undefined) return runAcp(activeLane, systemPromptOverrides, ptc);
+    if (systemPromptOverrides) return runAcp(activeLane, systemPromptOverrides);
+    return activeLane ? runAcp(activeLane) : runAcp();
+  });
 
   applyProfileCliOption(
     acp.command('login').description('Sign in to use MiniMax Code Agent features'),
@@ -195,9 +201,7 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
     .option('--no-browser', 'print the authorization URL without opening a browser')
     .allowExcessArguments(false)
     .action((commandOptions: { region?: MavisRegion; browser?: boolean }) =>
-      activeLane
-        ? options.runLogin(commandOptions.region, commandOptions.browser !== false, activeLane)
-        : options.runLogin(commandOptions.region, commandOptions.browser !== false),
+      options.runLogin(commandOptions.region, commandOptions.browser !== false),
     );
 
   applyProfileCliOption(
@@ -207,9 +211,9 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
     .option('--no-browser', 'print the authorization URL without opening a browser')
     .allowExcessArguments(false)
     .action((commandOptions: { region?: MavisRegion; browser?: boolean }) =>
-      activeLane
-        ? options.runLogin(commandOptions.region, commandOptions.browser !== false, activeLane)
-        : options.runLogin(commandOptions.region, commandOptions.browser !== false),
+      options.runLogin(commandOptions.region, commandOptions.browser !== false, {
+        lane: activeLane,
+      }),
     );
 
   applyProfileCliOption(
@@ -268,8 +272,16 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
     )
     .option('--model <id>', 'model ID (repeatable)', collectOptionValue, [])
     .option('--api-key-env <name>', 'environment variable containing the API key')
-    .option('--context-limit <tokens>', 'context limit for every listed model', parsePositiveSafeInteger)
-    .option('--output-limit <tokens>', 'output limit for every listed model', parsePositiveSafeInteger)
+    .option(
+      '--context-limit <tokens>',
+      'context limit for every listed model',
+      parsePositiveSafeInteger,
+    )
+    .option(
+      '--output-limit <tokens>',
+      'output limit for every listed model',
+      parsePositiveSafeInteger,
+    )
     .option('--support-image', 'declare image input support for every listed model')
     .option('--use', 'test the first model, then save and select it as the default')
     .action(
@@ -356,7 +368,7 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
   plugin
     .command('list')
     .description('List installed or available Plugins')
-    .option('-m, --marketplace <marketplace>', 'official or local', parsePluginMarketplace)
+    .option('-m, --marketplace <marketplace>', PLUGIN_MARKETPLACE_HELP, parsePluginMarketplace)
     .option('--available', 'include uninstalled Plugins')
     .option('--json', 'print a JSON document')
     .action(
@@ -378,7 +390,7 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       .command(action)
       .description(`${pluginActionLabel(action)} a Plugin`)
       .argument('<plugin[@marketplace]>', 'Plugin selector')
-      .option('-m, --marketplace <marketplace>', 'official or local', parsePluginMarketplace)
+      .option('-m, --marketplace <marketplace>', PLUGIN_MARKETPLACE_HELP, parsePluginMarketplace)
       .option('--json', 'print a JSON document')
       .action(
         (
@@ -394,25 +406,58 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       );
   }
 
-  const marketplace = plugin
-    .command('marketplace')
-    .description('List or refresh MiniMax Code Plugin sources');
+  const marketplace = plugin.command('marketplace').description('Manage Plugin marketplaces');
 
   marketplace
     .command('list')
-    .description('List Plugin sources')
+    .description('List Plugin marketplaces')
     .option('--json', 'print a JSON document')
     .action((commandOptions: { json?: boolean }) =>
       runPlugin({ action: 'marketplace-list', json: commandOptions.json }),
     );
 
   marketplace
-    .command('upgrade')
-    .description('Refresh all Plugin source snapshots')
+    .command('add')
+    .description('Add a Plugin marketplace from a Git repository or local folder')
+    .argument(
+      '<source>',
+      'owner/repo[@ref], Git URL, or local folder path',
+      requiredText('a marketplace source'),
+    )
+    .option('--ref <ref>', 'Git branch, tag, or commit', requiredText('a Git ref'))
+    .option('--sparse <path...>', 'sparse-checkout paths in the repository', collectSparsePath, [])
     .option('--json', 'print a JSON document')
-    .action((commandOptions: { json?: boolean }) =>
+    .action((source: string, commandOptions: { ref?: string; sparse: string[]; json?: boolean }) =>
       runPlugin({
-        action: 'marketplace-upgrade',
+        action: 'marketplace-add',
+        source,
+        ref: commandOptions.ref,
+        ...(commandOptions.sparse.length ? { sparsePaths: commandOptions.sparse } : {}),
+        json: commandOptions.json,
+      }),
+    );
+
+  marketplace
+    .command('refresh')
+    .alias('upgrade')
+    .description('Refresh Plugin marketplace catalogs; all of them when no name is given')
+    .argument('[name]', 'marketplace name', parsePluginMarketplace)
+    .option('--json', 'print a JSON document')
+    .action((name: McodePluginMarketplace | undefined, commandOptions: { json?: boolean }) =>
+      runPlugin({ action: 'marketplace-refresh', name, json: commandOptions.json }),
+    );
+
+  marketplace
+    .command('remove')
+    .description('Remove a Plugin marketplace and uninstall its Plugins')
+    .argument('<name>', 'marketplace name', parsePluginMarketplace)
+    .option('--yes', 'confirm removal and uninstalling its Plugins')
+    .option('--json', 'print a JSON document')
+    .action((name: McodePluginMarketplace, commandOptions: { yes?: boolean; json?: boolean }) =>
+      runPlugin({
+        action: 'marketplace-remove',
+        name,
+        confirmed: Boolean(commandOptions.yes),
         json: commandOptions.json,
       }),
     );
@@ -464,6 +509,58 @@ export function createTuiProgram(options: CreateTuiProgramOptions): Command {
       runMcp({ action: 'logout', ...mcpTarget(name, commandOptions) }),
     );
 
+  mcp
+    .command('approve')
+    .description("Approve a project's .mcp.json server for this local profile")
+    .argument('<name>', 'MCP server name', requiredText('an MCP server name'))
+    .option(
+      '--project [dir]',
+      'project directory containing .mcp.json (default: current directory)',
+    )
+    .option('--yes', 'confirm approval without an interactive prompt')
+    .allowExcessArguments(false)
+    .action((name: string, commandOptions: { project?: string | true; yes?: boolean }) =>
+      runMcp({
+        action: 'approve',
+        serverName: name,
+        projectDir: resolveProjectDirOption(commandOptions.project),
+        confirmed: Boolean(commandOptions.yes),
+      }),
+    );
+
+  mcp
+    .command('revoke')
+    .alias('deny')
+    .description("Revoke local approval for a project's .mcp.json server")
+    .argument('<name>', 'MCP server name', requiredText('an MCP server name'))
+    .option(
+      '--project [dir]',
+      'project directory containing .mcp.json (default: current directory)',
+    )
+    .allowExcessArguments(false)
+    .action((name: string, commandOptions: { project?: string | true }) =>
+      runMcp({
+        action: 'revoke',
+        serverName: name,
+        projectDir: resolveProjectDirOption(commandOptions.project),
+      }),
+    );
+
+  mcp
+    .command('list')
+    .description("List a project's .mcp.json servers and their local approval status")
+    .option(
+      '--project [dir]',
+      'project directory containing .mcp.json (default: current directory)',
+    )
+    .allowExcessArguments(false)
+    .action((commandOptions: { project?: string | true }) =>
+      runMcp({
+        action: 'list',
+        projectDir: resolveProjectDirOption(commandOptions.project),
+      }),
+    );
+
   for (const groupName of ['provider', 'plugin', 'mcp'] as const) {
     const group = program.commands.find((candidate) => candidate.name() === groupName);
     if (group) applyProfileToCommandTree(group);
@@ -512,6 +609,20 @@ function resolveExecReviewOptions(exec: Command, review: Command): RawTuiExecOpt
   return options;
 }
 
+/**
+ * The flag the user typed for `option`'s value. A `--x` / `--no-x` pair shares one attribute, so
+ * the first of the two found would otherwise name the flag the user did not pass.
+ */
+function passedFlag(command: Command, option: Option): string | undefined {
+  const value = command.getOptionValue(option.attributeName());
+  const passed = command.options.find(
+    (candidate) =>
+      candidate.attributeName() === option.attributeName() &&
+      candidate.negate === (value === false),
+  );
+  return (passed ?? option).long;
+}
+
 function collectOptionValue(value: string, previous: string[]): string[] {
   return [...previous, value];
 }
@@ -534,9 +645,11 @@ function parseProviderSource(value: string): 'token_plan' | 'minimax_api_key' {
 }
 
 function parsePluginMarketplace(value: string): McodePluginMarketplace {
-  const normalized = value.trim().toLocaleLowerCase();
-  if (normalized === 'official' || normalized === 'local') return normalized;
-  throw new InvalidArgumentError('expected "official" or "local"');
+  const marketplace = normalizeMcodePluginMarketplace(value);
+  if (marketplace) return marketplace;
+  throw new InvalidArgumentError(
+    'expected "official", "local", or a marketplace name (lowercase letters, digits, ".", "_", "-")',
+  );
 }
 
 interface McpTargetOptions {
@@ -554,10 +667,15 @@ function mcpTarget(
   return {
     serverName,
     ...(commandOptions.plugin ? { plugin: commandOptions.plugin } : {}),
+    // Resolved here like `mcode init`: relative paths follow the invoking directory.
     ...(commandOptions.project !== undefined
-      ? { projectDir: resolve(commandOptions.project === true ? '.' : commandOptions.project) }
+      ? { projectDir: resolveProjectDirOption(commandOptions.project) }
       : {}),
   };
+}
+
+function resolveProjectDirOption(project?: string | true): string {
+  return resolve(project === undefined || project === true ? '.' : project);
 }
 
 function parseMcpPluginSelector(value: string): McodeMcpPluginSelector {
@@ -573,6 +691,10 @@ function requiredText(label: string): (value: string) => string {
     if (!trimmed) throw new InvalidArgumentError(`expected ${label}`);
     return trimmed;
   };
+}
+
+function collectSparsePath(value: string, previous: string[]): string[] {
+  return [...previous, requiredText('a sparse-checkout path')(value)];
 }
 
 function pluginActionLabel(action: 'add' | 'remove' | 'enable' | 'disable'): string {
@@ -612,14 +734,4 @@ function parsePositiveSafeInteger(value: string): number {
     throw new InvalidArgumentError('expected a positive safe integer');
   }
   return number;
-}
-
-function passedFlag(command: Command, option: Option): string | undefined {
-  const value = command.getOptionValue(option.attributeName());
-  const passed = command.options.find(
-    (candidate) =>
-      candidate.attributeName() === option.attributeName() &&
-      candidate.negate === (value === false),
-  );
-  return (passed ?? option).long;
 }

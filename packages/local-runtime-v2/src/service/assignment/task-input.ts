@@ -1,5 +1,12 @@
 import type { AssignmentCompletionReason } from '../session-system/index.js';
-import type { AssignmentCreateInput } from './contracts.js';
+import { HarnessError } from '../external-harness/index.js';
+import type {
+  AssignmentCreateInput,
+  AssignmentOptions,
+  AssignmentToolCreateInput,
+} from './contracts.js';
+import { taskAttachmentPaths } from '../../infra/conversation/dispatch-attachments.js';
+import type { prepareExternal } from './external/dispatch.js';
 import { renderTaskFirstMessage } from '../coordinator-text/index.js';
 import { criterionText } from './review-checks/done-checks.js';
 import { reviewTargetSection, type ReviewTarget } from './review-target.js';
@@ -14,14 +21,59 @@ export function assignmentEntryName(sessionId: string, title: string): string {
   return `${sessionId.replace(/^mvs_/, '').slice(0, 8)}-${slug}`;
 }
 
+export function validateToolModel(input: AssignmentToolCreateInput): void {
+  if (input.executor && (input.model !== undefined || input.effort !== undefined))
+    throw new HarnessError(
+      'external_model_conflict',
+      'executor 与顶层 model、effort 互斥。使用外部助手时请移除这两个参数，模型由助手自身配置决定。',
+    );
+}
+
+function validateExecutor(input: AssignmentCreateInput): void {
+  if (Boolean(input.executor) !== Boolean(input.externalPrompt?.trim()))
+    throw new Error('executor and external_prompt must be provided together');
+  if (input.executor && (input.reuseWorktreeOf !== undefined || input.skills?.length))
+    throw new HarnessError(
+      'unsupported_capability',
+      '外部助手不支持 SSH 专属参数 reuse_worktree_of、skills，请移除后再派发。',
+    );
+  if (input.executor && (input.reviewOf || input.computerUse || input.model || input.agent))
+    throw new Error(
+      'External assistants cannot use internal task agents, reviews, models or computer-use grants',
+    );
+}
+
 export function validateCreateInput(input: AssignmentCreateInput): void {
+  validateExecutor(input);
   if (input.project !== undefined && !input.project.trim())
     throw new Error('project must not be empty');
   if (input.takesOver !== undefined && !input.takesOver.trim())
     throw new Error('takes_over must not be empty');
+  if (input.closesQuestionIds?.some((id) => typeof id !== 'string' || !id.trim()))
+    throw new Error('closes_question_ids elements must not be empty');
   for (const field of ['title', 'content', 'userWords'] as const) {
     if (!input[field]?.trim()) throw new Error(`${field} is required`);
   }
+}
+
+export interface TaskPreparation {
+  target: ReviewTarget | undefined;
+  connect: Awaited<ReturnType<typeof prepareExternal>>;
+}
+
+export async function taskMessage(
+  options: AssignmentOptions,
+  input: AssignmentCreateInput,
+  { target, connect }: TaskPreparation,
+  verdictGate: boolean,
+) {
+  const external = connect?.();
+  if (external) return { external, instruction: external.prompt, attachments: external.files };
+  const instruction = taskInstruction(input, target, verdictGate);
+  const attachments = await taskAttachmentPaths(input.attachments, input.callerTurnId, (turnId) =>
+    options.facts.messages(input.callerSessionId, turnId),
+  );
+  return { external, instruction, attachments };
 }
 
 /**
@@ -58,6 +110,8 @@ export function assignmentLink(input: {
   readonly path: string;
   readonly runLocation: string;
   readonly createdAtMs: number;
+  readonly runtimeId?: string;
+  readonly host?: string;
 }): string {
   const link = {
     schemaVersion: 1,
@@ -66,6 +120,8 @@ export function assignmentLink(input: {
     path: input.path,
     run_location: input.runLocation,
     created_at_ms: input.createdAtMs,
+    ...(input.runtimeId ? { runtime_id: input.runtimeId } : {}),
+    ...(input.host ? { host: input.host } : {}),
   };
   return `${JSON.stringify(link, null, 2)}\n`;
 }

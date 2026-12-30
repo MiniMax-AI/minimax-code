@@ -21,12 +21,69 @@ export interface SandboxConfig {
     policy: SandboxFilesystemPolicy;
     denyRead: string[];
     denyWrite: string[];
+    /**
+     * Optional explicit `.git/config` write control. Omitted defaults to `true`
+     * in writable modes (`workspace_write` / `delete_guard` / `full_access`) so
+     * in-sandbox `git init` / `clone` / `worktree` continue working, while
+     * `read_only` mode and an explicit `allowGitConfig: false` enforce denial.
+     */
+    allowGitConfig?: boolean;
   };
   network: {
     policy: SandboxNetworkPolicy;
     deniedDomains: string[];
   };
   localAccess: SandboxLocalAccess;
+}
+
+const warnedLegacyNetworkDenyConfigs = new Set<string>();
+const warnedInvalidAllowGitConfigs = new Set<string>();
+
+function describeConfigValueType(rawValue: unknown): string {
+  if (rawValue === null) return 'null';
+  if (Array.isArray(rawValue)) return 'array';
+  return typeof rawValue;
+}
+
+function parseOptionalAllowGitConfig(
+  rawValue: unknown,
+  onWarning?: (message: string) => void,
+): boolean | undefined {
+  if (rawValue === undefined) return undefined;
+  if (typeof rawValue === 'boolean') return rawValue;
+  const valueType = describeConfigValueType(rawValue);
+  const message =
+    `[sandbox-config] Invalid sandbox.filesystem.allowGitConfig (expected boolean, received ${valueType}); ` +
+    'ignoring invalid field so active sandbox protections remain enabled.';
+  if (onWarning) {
+    onWarning(message);
+    return undefined;
+  }
+  if (!warnedInvalidAllowGitConfigs.has(valueType)) {
+    warnedInvalidAllowGitConfigs.add(valueType);
+    process.emitWarning(message, { code: 'MCODE_SANDBOX_INVALID_ALLOW_GIT_CONFIG_IGNORED' });
+  }
+  return undefined;
+}
+
+function emitLegacyNetworkRestrictionWarning(
+  networkMode: string,
+  deniedDomains: readonly string[],
+  onWarning?: (message: string) => void,
+): void {
+  if (networkMode !== 'deny' && deniedDomains.length === 0) return;
+  const message =
+    '[sandbox-config] Desktop Sandbox does not enforce outbound domain/network restrictions; ' +
+    `legacy network settings (mode="${networkMode}", deniedDomains=${deniedDomains.length}) are normalized to allow_all. ` +
+    'Set sandbox.localAccess="restricted" to block local AF_UNIX sockets and IPC.';
+  if (onWarning) {
+    onWarning(message);
+    return;
+  }
+  const key = `${networkMode}:${deniedDomains.join(',')}`;
+  if (warnedLegacyNetworkDenyConfigs.has(key)) return;
+  warnedLegacyNetworkDenyConfigs.add(key);
+  process.emitWarning(message, { code: 'MCODE_SANDBOX_LEGACY_NETWORK_POLICY_IGNORED' });
 }
 
 export function getSandboxConfigDefaults(platform: NodeJS.Platform): SandboxConfig {
@@ -54,6 +111,7 @@ const NETWORK_MODES = new Set(['deny', 'allow_all']);
 export function parseSandboxConfig(
   raw: unknown,
   platform: NodeJS.Platform = process.platform,
+  options?: { readonly onWarning?: (message: string) => void },
 ): SandboxConfig {
   const defaults = getSandboxConfigDefaults(platform);
   if (raw === undefined) return defaults;
@@ -65,13 +123,9 @@ export function parseSandboxConfig(
           'policy',
           'denyRead',
           'denyWrite',
-          // Legacy key: older releases persisted `allowGitConfig` when the
-          // settings UI saved the full sandbox object. Git config writes are
-          // now always allowed and the toggle no longer exists, so any
-          // persisted value (including `false`) is deliberately ignored
-          // instead of rejected.
           'allowGitConfig',
         ]);
+  const allowGitConfig = parseOptionalAllowGitConfig(filesystem.allowGitConfig, options?.onWarning);
   const filesystemPolicy =
     filesystem.policy === undefined
       ? {}
@@ -101,6 +155,7 @@ export function parseSandboxConfig(
       ? [...defaults.network.deniedDomains]
       : stringArray(network.deniedDomains, 'sandbox.network.deniedDomains');
   for (const pattern of deniedDomains) assertDeniedDomainPattern(pattern);
+  emitLegacyNetworkRestrictionWarning(networkMode, deniedDomains, options?.onWarning);
 
   const settings = normalizeSandboxSettings({
     enabled,
@@ -119,6 +174,7 @@ export function parseSandboxConfig(
         filesystem.denyWrite === undefined
           ? [...defaults.filesystem.denyWrite]
           : stringArray(filesystem.denyWrite, 'sandbox.filesystem.denyWrite'),
+      ...(allowGitConfig !== undefined ? { allowGitConfig } : {}),
     },
     // Legacy network settings (deny mode and deniedDomains blocklist) are supported only for reading:
     // after validation, normalize to unrestricted access. Desktop Sandbox no longer actively restricts networking.

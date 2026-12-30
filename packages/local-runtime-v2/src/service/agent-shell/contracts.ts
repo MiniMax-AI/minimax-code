@@ -41,6 +41,12 @@ export function parseAgentShellPreference(value: unknown): AgentShellPreference 
   throw new Error('AGENT_SHELL_CONFIG_INVALID: unknown shell preference');
 }
 
+export function toPermissionShellFamily(shell: {
+  readonly family: AgentShellFamily;
+}): 'posix' | 'powershell' {
+  return shell.family === 'git-bash' ? 'posix' : 'powershell';
+}
+
 export function selectAgentShell(
   preference: AgentShellPreference,
   candidates: readonly AgentShellCandidate[],

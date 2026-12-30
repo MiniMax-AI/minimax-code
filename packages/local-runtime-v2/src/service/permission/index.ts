@@ -18,11 +18,16 @@ export {
   createProtectedRootDecisions,
   type RuntimeProtectedRoot,
 } from './protected-roots/protected-roots.js';
-export { runtimeStateProtectedRoots } from './protected-roots/runtime-state.js';
-export { isInside } from './protected-roots/canonical-paths.js';
+export {
+  CREDENTIAL_STATE_NAMES,
+  findProtectedDestinationDenial,
+  liveRuntimeStateProtectedRoots,
+} from './protected-roots/runtime-state.js';
+export { canonicalPath, isInside } from './protected-roots/canonical-paths.js';
 
 export { LocalPermissionApprovalService } from './approval.service.js';
 export { LocalPermissionRuleStore } from './rules/rules.js';
+export { matchesPermissionPathPattern } from './rules/rule-match.js';
 export { abortLocalPermissionRequests } from './approval/permissions.js';
 export { routeLocalPermissionApi } from './approval/permissions.js';
 export { buildPermissionModeOptionsResponse } from './permission-mode-mapping.js';
@@ -33,7 +38,7 @@ export { buildPermissionToolDescription } from './approval/permission-request-he
 export { requestLocalPermissionApproval } from './approval/permissions.js';
 export { buildLocalHostTrashRuntime } from './host-trash-runtime.js';
 
-export type {
-  ChannelPermissionOrigin,
-  ChannelPermissionOutboundPort,
+export {
+  buildChannelPermissionOrigin,
+  type ChannelPermissionOutboundPort,
 } from './request-contracts.js';

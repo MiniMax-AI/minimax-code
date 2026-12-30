@@ -73,8 +73,8 @@ export interface ReadVideoOptions {
  * track, an empty video track, no keyframe) is returned as text only, with
  * what is wrong and what to do about it, for every model alike: the provider
  * rejects such a video and the whole request with it, and once inlined it is
- * replayed from history on every later request (reported incident,
- * reported incident). The video rules that depend on the request (length,
+ * replayed from history on every later request (MCT-202611-IX0UFNBE,
+ * MCT-202611-E3ZW0XFK). The video rules that depend on the request (length,
  * aspect ratio, frame sampling, pixel budget, videos per request) are left to
  * the outbound guard, which checks them on every request.
  */

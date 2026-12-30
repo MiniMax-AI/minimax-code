@@ -11,7 +11,6 @@ import {
   readContextWindowTokens,
   resolveCompactionTokenBudget,
 } from '@mavis/context-manager';
-import type { PromptSnapshotSource } from '@mavis/agent-core/prompt-read';
 
 import type {
   ContextCompactionHooks,
@@ -54,7 +53,6 @@ export class LocalContextCompactor implements ContextCompactor {
   constructor(
     private readonly checkpointState?: SubagentCheckpointStateSource,
     private readonly logger?: Pick<PiTurnRunnerLogger, 'warn' | 'error'>,
-    private readonly promptSnapshots?: PromptSnapshotSource,
     context: {
       readonly reminder?: (sessionId: string, timestamp: number) => AgentMessage | undefined;
       readonly projectRequestMessages?: CheckpointRequestProjection;
@@ -87,7 +85,6 @@ export class LocalContextCompactor implements ContextCompactor {
       preparation,
       checkpointState: this.checkpointState,
       logger: this.logger,
-      promptSnapshots: this.promptSnapshots,
       checkpointReminder: this.checkpointContext.reminder,
       checkpointRequestMessages: this.checkpointContext.projectRequestMessages,
       mainRequestMessages: this.checkpointContext.mainRequestMessages,
@@ -165,7 +162,6 @@ async function runManualPolicy(options: {
   readonly preparation: ReturnType<typeof prepareManualCompaction>;
   readonly checkpointState?: SubagentCheckpointStateSource;
   readonly logger?: Pick<PiTurnRunnerLogger, 'warn' | 'error'>;
-  readonly promptSnapshots?: PromptSnapshotSource;
   readonly imageFileWriter?: Pick<CheckpointImageFileWriter, 'writeImageFile'>;
   readonly resolveEarlierFiles?: EarlierFilesResolver;
 }) {
@@ -198,7 +194,6 @@ async function runManualPolicy(options: {
       tokensBefore: preparation.before.inputTokens,
       tokensBeforeSource: preparation.before.source,
       providerInputLimit: preparation.providerInputLimit,
-      promptSnapshots: options.promptSnapshots,
       projectRequestMessages: options.checkpointRequestMessages,
       mainRequestMessages: options.mainRequestMessages,
     }),
@@ -226,7 +221,6 @@ function manualCheckpoint({
   tokensBefore,
   tokensBeforeSource,
   providerInputLimit,
-  promptSnapshots,
   projectRequestMessages,
   mainRequestMessages,
 }: {
@@ -235,7 +229,6 @@ function manualCheckpoint({
   readonly tokensBefore: number;
   readonly tokensBeforeSource: ContextFootprintSource;
   readonly providerInputLimit: number;
-  readonly promptSnapshots: PromptSnapshotSource | undefined;
   readonly projectRequestMessages: CheckpointRequestProjection | undefined;
   readonly mainRequestMessages: MainRequestProjection['project'] | undefined;
 }): CompactContextInput['checkpoint'] {
@@ -272,7 +265,6 @@ function manualCheckpoint({
           : {}),
         ...manualSharedPrefixOption(input, mainRequestMessages),
         ...checkpointGenerationObservers(hooks),
-        ...(promptSnapshots ? { promptSnapshots } : {}),
       });
     },
   };

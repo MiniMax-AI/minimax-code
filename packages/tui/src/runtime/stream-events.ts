@@ -36,6 +36,7 @@ export interface TuiAdvisorCallFacts {
   providerId?: string;
   modelId?: string;
   inputTokens?: number;
+  cacheReadTokens?: number;
   outputTokens?: number;
   durationMs?: number;
   /** Older messages the advisor's transcript left out to fit its input limit; absent when none. */
@@ -133,12 +134,23 @@ export interface TuiMessageAttachment {
 export type TuiStreamEvent = (
   | { type: 'heartbeat'; turnId?: string }
   | { type: 'done'; turnId?: string }
-  | { type: 'error'; message: string; turnId?: string }
+  | {
+      type: 'error';
+      message: string;
+      /**
+       * 运行时把终止帧投影成 `type: 'error'` 时带的平台错误码。
+       * 不读它就会把封控（40321）降级成普通的可重试运行时错误。
+       */
+      errorCode?: number | string;
+      turnId?: string;
+    }
   | { type: 'message'; message: TuiMessage }
   | {
       type: 'session-status';
       status: 'idle' | 'started' | 'finished' | 'error' | 'aborted' | 'interrupted';
       message?: string;
+      /** 失败事件 `payload.error` 上的平台错误码；数字和字符串都原样保留。 */
+      errorCode?: number | string;
       turnId?: string;
     }
   | {
@@ -204,6 +216,7 @@ export function projectTuiSessionStreamFrame(
     projected = {
       type: 'error',
       message: readString(event, ['error', 'message']) ?? 'Runtime stream failed',
+      errorCode: readPlatformErrorCode(readRecord(event.error) ?? event),
       turnId,
     };
   } else if (type === 'session_status') {
@@ -311,6 +324,10 @@ function projectLegacySessionStatus(
         type: 'session-status' as const,
         status,
         message: readString(payload, ['message']),
+        // 运行时把 turn-terminal 降级成 legacy 帧时，平台错误码平铺在
+        // `session_status` 上（`session-stream-delivery.ts` 的 terminalSessionStatus）。
+        // 不读它，本地判定的封控就会退化成普通的可重试失败。
+        errorCode: readPlatformErrorCode(payload),
         turnId,
       })
     : undefined;
@@ -328,8 +345,22 @@ function projectRuntimeSessionStatus(
     type: 'session-status' as const,
     status,
     message: readString(error ?? payload, ['message', 'detail']),
+    errorCode: readPlatformErrorCode(error),
     turnId,
   });
+}
+
+/** 失败事件的平台错误码写在 `payload.error.code`；数字和字符串都原样带出去。 */
+function readPlatformErrorCode(
+  error: Record<string, unknown> | undefined,
+): number | string | undefined {
+  if (!error) return undefined;
+  for (const key of ['code', 'errorCode', 'error_code']) {
+    const value = error[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return undefined;
 }
 
 function normalizeProjectedSessionStatus(
@@ -638,6 +669,7 @@ function readAdvisorCallFacts(name: string, output: unknown): TuiAdvisorCallFact
     providerId: readString(details, ['providerId']),
     modelId: readString(details, ['modelId']),
     inputTokens: readCount(details, 'inputTokens'),
+    cacheReadTokens: readCount(details, 'cacheReadTokens'),
     outputTokens: readCount(details, 'outputTokens'),
     durationMs: readCount(details, 'durationMs'),
     omittedMessages: readCount(details, 'omittedMessages'),

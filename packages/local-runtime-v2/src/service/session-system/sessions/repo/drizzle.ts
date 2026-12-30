@@ -119,11 +119,14 @@ import {
 } from './pagination.js';
 import {
   deleteSessionSearchDocument,
+  mergeSessionSearchIdPages,
   searchSessionContentIds,
+  searchSessionContentIdsAsync,
   searchSessionIds,
   sessionProjectKeys,
   writeSessionSearchDocument,
 } from './search.js';
+import { ReadonlySqliteWorkerClient } from '../../../../infra/query-worker/readonly-query-worker.js';
 import { recordFromCreate } from './drizzle/record-create.js';
 import { projects } from '../../../../infra/db/schema/projects.js';
 import { eligible } from '../../projects/sidebar/predicate.js';
@@ -177,9 +180,21 @@ export function createSessionRepository(options: SessionRepositoryOptions): Sess
 
 class DrizzleSessionRepository implements SessionRepository {
   private readonly nowMs: () => number;
+  private readonly readonlyWorker: ReadonlySqliteWorkerClient | undefined;
 
   constructor(private readonly options: SessionRepositoryOptions) {
     this.nowMs = options.nowMs ?? Date.now;
+    this.readonlyWorker = options.readonlyDatabasePath
+      ? new ReadonlySqliteWorkerClient({
+          databasePath: options.readonlyDatabasePath,
+          db: options.db,
+          sqlite3ModulePath: options.sqlite3ModulePath,
+        })
+      : undefined;
+  }
+
+  async close(): Promise<void> {
+    await this.readonlyWorker?.closeAsync();
   }
 
   async get(sessionId: string): Promise<SessionRecord | undefined> {
@@ -764,20 +779,12 @@ class DrizzleSessionRepository implements SessionRepository {
     };
     const limit = normalizePageLimit(options.limit);
     const titlePage = searchSessionIds(this.options.db, { ...search, limit });
-    // 标题匹配用完后，接着用消息内容匹配把同一页填满。
-    const contentPage = titlePage.hasMore
-      ? undefined
-      : searchSessionContentIds(this.options.db, {
-          ...search,
-          limit: limit - titlePage.sessionIds.length,
-        });
-    const idPage = contentPage
-      ? { ...contentPage, sessionIds: [...titlePage.sessionIds, ...contentPage.sessionIds] }
-      : titlePage;
-    const messageMatches = [
-      ...(titlePage.messageMatches ?? []),
-      ...(contentPage?.messageMatches ?? []),
-    ];
+    const { idPage, messageMatches } = mergeSessionSearchIdPages(
+      titlePage,
+      titlePage.hasMore
+        ? undefined
+        : await this.readSearchContentPage(search, limit - titlePage.sessionIds.length),
+    );
     const rows =
       idPage.sessionIds.length === 0
         ? []
@@ -792,18 +799,33 @@ class DrizzleSessionRepository implements SessionRepository {
             )
             .all();
     const byId = new Map(rows.map((row) => [row.sessionId, decodeSessionRow(row)]));
-    const records = idPage.sessionIds.map((sessionId) => {
+    // Async content search opens an await boundary during which a matched session
+    // may be legitimately deleted; drop vanished IDs and their snippets safely.
+    const records = idPage.sessionIds.flatMap((sessionId) => {
       const record = byId.get(sessionId);
-      if (!record) throw new Error(`Session FTS hydration missing for ${sessionId}`);
-      return record;
+      return record ? [record] : [];
     });
+    const liveMessageMatches = messageMatches.filter((match) => byId.has(match.sessionId));
     return {
       sessions: records,
       hasMore: idPage.hasMore,
       ...(idPage.nextCursor ? { nextCursor: idPage.nextCursor } : {}),
-      ...(messageMatches.length > 0 ? { messageMatches } : {}),
+      ...(liveMessageMatches.length > 0 ? { messageMatches: liveMessageMatches } : {}),
       projectKeys: sessionProjectKeys(this.options.db, records),
     };
+  }
+
+  private async readSearchContentPage(
+    search: Omit<Parameters<typeof searchSessionContentIds>[1], 'limit'>,
+    limit: number,
+  ) {
+    if (this.readonlyWorker?.isAvailable()) {
+      return searchSessionContentIdsAsync(this.options.db, this.readonlyWorker, {
+        ...search,
+        limit,
+      });
+    }
+    return searchSessionContentIds(this.options.db, { ...search, limit });
   }
 
   /** 没有关键词时就是会话列表的最近一页，同样按筛选条件收窄并带上项目 key。 */

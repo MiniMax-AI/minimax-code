@@ -2866,23 +2866,47 @@ describe('LocalPermissionFacade', () => {
     });
 
     it.each([true, false])(
-      'protects nested runtime data from recursive search (explicit path: %s)',
+      'lets a recursive search cover a folder that contains runtime data (explicit path: %s)',
       async (explicitPath) => {
-        const workspaceDir = mkdtempSync(path.join(tmpdir(), 'runtime-parent-workspace-'));
+        // Place fixtures outside `tmpdir()` so `isTempDirectory` cannot mask the
+        // `workingDirectory` allowance; an unrelated directory outside the
+        // workspace still asks in `default` mode.
+        const nonTempBase = path.resolve(import.meta.dirname, '.tmp-runtime-parent-search');
+        mkdirSync(nonTempBase, { recursive: true });
+        const workspaceDir = mkdtempSync(path.join(nonTempBase, 'runtime-parent-workspace-'));
+        const outsideDir = mkdtempSync(path.join(nonTempBase, 'runtime-outside-workspace-'));
         const { facade, dataDir } = freshFacade({
           workspaceDir,
           dataDirParent: workspaceDir,
         });
         try {
-          const result = await facade.checkPermission({
+          const containing = await facade.checkPermission({
             toolName: 'grep',
             agentName: 'fixture-agent',
             input: { ...(explicitPath ? { path: workspaceDir } : {}), pattern: 'secret' },
           });
-          expect(result.behavior).toBe('ask');
+          expect(containing.behavior).toBe('allow');
+
+          const outside = await facade.checkPermission({
+            toolName: 'grep',
+            agentName: 'fixture-agent',
+            input: { path: outsideDir, pattern: 'secret' },
+          });
+          expect(outside.behavior).toBe('ask');
+
+          for (const target of [dataDir, path.join(dataDir, 'config.yaml')]) {
+            const result = await facade.checkPermission({
+              toolName: 'grep',
+              agentName: 'fixture-agent',
+              input: { path: target, pattern: 'secret' },
+            });
+            expect(result.behavior).toBe('ask');
+          }
         } finally {
           cleanup(dataDir);
           cleanup(workspaceDir);
+          cleanup(outsideDir);
+          cleanup(nonTempBase);
         }
       },
     );

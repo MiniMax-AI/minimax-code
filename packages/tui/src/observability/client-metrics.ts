@@ -17,6 +17,15 @@ import type {
   TuiStartupObservation,
 } from './local-observability.js';
 
+export interface AppServerProxySummary {
+  readonly durationMs: number;
+  readonly outcome: string;
+  readonly bytesToServer: number;
+  readonly bytesFromServer: number;
+  readonly errorCode?: string;
+}
+export type AppServerDaemonFailureReason = string;
+
 /**
  * TUI host client metrics (crash / startup / event-stream / process health).
  *
@@ -37,15 +46,23 @@ export type TuiRunOutcome =
   | 'startup_aborted';
 
 /** Process surface; becomes the `runtimeOwnerKind` label, matching the embedded Runtime's own. */
-export type TuiMetricsSurface = 'tui';
+export type TuiMetricsSurface = 'tui' | 'app-server';
 
 /** Low-cardinality description of where this run executes, stamped on run-level counters. */
 export interface TuiRunEnvironment {
   readonly os: NodeJS.Platform;
   readonly transport?: 'local' | 'ssh';
   readonly multiplexer?: 'none' | 'tmux' | 'screen';
+  readonly listen?: 'stdio' | 'unix';
 }
 
+/** Lifecycle step an SSH bootstrap failed at; `other` is an error no step has classified yet. */
+export type AppServerBootstrapFailureReason =
+  | AppServerDaemonFailureReason
+  | 'installation_missing'
+  | 'profile_mismatch'
+  | 'lock_busy'
+  | 'other';
 
 export interface TuiClientMetrics {
   /** Labels to persist in the run marker so a later recovery can attribute a crash. */
@@ -58,6 +75,18 @@ export interface TuiClientMetrics {
   startupPhase(observation: TuiStartupObservation): void;
   firstFrameRendered(sinceProcessStartMs: number): void;
   eventStream(observation: TuiEventStreamObservation): void;
+  /**
+   * SSH `app-server daemon bootstrap` failed; successes are not reported to keep connects fast.
+   * `errorKind` is the code Desktop receives, `reason` the lifecycle step that failed.
+   */
+  appServerBootstrapFailed(errorKind: string, reason: AppServerBootstrapFailureReason): void;
+  /**
+   * An SSH proxy started, i.e. a bootstrap succeeded. Sent in the background, so it never delays
+   * bytes; with bootstrap failures it gives both connect-path failure rates one denominator.
+   */
+  appServerProxyStarted(): void;
+  /** One SSH proxy connection ended; reported after the client is gone. */
+  appServerProxyEnded(summary: AppServerProxySummary): void;
   flush(timeoutMs: number): Promise<void>;
 }
 
@@ -157,6 +186,9 @@ export const noopTuiClientMetrics: TuiClientMetrics = Object.freeze({
   startupPhase: () => undefined,
   firstFrameRendered: () => undefined,
   eventStream: () => undefined,
+  appServerBootstrapFailed: () => undefined,
+  appServerProxyStarted: () => undefined,
+  appServerProxyEnded: () => undefined,
   flush: async () => undefined,
 });
 
@@ -194,7 +226,8 @@ class MatrixTuiClientMetrics implements TuiClientMetrics {
 
   uncleanExitRecovered(recovery: TuiUncleanRunRecovery): void {
     this.client.counter('tui_unclean_exit_total', 1, {
-      // Attribute the crash to the run that died using its marker metadata.
+      // Attribute the crash to the run that died (surface, environment and version from its
+      // marker), not to the process recovering it: TUI and app-server share the marker directory.
       ...recoveredRunLabels(recovery.labels ?? {}),
       phase: recoveredPhase(recovery),
       reason: recovery.reason,
@@ -233,6 +266,27 @@ class MatrixTuiClientMetrics implements TuiClientMetrics {
     } else if (observation.state === 'reconnected' && observation.downtimeMs !== undefined) {
       this.client.histogram('tui_runtime_event_stream_downtime_ms', observation.downtimeMs);
     }
+  }
+
+  appServerBootstrapFailed(errorKind: string, reason: AppServerBootstrapFailureReason): void {
+    this.client.counter('tui_app_server_bootstrap_failed_total', 1, {
+      errorKind: normalizeErrorKind(errorKind),
+      reason,
+    });
+  }
+
+  appServerProxyStarted(): void {
+    this.client.counter('tui_app_server_proxy_started_total', 1);
+    void this.client.flush();
+  }
+
+  appServerProxyEnded(summary: AppServerProxySummary): void {
+    this.client.counter('tui_app_server_proxy_ended_total', 1, {
+      outcome: summary.outcome,
+      // Fixed key set: only a failed connect has an error code.
+      errorKind:
+        summary.outcome === 'connect_failed' ? normalizeErrorKind(summary.errorCode) : 'none',
+    });
   }
 
   async flush(timeoutMs: number): Promise<void> {
@@ -320,7 +374,7 @@ export function withTuiClientMetrics(
  * key is always present; a dimension that does not apply to the surface is `none`.
  */
 const RUN_LABEL_VALUES = {
-  runtimeOwnerKind: new Set(['tui', 'unknown']),
+  runtimeOwnerKind: new Set(['tui', 'app-server', 'unknown']),
   os: new Set(['darwin', 'linux', 'win32', 'other', 'unknown']),
   transport: new Set(['local', 'ssh', 'none', 'unknown']),
   multiplexer: new Set(['none', 'tmux', 'screen', 'unknown']),
@@ -337,7 +391,7 @@ function environmentLabels(environment: TuiRunEnvironment | undefined): RunEnvir
     os: KNOWN_OS.has(environment.os) ? environment.os : 'other',
     transport: environment.transport ?? 'none',
     multiplexer: environment.multiplexer ?? 'none',
-    listen: 'none',
+    listen: environment.listen ?? 'none',
   };
 }
 

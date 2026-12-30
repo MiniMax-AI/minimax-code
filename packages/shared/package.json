@@ -54,7 +54,8 @@
     },
     "./keyed-operation-lane": {
       "types": "./src/keyed-operation-lane.ts",
-      "import": "./dist/keyed-operation-lane.js"
+      "import": "./dist/keyed-operation-lane.js",
+      "default": "./dist/keyed-operation-lane.js"
     },
     "./turn-identity": {
       "types": "./src/turn-identity.ts",
@@ -141,7 +142,8 @@
     },
     "./miniapp-surface": {
       "types": "./src/miniapp-surface.ts",
-      "import": "./dist/miniapp-surface.js"
+      "import": "./dist/miniapp-surface.js",
+      "default": "./dist/miniapp-surface.js"
     },
     "./agent-mention": {
       "types": "./src/agent-mention/index.ts",
@@ -170,7 +172,8 @@
     },
     "./local-runtime-logging/metrics": {
       "types": "./src/local-runtime-logging/metrics.ts",
-      "import": "./dist/local-runtime-logging/metrics.js"
+      "import": "./dist/local-runtime-logging/metrics.js",
+      "default": "./dist/local-runtime-logging/metrics.js"
     },
     "./local-runtime-paths": {
       "types": "./src/local-runtime-paths.ts",
@@ -226,7 +229,8 @@
     },
     "./thinking-effort": {
       "types": "./src/thinking-effort.ts",
-      "import": "./dist/thinking-effort.js"
+      "import": "./dist/thinking-effort.js",
+      "default": "./dist/thinking-effort.js"
     },
     "./byok-error-attribution": {
       "types": "./src/byok-error-attribution.ts",
@@ -242,11 +246,13 @@
     },
     "./sensitive-paths": {
       "types": "./src/sensitive-paths.ts",
-      "import": "./dist/sensitive-paths.js"
+      "import": "./dist/sensitive-paths.js",
+      "default": "./dist/sensitive-paths.js"
     },
     "./rollout-bucket": {
       "types": "./src/rollout-bucket.ts",
-      "import": "./dist/rollout-bucket.js"
+      "import": "./dist/rollout-bucket.js",
+      "default": "./dist/rollout-bucket.js"
     },
     "./local-runtime-managed-skills": {
       "types": "./src/local-runtime-managed-skills.ts",
@@ -305,11 +311,13 @@
     },
     "./pptx-rendering": {
       "types": "./src/pptx-rendering.ts",
-      "import": "./dist/pptx-rendering.js"
+      "import": "./dist/pptx-rendering.js",
+      "default": "./dist/pptx-rendering.js"
     },
     "./project-icon": {
       "types": "./src/project-icon.ts",
-      "import": "./dist/project-icon.js"
+      "import": "./dist/project-icon.js",
+      "default": "./dist/project-icon.js"
     },
     "./segment-context-budget": {
       "types": "./src/segment-context-budget.ts",
@@ -337,7 +345,8 @@
     },
     "./memory-version": {
       "types": "./src/memory-version.ts",
-      "import": "./dist/memory-version.js"
+      "import": "./dist/memory-version.js",
+      "default": "./dist/memory-version.js"
     },
     "./project-bound-miniapp": {
       "types": "./src/project-bound-miniapp.ts",
@@ -346,6 +355,134 @@
     "./goal-verifier-purpose": {
       "types": "./src/goal-verifier-purpose.ts",
       "import": "./dist/goal-verifier-purpose.js"
+    },
+    "./canvas-agent": {
+      "types": "./src/canvas-agent.ts",
+      "import": "./dist/canvas-agent.js",
+      "default": "./dist/canvas-agent.js"
+    },
+    "./image-aigc-metadata": {
+      "types": "./src/image-aigc-metadata.ts",
+      "import": "./dist/image-aigc-metadata.js"
+    },
+    "./office-preview-limits": {
+      "types": "./src/office-preview-limits.ts",
+      "import": "./dist/office-preview-limits.js"
+    },
+    "./text-preview-limits": {
+      "types": "./src/text-preview-limits.ts",
+      "import": "./dist/text-preview-limits.js"
+    },
+    "./account-hold-status": {
+      "types": "./src/account-hold-status.ts",
+      "import": "./dist/account-hold-status.js"
+    },
+    "./account-hold-error": {
+      "types": "./src/account-hold-error.ts",
+      "import": "./dist/account-hold-error.js"
+    },
+    "./bunny-assistant-targets": {
+      "types": "./src/bunny-assistant-targets.ts",
+      "import": "./dist/bunny-assistant-targets.js"
+    },
+    "./bunny-item-brief": {
+      "types": "./src/bunny-item-brief.ts",
+      "import": "./dist/bunny-item-brief.js"
+    },
+    "./byok-model-policy": {
+      "types": "./src/byok-model-policy.ts",
+      "import": "./dist/byok-model-policy.js"
+    },
+    "./questionnaire-response": {
+      "types": "./src/questionnaire-response.ts",
+      "import": "./dist/questionnaire-response.js"
+    },
+    "./sidechat-send-origin": {
+      "types": "./src/sidechat-send-origin.ts",
+      "import": "./dist/sidechat-send-origin.js"
+    },
+    "./miniapp-send-origin": {
+      "types": "./src/miniapp-send-origin.ts",
+      "import": "./dist/miniapp-send-origin.js"
+    },
+    "./plugin-extension": {
+      "types": "./src/plugin-extension/index.ts",
+      "import": "./dist/plugin-extension/index.js",
+      "default": "./dist/plugin-extension/index.js"
+    },
+    "./locale": {
+      "types": "./src/locale.ts",
+      "import": "./dist/locale.js",
+      "default": "./dist/locale.js"
+    },
+    "./desktop-project-workspace-key": {
+      "types": "./src/desktop-project-workspace-key.ts",
+      "import": "./dist/desktop-project-workspace-key.js",
+      "default": "./dist/desktop-project-workspace-key.js"
+    },
+    "./desktop-runtime": {
+      "types": "./src/desktop-runtime.ts",
+      "import": "./dist/desktop-runtime.js",
+      "default": "./dist/desktop-runtime.js"
+    },
+    "./document-preview": {
+      "types": "./src/document-preview.ts",
+      "import": "./dist/document-preview.js",
+      "default": "./dist/document-preview.js"
+    },
+    "./html-preview": {
+      "types": "./src/html-preview.ts",
+      "import": "./dist/html-preview.js",
+      "default": "./dist/html-preview.js"
+    },
+    "./collection-policy": {
+      "types": "./src/collection-policy/index.ts",
+      "import": "./dist/collection-policy/index.js",
+      "default": "./dist/collection-policy/index.js"
+    },
+    "./plugin-appearance": {
+      "types": "./src/plugin-appearance.ts",
+      "import": "./dist/plugin-appearance.js",
+      "default": "./dist/plugin-appearance.js"
+    },
+    "./plugin-appearance-validation": {
+      "types": "./src/plugin-appearance-validation.ts",
+      "import": "./dist/plugin-appearance-validation.js",
+      "default": "./dist/plugin-appearance-validation.js"
+    },
+    "./miniapp-desktop": {
+      "types": "./src/miniapp-desktop.ts",
+      "import": "./dist/miniapp-desktop.js",
+      "default": "./dist/miniapp-desktop.js"
+    },
+    "./local-runtime-migration-lock": {
+      "types": "./src/local-runtime-migration-lock.ts",
+      "import": "./dist/local-runtime-migration-lock.js"
+    },
+    "./plugin-keyword-match": {
+      "types": "./src/plugin-keyword-match.ts",
+      "import": "./dist/plugin-keyword-match.js"
+    },
+    "./local-runtime-agent-resource-instance": {
+      "types": "./src/local-runtime-agent-resource-instance.ts",
+      "import": "./dist/local-runtime-agent-resource-instance.js"
+    },
+    "./local-runtime-skills": {
+      "types": "./src/local-runtime-skills.ts",
+      "import": "./dist/local-runtime-skills.js"
+    },
+    "./data-dir-variables": {
+      "types": "./src/data-dir-variables.ts",
+      "import": "./dist/data-dir-variables.js"
+    },
+    "./ppt-preview": {
+      "types": "./src/ppt-preview.ts",
+      "import": "./dist/ppt-preview.js"
+    },
+    "./pptx-editing": {
+      "types": "./src/pptx-editing.ts",
+      "import": "./dist/pptx-editing.js",
+      "default": "./dist/pptx-editing.js"
     }
   },
   "types": "./src/index.ts",

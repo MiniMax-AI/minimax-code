@@ -1,10 +1,7 @@
 import type { PiBeforeToolCallHook, PiTurnRunnerLogger } from '@mavis/agent-core/pi-turn-runner';
 import type { PluginHookPermissionUpdate } from '@mavis/plugin-hooks';
 import { needsAssignmentProjectApproval } from '@mavis/agent-tools/namespaced-tools';
-import {
-  withPermissionExecutionPlan,
-  withPermissionWriteTarget,
-} from '@mavis/agent-tools/tool-policy';
+import { withPermissionWriteTarget } from '@mavis/agent-tools/tool-policy';
 
 import type { SessionContext } from '../../../contracts/session.js';
 import type { AgentHostChannelContext } from '../../preparation/contracts.js';
@@ -12,9 +9,26 @@ import { assertAgentHostCapabilityAvailable } from '../../empty-dependencies.js'
 import type { AgentHostMcpRuleSubject } from '../contracts.js';
 import { observePtcChildPermission, type PtcMetrics } from '../ptc/ptc-observability.js';
 import {
+  applySideSessionApprovalRequirement,
   SIDE_SESSION_APPROVAL_REASON,
   sideSessionRequiresApproval,
 } from './tool-call-gate/side-session-approval.js';
+import {
+  applyPermissionExecutionPlan as applyExecutionPlan,
+  applyPermissionHookUpdatedInput,
+  clearPermissionHookRewriteTracking,
+  logPluginHookInputRewrite,
+  markPermissionGateChecked,
+  readMutableRecord,
+  snapshotToolArgs,
+} from './tool-call-gate/hook-input-rewrite.js';
+import {
+  canPluginAutoApprove,
+  preToolHookAllowsWithoutApproval,
+  toPluginBlock,
+  type PluginPermissionDecision,
+  type PreToolPermissionRequest,
+} from './tool-call-gate/permission-auto-approval.js';
 import {
   readPermissionToolRequest,
   type PermissionToolRequest,
@@ -33,10 +47,35 @@ export type { LocalTurnPermissionDecision };
 
 type BeforeToolCallContext = Parameters<PiBeforeToolCallHook>[0];
 
+/** What this gate hands Pi to stop a call before it executes. */
+type PermissionGateBlock = {
+  readonly block: true;
+  readonly reason: string;
+  readonly terminateAgent?: boolean;
+  readonly blockedBy: 'permission';
+};
+
+/**
+ * A Host answer for a name this Turn does not offer (`RuntimeTool.answersWithoutRunning`)
+ * executes nothing. Without this the gate would ask the user to approve a call the Host has
+ * already refused: an `ask` rule naming `bash` or a Peek Session reached the card and held the
+ * Turn there. The tool is read from the same context Pi resolved it into, so a catalog tool of
+ * the same name never matches.
+ */
+function answeredWithoutRunning(context: BeforeToolCallContext): boolean {
+  // A call inside run_code keeps the gate it always had: the name is offered there.
+  if (context.parentToolCallId !== undefined) return false;
+  const tool = context.context?.tools?.find(
+    (candidate) => candidate.name === context.toolCall.name,
+  );
+  return Reflect.get(tool ?? {}, 'answersWithoutRunning') === true;
+}
+
 /**
  * The host-resolved identity of a Plugin MCP tool, for this gate's rule matching. Absent for
  * tools that are not Plugin MCP tools, or when this Turn captured no subjects.
  */
+
 function mcpRuleSubjectFor(
   subjects: ReadonlyMap<string, AgentHostMcpRuleSubject> | undefined,
   toolName: string,
@@ -220,10 +259,7 @@ interface BeforeToolCallInput {
   /** Metrics-only kind from the Turn's trusted `SessionRecord`, so approval needs no lookup. */
   readonly sessionKind?: string;
   /** Compatible-compatible PreToolUse permission request. Policy deny always wins. */
-  readonly preToolPermission?: {
-    readonly behavior: 'allow' | 'ask';
-    readonly reason?: string;
-  };
+  readonly preToolPermission?: PreToolPermissionRequest;
   readonly beforeApproval?: (input: {
     readonly toolUseId: string;
     readonly toolName: string;
@@ -254,15 +290,14 @@ export class LocalTurnPermissionGate {
     );
   }
 
-  async beforeToolCall(callInput: BeforeToolCallInput): Promise<
-    | {
-        readonly block: true;
-        readonly reason: string;
-        readonly terminateAgent?: boolean;
-        readonly blockedBy: 'permission';
-      }
-    | undefined
-  > {
+  async beforeToolCall(callInput: BeforeToolCallInput): Promise<PermissionGateBlock | undefined> {
+    clearPermissionHookRewriteTracking(callInput.toolContext);
+    // A top-level call of a name this Turn does not offer is answered by a Host refusal: nothing
+    // runs, so there is nothing to approve.
+    if (answeredWithoutRunning(callInput.toolContext)) {
+      markPermissionGateChecked(callInput.toolContext);
+      return undefined;
+    }
     const request = readPermissionToolRequest(
       callInput.toolContext,
       this.options.executionPlans?.snapshotInput,
@@ -273,14 +308,8 @@ export class LocalTurnPermissionGate {
     const sideSession = await this.resolveSideSessionApprovalRequirement(callInput, request);
     if (sideSession?.block) return { ...sideSession.block, blockedBy: 'permission' };
     const sideApprovalRequired = sideSession?.approvalRequired === true;
-    const assignmentCommand = isAssignmentCommand(request, callInput.sessionId);
-    if (!assignmentCommand && shouldSkipPermissionCheck(this.options, callInput)) {
-      // Desktop's built-in tool policy owns these tools elsewhere; the
-      // side-Session confirmation is the only gate-level requirement here.
-      if (!sideApprovalRequired) return undefined;
-      const blocked = await this.resolveSideSessionApproval(callInput, request);
-      return blocked ? { ...blocked, blockedBy: 'permission' } : undefined;
-    }
+    const builtinBypass = await this.resolveBuiltinBypass(callInput, request, sideApprovalRequired);
+    if (builtinBypass) return builtinBypass.value;
     // Resolve the Session's read grant once and carry it through every policy
     // check of this call, including the recheck after a Hook rewrites input.
     const input: BeforeToolCallInput = {
@@ -295,28 +324,50 @@ export class LocalTurnPermissionGate {
       request.toolName,
       request.toolInput,
     );
-    let decision = await checkPermissionDecision(this.options.decisions, input, request);
-    if (sideApprovalRequired && decision.behavior === 'allow') {
-      // A policy or mode auto-approval is not enough inside a side Session:
-      // downgrade it to an ordinary ask so exactly one user approval happens.
-      // Hook auto-approval eligibility is deliberately not granted.
-      decision = {
-        behavior: 'ask',
-        reason: SIDE_SESSION_APPROVAL_REASON,
-        askSource: 'side_session',
-        ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
-      };
-    }
+    const decision = applySideSessionApprovalRequirement(
+      await checkPermissionDecision(this.options.decisions, input, request),
+      sideApprovalRequired,
+    );
     const executionPlan = readDecisionExecutionPlan(
       decision,
       request.toolInput,
       this.options.executionPlans?.validate,
     );
-    const blocked = await this.resolveCheckedPermission(input, request, decision, executionPlan);
+    const blocked = await this.resolveCheckedPermission({
+      input,
+      request,
+      decision,
+      executionPlan,
+      sideApprovalRequired,
+    });
     // This trusted marker describes admission, not an error produced by tool execution.
     if (blocked) return { ...blocked, blockedBy: 'permission' };
     recordWriteTarget(resolveWriteTarget, input, request.toolName, writeTarget);
+    markPermissionGateChecked(callInput.toolContext);
     return undefined;
+  }
+
+  /**
+   * Desktop's built-in tool policy owns a bypass-eligible tool elsewhere, so this gate's own
+   * rules must not decide it: the side-Session confirmation is the only gate-level requirement
+   * left. `undefined` means the call still needs the ordinary decision; a value is what
+   * `beforeToolCall` returns for it.
+   */
+  private async resolveBuiltinBypass(
+    input: BeforeToolCallInput,
+    request: PermissionToolRequest,
+    sideApprovalRequired: boolean,
+  ): Promise<{ readonly value: PermissionGateBlock | undefined } | undefined> {
+    if (isAssignmentCommand(request, input.sessionId)) return undefined;
+    if (!shouldSkipPermissionCheck(this.options, input)) return undefined;
+    if (!sideApprovalRequired) {
+      markPermissionGateChecked(input.toolContext);
+      return { value: undefined };
+    }
+    const blocked = await this.resolveSideSessionApproval(input, request);
+    if (blocked) return { value: { ...blocked, blockedBy: 'permission' } };
+    markPermissionGateChecked(input.toolContext);
+    return { value: undefined };
   }
 
   /**
@@ -424,13 +475,11 @@ export class LocalTurnPermissionGate {
   }
 
   private async resolveCheckedPermission(
-    input: BeforeToolCallInput,
-    request: PermissionToolRequest,
-    decision: LocalTurnPermissionDecision,
-    executionPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined,
+    checked: CheckedPermissionInput,
   ): Promise<
     { readonly block: true; readonly reason: string; readonly terminateAgent?: boolean } | undefined
   > {
+    const { input, request, decision, executionPlan, sideApprovalRequired } = checked;
     if (decision.behavior === 'deny') {
       this.logEnforcement(input, request, {
         policy_behavior: 'deny',
@@ -453,7 +502,13 @@ export class LocalTurnPermissionGate {
       });
       return undefined;
     }
-    if (preToolHookAllowsWithoutApproval(input, approvalDecision)) {
+    if (
+      preToolHookAllowsWithoutApproval(
+        input.preToolPermission,
+        approvalDecision,
+        sideApprovalRequired,
+      )
+    ) {
       applyExecutionPlan(input.toolContext, executionPlan);
       this.logEnforcement(input, request, {
         policy_behavior: 'ask',
@@ -466,17 +521,21 @@ export class LocalTurnPermissionGate {
       });
       return undefined;
     }
-    return this.resolvePermissionPrompt(input, request, approvalDecision, executionPlan);
+    return this.resolvePermissionPrompt({
+      input,
+      request,
+      approvalDecision,
+      executionPlan,
+      sideApprovalRequired,
+    });
   }
 
   private async resolvePermissionPrompt(
-    input: BeforeToolCallInput,
-    request: PermissionToolRequest,
-    approvalDecision: Extract<LocalTurnPermissionDecision, { readonly behavior: 'ask' }>,
-    executionPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined,
+    prompt: PermissionPromptInput,
   ): Promise<
     { readonly block: true; readonly reason: string; readonly terminateAgent?: boolean } | undefined
   > {
+    const { input, request, approvalDecision, executionPlan, sideApprovalRequired } = prompt;
     const pluginDecision = await requestPluginPermissionDecision(
       input,
       request,
@@ -506,7 +565,12 @@ export class LocalTurnPermissionGate {
       }
     }
     if (pluginDecision.updatedInput || pluginDecision.updatedPermissions?.length) {
-      return this.resolveRewrittenPermission(input, pluginDecision, executionPlan);
+      return this.resolveRewrittenPermission(
+        input,
+        pluginDecision,
+        executionPlan,
+        sideApprovalRequired,
+      );
     }
     return this.resolveApproval({
       input,
@@ -514,6 +578,7 @@ export class LocalTurnPermissionGate {
       decision: approvalDecision,
       pluginDecision,
       executionPlan,
+      sideApprovalRequired,
     });
   }
 
@@ -560,17 +625,38 @@ export class LocalTurnPermissionGate {
     input: BeforeToolCallInput,
     pluginDecision: PluginPermissionDecision,
     previousPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined,
+    sideApprovalRequired: boolean,
   ): Promise<{ readonly block: true; readonly reason: string } | undefined> {
-    applyHookUpdatedInput(input.toolContext, pluginDecision.updatedInput);
+    const beforeArgs =
+      pluginDecision.updatedInput !== undefined
+        ? snapshotToolArgs(input.toolContext.args)
+        : undefined;
+    if (pluginDecision.updatedInput !== undefined) {
+      applyPermissionHookUpdatedInput(input.toolContext, pluginDecision.updatedInput);
+    }
     const request = readPermissionToolRequest(
       input.toolContext,
       this.options.executionPlans?.snapshotInput,
     );
-    const policyDecision = await checkPermissionDecision(
-      this.options.decisions,
-      input,
-      request,
-      previousPlan?.nativeDelete,
+    if (beforeArgs !== undefined) {
+      logPluginHookInputRewrite(this.options.logger, {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        toolCallId: request.toolCallId,
+        toolName: request.toolName,
+        hookEvent: 'PermissionRequest',
+        beforeArgs,
+        afterArgs: request.toolInput,
+      });
+    }
+    const policyDecision = applySideSessionApprovalRequirement(
+      await checkPermissionDecision(
+        this.options.decisions,
+        input,
+        request,
+        previousPlan?.nativeDelete,
+      ),
+      sideApprovalRequired,
     );
     const executionPlan = readDecisionExecutionPlan(
       policyDecision,
@@ -605,14 +691,16 @@ export class LocalTurnPermissionGate {
       decision: approvalDecision,
       pluginDecision,
       executionPlan,
+      sideApprovalRequired,
     });
   }
 
   private async resolveApproval(
     resolution: ApprovalResolutionInput,
   ): Promise<{ readonly block: true; readonly reason: string } | undefined> {
-    const { input, request, decision, pluginDecision, executionPlan } = resolution;
-    if (canPluginAutoApprove(pluginDecision, decision)) {
+    const { input, request, decision, pluginDecision, executionPlan, sideApprovalRequired } =
+      resolution;
+    if (canPluginAutoApprove(pluginDecision, decision, sideApprovalRequired)) {
       applyExecutionPlan(input.toolContext, executionPlan);
       this.logEnforcement(input, request, {
         policy_behavior: 'ask',
@@ -822,15 +910,6 @@ function ptcApprovalContext(
   };
 }
 
-function preToolHookAllowsWithoutApproval(
-  input: BeforeToolCallInput,
-  decision: Extract<LocalTurnPermissionDecision, { readonly behavior: 'ask' }>,
-): boolean {
-  return (
-    input.preToolPermission?.behavior === 'allow' && decision.hookAutoApprovalEligible === true
-  );
-}
-
 /** An ordinary root session or a SideChat (`parentSessionId: null`) can never be a Mini App ask. */
 function isOrdinaryRootSession(lineage: LocalTurnSessionLineage | undefined): boolean {
   return lineage !== undefined && !lineage.miniApp && !lineage.parentSessionId;
@@ -938,13 +1017,20 @@ function approvalRuleContents(
     : deriveRuleContents(request.toolName, request.toolInput);
 }
 
-interface PluginPermissionDecision {
-  readonly behavior: 'allow' | 'deny' | 'abstain';
-  readonly autoApproval?: 'ordinary_only' | 'any_prompt';
-  readonly terminateAgent?: boolean;
-  readonly reason?: string;
-  readonly updatedInput?: Readonly<Record<string, unknown>>;
-  readonly updatedPermissions?: readonly PluginHookPermissionUpdate[];
+interface CheckedPermissionInput {
+  readonly input: BeforeToolCallInput;
+  readonly request: PermissionToolRequest;
+  readonly decision: LocalTurnPermissionDecision;
+  readonly executionPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined;
+  readonly sideApprovalRequired: boolean;
+}
+
+interface PermissionPromptInput {
+  readonly input: BeforeToolCallInput;
+  readonly request: PermissionToolRequest;
+  readonly approvalDecision: Extract<LocalTurnPermissionDecision, { readonly behavior: 'ask' }>;
+  readonly executionPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined;
+  readonly sideApprovalRequired: boolean;
 }
 
 interface ApprovalResolutionInput {
@@ -953,39 +1039,7 @@ interface ApprovalResolutionInput {
   readonly decision: Extract<LocalTurnPermissionDecision, { readonly behavior: 'ask' }>;
   readonly pluginDecision: PluginPermissionDecision;
   readonly executionPlan: Readonly<LocalTurnPermissionExecutionPlan> | undefined;
-}
-
-function canPluginAutoApprove(
-  pluginDecision: PluginPermissionDecision,
-  productDecision: Extract<LocalTurnPermissionDecision, { readonly behavior: 'ask' }>,
-): boolean {
-  if (pluginDecision.behavior !== 'allow') return false;
-  if (pluginDecision.autoApproval === 'any_prompt') return true;
-  return (
-    pluginDecision.autoApproval === 'ordinary_only' &&
-    productDecision.hookAutoApprovalEligible === true
-  );
-}
-
-function toPluginBlock(
-  request: PermissionToolRequest,
-  decision: PluginPermissionDecision,
-):
-  | { readonly block: true; readonly reason: string; readonly terminateAgent?: boolean }
-  | undefined {
-  if (decision.terminateAgent === true) {
-    return {
-      block: true,
-      reason: decision.reason ?? `Agent stopped by Plugin Hook for ${request.toolName}`,
-      terminateAgent: true,
-    };
-  }
-  return decision.behavior === 'deny'
-    ? {
-        block: true,
-        reason: decision.reason ?? `Permission denied by Plugin Hook for ${request.toolName}`,
-      }
-    : undefined;
+  readonly sideApprovalRequired: boolean;
 }
 
 function permissionBlock(
@@ -1053,22 +1107,6 @@ function readDecisionExecutionPlan(
   return validate(decision.executionPlan, originalInput);
 }
 
-function applyExecutionPlan(
-  context: BeforeToolCallContext,
-  plan: Readonly<LocalTurnPermissionExecutionPlan> | undefined,
-): void {
-  if (!plan) return;
-  const target = readMutableRecord(context.args);
-  for (const key of Reflect.ownKeys(target)) {
-    if (!Reflect.deleteProperty(target, key)) {
-      throw new TypeError('Permission gate could not replace the execution input.');
-    }
-  }
-  Object.assign(target, plan.effectiveInput);
-  withPermissionExecutionPlan(target, plan);
-  if (context.args !== target) Object.assign(context, { args: target });
-}
-
 function readWriteTargetLocation(
   resolve: PermissionExecutionPlanPort['resolveWriteTarget'],
   input: BeforeToolCallInput,
@@ -1099,31 +1137,10 @@ function recordWriteTarget(
   });
 }
 
-function applyHookUpdatedInput(
-  context: BeforeToolCallContext,
-  updatedInput: Readonly<Record<string, unknown>> | undefined,
-): void {
-  if (!updatedInput) return;
-  const target = readMutableRecord(context.args);
-  for (const key of Reflect.ownKeys(target)) {
-    if (!Reflect.deleteProperty(target, key)) {
-      throw new TypeError('Permission gate could not replace the Hook-updated input.');
-    }
-  }
-  Object.assign(target, updatedInput);
-  if (context.args !== target) Object.assign(context, { args: target });
-}
-
 function isBuiltinTool(toolCall: unknown): boolean {
   const source =
     toolCall && typeof toolCall === 'object' ? Reflect.get(toolCall, 'source') : undefined;
   return source === 'builtin' || source === 'builtin-matrix';
-}
-
-function readMutableRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function boundedPermissionError(error: unknown): string {

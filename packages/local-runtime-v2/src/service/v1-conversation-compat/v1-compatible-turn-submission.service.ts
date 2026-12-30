@@ -148,12 +148,7 @@ function toDisplayAttachment(
 function turnProvenance(
   input: ConversationSubmitInput | ConversationResumeUserInput | ConversationSteerInput,
 ) {
-  const review = input.source === 'code_review' ? reviewOrigin(input.message.origin) : undefined;
-  const sourceContext = {
-    ...(input.message.origin !== undefined ? { origin: input.message.origin } : {}),
-    ...(review ? { review } : {}),
-    ...(input.message.channelContext ? { channelContext: input.message.channelContext } : {}),
-  };
+  const sourceContext = turnSourceContext(input);
   return {
     source: input.source,
     routingFingerprint: digest({
@@ -164,6 +159,33 @@ function turnProvenance(
       message: input.message,
     }),
     ...(Object.keys(sourceContext).length > 0 ? { sourceContext } : {}),
+  };
+}
+
+function turnSourceContext(
+  input: ConversationSubmitInput | ConversationResumeUserInput | ConversationSteerInput,
+) {
+  const { message, source } = input;
+  const review = source === 'code_review' ? reviewOrigin(message.origin) : undefined;
+  const continuedFromTurnId =
+    source === 'background-task' || source === 'questionnaire'
+      ? originContinuedFromTurnId(message.origin)
+      : undefined;
+  return {
+    ...(message.origin !== undefined ? { origin: message.origin } : {}),
+    ...(review ? { review } : {}),
+    ...(continuedFromTurnId ? { continuedFromTurnId } : {}),
+    ...(message.channelContext ? { channelContext: message.channelContext } : {}),
+    ...turnAttendanceContext(message),
+  };
+}
+
+function turnAttendanceContext(
+  message: Pick<ConversationMessageInput, 'remoteControl' | 'unattended'>,
+) {
+  return {
+    ...(message.remoteControl === true ? { remoteControl: true } : {}),
+    ...(message.unattended === true ? { unattended: true } : {}),
   };
 }
 
@@ -189,6 +211,12 @@ function reviewOrigin(
   const scope = Reflect.get(review, 'scope');
   if (scope !== 'local_changes' || !isReviewTrigger(trigger)) return undefined;
   return { trigger, scope };
+}
+
+function originContinuedFromTurnId(value: unknown): string | undefined {
+  if (!isRecord(value)) return undefined;
+  const originTurnId = Reflect.get(value, 'continuedFromTurnId');
+  return typeof originTurnId === 'string' && originTurnId.length > 0 ? originTurnId : undefined;
 }
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {

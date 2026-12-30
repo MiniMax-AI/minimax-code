@@ -3,9 +3,9 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import {
   hasTaskReport,
   readTaskReport,
-  REPORT_DIGEST_UNKNOWN_TASK,
+  resolveReportDigestUnknownTask,
+  resolveTaskReportDoneStatus,
   reportDigestLine,
-  TASK_REPORT_DONE_STATUS,
   taskReportBodies,
 } from '../../../../coordinator-text/index.js';
 import { isStateDeltaMessage } from '@mavis/harness';
@@ -146,12 +146,12 @@ function reduceTaskReport(
 ): string | undefined {
   const lines = taskReportBodies(text).map((body) => {
     const report = readTaskReport(body);
-    const task = report.sessionId ?? REPORT_DIGEST_UNKNOWN_TASK;
+    const task = report.sessionId ?? resolveReportDigestUnknownTask();
     return reportDigestLine({
       task,
       title: report.title,
       conclusion: conclusions.get(task),
-      status: report.status ?? TASK_REPORT_DONE_STATUS,
+      status: report.status ?? resolveTaskReportDoneStatus(),
     });
   });
   return lines.length > 0 ? lines.join('\n') : undefined;

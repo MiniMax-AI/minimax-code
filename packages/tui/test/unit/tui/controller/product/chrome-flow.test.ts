@@ -424,4 +424,92 @@ describe("TuiChromeFlow agent status sequence", () => {
     expect(setProgramStatus).toHaveBeenLastCalledWith("error");
     expect(setTerminalTitle).toHaveBeenLastCalledWith("Error | workspace (fatal-se) | MCode");
   });
+
+  it('holds [V] in run across the background notification handoff seam before the delivery Turn starts', () => {
+    let backgroundTasks = 1;
+    let notificationHandoffPending = false;
+    const shells: TuiShellState[] = [];
+    const shellSink = { setState: (state: TuiShellState) => shells.push(state) };
+    const flow = new TuiChromeFlow({
+      version: '0.1.0',
+      workspace: '/workspace',
+      queueEnabled: true,
+      isStarted: () => true,
+      isStopped: () => false,
+      setTerminalTitle: vi.fn(),
+      setProgramStatus: vi.fn(),
+      connection: () => ({ phase: 'live', generation: 1 }),
+      liveRunId: (snapshot) => snapshot.activeTurnId,
+      runProjection: () => ({
+        queuedItems: [],
+        queuedCount: 0,
+        queuePaused: false,
+        queuePendingCount: 0,
+        queueHandoffPending: false,
+      }),
+      transcript: new TranscriptStore(),
+      shouldResumeDraftAfterLogin: () => false,
+      activePermission: () => false,
+      activeQuestionnaire: () => false,
+      agentInteraction: () => undefined,
+      backgroundTaskCount: () => backgroundTasks,
+      notificationHandoffPending: () => notificationHandoffPending,
+      attachmentCount: () => 0,
+      expandedDraft: () => '',
+      selectedModel: () => undefined,
+      permissionMode: () => undefined,
+      welcome: shellSink,
+      status: shellSink,
+      activity: { setState: vi.fn() },
+      composer: { setState: vi.fn() },
+    });
+    const settledFirstTurn: TuiChatSnapshot = {
+      status: 'idle',
+      sessions: [],
+      session: { sessionId: 'session-1' },
+      lastSettledTurn: { sessionId: 'session-1', turnId: 'turn-1', status: 'succeeded' },
+    } as TuiChatSnapshot;
+
+    // Turn 1 finished while background build is still running (`background=1`).
+    flow.update(settledFirstTurn);
+    expect(shells.at(-1)).toMatchObject({
+      agentStatus: 'done',
+      agentRunId: 'turn-1',
+      agentBackgroundCount: 1,
+    });
+
+    // Background build finishes and binds `turn-2` in receipts 237ms before `session.start(turn-2)`.
+    backgroundTasks = 0;
+    notificationHandoffPending = true;
+    flow.update(settledFirstTurn);
+    expect(shells.at(-1)).toMatchObject({
+      agentStatus: 'run',
+      agentBackgroundCount: 0,
+    });
+
+    // `session.start(turn-2)` arrives and clears the handoff latch; Turn 2 runs and then settles.
+    notificationHandoffPending = false;
+    flow.update({
+      ...settledFirstTurn,
+      status: 'running',
+      activeTurnId: 'turn-2',
+    });
+    expect(shells.at(-1)).toMatchObject({
+      agentStatus: 'run',
+      agentRunId: 'turn-2',
+      agentBackgroundCount: 0,
+    });
+
+    flow.update({
+      status: 'idle',
+      sessions: [],
+      session: { sessionId: 'session-1' },
+      lastSettledTurn: { sessionId: 'session-1', turnId: 'turn-2', status: 'succeeded' },
+    } as TuiChatSnapshot);
+    expect(shells.at(-1)).toMatchObject({
+      agentStatus: 'done',
+      agentRunId: 'turn-2',
+      agentBackgroundCount: 0,
+    });
+  });
 });

@@ -26,20 +26,49 @@ export interface CanonicalHistoryRecord extends HistoryRecord {
 
 const HASH_CHUNK_CHARS = 16_384;
 
+export interface IncrementalHistoryHasher {
+  push(record: unknown): void;
+  digest(): string;
+}
+
+/**
+ * Incremental streaming version of {@link semanticHistoryRevision}: callers feed
+ * canonical records one at a time while streaming an archive object and obtain
+ * the exact array SHA-256 revision without retaining intermediate record bodies.
+ */
+export function createIncrementalHistoryHasher(): IncrementalHistoryHasher {
+  const hasher = new CanonicalJsonHasher();
+  let count = 0;
+  let finished: string | undefined;
+  hasher.write('[');
+  return {
+    push(record) {
+      if (finished !== undefined) {
+        throw new Error('Incremental history hasher has already been finalized');
+      }
+      if (count > 0) hasher.write(',');
+      hasher.writeTopLevel(record);
+      count += 1;
+    },
+    digest() {
+      if (finished === undefined) {
+        hasher.write(']');
+        finished = `sha256:${hasher.digestHex()}`;
+      }
+      return finished;
+    },
+  };
+}
+
 /**
  * Stable semantic revision: SHA-256 over the JSON array of recursively
  * key-sorted records, streamed without allocating sorted object copies or a
  * whole-record JSON string. Archive revisions in generation markers use it.
  */
 export function semanticHistoryRevision(records: readonly unknown[]): string {
-  const hasher = new CanonicalJsonHasher();
-  hasher.write('[');
-  records.forEach((record, index) => {
-    if (index > 0) hasher.write(',');
-    hasher.writeTopLevel(record);
-  });
-  hasher.write(']');
-  return `sha256:${hasher.digestHex()}`;
+  const hasher = createIncrementalHistoryHasher();
+  records.forEach((record) => hasher.push(record));
+  return hasher.digest();
 }
 
 export function sha256Base64Url(value: string): string {

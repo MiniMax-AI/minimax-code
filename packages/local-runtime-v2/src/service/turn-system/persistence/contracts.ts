@@ -1,3 +1,4 @@
+import type { TurnSafetyWithdrawal } from '@mavis/harness';
 import type { AppDb } from '../../../infra/db/client.js';
 import type {
   QueueClaimAcceptanceLookup,
@@ -7,6 +8,7 @@ import type {
   TurnAdmissionPriorityFence,
 } from '../../session-system/index.js';
 import type {
+  FindTurnClientRequestBindingsInput,
   QueueIngressIdentity,
   TurnAdmissionCandidate,
   TurnAdmissionPolicy,
@@ -57,6 +59,7 @@ interface TurnInputMetadata {
   readonly attachmentCount: number;
   readonly hasContent: boolean;
   readonly source?: string;
+  readonly continuedFromTurnId?: string;
 }
 
 export interface AdmitTurnInput extends TurnAdmissionCandidate {
@@ -129,14 +132,27 @@ export interface TurnRepository extends QueueClaimAcceptanceLookup, SessionMaint
     readonly leaseId: string;
     readonly outcome: TurnTerminalOutcome;
     readonly queuePauseCause?: import('../../session-system/index.js').QueuePauseCause;
+    /** Only Queue items created at or before this cutoff trigger a `user-stop` pause. */
+    readonly queuePauseCutoffAtMs?: number;
   }): Promise<
     | {
         readonly status: 'settled';
         readonly completedAtMs: number;
         readonly outcome: TurnTerminalOutcome;
+        /** Post-stop queued work arrived during settlement without pausing the Queue. */
+        readonly wakeQueue?: true;
       }
     | { readonly status: 'stale-owner' }
   >;
+  recordTurnSafetyWithdrawal?(input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly safetyWithdrawal: TurnSafetyWithdrawal;
+  }): Promise<void>;
+  findTurnSafetyWithdrawal?(
+    sessionId: string,
+    turnId: string,
+  ): Promise<TurnSafetyWithdrawal | undefined>;
   recoverExpired(sessionId: string): Promise<{
     readonly released: boolean;
     readonly terminalFacts: readonly TurnRecoveryTerminalFact[];
@@ -183,9 +199,17 @@ export interface TurnRepository extends QueueClaimAcceptanceLookup, SessionMaint
         readonly turnId: string;
         readonly acceptedAtMs: number;
         readonly completedAtMs?: number;
+        readonly safetyWithdrawal?: TurnSafetyWithdrawal;
       }
     | undefined
   >;
+  /** Durable `source` persisted when the Turn was admitted (survives message row recall). */
+  findTurnIngressSource?(
+    sessionId: string,
+    turnId: string,
+  ): Promise<{ readonly source?: string } | undefined>;
+  /** Durable `continuedFromTurnId` persisted when a `turn-continuation` Turn was admitted. */
+  findTurnContinuedFrom(sessionId: string, turnId: string): Promise<string | undefined>;
   /** Prepares ownership without superseding the last activated Hook coordinator. */
   preparePluginHookSessionOwnership(input: {
     readonly sessionId: string;
@@ -238,11 +262,9 @@ export interface TurnRepository extends QueueClaimAcceptanceLookup, SessionMaint
     readonly turnId: string;
     readonly receiptAliases?: readonly string[];
   }): Promise<void>;
-  findClientRequestBindings(input: {
-    readonly sessionId: string;
-    readonly clientRequestIds: readonly string[];
-    readonly clientRequestIdPrefix?: string;
-  }): Promise<readonly TurnClientRequestBinding[]>;
+  findClientRequestBindings(
+    input: FindTurnClientRequestBindingsInput,
+  ): Promise<readonly TurnClientRequestBinding[]>;
   /** Revokes a pre-controller activation whose admission hook rejected synchronously. */
   revokeAdmission(input: {
     readonly sessionId: string;
@@ -275,4 +297,6 @@ export interface TurnRepositoryOptions {
   readonly isLeaseOwnerAlive?: (ownerId: string) => boolean | undefined;
   readonly isLeaseOwnerCurrent?: (ownerId: string) => boolean;
   readonly leaseMs?: number;
+  /** Called after a rejected admission commits a recovered settlement that wakes the Queue. */
+  readonly onQueueWake?: (sessionId: string) => void;
 }

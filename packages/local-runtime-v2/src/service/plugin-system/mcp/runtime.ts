@@ -163,8 +163,8 @@ export class PluginMcpRuntime implements PluginMcpRuntimePort {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.metrics = options.metrics;
     this.listToolsTimeoutMs = options.listToolsTimeoutMs ?? 15_000;
-    this.disconnectTimeoutMs = options.disconnectTimeoutMs ?? 5_000;
-    this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5_000;
+    this.disconnectTimeoutMs = options.disconnectTimeoutMs ?? 2_000;
+    this.shutdownTimeoutMs = options.shutdownTimeoutMs ?? 2_000;
     this.onManagedMiniAppToolCall = options.onManagedMiniAppToolCall;
     this.pool =
       options.pool ??

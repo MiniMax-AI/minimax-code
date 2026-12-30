@@ -9,6 +9,7 @@ import type { AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import { LocalTaskToolDef, type LocalTaskToolInput } from './builtin-defs.js';
 import { formatLocalTaskParentReport } from './task-verification.js';
 import type {
+  LocalPluginSubagentPresentation,
   LocalRuntimeToolContext,
   LocalTaskAdapter,
   LocalTaskBackgroundStartResult,
@@ -61,7 +62,11 @@ export class LocalTaskTool implements ToolImpl<
           content: [{ type: 'text', text }],
           details: {
             agent_name: input.agent_name,
+            ...(started.resolvedAgentName
+              ? { resolved_agent_name: started.resolvedAgentName }
+              : {}),
             ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
+            ...pluginSubagentDetails(started.pluginSubagent),
             status: started.status,
             ...(started.taskId ? { task_id: started.taskId } : {}),
             ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
@@ -82,7 +87,9 @@ export class LocalTaskTool implements ToolImpl<
         content: [{ type: 'text', text }],
         details: {
           agent_name: input.agent_name,
+          ...(started.resolvedAgentName ? { resolved_agent_name: started.resolvedAgentName } : {}),
           ...(started.agentDisplayName ? { agent_display_name: started.agentDisplayName } : {}),
+          ...pluginSubagentDetails(started.pluginSubagent),
           status: 'started',
           task_id: started.taskId,
           ...(started.subSessionId ? { sub_session_id: started.subSessionId } : {}),
@@ -110,7 +117,9 @@ export class LocalTaskTool implements ToolImpl<
         content: [{ type: 'text', text: `Started task for ${input.agent_name}.` }],
         details: {
           agent_name: input.agent_name,
+          ...(child.resolvedAgentName ? { resolved_agent_name: child.resolvedAgentName } : {}),
           ...(child.agentDisplayName ? { agent_display_name: child.agentDisplayName } : {}),
+          ...pluginSubagentDetails(child.pluginSubagent),
           status: 'started',
           sub_session_id: child.subSessionId,
           sub_turn_id: child.subTurnId,
@@ -132,6 +141,7 @@ export class LocalTaskTool implements ToolImpl<
         details: {
           agent_name: input.agent_name,
           ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
+          ...pluginSubagentDetails(run.pluginSubagent),
           status: run.status,
           ...(run.taskId ? { task_id: run.taskId } : {}),
           ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -160,6 +170,7 @@ export class LocalTaskTool implements ToolImpl<
       details: {
         agent_name: input.agent_name,
         ...(run.agentDisplayName ? { agent_display_name: run.agentDisplayName } : {}),
+        ...pluginSubagentDetails(run.pluginSubagent),
         status: 'succeeded',
         ...(run.taskId ? { task_id: run.taskId } : {}),
         ...(run.subSessionId ? { sub_session_id: run.subSessionId } : {}),
@@ -186,6 +197,19 @@ export class LocalTaskTool implements ToolImpl<
  * The scripts the child saved, for the parent Turn's save metric. A failed or
  * aborted run carries them too: the files are already on disk.
  */
+function pluginSubagentDetails(pluginSubagent: LocalPluginSubagentPresentation | undefined): {
+  readonly plugin_name?: string;
+  readonly plugin_icon_url?: string;
+  readonly plugin_dark_icon_url?: string;
+} {
+  if (!pluginSubagent) return {};
+  return {
+    plugin_name: pluginSubagent.pluginName,
+    ...(pluginSubagent.iconUrl ? { plugin_icon_url: pluginSubagent.iconUrl } : {}),
+    ...(pluginSubagent.darkIconUrl ? { plugin_dark_icon_url: pluginSubagent.darkIconUrl } : {}),
+  };
+}
+
 function savedPtcScriptDetails(run: LocalTaskRunResult): {
   readonly saved_ptc_scripts?: readonly { readonly path: string; readonly scope: string }[];
 } {

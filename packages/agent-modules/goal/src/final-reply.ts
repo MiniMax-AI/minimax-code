@@ -87,8 +87,15 @@ export interface GoalFinalReplyGate {
     run: object,
     result: { readonly toolName: string; readonly details: unknown; readonly isError: boolean },
   ): void;
-  /** Refusal for a tool call in an agent run whose completion proposal was accepted. */
-  refuseToolCall(run: object): { readonly block: true; readonly reason: string } | undefined;
+  /**
+   * Refusal for a tool call in an agent run or Turn whose completion proposal
+   * was accepted (`turn` covers PTC child calls that each run under a fresh
+   * child `AgentContext`).
+   */
+  refuseToolCall(
+    run: object,
+    turn?: GoalFinalReplyTurn,
+  ): { readonly block: true; readonly reason: string } | undefined;
   /** Retry once when the response after the accepted proposal has neither text nor tool calls. */
   reviewResponse(
     turn: GoalFinalReplyTurn,
@@ -142,9 +149,9 @@ export function createGoalFinalReplyGate(
       state.runs.add(run);
       turns.set(keyOf(turn), state);
     },
-    refuseToolCall(run) {
-      const turn = acceptedRuns.get(run);
-      return turn && worksForGoal(turn)
+    refuseToolCall(run, turn) {
+      const matched = acceptedRuns.get(run) ?? (turn && turns.has(keyOf(turn)) ? turn : undefined);
+      return matched && worksForGoal(matched)
         ? { block: true, reason: GOAL_COMPLETION_TOOL_REFUSAL }
         : undefined;
     },

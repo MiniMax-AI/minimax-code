@@ -31,4 +31,53 @@ describe('TuiRunCoordinator response usage', () => {
     expect(result.outcome.usageResponses).toHaveLength(2);
     expect(result.outcome.usageResponses?.map((response) => response.messageId)).toEqual(['response-1', 'response-2']);
   });
+
+  it('ignores synthesized abandoned-stream closing frames (finishReason=length without usage) for usage, maxSteps, and answer selection', async () => {
+    const messages: TuiMessage[] = [
+      {
+        id: 'abandoned-thinking-1',
+        turnId: 'turn-1',
+        role: 'assistant',
+        thinking: 'Interrupted reasoning before resend...',
+        finishReason: 'length',
+      },
+      {
+        id: 'recovered-final-1',
+        turnId: 'turn-1',
+        role: 'assistant',
+        thinking: 'Fresh reasoning',
+        content: 'Recovered final answer.',
+        finishReason: 'stop',
+        usage: { totalTokens: 150, inputTokens: 100, outputTokens: 20, cacheReadTokens: 30 },
+      },
+    ];
+    const runtime = {
+      sendMessage: vi.fn(async function* () {
+        for (const message of messages) yield { type: 'message' as const, message };
+        yield { type: 'session-status' as const, status: 'finished' as const };
+      }),
+      abortSession: vi.fn(async () => true),
+      steer: vi.fn(async () => ({ queueItemId: 'unused' })),
+    };
+
+    const result = await new TuiRunCoordinator(runtime).execute({
+      turnId: 'turn-1',
+      session: Promise.resolve({ sessionId: 'session-1' }),
+      content: 'Analyze and answer',
+      workspace: '/tmp/workspace',
+      version: 'test',
+      // maxSteps=1 would trip if the abandoned closing frame were counted as a model step.
+      policy: { maxSteps: 1, requireAnswer: true },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(result.outcome.answer).toBe('Recovered final answer.');
+    expect(result.outcome.usageIncomplete).toBeUndefined();
+    expect(result.outcome.usageResponses).toEqual([
+      {
+        messageId: 'recovered-final-1',
+        usage: { totalTokens: 150, inputTokens: 100, outputTokens: 20, cacheReadTokens: 30 },
+      },
+    ]);
+  });
 });

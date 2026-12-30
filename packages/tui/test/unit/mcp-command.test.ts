@@ -358,4 +358,141 @@ describe('mcode mcp', () => {
     await expect(pluginRun.result).rejects.toThrow('--client-secret is only supported');
     expect(pluginRun.createContext).not.toHaveBeenCalled();
   });
+
+  it('inspects, confirms, approves, lists, and revokes project .mcp.json servers', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mcode-mcp-approve-'));
+    try {
+      const workspaceRoot = await realpath(root);
+      const auth = createAuth();
+      const project = {
+        inspectProjectMcpWorkspace: vi.fn(async () => ({
+          root: workspaceRoot,
+          path: `${workspaceRoot}/.mcp.json`,
+          digest: 'doc-digest',
+          servers: [
+            {
+              name: 'same-name',
+              transport: 'stdio',
+              target: 'python',
+              status: 'pending_approval' as const,
+              approved: false,
+              entryDigest: 'a'.repeat(64),
+              referencedEnvVars: [],
+            },
+            {
+              name: 'same name',
+              transport: 'stdio',
+              target: 'node',
+              status: 'pending_approval' as const,
+              approved: false,
+              entryDigest: 'b'.repeat(64),
+              referencedEnvVars: [],
+            },
+            {
+              name: 'repo-tools',
+              transport: 'stdio',
+              target: 'node',
+              status: 'pending_approval' as const,
+              approved: false,
+              entryDigest: 'c'.repeat(64),
+              referencedEnvVars: ['REPO_API_TOKEN', 'SECOND_VAR'],
+            },
+          ],
+        })),
+        approveProjectMcp: vi.fn(async ({ serverName }) => ({
+          name: serverName,
+          transport: 'stdio',
+          target: 'node',
+          status: 'configured' as const,
+          approved: true,
+          referencedEnvVars: ['REPO_API_TOKEN', 'SECOND_VAR'],
+        })),
+        revokeProjectMcp: vi.fn(async ({ serverName }) => ({
+          revoked: true,
+          server: {
+            name: serverName,
+            transport: 'stdio',
+            target: 'node',
+            status: 'pending_approval' as const,
+            approved: false,
+            referencedEnvVars: ['REPO_API_TOKEN', 'SECOND_VAR'],
+          },
+        })),
+      };
+      const createContext = vi.fn(async () => ({
+        auth,
+        project,
+        shutdown: async () => undefined,
+      }));
+
+      // Unapproved project server cannot run OAuth login first.
+      const { io: loginIo } = createIo();
+      await expect(
+        run(login({ serverName: 'repo-tools', projectDir: root }), auth, loginIo, createContext)
+          .result,
+      ).rejects.toThrow('is pending approval. Run "mcode mcp approve repo-tools --project" first.');
+
+      // List shows pending_approval, target, and referenced env vars.
+      const { io: listIo } = createIo();
+      const listed = await run(
+        { action: 'list', projectDir: root },
+        auth,
+        listIo,
+        createContext,
+      ).result;
+      expect(listed).toContain(
+        '- repo-tools: pending_approval · stdio · target: node · env: REPO_API_TOKEN, SECOND_VAR',
+      );
+
+      // Interactive approve prints target + referenced env vars, asks for confirmation, and binds expectedEntryDigest.
+      const { io: approveIo, output: approveOut } = createIo();
+      const approvedMsg = await run(
+        { action: 'approve', serverName: 'repo-tools', projectDir: root },
+        auth,
+        approveIo,
+        createContext,
+      ).result;
+      expect(approveOut()).toContain('Target: node');
+      expect(approveOut()).toContain('Referenced env vars: REPO_API_TOKEN, SECOND_VAR');
+      expect(approveIo.confirm).toHaveBeenCalledOnce();
+      expect(project.approveProjectMcp).toHaveBeenCalledWith({
+        serverName: 'repo-tools',
+        workspaceRoot,
+        expectedEntryDigest: 'c'.repeat(64),
+      });
+      expect(approvedMsg).toContain(`Approved project MCP server "repo-tools" for ${workspaceRoot}.`);
+
+      // Exact server name matching preserves "same name" without mistakenly approving sibling "same-name".
+      const { io: exactIo } = createIo();
+      await run(
+        { action: 'approve', serverName: 'same name', projectDir: root, confirmed: true },
+        auth,
+        exactIo,
+        createContext,
+      ).result;
+      expect(project.approveProjectMcp).toHaveBeenLastCalledWith({
+        serverName: 'same name',
+        workspaceRoot,
+        expectedEntryDigest: 'b'.repeat(64),
+      });
+
+      // Revoke removes local approval.
+      const { io: revokeIo } = createIo();
+      const revokedMsg = await run(
+        { action: 'revoke', serverName: 'same name', projectDir: root },
+        auth,
+        revokeIo,
+        createContext,
+      ).result;
+      expect(project.revokeProjectMcp).toHaveBeenCalledWith({
+        serverName: 'same name',
+        workspaceRoot,
+      });
+      expect(revokedMsg).toContain(
+        `Revoked approval for project MCP server "same name" in ${workspaceRoot}.`,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -5,7 +5,12 @@
  */
 import { Clone, Type, type Static } from '@sinclair/typebox';
 
-import type { ToolDefinition } from '@mavis/agent-core/tools';
+import {
+  PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS,
+  PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS,
+  PTC_MAX_WALL_CLOCK_MS,
+  type ToolDefinition,
+} from '@mavis/agent-core/tools';
 
 import { BashDescriptionSchema } from '../desktop/local-bash-input.js';
 import {
@@ -42,6 +47,13 @@ export const LocalReadToolDef = {
     limit: Type.Optional(
       Type.Number({
         description: 'Maximum number of text lines to read.',
+      }),
+    ),
+    pdf_offset: Type.Optional(
+      Type.Integer({
+        minimum: 1,
+        description:
+          'Only for resuming a partial PDF page. Copy pdf_offset and pages exactly from the preceding PDF result.',
       }),
     ),
     pages: Type.Optional(
@@ -177,7 +189,7 @@ export const LocalGrepToolDef = {
   name: 'grep',
   executionMode: 'parallel',
   description:
-    'Search local file contents using ripgrep. ALWAYS use this tool for content search — NEVER invoke `grep`/`rg` via bash (that would bypass filtering and permission review). `pattern` is a raw ripgrep regular expression by default; use `literal=true` for exact code or text. Returns only the paths of matching files by default (`output_mode="files_with_matches"`) — use it to locate relevant files, then use `read` to view their contents and `edit` to change them. Set `output_mode="content"` to get matching lines (supports `context` and paging) or `"count"` for per-file match counts. Project ignore rules and common dependency, environment, build, and cache directories are excluded by default; use a narrow `path` when explicitly inspecting an artifact directory. Sensitive files (.env, keys, ssh configs) remain excluded. `path` may be workspace-relative or absolute and is reviewed by the desktop permission gate. Results are truncated at `limit`. When a result provides `next_offset` and the omitted remainder is needed, continue with that exact value and preserve the same search arguments and `output_mode`.',
+    'Search local file contents using ripgrep. `pattern` is a raw ripgrep regular expression by default; use `literal=true` for exact code or text. Returns only the paths of matching files by default (`output_mode="files_with_matches"`) — use it to locate relevant files, then use `read` to view their contents and `edit` to change them. Set `output_mode="content"` to get matching lines (supports `context` and paging) or `"count"` for per-file match counts. Project ignore rules and common dependency, environment, build, and cache directories are excluded by default; use a narrow `path` when explicitly inspecting an artifact directory. Sensitive files (.env, keys, ssh configs) remain excluded. `path` may be workspace-relative or absolute and is reviewed by the desktop permission gate. Results are truncated at `limit`. When a result provides `next_offset` and the omitted remainder is needed, continue with that exact value and preserve the same search arguments and `output_mode`.',
   schema: Type.Object({
     pattern: Type.String({
       description:
@@ -226,7 +238,7 @@ export const LocalGlobToolDef = {
   name: 'glob',
   executionMode: 'parallel',
   description:
-    'Search for local files by glob pattern using ripgrep. ALWAYS use this tool to find files by name/pattern — NEVER use `find`/`ls -R` via bash (that would bypass filtering and permission review). Project ignore rules plus common dependency, environment, build, cache, binary, and media noise are excluded from broad scans by default. Use an explicit extension glob or narrow path/pattern prefix to find intentionally targeted media or binary files. Set include_ignored=true only with a narrow path/pattern prefix or exact filename when inspecting project-ignored artifacts. Sensitive files (.env, keys, ssh configs) remain excluded. `path` may be workspace-relative or absolute and is reviewed by the desktop permission gate. Returns paths relative to the search root, with a 200-path default limit; pass sort="modified" to list recently changed files first. When a result provides `next_offset` and the omitted remainder is needed, continue with that exact value and preserve the same search arguments.',
+    'Search for local files by glob pattern using ripgrep. Project ignore rules plus common dependency, environment, build, cache, binary, and media noise are excluded from broad scans by default. Use an explicit extension glob or narrow path/pattern prefix to find intentionally targeted media or binary files. Set include_ignored=true only with a narrow path/pattern prefix or exact filename when inspecting project-ignored artifacts. Sensitive files (.env, keys, ssh configs) remain excluded. `path` may be workspace-relative or absolute and is reviewed by the desktop permission gate. Returns paths relative to the search root, with a 200-path default limit; pass sort="modified" to list recently changed files first. When a result provides `next_offset` and the omitted remainder is needed, continue with that exact value and preserve the same search arguments.',
   schema: Type.Object({
     pattern: Type.String({ description: "Glob pattern, e.g. '**/*.ts' or 'src/**/*.tsx'." }),
     path: Type.Optional(Type.String({ description: 'Search root. Defaults to the workspace.' })),
@@ -265,27 +277,79 @@ export type LocalGlobToolInput = Static<typeof LocalGlobToolDef.schema>;
  * `maxForegroundTimeoutSeconds` is the most a host runs one foreground command;
  * a value below the ordinary 300s replaces it in the text.
  */
+export interface PtcBashSdkDescriptions {
+  readonly timeoutMs: string;
+  readonly runInBackground?: string;
+}
+
+interface PtcBashSdkVariants {
+  readonly withAutoPromotion: PtcBashSdkDescriptions;
+  readonly withoutAutoPromotion: PtcBashSdkDescriptions;
+}
+
+const ptcBashSdkBySchema = new WeakMap<object, PtcBashSdkVariants>();
+
+/**
+ * Returns the `timeout_ms` (and optional `run_in_background`) parameter
+ * comments tailored for native `tools.bash` inside `run_code`, or `undefined`
+ * when `schema` is not a native Bash schema built here. `allowAutoPromotion`
+ * reflects whether this Turn's `run_code` can actually auto-promote foreground
+ * Bash (requires native `task_output` and host opt-in); when false, the
+ * comments state termination on expiry and omit auto-yield promises.
+ */
+export function readPtcBashSdkDescriptions(
+  schema: unknown,
+  options?: { readonly allowAutoPromotion?: boolean },
+): PtcBashSdkDescriptions | undefined {
+  const variants =
+    typeof schema === 'object' && schema !== null ? ptcBashSdkBySchema.get(schema) : undefined;
+  if (!variants) return undefined;
+  return options?.allowAutoPromotion === false
+    ? variants.withoutAutoPromotion
+    : variants.withAutoPromotion;
+}
+
 export function createBashToolSchema(
   background: boolean,
   autoBackground = background,
   backgroundTimeoutSeconds?: number,
   managedTimeoutSeconds = MAX_MANAGED_BASH_TIMEOUT_SECONDS,
   maxForegroundTimeoutSeconds = MAX_FOREGROUND_BASH_TIMEOUT_SECONDS,
+  ptcAutoBackground = autoBackground,
 ) {
   const base = Clone(LocalBashToolDef.schema);
   const schema = background ? base : Type.Omit(base, ['run_in_background']);
+  const foregroundLimitSeconds = Math.min(
+    maxForegroundTimeoutSeconds,
+    MAX_FOREGROUND_BASH_TIMEOUT_SECONDS,
+  );
   schema.properties.timeout_ms.description = bashTimeoutDescription(
     background,
     autoBackground,
     backgroundTimeoutSeconds,
     managedTimeoutSeconds,
-    Math.min(maxForegroundTimeoutSeconds, MAX_FOREGROUND_BASH_TIMEOUT_SECONDS),
+    foregroundLimitSeconds,
   );
   if (background && !autoBackground) {
     base.properties.run_in_background.description =
       'Start in the background and return a task id immediately.';
   }
+  ptcBashSdkBySchema.set(
+    schema,
+    ptcBashSdkVariants(
+      background,
+      autoBackground && ptcAutoBackground,
+      backgroundTimeoutSeconds,
+      managedTimeoutSeconds,
+    ),
+  );
   return schema;
+}
+
+function bashExplicitBackgroundDescription(backgroundTimeoutSeconds: number | undefined): string {
+  return backgroundTimeoutSeconds === undefined
+    ? `Explicit background: uses the specified timeout, at most ${bashTimeoutMs(MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS)} (24 hours), or a 1-hour runtime limit if omitted.`
+    : `Explicit background: default ${bashTimeoutMs(backgroundTimeoutSeconds)}; values above ${bashTimeoutMs(backgroundTimeoutSeconds)} are capped.`;
 }
 
 function bashTimeoutDescription(
@@ -296,11 +360,41 @@ function bashTimeoutDescription(
   foregroundLimitSeconds: number,
 ): string {
   const foreground = `Foreground: default ${bashTimeoutMs(DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS)}; values above ${bashTimeoutMs(foregroundLimitSeconds)} are capped.`;
-  const explicit =
-    backgroundTimeoutSeconds === undefined
-      ? `Explicit background: uses the specified timeout, at most ${bashTimeoutMs(MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS)} (24 hours), or a 1-hour runtime limit if omitted.`
-      : `Explicit background: default ${bashTimeoutMs(backgroundTimeoutSeconds)}; values above ${bashTimeoutMs(backgroundTimeoutSeconds)} are capped.`;
+  const explicit = bashExplicitBackgroundDescription(backgroundTimeoutSeconds);
   if (!background) return `Timeout in milliseconds. ${foreground}`;
   if (!autoBackground) return `Total command timeout in milliseconds. ${foreground} ${explicit}`;
   return `Total command timeout in milliseconds. Foreground with automatic backgrounding: default/max ${bashTimeoutMs(managedTimeoutSeconds)}, including foreground time. ${explicit}`;
 }
+
+function ptcBashSdkVariants(
+  background: boolean,
+  ptcAutoBackground: boolean,
+  backgroundTimeoutSeconds: number | undefined,
+  managedTimeoutSeconds: number,
+): PtcBashSdkVariants {
+  const foregroundNoAutoPromote = `omitting timeout_ms waits up to ${PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS}ms (or the host foreground limit / explicit run_code timeout_ms); an explicit timeout_ms runs up to ${PTC_MAX_WALL_CLOCK_MS}ms (or the host foreground limit) and terminates the command on expiry.`;
+  if (!background) {
+    const fgOnly: PtcBashSdkDescriptions = {
+      timeoutMs: `Foreground command timeout in milliseconds inside run_code: ${foregroundNoAutoPromote}`,
+    };
+    return { withAutoPromotion: fgOnly, withoutAutoPromotion: fgOnly };
+  }
+  const explicit = bashExplicitBackgroundDescription(backgroundTimeoutSeconds);
+  const withoutAutoPromotion: PtcBashSdkDescriptions = {
+    timeoutMs: `Command timeout in milliseconds. Foreground in run_code (no automatic backgrounding): ${foregroundNoAutoPromote} ${explicit}`,
+    runInBackground: 'Start in the background and return a task id immediately.',
+  };
+  if (!ptcAutoBackground) {
+    return { withAutoPromotion: withoutAutoPromotion, withoutAutoPromotion };
+  }
+  const withAutoPromotion: PtcBashSdkDescriptions = {
+    timeoutMs: `Command timeout in milliseconds. Foreground in run_code: <=${PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS}ms is a hard timeout (terminated on expiry); omitting timeout_ms waits up to ${PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS}ms (or the host foreground limit / explicit run_code timeout_ms), and >${PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS}ms sets the foreground wait window at which an unfinished command yields to a background task with a ${bashTimeoutMs(managedTimeoutSeconds)} total limit. ${explicit}`,
+    runInBackground: `Start in the background and return a task id immediately. Foreground commands in run_code (>${PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS}ms or omitted timeout_ms) may also yield a task id at their foreground wait window without restarting the process.`,
+  };
+  return { withAutoPromotion, withoutAutoPromotion };
+}
+
+ptcBashSdkBySchema.set(
+  LocalBashToolSchema,
+  ptcBashSdkVariants(true, true, undefined, MAX_MANAGED_BASH_TIMEOUT_SECONDS),
+);

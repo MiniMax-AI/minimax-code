@@ -47,6 +47,7 @@ export interface LocalSessionRecord {
   runLocation?: ResolvedLocalRunLocation;
   /** Effective product mode. Present on v3 branch sessions; omitted on roots. */
   appMode?: LocalAppMode;
+  interactionMode?: 'plan' | 'goal';
   status: LocalSessionStatus;
   errorMessage?: string;
   errorCode?: number;

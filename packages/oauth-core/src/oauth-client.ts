@@ -202,6 +202,7 @@ export class HttpOAuthClient implements OAuthClient {
   }
 
   async refreshToken(refreshToken: string): Promise<OAuthTokenGrant> {
+    // A caller may stop waiting, but aborting here can discard the only copy of a rotated RT.
     const body = await this.postForm(this.options.tokenEndpoint, {
       grant_type: 'refresh_token',
       refresh_token: refreshToken,

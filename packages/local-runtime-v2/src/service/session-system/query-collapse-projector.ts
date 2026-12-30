@@ -152,5 +152,10 @@ function terminalStatus(event: RuntimeEvent): RuntimeEventStatus | undefined {
 }
 
 function isForceExpansionReconciliation(kind: string): boolean {
-  return kind === 'output-recall' || kind === 'network-reconcile' || kind === 'safety-reconcile';
+  return (
+    kind === 'output-recall' ||
+    kind === 'network-reconcile' ||
+    kind === 'safety-reconcile' ||
+    kind === 'reply-reconcile'
+  );
 }

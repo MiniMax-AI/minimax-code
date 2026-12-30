@@ -2,19 +2,22 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   CURSOR_MARKER,
   Editor,
   Input,
   SelectList,
+  StdinBuffer,
   Text,
   TuiMainScreen,
   type Component,
   type TUI,
+  renderLatex,
   visibleWidth,
 } from '../../src/tui/engine/public.js';
+import { wordWrapLine } from '../../src/tui/engine/components/editor.js';
 import { TuiChatLayout, type TuiChatLayoutParts } from '../../src/tui/shell/chat-layout.js';
 import { VirtualTerminal } from '../pi-084-upstream/virtual-terminal.js';
 
@@ -1421,6 +1424,214 @@ describe('MCode Pi Engine local deltas', () => {
     };
     editor.submit();
     expect(submitted).toBe(pasted);
+  });
+
+  it('bounds single-grapheme narrow word wrap, 1-col differential repaint, deep LaTeX nesting, and oversized bracketed pastes (#613)', async () => {
+    expect(wordWrapLine('中', 1)).toEqual([{ text: '中', startIndex: 0, endIndex: 1 }]);
+    const familyEmoji = '👨‍👩‍👧‍👦';
+    expect(wordWrapLine(familyEmoji, 1)).toEqual([
+      { text: familyEmoji, startIndex: 0, endIndex: familyEmoji.length },
+    ]);
+    expect(wordWrapLine('a\tb', 2).map((chunk) => chunk.text)).toEqual(['a', '\t', 'b']);
+
+    // Regular-mode differential repaint in a 1-column terminal when typing wide CJK, ASCII, and Tab
+    const narrowTerminal = new RecordingVirtualTerminal(1, 10);
+    const narrowTui = new TuiMainScreen(narrowTerminal);
+    const narrowEditor = new Editor(narrowTui, {
+      borderColor: passthrough,
+      selectList: selectListTheme,
+    });
+    narrowTui.addChild(narrowEditor);
+    narrowTui.setFocus(narrowEditor);
+    narrowTui.start();
+    try {
+      narrowTui.renderNow();
+      await narrowTerminal.flush();
+      for (const ch of ['中', 'a', familyEmoji]) {
+        narrowEditor.handleInput(ch);
+        expect(narrowEditor.render(1).every((line) => visibleWidth(line) <= 1)).toBe(true);
+        narrowTui.renderNow();
+        await narrowTerminal.flush();
+      }
+      expect(narrowEditor.getText()).toBe(`中a${familyEmoji}`);
+    } finally {
+      narrowTui.stop();
+    }
+
+    // LaTeX depth bound across braces, environments, \boxed{...}, and chained unbraced commands
+    expect(renderLatex(`${'{'.repeat(16)}x${'}'.repeat(16)}`)).toBe('x');
+    expect(renderLatex(`${'{'.repeat(65)}x${'}'.repeat(65)}`)).toBeUndefined();
+    const deepEnv = `${'\\begin{aligned}'.repeat(65)}x = 1${'\\end{aligned}'.repeat(65)}`;
+    expect(renderLatex(deepEnv, { display: true })).toBeUndefined();
+    expect(renderLatex('\\boxed{\\boxed{x}}')).toBe('[[x]]');
+    expect(renderLatex(`${'\\boxed{'.repeat(65)}x${'}'.repeat(65)}`)).toBeUndefined();
+    expect(renderLatex(`${'\\not'.repeat(66)}=`)).toBeUndefined();
+
+    const exactCapPayload = 'x'.repeat(1_048_576);
+
+    vi.useFakeTimers();
+    try {
+      const stdinBuffer = new StdinBuffer({ timeout: 50, pasteTimeout: 5_000 });
+      const pastes: string[] = [];
+      const sequences: string[] = [];
+      stdinBuffer.on('paste', (content: string) => pastes.push(content));
+      stdinBuffer.on('data', (seq: string) => sequences.push(seq));
+
+      // 1) Exact 1 MiB payload whose ESC[201~ end marker splits across chunks, and pastes containing truncated OSC logs, survive intact
+      stdinBuffer.process(`\x1b[200~${exactCapPayload}\x1b[201`);
+      stdinBuffer.process('~');
+      expect(pastes).toHaveLength(1);
+      expect(pastes[0]?.length).toBe(1_048_576);
+      pastes.length = 0;
+
+      stdinBuffer.process('\x1b[200~\x1b]0;truncated-osc-title\x1b[201~ok');
+      expect(pastes).toEqual(['\x1b]0;truncated-osc-title']);
+      expect(sequences.join('')).toBe('ok');
+      pastes.length = 0;
+      sequences.length = 0;
+
+      // 2) Multi-chunk oversized paste over slow SSH (800ms > 50ms sequence timeout) keeps draining without leaking CR
+      stdinBuffer.process(`\x1b[200~${'a'.repeat(1_048_577)}`);
+      vi.advanceTimersByTime(800);
+      stdinBuffer.process('leaked-tail\r\n\x1b');
+      vi.advanceTimersByTime(800);
+      stdinBuffer.process('[201~ok');
+      expect(pastes).toEqual([]);
+      expect(sequences.join('')).toBe('ok');
+
+      // 3) Oversized paste stalling past pasteTimeout (6s > 5s) still drains late CR tail chunks without submitting
+      sequences.length = 0;
+      stdinBuffer.process(`\x1b[200~${'a'.repeat(1_048_577)}`);
+      vi.advanceTimersByTime(6_000);
+      stdinBuffer.process('late-tail-part1\r\n');
+      stdinBuffer.process('late-tail-part2\r\x1b[201~ok');
+      expect(pastes).toEqual([]);
+      expect(sequences.join('')).toBe('ok');
+
+      // 4) In-flight pastes carrying tmux CSI-u Ctrl+C chunks stay inside the paste without leaking tail CR
+      sequences.length = 0;
+      pastes.length = 0;
+      stdinBuffer.process('\x1b[200~log-');
+      stdinBuffer.process('\x1b[99;5u');
+      stdinBuffer.process('-tail\r\x1b[201~');
+      expect(pastes).toEqual(['log-\x1b[99;5u-tail\r']);
+      expect(sequences).toEqual([]);
+      pastes.length = 0;
+
+      // Once an unclosed paste times out into resync mode, Ctrl+C (raw, modifyOtherKeys, split/coalesced Kitty)
+      // recovers input and strips key-repeat events so holding Ctrl+C once never double-triggers exit.
+      stdinBuffer.process('\x1b[200~short-unclosed');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x03');
+      expect(sequences).toEqual(['\x03']);
+      sequences.length = 0;
+
+      stdinBuffer.process('\x1b[200~short-mok');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b[27;5;99~');
+      expect(sequences).toEqual(['\x1b[27;5;99~']);
+      sequences.length = 0;
+
+      stdinBuffer.process('\x1b[200~multi-layout-kitty-ctrl-c');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b[1089::99;133:1u\x1b[1089::99;133:3u');
+      expect(sequences).toEqual(['\x1b[1089::99;133:1u', '\x1b[1089::99;133:3u']);
+      sequences.length = 0;
+
+      stdinBuffer.process('\x1b[200~repeat-kitty-ctrl-c');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u\x1b[99;5:3u');
+      expect(sequences).toEqual(['\x1b[99;5u', '\x1b[99;5:3u']);
+      sequences.length = 0;
+
+      // Separate stdin chunks for press, auto-repeats, and release also suppress the auto-repeat frames
+      stdinBuffer.process('\x1b[200~separate-repeat-kitty-ctrl-c');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b[99;5u');
+      stdinBuffer.process('\x1b[99;5:2u');
+      stdinBuffer.process('\x1b[99;5:2u');
+      stdinBuffer.process('\x1b[99;5:3u');
+      expect(sequences).toEqual(['\x1b[99;5u', '\x1b[99;5:3u']);
+      sequences.length = 0;
+
+      stdinBuffer.process('\x1b[200~split-kitty-ctrl-c');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b[99;');
+      stdinBuffer.process('5u');
+      expect(sequences).toEqual(['\x1b[99;5u']);
+      sequences.length = 0;
+
+      // Timed-out drain: split end marker starting with standalone 1-byte ESC, 200ms pause, then `[201~ok`
+      // must NOT emit Escape or leak `[201~`; and WezTerm coalesced Escape press+release recovers cleanly.
+      stdinBuffer.process('\x1b[200~short-idle-split-end');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b');
+      vi.advanceTimersByTime(200);
+      expect(sequences).toEqual([]);
+      stdinBuffer.process('[201~ok');
+      expect(pastes).toEqual([]);
+      expect(sequences.join('')).toBe('ok');
+      sequences.length = 0;
+
+      stdinBuffer.process('\x1b[200~wezterm-timed-out');
+      vi.advanceTimersByTime(5_010);
+      stdinBuffer.process('\x1b\x1b[27;1:3u');
+      stdinBuffer.process('after');
+      expect(sequences).toEqual(['\x1b', '\x1b[27;1:3u', 'a', 'f', 't', 'e', 'r']);
+
+      sequences.length = 0;
+      stdinBuffer.process('\x1b[200~abandoned-short');
+      stdinBuffer.process('\x1b[200~restarted-clean\x1b[201~');
+      expect(pastes).toEqual(['restarted-clean']);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Direct chunked Input.handleInput: preserves exact 1 MiB with split end marker, drains oversized tail chunks, and restarts cleanly on fresh ESC[200~
+    const input = new Input();
+    let inputSubmitted = false;
+    input.onSubmit = () => {
+      inputSubmitted = true;
+    };
+    input.handleInput(`\x1b[200~${exactCapPayload}\x1b[201`);
+    input.handleInput('~');
+    expect(input.getValue().length).toBe(1_048_576);
+    input.setValue('');
+    input.handleInput(`\x1b[200~${'b'.repeat(1_048_577)}`);
+    input.handleInput('leaked-tail\r');
+    expect(input.getValue()).toBe('');
+    expect(inputSubmitted).toBe(false);
+    input.handleInput('\x1b[201~ready');
+    expect(input.getValue()).toBe('ready');
+    input.setValue('');
+    input.handleInput('\x1b[200~stale-partial');
+    input.handleInput('\x1b[200~fresh-input\x1b[201~');
+    expect(input.getValue()).toBe('fresh-input');
+
+    // Direct chunked Editor.handleInput: preserves exact 1 MiB with split end marker, drains oversized tail chunks, and restarts cleanly on fresh ESC[200~
+    const tui = {
+      terminal: { rows: 24 },
+      requestRender: () => undefined,
+    } as TUI;
+    const editor = new Editor(tui, { borderColor: passthrough, selectList: selectListTheme });
+    let editorSubmitted = false;
+    editor.onSubmit = () => {
+      editorSubmitted = true;
+    };
+    editor.handleInput(`\x1b[200~${exactCapPayload}\x1b[201`);
+    editor.handleInput('~');
+    expect(editor.getExpandedText().length).toBe(1_048_576);
+    editor.setText('');
+    editor.handleInput(`\x1b[200~${'c'.repeat(1_048_577)}`);
+    editor.handleInput('leaked-tail\r');
+    expect(editor.getText()).toBe('');
+    expect(editorSubmitted).toBe(false);
+    editor.handleInput('\x1b[201~typed');
+    expect(editor.getText()).toBe('typed');
+    editor.setText('');
+    editor.handleInput('\x1b[200~stale-partial');
+    editor.handleInput('\x1b[200~fresh-editor\x1b[201~');
+    expect(editor.getText()).toBe('fresh-editor');
   });
 });
 

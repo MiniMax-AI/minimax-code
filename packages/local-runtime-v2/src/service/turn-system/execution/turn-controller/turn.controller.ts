@@ -3,7 +3,6 @@ import { waitForRelease } from './wait-for-release.js';
 import type { SteeringDiscardCause, TurnControllerOptions } from './contracts.js';
 import {
   isHandedBackOnClose,
-  isPreemptingUserSteering,
   isUserSteeringProducer,
   noteAbortInitiator,
   type AcceptedCompactionLease,
@@ -60,6 +59,7 @@ interface ActiveTurnEntry {
    */
   reopenedAfterClose?: true;
   abortReason?: string;
+  abortedAtMs?: number;
   renewalTask?: Promise<void>;
 }
 
@@ -85,7 +85,7 @@ function scopedTurnControl(
     drainSteering: () => drainSteering(entries, lease),
     steeringSignal: () => matchingEntry(entries, lease)?.steeringWake.signal,
     hasPendingUserSteering: () => holdsUserSteering(matchingEntry(entries, lease)),
-    hasPreemptingUserSteering: () => holdsPreemptingUserSteering(matchingEntry(entries, lease)),
+    peekLatestSteering: () => matchingEntry(entries, lease)?.steering.at(-1),
     ackSteering: (messages) => ackSteering(entries, lease, messages),
     restoreSteering: (messages) => restoreSteering(entries, lease, messages, discardSteering),
     tryBeginClose: (closeOptions) => tryBeginClose(entries, lease, discardSteering, closeOptions),
@@ -110,6 +110,7 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
   const entries = new Map<string, ActiveTurnEntry>();
   const forceReleased = new ForceReleasedTurns();
   const publishWait = options.onBackgroundTaskWaitChanged;
+  const nowMs = options.nowMs ?? Date.now;
   const abortTimeoutMs = positiveInteger(options.abortTimeoutMs, DEFAULT_ABORT_TIMEOUT_MS);
   const renewalIntervalMs = positiveInteger(options.renewalIntervalMs, DEFAULT_RENEWAL_INTERVAL_MS);
   let closed = false;
@@ -190,7 +191,9 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
     publishActiveTurnCount(options, entries.size);
     clearBackgroundTaskWaitOnAbort(entry, abortController.signal, publishWait);
     const cancellationReason = options.onRegister?.(input.sessionId, input.turnId);
-    if (cancellationReason !== undefined) abortEntry(entry, cancellationReason, discardSteering);
+    if (cancellationReason !== undefined) {
+      abortEntry(entry, cancellationReason, { onDiscarded: discardSteering, nowMs });
+    }
     return turn;
   }
 
@@ -201,10 +204,10 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
         leaseId: entry.turn.leaseId,
       });
       if (entries.get(entry.turn.sessionId) !== entry || entry.phase !== 'running') return;
-      if (!renewed) abortEntry(entry, 'lease-lost', discardSteering);
+      if (!renewed) abortEntry(entry, 'lease-lost', { onDiscarded: discardSteering, nowMs });
     } catch {
       if (entries.get(entry.turn.sessionId) === entry && entry.phase === 'running') {
-        abortEntry(entry, 'lease-renewal-failed', discardSteering);
+        abortEntry(entry, 'lease-renewal-failed', { onDiscarded: discardSteering, nowMs });
       }
     } finally {
       entry.renewalTask = undefined;
@@ -234,6 +237,10 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
         },
       };
     },
+    counts: () => ({
+      activeTurnCount: entries.size,
+      pendingAdmissionCount,
+    }),
     beginDrain,
     tryBeginDrainIfIdle: () => {
       if (entries.size > 0 || pendingAdmissionCount > 0) {
@@ -253,13 +260,16 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
       watchRelease(entry, onReleased);
       if (entry.phase === 'closing') {
         entry.closeAbortRequested = true;
+        noteStopAccepted(entry, nowMs);
         await onAccepted?.();
         const released = await waitForRelease(entry.released, abortTimeoutMs);
         return released
           ? { status: 'released', turnId: entry.turn.turnId }
           : { status: 'abort-timeout', turnId: entry.turn.turnId };
       }
-      if (!entry.turn.signal.aborted) abortEntry(entry, reason, discardSteering, initiator);
+      if (!entry.turn.signal.aborted) {
+        abortEntry(entry, reason, { onDiscarded: discardSteering, nowMs, initiator });
+      }
       await onAccepted?.();
       const released = await waitForRelease(entry.released, abortTimeoutMs);
       return released
@@ -283,6 +293,11 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
     },
     isForceReleased: (sessionId, turnId) => forceReleased.has(sessionId, turnId),
     activeTurnId: (sessionId) => entries.get(sessionId)?.turn.turnId,
+    whenReleased: (sessionId, listener) => {
+      const entry = entries.get(sessionId);
+      if (entry) watchRelease(entry, listener);
+      else listener();
+    },
     activeTurnProvenance: (sessionId) => entries.get(sessionId)?.provenance,
     close: () => {
       if (closePromise) return closePromise;
@@ -291,7 +306,7 @@ export function createTurnController(options: TurnControllerOptions): TurnContro
       const shutdownAborts = active.filter((entry) => !entry.turn.signal.aborted);
       logRuntimeShutdown(options, active, shutdownAborts);
       for (const entry of shutdownAborts) {
-        abortEntry(entry, 'runtime-shutdown', discardSteering);
+        abortEntry(entry, 'runtime-shutdown', { onDiscarded: discardSteering, nowMs });
       }
       closePromise = drainActiveTurns(active, abortTimeoutMs);
       return closePromise;
@@ -541,10 +556,6 @@ function holdsUserSteering(entry: ActiveTurnEntry | undefined): boolean {
   return entry?.steering.some((message) => isUserSteeringProducer(message.producerId)) ?? false;
 }
 
-function holdsPreemptingUserSteering(entry: ActiveTurnEntry | undefined): boolean {
-  return entry?.steering.some(isPreemptingUserSteering) ?? false;
-}
-
 function drainSteering(
   entries: ReadonlyMap<string, ActiveTurnEntry>,
   lease: AcceptedTurnLease,
@@ -712,19 +723,28 @@ function matchingEntry(
     : undefined;
 }
 
+function noteStopAccepted(entry: ActiveTurnEntry, nowMs: () => number): void {
+  entry.abortedAtMs ??= nowMs();
+  (entry.turn as { abortedAtMs?: number }).abortedAtMs = entry.abortedAtMs;
+}
+
 function abortEntry(
   entry: ActiveTurnEntry,
   reason: string,
-  onDiscarded: SteeringDiscard,
-  initiator?: string,
+  options: {
+    readonly onDiscarded: SteeringDiscard;
+    readonly nowMs: () => number;
+    readonly initiator?: string | undefined;
+  },
 ): void {
   clearInterval(entry.renewalTimer);
+  noteStopAccepted(entry, options.nowMs);
   entry.phase = 'aborted';
   entry.abortReason = reason;
-  onDiscarded(entry, entry.steering.slice(), 'abort');
+  options.onDiscarded(entry, entry.steering.slice(), 'abort');
   clearControl(entry, true);
   // Noted before the signal fires: whoever reads the reason can read the initiator too.
-  if (initiator) noteAbortInitiator(entry.turn.signal, initiator);
+  if (options.initiator) noteAbortInitiator(entry.turn.signal, options.initiator);
   entry.abortController.abort(reason);
 }
 

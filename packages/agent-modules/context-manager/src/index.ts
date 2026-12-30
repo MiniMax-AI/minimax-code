@@ -6,6 +6,7 @@ export {
   resolveCompactionTokenBudget,
   resolveConfiguredCompactionTrigger,
   resolveSegmentCompactionBudget,
+  resolveSegmentRebuildShares,
   type SegmentCompactionTokenBudget,
   type SegmentForegroundBudget,
   type SegmentRebuildShares,
@@ -31,9 +32,13 @@ export {
   type VisualPricingModel,
 } from './visual-token-pricing.js';
 export {
+  escapeSkillCatalogName,
+  escapeSkillCatalogText,
+  isProtectedSkillEntry,
   measureSkillCatalogDescriptionTokens,
   normalizeSkillCatalogDescription,
   normalizeSkillUsageKey,
+  PROTECTED_SKILL_NAMES,
   renderLocalSkillsCatalogResult,
   resolveSkillCatalogBudgetTokens,
   SKILL_NAME_ONLY_NOTICE,

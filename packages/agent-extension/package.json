@@ -10,6 +10,10 @@
       "types": "./src/index.ts",
       "import": "./dist/index.js"
     },
+    "./miniapp-diagnostics": {
+      "types": "./src/miniapp-diagnostics.ts",
+      "import": "./dist/miniapp-diagnostics.js"
+    },
     "./output-limit-recovery": {
       "types": "./src/output-limit-recovery.ts",
       "import": "./dist/output-limit-recovery.js"
@@ -21,10 +25,6 @@
     "./tool-output-budget": {
       "types": "./src/tool-output-budget.ts",
       "import": "./dist/tool-output-budget.js"
-    },
-    "./miniapp-diagnostics": {
-      "types": "./src/miniapp-diagnostics.ts",
-      "import": "./dist/miniapp-diagnostics.js"
     }
   },
   "dependencies": {

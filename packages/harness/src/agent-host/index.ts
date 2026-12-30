@@ -288,6 +288,8 @@ export {
 } from './execution/user-input-control.js';
 export { coordinatorSteeringOptions } from './execution/turn-state-layer/turn-state.js';
 export { STORE_HINT } from './execution/ptc/run-code-description.js';
+// The exact words a top-level call of a run_code child reads; integration tests assert them.
+export { ptcHiddenToolRefusalText } from './assembly/local-turn-tool-ptc/ptc-unavailable-tools.js';
 
 export {
   PtcSessionStore,

@@ -2,6 +2,7 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import type { McpAuthRequiredListener, McpRequestAuthorizer } from '../auth.js';
 import type { TransportConfig } from '../types.js';
 import { createHttpTransport } from './http.js';
+import { limitMcpResults } from './message-limits.js';
 import type { StandaloneSseOriginLimiter } from './standalone-sse-limiter.js';
 import { createStdioTransport } from './stdio.js';
 
@@ -22,15 +23,17 @@ export function createTransport(
 ): Transport {
   switch (config.type) {
     case 'stdio':
-      return createStdioTransport(config, { env: options?.env });
+      return limitMcpResults(createStdioTransport(config, { env: options?.env }));
     case 'http':
     case 'sse':
-      return createHttpTransport(config, {
-        headers: options?.headers,
-        fetchImpl: options?.fetchImpl,
-        authorizer: options?.authorizer,
-        onAuthRequired: options?.onAuthRequired,
-        standaloneSseLimiter: options?.standaloneSseLimiter,
-      });
+      return limitMcpResults(
+        createHttpTransport(config, {
+          headers: options?.headers,
+          fetchImpl: options?.fetchImpl,
+          authorizer: options?.authorizer,
+          onAuthRequired: options?.onAuthRequired,
+          standaloneSseLimiter: options?.standaloneSseLimiter,
+        }),
+      );
   }
 }

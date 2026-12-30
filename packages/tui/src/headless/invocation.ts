@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
 
 import type { TuiAttachment } from '../application/invocation.js';
+import { resolveTuiRuntimeConfigPath } from './config.js';
 import { assertValidOutputSchema } from './contract.js';
 import { prepareDiagnosticsDirectory } from './diagnostics.js';
 import {
@@ -183,7 +184,7 @@ export async function resolveTuiExecInvocation(
   const configPath =
     options.config === undefined
       ? undefined
-      : await resolveFile(options.config, workspaceDir, '--config');
+      : await resolveTuiRuntimeConfigPath(options.config, workspaceDir);
   const outputSchema =
     options.outputSchema === undefined
       ? undefined
@@ -259,7 +260,7 @@ async function resolveTuiExecReviewInvocation(
   const configPath =
     options.config === undefined
       ? undefined
-      : await resolveFile(options.config, workspaceDir, '--config');
+      : await resolveTuiRuntimeConfigPath(options.config, workspaceDir);
   const outputLastMessagePath =
     options.outputLastMessage === undefined
       ? undefined

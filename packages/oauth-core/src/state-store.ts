@@ -33,6 +33,8 @@ export interface AuthState {
   region?: AuthRegion;
   expiresAtMs?: number;
   generation: number;
+  /** Account reported concurrent rotation. The matching generation must not refresh again. */
+  rotationConflictGeneration?: number;
   /** Non-secret fence: this generation's predecessor must never be refreshed again. */
   refresh?: { id: string; owner?: RefreshOwner };
   authorization?: {
@@ -91,6 +93,9 @@ function parseState(value: unknown): AuthState {
       (typeof state.expiresAtMs === 'number' && Number.isFinite(state.expiresAtMs))) &&
     Number.isSafeInteger(state.generation) &&
     (state.generation as number) >= 0 &&
+    (state.rotationConflictGeneration === undefined ||
+      (Number.isSafeInteger(state.rotationConflictGeneration) &&
+        (state.rotationConflictGeneration as number) >= 0)) &&
     (state.authorization === undefined || isAuthorizationLease(state.authorization)) &&
     (state.refresh === undefined || isRefreshTransaction(state.refresh));
   if (!valid) throw new TypeError('Invalid OAuth state.');

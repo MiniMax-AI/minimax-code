@@ -1,6 +1,6 @@
 import type { MiniAppLifecycle } from '@mavis/agent-extension';
 
-import type { MiniAppSupervisor } from '../../service/miniapp/index.js';
+import type { MiniAppMemoryCoordinator, MiniAppSupervisor } from '../../service/miniapp/index.js';
 import type {
   MiniAppPluginControl,
   PluginServiceLogger,
@@ -17,10 +17,12 @@ export function createHostSessionMiniAppLifecycle(input: {
   readonly supervisor: Pick<MiniAppSupervisor, 'inspect'> | undefined;
   readonly sessions: SessionWorkspaceRepository;
   readonly surface: MiniAppPresenter | undefined;
+  readonly memory?: Pick<MiniAppMemoryCoordinator, 'view'>;
   readonly logger: Pick<PluginServiceLogger, 'error'>;
 }): MiniAppLifecycle | undefined {
   return createSessionMiniAppLifecycle(input.plugins, input.supervisor, input.sessions, {
     ...(input.surface ? { surface: input.surface } : {}),
+    ...(input.memory ? { memory: input.memory } : {}),
     diagnostics: {
       record: (diagnostic) =>
         input.logger.error({ ...diagnostic }, 'Mini App action failed internally'),

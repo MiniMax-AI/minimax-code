@@ -609,7 +609,7 @@ describe("TuiCommandFlow", () => {
       featureFlow: createFeatureFlowMock() as never,
       feedbackFlow: {} as never,
       updateFlow: {} as never,
-      goalFlow: { execute: executeGoal },
+      goalFlow: { execute: executeGoal, canResumeForRetry: () => false },
       interactionFlow: {
         handleCommand: vi.fn(async () => false),
         hasPending: vi.fn(() => false),

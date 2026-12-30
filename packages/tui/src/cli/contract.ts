@@ -55,7 +55,7 @@ export interface InteractiveCliContractOptions {
   readonly exposeManagedBackendLane?: boolean;
   /** False in a package without the advisor (`beta.advisor`): `--advisor` is not registered. */
   readonly exposeAdvisor?: boolean;
-  /** Registered in packages that expose the Bunny CLI shortcut (internal builds). */
+  /** Registers the Bunny CLI shortcut; every distribution ships the Bunny Agent. */
   readonly exposeBunny?: boolean;
 }
 
@@ -271,6 +271,20 @@ export function applyExecReviewCliContract(command: Command): Command {
     );
   applyProfileCliOption(configured);
   return applySystemPromptCliOptions(configured).allowExcessArguments(false).showHelpAfterError();
+}
+
+export interface RawTuiAcpOptions extends RawSystemPromptOptions {
+  readonly config?: string;
+  readonly ptc?: boolean;
+}
+
+export function applyAcpCliContract(command: Command): Command {
+  const configured = command.addOption(
+    new Option('--config <path>', 'use an explicit Runtime config file for this process'),
+  );
+  applyPtcCliOptions(configured);
+  applyProfileCliOption(configured);
+  return applySystemPromptCliOptions(configured).allowExcessArguments(false);
 }
 
 export function applyPtcCliOptions(command: Command): Command {

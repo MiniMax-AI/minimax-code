@@ -1,4 +1,7 @@
-import { isTurnLifecycleMessageKind } from '@mavis/shared/turn-message-kind';
+import {
+  isAbandonedStreamClosingMessage,
+  isTurnLifecycleMessageKind,
+} from '@mavis/shared/turn-message-kind';
 
 import type { TuiMessage } from '../runtime/stream-events.js';
 import type { TuiTurnResponseUsage, TuiTurnRunUsage } from './turn-run-outcome.js';
@@ -33,7 +36,8 @@ export function responseUsageFromMessage(
   if (
     message.role !== 'assistant' ||
     (message.turnId !== undefined && message.turnId !== turnId) ||
-    isTurnLifecycleMessageKind(message.kind)
+    isTurnLifecycleMessageKind(message.kind) ||
+    isAbandonedStreamClosingMessage(message)
   )
     return undefined;
   const usage = Object.fromEntries(

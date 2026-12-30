@@ -1,6 +1,10 @@
 import { logger } from '@mavis/shared/local-runtime-logging';
 
 import { checkConsolidationWindow } from './consolidation-window.js';
+import {
+  isUnrecoverableMemoryModelConfigError,
+  MemoryModelConfigCircuitBreaker,
+} from '../model-call/model-config-guard.js';
 import type { MemoryDiagnosticRecorder } from '../contracts/diagnostics.js';
 import type {
   CaptureAttemptRow,
@@ -43,6 +47,8 @@ export interface MemoryReconcilerDeps {
   readonly config: () => MemoryV2Config;
   /** 注入时钟(§5.17 的 nowMs)。与其余服务保持一致,不在协调循环里直接读挂钟。 */
   readonly nowMs: () => number;
+  /** 可选：读取当前模型/供应商配置指纹，配置变化时自动解除配置熔断。 */
+  readonly modelConfigFingerprint?: (kind: 'capture' | 'consolidation') => string;
   /** 正式版上线的一次性处理（rollout.ts）：每轮读取配置之前执行，可能改写本轮配置。 */
   readonly rollout?: { beforeRound(): Promise<void> };
 }
@@ -97,9 +103,16 @@ export class MemoryReconciler implements Reconciler {
   private readonly consolidationFailures = new Map<ScopeKey, number>();
   /** 模型限流后的下一次可运行时刻；到期本身不产生唤醒（§10）。 */
   private modelBlockedUntilMs = 0;
+  /** 不可恢复的模型/供应商配置错误（如缺 base_url）熔断器，配置变更或显式重置后恢复。 */
+  private readonly configCircuitBreaker = new MemoryModelConfigCircuitBreaker();
 
   constructor(deps: MemoryReconcilerDeps) {
     this.deps = deps;
+  }
+
+  /** 显式重置模型配置熔断状态。 */
+  resetModelCircuitBreaker(): void {
+    this.configCircuitBreaker.reset();
   }
 
   /** ready() 只开放准入：不扫描、不建定时器，唤醒只来自 kick（§5.10）。 */
@@ -235,13 +248,21 @@ export class MemoryReconciler implements Reconciler {
     // Step 3/4: 按阶段实际通道检查额度；后续每项新任务再次准入，在途任务继续完成。
     // 任务唤醒同时推进旧记忆迁移；引导刚选择迁移时的专用唤醒只迁移，不扫描历史会话。
     const capturedScopeKeys = new Set<ScopeKey>();
-    if ((boundary || legacyMigration) && (await this.modelTasksAllowed('capture', config))) {
-      await this.captureCandidates(config, boundary, capturedScopeKeys);
+    if (boundary || legacyMigration) {
+      const captureFingerprint = this.modelConfigFingerprint('capture', config);
+      if (await this.modelTasksAllowed('capture', config, captureFingerprint)) {
+        await this.captureCandidates(config, boundary, capturedScopeKeys, captureFingerprint);
+      }
     }
 
     // Step 5: 整理独立准入，允许 capture 与 consolidation 使用不同通道。
+    // 空选集清理（例如遗忘最后一个来源）不调用模型，配置熔断时仍需清除旧摘要，但不绕过时间窗等调度限制。
     if (await this.modelTasksAllowed('consolidation', config)) {
       await this.consolidateScopes(work, capturedScopeKeys);
+    } else if (
+      this.configCircuitBreaker.isTripped(this.modelConfigFingerprint('consolidation', config))
+    ) {
+      await this.clearEmptyScopes(work, capturedScopeKeys);
     }
 
     await this.deps.governance.applyRetention({
@@ -254,13 +275,28 @@ export class MemoryReconciler implements Reconciler {
     // Step 8 由 runLoop 检查执行期间收到的新 wake。
   }
 
+  private modelConfigFingerprint(
+    kind: 'capture' | 'consolidation',
+    config: MemoryV2Config,
+  ): string {
+    if (this.deps.modelConfigFingerprint) return this.deps.modelConfigFingerprint(kind);
+    return config.consolidationModel ?? config.captureModel ?? '';
+  }
+
   private async modelTasksAllowed(
     kind: 'capture' | 'consolidation',
     config: MemoryV2Config,
+    precomputedFingerprint?: string,
   ): Promise<boolean> {
     if (!this.modelSchedulingAllowed(kind, config)) return false;
+    const fingerprint = precomputedFingerprint ?? this.modelConfigFingerprint(kind, config);
+    if (this.configCircuitBreaker.isTripped(fingerprint)) {
+      this.event('model.skipped', { kind, reason: 'model-config-invalid' });
+      return false;
+    }
     try {
       const quota = await this.deps.model.readQuota(kind);
+      this.configCircuitBreaker.recordSuccess(fingerprint);
       const allowed =
         quota.status !== 'available' ||
         ![quota.fiveHour, quota.weekly].some(
@@ -277,7 +313,8 @@ export class MemoryReconciler implements Reconciler {
         this.event('model.skipped', { kind, reason: 'subscription-quota-low' });
         return false;
       }
-    } catch {
+    } catch (error) {
+      if (this.tripOnConfigError(kind, fingerprint, error)) return false;
       this.event('model.quota', { kind, reason: 'quota-unavailable', allowed: true });
     }
     return true;
@@ -467,9 +504,14 @@ export class MemoryReconciler implements Reconciler {
     return captures;
   }
 
-  private async *candidates(config: MemoryV2Config, boundary: PendingCaptureBoundary) {
+  private async *candidates(
+    config: MemoryV2Config,
+    boundary: PendingCaptureBoundary,
+    shouldStop?: () => boolean,
+  ) {
     let cursor: string | undefined;
     do {
+      if (shouldStop?.()) break;
       const page = await this.deps.source.listCaptureCandidates({
         createdBeforeMs: boundary.createdBeforeMs,
         excludeSessionIds: [...boundary.excludeSessionIds],
@@ -498,7 +540,9 @@ export class MemoryReconciler implements Reconciler {
     stats.pending = legacy.length;
     for (const candidate of legacy) yield { kind: 'legacy', candidate };
     if (boundary) {
-      for await (const candidate of this.candidates(config, boundary)) {
+      for await (const candidate of this.candidates(config, boundary, () =>
+        this.captureLoopBlocked(config),
+      )) {
         yield { kind: 'session', candidate };
       }
     }
@@ -508,6 +552,7 @@ export class MemoryReconciler implements Reconciler {
     config: MemoryV2Config,
     boundary: PendingCaptureBoundary | undefined,
     capturedScopeKeys: Set<ScopeKey>,
+    roundFingerprint: string,
   ): Promise<void> {
     const round: GenerationRound = {
       attempts: await this.loadAttempts(),
@@ -519,13 +564,13 @@ export class MemoryReconciler implements Reconciler {
     const seen = new Set<string>();
     const inFlight = new Map<string, Promise<void>>();
     let modelCaptures = 0;
-    const runWork = async (item: GenerationWork): Promise<void> => {
-      if (await this.runGenerationWork(item, round)) modelCaptures += 1;
+    const runWork = async (item: GenerationWork, fingerprint: string): Promise<void> => {
+      if (await this.runGenerationWork(item, round, fingerprint)) modelCaptures += 1;
       inFlight.delete(item.candidate.sessionId);
     };
     try {
       while (modelCaptures < config.maxCaptureSessionsPerWake) {
-        if (this.deps.nowMs() < this.modelBlockedUntilMs) break;
+        if (this.captureLoopBlocked(round.config)) break;
         // 在途任务先占一个模型额度；无模型的返回释放额度后再继续领取。
         if (
           inFlight.size >= config.maxCaptureConcurrency ||
@@ -540,8 +585,9 @@ export class MemoryReconciler implements Reconciler {
         if (seen.has(item.candidate.sessionId)) continue;
         seen.add(item.candidate.sessionId);
         if (await this.skipBackedOff(item, round)) continue;
-        if (!(await this.captureDispatchAllowed())) break;
-        inFlight.set(item.candidate.sessionId, runWork(item));
+        const dispatchFingerprint = await this.captureDispatchAllowed(roundFingerprint);
+        if (dispatchFingerprint === undefined) break;
+        inFlight.set(item.candidate.sessionId, runWork(item, dispatchFingerprint));
       }
     } finally {
       // 候选分页或单个任务失败时，也必须等待已启动的全部任务结束。
@@ -559,13 +605,26 @@ export class MemoryReconciler implements Reconciler {
     });
   }
 
+  private captureLoopBlocked(config: MemoryV2Config): boolean {
+    return (
+      this.deps.nowMs() < this.modelBlockedUntilMs ||
+      (this.configCircuitBreaker.hasTrippedState() &&
+        this.configCircuitBreaker.isTripped(this.modelConfigFingerprint('capture', config)))
+    );
+  }
+
   /** 执行一项生成工作，返回是否消耗了本轮模型额度；抛错按存储故障记一次失败。 */
-  private async runGenerationWork(item: GenerationWork, round: GenerationRound): Promise<boolean> {
+  private async runGenerationWork(
+    item: GenerationWork,
+    round: GenerationRound,
+    fingerprint: string,
+  ): Promise<boolean> {
     try {
       return item.kind === 'legacy'
         ? await this.migrateCandidate(item.candidate, round)
         : await this.captureCandidate(item.candidate, round.config, round.capturedScopeKeys);
     } catch (error) {
+      if (this.tripOnConfigError('capture', fingerprint, error)) return true;
       this.reportFailure(error);
       await this.recordFailure(item.candidate, 'store-unavailable', round.config);
       return true;
@@ -593,14 +652,21 @@ export class MemoryReconciler implements Reconciler {
   }
 
   /** Recheck synchronously at dispatch after quota I/O and queued continuations. */
-  private async captureDispatchAllowed(): Promise<boolean> {
+  private async captureDispatchAllowed(cachedFingerprint?: string): Promise<string | undefined> {
     const config = this.deps.config();
     // 写入开关在本轮开始后被关闭时，不再领取新的抽取或迁移任务。
-    return (
-      config.writeEnabled &&
-      (await this.modelTasksAllowed('capture', config)) &&
-      this.modelSchedulingAllowed('capture', config)
-    );
+    if (!config.writeEnabled) return undefined;
+    const fingerprint =
+      cachedFingerprint !== undefined && !this.configCircuitBreaker.hasTrippedState()
+        ? cachedFingerprint
+        : this.modelConfigFingerprint('capture', config);
+    if (
+      !(await this.modelTasksAllowed('capture', config, fingerprint)) ||
+      !this.modelSchedulingAllowed('capture', config)
+    ) {
+      return undefined;
+    }
+    return fingerprint;
   }
 
   /**
@@ -744,6 +810,33 @@ export class MemoryReconciler implements Reconciler {
     }
   }
 
+  private async clearEmptyScopes(
+    work: ReconciliationWorkResult,
+    capturedScopeKeys: ReadonlySet<ScopeKey>,
+  ): Promise<void> {
+    const governanceScopes = new Set(work.scopesNeedingGovernance);
+    const scopes = new Set([...work.activeScopes, ...governanceScopes, ...capturedScopeKeys]);
+    for (const scopeKey of scopes) {
+      try {
+        const scope = await this.deps.repository.getScope(scopeKey);
+        if (!scope || scope.consolidatedDigest === undefined) continue;
+        const sessions = await this.deps.repository.selectCurrentSessions({
+          scopeKey,
+          createdAfterMs: scope.resetAtMs,
+          maxSessions: 1,
+        });
+        if (sessions.length > 0) continue;
+        if ((await this.deps.repository.listAdHocNotes(scopeKey)).length > 0) continue;
+        const result = await this.deps.consolidation.rebuild(scopeKey, {
+          reason: governanceScopes.has(scopeKey) ? 'governance' : 'routine',
+        });
+        this.handleConsolidationResult(scopeKey, result);
+      } catch (error) {
+        if (!isUnrecoverableMemoryModelConfigError(error)) this.reportFailure(error);
+      }
+    }
+  }
+
   private async consolidateScopes(
     work: ReconciliationWorkResult,
     capturedScopeKeys: ReadonlySet<ScopeKey>,
@@ -768,28 +861,59 @@ export class MemoryReconciler implements Reconciler {
       ) {
         break;
       }
+      const fingerprint = this.modelConfigFingerprint('consolidation', this.deps.config());
       try {
         const result = await this.deps.consolidation.rebuild(scopeKey, {
           reason: governanceScopes.has(scopeKey) ? 'governance' : 'routine',
         });
-        if (result.status === 'deferred') this.deferConsolidation(scopeKey, result.reason);
-        else this.consolidationFailures.delete(scopeKey);
-        if (result.status === 'skipped') {
-          // 窗口不足是环境事实而非本轮失败：不进失败退避，只发诊断事件与 warn，下一次唤醒再试。
-          this.event('consolidation.skipped', {
-            scopeKey,
-            reason: result.reason,
-            contextWindow: result.contextWindow,
-          });
-          logger.warn(
-            { scopeKey, reason: result.reason, contextWindow: result.contextWindow },
-            '[memory-v2] consolidation skipped: model context window too small',
-          );
-        }
+        this.handleConsolidationResult(scopeKey, result);
       } catch (error) {
+        if (this.tripOnConfigError('consolidation', fingerprint, error)) break;
         this.deferConsolidation(scopeKey, error);
       }
     }
+  }
+
+  private handleConsolidationResult(
+    scopeKey: ScopeKey,
+    result: Awaited<ReturnType<ConsolidationService['rebuild']>>,
+  ): void {
+    if (result.status === 'deferred') {
+      this.deferConsolidation(scopeKey, result.reason);
+      return;
+    }
+    this.consolidationFailures.delete(scopeKey);
+    if (result.status === 'skipped') {
+      // 窗口不足是环境事实而非本轮失败：不进失败退避，只发诊断事件与 warn，下一次唤醒再试。
+      this.event('consolidation.skipped', {
+        scopeKey,
+        reason: result.reason,
+        contextWindow: result.contextWindow,
+      });
+      logger.warn(
+        { scopeKey, reason: result.reason, contextWindow: result.contextWindow },
+        '[memory-v2] consolidation skipped: model context window too small',
+      );
+    }
+  }
+
+  private tripOnConfigError(
+    kind: 'capture' | 'consolidation',
+    capturedFingerprint: string,
+    error: unknown,
+  ): boolean {
+    if (!isUnrecoverableMemoryModelConfigError(error)) return false;
+    const currentFingerprint = this.modelConfigFingerprint(kind, this.deps.config());
+    if (this.configCircuitBreaker.trip(capturedFingerprint, error, currentFingerprint)) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn(
+        { kind, message },
+        '[memory-v2] memory model configuration is invalid; pausing memory model tasks until config changes',
+      );
+      this.reportFailure(error);
+    }
+    this.event('model.skipped', { kind, reason: 'model-config-invalid' });
+    return true;
   }
 
   /** 整理草稿的清理只删文件、不调用模型；失败只上报，不打断本轮。 */

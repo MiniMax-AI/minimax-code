@@ -14,6 +14,8 @@ export async function recoverPlanLifecycleAndImplementationQueue(options: {
   readonly dispatch: boolean;
   readonly recoverLifecycle: () => Promise<number>;
   readonly recoverImplementationQueue: () => Promise<void>;
+  /** Runtime close: the implementation Queue scan does not start. */
+  readonly signal?: AbortSignal;
 }): Promise<number> {
   let completed = 0;
   const failures: unknown[] = [];
@@ -22,7 +24,7 @@ export async function recoverPlanLifecycleAndImplementationQueue(options: {
   } catch (error) {
     failures.push(error);
   }
-  if (options.dispatch) {
+  if (options.dispatch && !options.signal?.aborted) {
     try {
       await options.recoverImplementationQueue();
     } catch (error) {
@@ -41,9 +43,11 @@ export async function recoverPlanImplementationQueue(options: {
   readonly queue: Pick<CommittedQueueCapability, 'listPendingSessionIds' | 'list' | 'cancel'>;
   readonly dispatchQueue: (sessionId: string) => Promise<void>;
   readonly entryEnabled: () => boolean;
+  readonly signal?: AbortSignal;
 }): Promise<void> {
   const failures: unknown[] = [];
   for (const sessionId of await options.queue.listPendingSessionIds()) {
+    if (options.signal?.aborted) return;
     try {
       await recoverPlanImplementationQueueSession(options, sessionId);
     } catch (error) {
@@ -62,14 +66,16 @@ async function recoverPlanImplementationQueueSession(
     readonly queue: Pick<CommittedQueueCapability, 'list' | 'cancel'>;
     readonly dispatchQueue: (sessionId: string) => Promise<void>;
     readonly entryEnabled: () => boolean;
+    readonly signal?: AbortSignal;
   },
   sessionId: string,
 ): Promise<void> {
   const items = await options.queue.list(sessionId);
+  if (options.signal?.aborted) return;
   if (!options.entryEnabled()) {
-    await cancelQueuedPlanEntries(options.queue, sessionId, items);
+    await cancelQueuedPlanEntries(options.queue, sessionId, items, options.signal);
   }
-  if (items.some(isApprovedPlanImplementation)) {
+  if (!options.signal?.aborted && items.some(isApprovedPlanImplementation)) {
     await options.dispatchQueue(sessionId);
   }
 }
@@ -78,8 +84,10 @@ async function cancelQueuedPlanEntries(
   queue: Pick<CommittedQueueCapability, 'cancel'>,
   sessionId: string,
   items: Awaited<ReturnType<CommittedQueueCapability['list']>>,
+  signal: AbortSignal | undefined,
 ): Promise<void> {
   for (const item of items) {
+    if (signal?.aborted) return;
     if (item.message.clientIntent !== 'plan-entry') continue;
     const cancelled = await queue.cancel(sessionId, item.itemId);
     if (cancelled === 'not_editable') {

@@ -82,15 +82,39 @@ const AUTH_NOT_READY =
   /login required|no OAuth credentials|OAuth bearer is not synced|api_key not configured/iu;
 const FILE_ERROR_CODE = /^E[A-Z]+$/u;
 
+type ModelFailureKind = 'auth_not_ready' | 'network' | 'model_error';
+
+function modelFailureKind(error: unknown): ModelFailureKind {
+  const message = error instanceof Error ? error.message : String(error);
+  if (AUTH_NOT_READY.test(message)) return 'auth_not_ready';
+  const reason = classifyLLMError(error);
+  return reason === 'network' || reason === 'timeout' ? 'network' : 'model_error';
+}
+
 /** A failure of the memory model's run: login not ready, network, or the model call itself. */
 export function memoryModelFailure(error: unknown): Error {
   if (error instanceof BunnyMemoryFailure) return error;
-  const message = error instanceof Error ? error.message : String(error);
-  if (AUTH_NOT_READY.test(message)) return new BunnyMemoryFailure('memory_auth_not_ready', error);
-  const reason = classifyLLMError(error);
-  if (reason === 'network' || reason === 'timeout')
-    return new BunnyMemoryFailure('memory_network', error);
-  return new BunnyMemoryFailure('memory_model_error', error);
+  return new BunnyMemoryFailure(`memory_${modelFailureKind(error)}`, error);
+}
+
+/** A failure carrying its upkeep code, for `bunny.failure`; the message is the original one. */
+class BunnyUpkeepFailure extends Error {
+  constructor(
+    readonly code: `upkeep_${ModelFailureKind}`,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'BunnyUpkeepFailure';
+  }
+}
+
+/**
+ * A failure of a background upkeep model run (space brief refresh, space tidy, proactive scan).
+ * They share the memory model call but not its domain, so their code does not say memory.
+ */
+export function upkeepModelFailure(error: unknown): Error {
+  if (error instanceof BunnyUpkeepFailure) return error;
+  return new BunnyUpkeepFailure(`upkeep_${modelFailureKind(error)}`, error);
 }
 
 /** Any memory failure with its code where the kind is known; others pass through unchanged. */

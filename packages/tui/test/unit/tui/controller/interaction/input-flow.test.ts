@@ -1,12 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 
-import { TuiInputFlow } from "../../../../../src/tui/controller/interaction/input-flow.js";
-import { resolveTuiAttachment } from "../../../../../src/tui/features/composer/attachments.js";
-import { TuiComposerDraft } from "../../../../../src/tui/features/composer/draft.js";
-import { formatTuiKeybinding } from "../../../../../src/tui/shell/keybindings.js";
+import { TuiInputFlow } from '../../../../../src/tui/controller/interaction/input-flow.js';
+import { resolveTuiAttachment } from '../../../../../src/tui/features/composer/attachments.js';
+import { TuiComposerDraft } from '../../../../../src/tui/features/composer/draft.js';
+import { formatTuiKeybinding } from '../../../../../src/tui/shell/keybindings.js';
 
 function createHarness(
   input: string,
@@ -14,13 +14,13 @@ function createHarness(
   hasWaitingMessage = false,
   featureScreenActive = false,
   hasLiveRun = true,
-  commandDisposition: "consumed" | "retained" = "consumed",
+  commandDisposition: 'consumed' | 'retained' = 'consumed',
   interactionActive = false,
   cancelSessionEdit = vi.fn(() => false),
   recentCodexSession?: {
     sessionId: string;
     updatedAtMs: number;
-    source: "cli" | "vscode";
+    source: 'cli' | 'vscode';
   },
   inSideSession = false,
   acceptPromptSuggestion?: () => boolean,
@@ -58,13 +58,13 @@ function createHarness(
     submit: vi.fn(() => {
       const snapshot = editor.captureDraft();
       const value = currentInput;
-      currentInput = "";
+      currentInput = '';
       editor.onSubmit?.(value, snapshot);
       return true;
     }),
   };
   const submissionSeed = {
-    sessionId: "session-1",
+    sessionId: 'session-1',
     editor: editor.captureDraft(),
     resources: {
       attachments: draft.attachments,
@@ -107,11 +107,9 @@ function createHarness(
     offeredCodexSession = undefined;
     return selected;
   });
-  const restoreRecentCodexSession = vi.fn(
-    (session: typeof recentCodexSession) => {
-      offeredCodexSession = session;
-    },
-  );
+  const restoreRecentCodexSession = vi.fn((session: typeof recentCodexSession) => {
+    offeredCodexSession = session;
+  });
   const dismissRecentCodexSession = vi.fn(() => {
     offeredCodexSession = undefined;
   });
@@ -133,20 +131,19 @@ function createHarness(
     hasContent: vi.fn(() => draft.attachments.length > 0),
     abortClipboardRead: vi.fn(() => false),
     pasteClipboard: vi.fn(async () => undefined),
-    queueAttachment: vi.fn<TuiComposerDraft["queueAttachment"]>(
-      async () => undefined,
-    ),
+    queueAttachment: vi.fn<TuiComposerDraft['queueAttachment']>(async () => undefined),
+  };
+  const tui = {
+    addInputListener: vi.fn((listener) => {
+      inputListener = listener;
+      return vi.fn();
+    }),
+    requestRender,
   };
   const flow = new TuiInputFlow({
-    tui: {
-      addInputListener: vi.fn((listener) => {
-        inputListener = listener;
-        return vi.fn();
-      }),
-      requestRender,
-    } as never,
+    tui: tui as never,
     editor: editor as never,
-    workspaceDir: "/workspace",
+    workspaceDir: '/workspace',
     interaction: {
       isActive: vi.fn(() => interactionActive),
       scrollByPage,
@@ -156,12 +153,14 @@ function createHarness(
     interactionFlow: {} as never,
     featureFlow: {
       isFeatureScreenActive: vi.fn(() => featureScreenActive),
+      isCompacting: vi.fn(() => false),
+      abortCompaction: vi.fn(async () => true),
       toggleTranscriptDetails,
     } as never,
     commandFlow: commandFlow as never,
     permissionModeFlow: {} as never,
     composerDraft: composerDraft as never,
-    liveRunId: () => (hasLiveRun ? "turn-1" : undefined),
+    liveRunId: () => (hasLiveRun ? 'turn-1' : undefined),
     hasWaitingMessage: () => hasWaitingMessage,
     restoreWaitingMessage,
     openQueueManager: vi.fn(),
@@ -189,6 +188,7 @@ function createHarness(
   });
   flow.attach();
   return {
+    tui,
     inputListener,
     cancelBash,
     editor,
@@ -219,19 +219,15 @@ function createHarness(
   };
 }
 
-describe("TuiInputFlow steer Draft handling", () => {
-  it.skipIf(process.platform === "win32")(
-    "attaches a pasted screenshot with escaped spaces without changing draft text",
+describe('TuiInputFlow steer Draft handling', () => {
+  it.skipIf(process.platform === 'win32')(
+    'attaches a pasted screenshot with escaped spaces without changing draft text',
     async () => {
-      const workspaceDir = await mkdtemp(join(tmpdir(), "minimax-code-paste-"));
-      const imagePath = join(
-        workspaceDir,
-        "Screen shots",
-        "Screenshot 2026-09-17 at 18.03.36.png",
-      );
+      const workspaceDir = await mkdtemp(join(tmpdir(), 'minimax-code-paste-'));
+      const imagePath = join(workspaceDir, 'Screen shots', 'Screenshot 2026-09-17 at 18.03.36.png');
       const png = Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGZkAAAAASUVORK5CYII=",
-        "base64",
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGZkAAAAASUVORK5CYII=',
+        'base64',
       );
       try {
         await mkdir(dirname(imagePath));
@@ -244,121 +240,113 @@ describe("TuiInputFlow steer Draft handling", () => {
           onChanged: vi.fn(),
           onAttachmentPlaceholdersChanged: placeholders,
         });
-        const harness = createHarness("Describe this image", {
+        const harness = createHarness('Describe this image', {
           attachments: [],
         });
-        harness.composerDraft.queueAttachment.mockImplementation(
-          draft.queueAttachment.bind(draft),
-        );
-        const onPaste = harness.editor.onPaste as
-          | ((text: string) => boolean)
-          | undefined;
+        harness.composerDraft.queueAttachment.mockImplementation(draft.queueAttachment.bind(draft));
+        const onPaste = harness.editor.onPaste as ((text: string) => boolean) | undefined;
 
-        expect(onPaste?.(imagePath.replaceAll(" ", "\\ "))).toBe(true);
+        expect(onPaste?.(imagePath.replaceAll(' ', '\\ '))).toBe(true);
         await vi.waitFor(() =>
           expect(draft.snapshot().attachments).toEqual([
             {
-              type: "image",
+              type: 'image',
               filePath: imagePath,
-              fileName: "Screenshot 2026-09-17 at 18.03.36.png",
-              mimeType: "image/png",
+              fileName: 'Screenshot 2026-09-17 at 18.03.36.png',
+              mimeType: 'image/png',
               sizeBytes: png.length,
             },
           ]),
         );
-        expect(placeholders).toHaveBeenLastCalledWith([
-          { id: imagePath, label: "[Image #1]" },
-        ]);
-        expect(harness.editor.getText()).toBe("Describe this image");
+        expect(placeholders).toHaveBeenLastCalledWith([{ id: imagePath, label: '[Image #1]' }]);
+        expect(harness.editor.getText()).toBe('Describe this image');
       } finally {
         await rm(workspaceDir, { recursive: true, force: true });
       }
     },
   );
 
-  it("submits the offered Codex session on Ctrl+U and consumes the one-shot hint", async () => {
+  it('submits the offered Codex session on Ctrl+U and consumes the one-shot hint', async () => {
     const session = {
-      sessionId: "01a02373-25ae-76a1-880c-9253ba939cdc",
+      sessionId: '01a02373-25ae-76a1-880c-9253ba939cdc',
       updatedAtMs: Date.now(),
-      source: "cli" as const,
+      source: 'cli' as const,
     };
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       session,
     );
 
-    expect(harness.inputListener?.("\x15")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x15')).toEqual({ consume: true });
     await vi.waitFor(() =>
       expect(harness.commandFlow.submit).toHaveBeenCalledWith(
-        "/resume-codex 01a02373-25ae-76a1-880c-9253ba939cdc",
+        '/resume-codex 01a02373-25ae-76a1-880c-9253ba939cdc',
       ),
     );
     expect(harness.takeRecentCodexSession).toHaveBeenCalledOnce();
     expect(harness.onSubmissionStarted).toHaveBeenCalledWith(
-      "/resume-codex 01a02373-25ae-76a1-880c-9253ba939cdc",
+      '/resume-codex 01a02373-25ae-76a1-880c-9253ba939cdc',
     );
-    await vi.waitFor(() =>
-      expect(harness.onSubmissionSettled).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.onSubmissionSettled).toHaveBeenCalledOnce());
   });
 
-  it("leaves Ctrl+U to the Editor without a launch hint or with an existing Draft", () => {
+  it('leaves Ctrl+U to the Editor without a launch hint or with an existing Draft', () => {
     const session = {
-      sessionId: "01a02373-25ae-76a1-880c-9253ba939cdc",
+      sessionId: '01a02373-25ae-76a1-880c-9253ba939cdc',
       updatedAtMs: Date.now(),
-      source: "cli" as const,
+      source: 'cli' as const,
     };
-    const absent = createHarness("", { attachments: [] }, false, false, false);
+    const absent = createHarness('', { attachments: [] }, false, false, false);
     const drafted = createHarness(
-      "keep this draft",
+      'keep this draft',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       session,
     );
 
-    expect(absent.inputListener?.("\x15")).toBeUndefined();
-    expect(drafted.inputListener?.("\x15")).toBeUndefined();
+    expect(absent.inputListener?.('\x15')).toBeUndefined();
+    expect(drafted.inputListener?.('\x15')).toBeUndefined();
     expect(absent.commandFlow.submit).not.toHaveBeenCalled();
     expect(drafted.commandFlow.submit).not.toHaveBeenCalled();
     expect(drafted.takeRecentCodexSession).not.toHaveBeenCalled();
   });
 
-  it("invalidates a pending launch handoff on any other key", () => {
+  it('invalidates a pending launch handoff on any other key', () => {
     const session = {
-      sessionId: "01a02373-25ae-76a1-880c-9253ba939cdc",
+      sessionId: '01a02373-25ae-76a1-880c-9253ba939cdc',
       updatedAtMs: Date.now(),
-      source: "cli" as const,
+      source: 'cli' as const,
     };
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       session,
     );
 
-    expect(harness.inputListener?.("x")).toBeUndefined();
+    expect(harness.inputListener?.('x')).toBeUndefined();
     expect(harness.dismissRecentCodexSession).toHaveBeenCalledOnce();
-    expect(harness.inputListener?.("\x15")).toBeUndefined();
+    expect(harness.inputListener?.('\x15')).toBeUndefined();
   });
-  it("turns a selected image @ mention into a structured attachment", async () => {
-    const harness = createHarness("", { attachments: [] }, false, false, false);
+  it('turns a selected image @ mention into a structured attachment', async () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false);
     const onAutocompleteSelect = harness.editor.onAutocompleteSelect as
       | ((
           suggestions: {
@@ -370,13 +358,13 @@ describe("TuiInputFlow steer Draft handling", () => {
       | undefined;
     const item = {
       value: '@"figures/reference overview.png"',
-      label: "reference overview.png",
+      label: 'reference overview.png',
     };
 
-    onAutocompleteSelect?.({ prefix: "@ref", items: [item] }, item);
+    onAutocompleteSelect?.({ prefix: '@ref', items: [item] }, item);
 
     expect(harness.trackAutocompleteSelect).toHaveBeenCalledWith(
-      { prefix: "@ref", items: [item] },
+      { prefix: '@ref', items: [item] },
       item,
     );
     await vi.waitFor(() =>
@@ -386,8 +374,8 @@ describe("TuiInputFlow steer Draft handling", () => {
     );
   });
 
-  it("does not attach a selected @ directory completion", () => {
-    const harness = createHarness("", { attachments: [] }, false, false, false);
+  it('does not attach a selected @ directory completion', () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false);
     const onAutocompleteSelect = harness.editor.onAutocompleteSelect as
       | ((
           suggestions: {
@@ -399,31 +387,30 @@ describe("TuiInputFlow steer Draft handling", () => {
       | undefined;
     const item = {
       value: '@"figures/reference set/"',
-      label: "reference set/",
+      label: 'reference set/',
     };
 
-    onAutocompleteSelect?.({ prefix: "@ref", items: [item] }, item);
+    onAutocompleteSelect?.({ prefix: '@ref', items: [item] }, item);
 
     expect(harness.composerDraft.queueAttachment).not.toHaveBeenCalled();
   });
 
-  it("restores the pre-clear Editor Draft if seed capture fails", () => {
-    const harness = createHarness("send A", { attachments: [] });
+  it('restores the pre-clear Editor Draft if seed capture fails', () => {
+    const harness = createHarness('send A', { attachments: [] });
     const editorDraft = {
       schemaVersion: 1 as const,
-      text: "send A",
+      text: 'send A',
       cursor: 3,
       pastes: [],
       pasteCounter: 0,
     };
     harness.commandFlow.captureSubmissionSeed.mockImplementationOnce(() => {
-      throw new Error("reserve failed");
+      throw new Error('reserve failed');
     });
     const submit = harness.editor.onSubmit as
-      | ((input: string, draft: typeof editorDraft) => void)
-      | undefined;
+      ((input: string, draft: typeof editorDraft) => void) | undefined;
 
-    submit?.("send A", editorDraft);
+    submit?.('send A', editorDraft);
 
     expect(harness.editor.restoreDraft).toHaveBeenCalledWith(editorDraft);
     expect(harness.commandFlow.submit).not.toHaveBeenCalled();
@@ -432,47 +419,42 @@ describe("TuiInputFlow steer Draft handling", () => {
     expect(harness.onSubmissionSettled).not.toHaveBeenCalled();
   });
 
-  it("passes one atomic Editor and resource snapshot to submission without restoring over later input", async () => {
-    const harness = createHarness("send A", {
-      attachments: [{ filePath: "/tmp/a.png" }],
+  it('passes one atomic Editor and resource snapshot to submission without restoring over later input', async () => {
+    const harness = createHarness('send A', {
+      attachments: [{ filePath: '/tmp/a.png' }],
     });
     const editorDraft = {
       schemaVersion: 1 as const,
-      text: "[paste #1 +2 lines] send A",
+      text: '[paste #1 +2 lines] send A',
       cursor: 4,
-      pastes: [{ id: 1, content: "line one\nline two" }],
+      pastes: [{ id: 1, content: 'line one\nline two' }],
       pasteCounter: 1,
       attachmentPlaceholders: [],
     };
     harness.submissionSeed.editor = editorDraft;
-    let settle: ((value: "consumed") => void) | undefined;
+    let settle: ((value: 'consumed') => void) | undefined;
     harness.commandFlow.submit.mockImplementationOnce(
       async () =>
-        await new Promise<"consumed">((resolve) => {
+        await new Promise<'consumed'>((resolve) => {
           settle = resolve;
         }),
     );
 
     const submit = harness.editor.onSubmit as
-      | ((input: string, draft: typeof editorDraft) => void)
-      | undefined;
-    submit?.("send A", editorDraft);
-    harness.editor.getText.mockReturnValue("draft B");
-    settle?.("consumed");
+      ((input: string, draft: typeof editorDraft) => void) | undefined;
+    submit?.('send A', editorDraft);
+    harness.editor.getText.mockReturnValue('draft B');
+    settle?.('consumed');
 
-    await vi.waitFor(() =>
-      expect(harness.onSubmissionSettled).toHaveBeenCalledOnce(),
-    );
-    expect(harness.commandFlow.captureSubmissionSeed).toHaveBeenCalledWith(
-      editorDraft,
-    );
+    await vi.waitFor(() => expect(harness.onSubmissionSettled).toHaveBeenCalledOnce());
+    expect(harness.commandFlow.captureSubmissionSeed).toHaveBeenCalledWith(editorDraft);
     expect(harness.commandFlow.submit).toHaveBeenCalledWith(
-      "send A",
+      'send A',
       {
-        sessionId: "session-1",
+        sessionId: 'session-1',
         editor: editorDraft,
         resources: {
-          attachments: [{ filePath: "/tmp/a.png" }],
+          attachments: [{ filePath: '/tmp/a.png' }],
         },
       },
       expect.objectContaining({
@@ -482,88 +464,76 @@ describe("TuiInputFlow steer Draft handling", () => {
     );
     expect(harness.editor.restoreDraft).not.toHaveBeenCalledWith(editorDraft);
     expect(harness.editor.setText).toHaveBeenCalledTimes(1);
-    expect(harness.editor.setText).toHaveBeenCalledWith("");
+    expect(harness.editor.setText).toHaveBeenCalledWith('');
   });
 
-  it("keeps pending recovery when a normal submission is retained before admission", async () => {
+  it('keeps pending recovery when a normal submission is retained before admission', async () => {
     const harness = createHarness(
-      "keep pending transport",
+      'keep pending transport',
       { attachments: [] },
       false,
       false,
       false,
-      "retained",
+      'retained',
     );
     const editorDraft = harness.submissionSeed.editor;
 
-    harness.editor.onSubmit?.("keep pending transport", editorDraft);
+    harness.editor.onSubmit?.('keep pending transport', editorDraft);
 
-    await vi.waitFor(() =>
-      expect(harness.commandFlow.submit).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.commandFlow.submit).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(harness.onChanged).toHaveBeenCalled());
     expect(harness.onSubmissionSettled).not.toHaveBeenCalled();
   });
 
-  it("creates a recovery token for literal slash content with hidden transport", async () => {
-    const harness = createHarness("/help should remain message text", {
+  it('creates a recovery token for literal slash content with hidden transport', async () => {
+    const harness = createHarness('/help should remain message text', {
       attachments: [],
     });
-    harness.commandFlow.catalog.resolve.mockReturnValue({ name: "help" });
+    harness.commandFlow.catalog.resolve.mockReturnValue({ name: 'help' });
     Object.assign(harness.submissionSeed, {
       transportContent:
-        "<mavis-chat-context>hidden</mavis-chat-context>\n\n/help should remain message text",
+        '<mavis-chat-context>hidden</mavis-chat-context>\n\n/help should remain message text',
     });
 
-    harness.editor.onSubmit?.(
-      "/help should remain message text",
-      harness.submissionSeed.editor,
-    );
+    harness.editor.onSubmit?.('/help should remain message text', harness.submissionSeed.editor);
 
-    await vi.waitFor(() =>
-      expect(harness.commandFlow.submit).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.commandFlow.submit).toHaveBeenCalledOnce());
     expect(harness.onSubmissionStarted).toHaveBeenCalledWith(
-      "/help should remain message text",
+      '/help should remain message text',
       expect.objectContaining({
-        transportContent: expect.stringContaining("mavis-chat-context"),
+        transportContent: expect.stringContaining('mavis-chat-context'),
       }),
     );
   });
 
-  it("restores an unexpected submission failure without overwriting later input", async () => {
-    const harness = createHarness("send A", {
-      attachments: [{ filePath: "/tmp/a.png" }],
+  it('restores an unexpected submission failure without overwriting later input', async () => {
+    const harness = createHarness('send A', {
+      attachments: [{ filePath: '/tmp/a.png' }],
     });
-    harness.commandFlow.submit.mockRejectedValueOnce(
-      new Error("unexpected admission failure"),
-    );
+    harness.commandFlow.submit.mockRejectedValueOnce(new Error('unexpected admission failure'));
 
     const editorDraft = harness.submissionSeed.editor;
     const submit = harness.editor.onSubmit as
-      | ((input: string, draft: typeof editorDraft) => void)
-      | undefined;
-    submit?.("send A", editorDraft);
-    harness.editor.getText.mockReturnValue("draft B");
+      ((input: string, draft: typeof editorDraft) => void) | undefined;
+    submit?.('send A', editorDraft);
+    harness.editor.getText.mockReturnValue('draft B');
 
-    await vi.waitFor(() =>
-      expect(harness.commandFlow.restoreFailedSeed).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.commandFlow.restoreFailedSeed).toHaveBeenCalledOnce());
     expect(harness.commandFlow.restoreFailedSeed).toHaveBeenCalledWith(
-      "send A",
+      'send A',
       expect.objectContaining({
         resources: {
-          attachments: [{ filePath: "/tmp/a.png" }],
+          attachments: [{ filePath: '/tmp/a.png' }],
         },
       }),
     );
     expect(harness.editor.setText).toHaveBeenCalledTimes(1);
-    expect(harness.editor.setText).toHaveBeenCalledWith("");
+    expect(harness.editor.setText).toHaveBeenCalledWith('');
   });
 
-  it("routes Ctrl+Z to the process suspend lifecycle when supported", () => {
+  it('routes Ctrl+Z to the process suspend lifecycle when supported', () => {
     const harness = createHarness(
-      "preserve this Draft",
+      'preserve this Draft',
       {
         attachments: [],
       },
@@ -571,51 +541,51 @@ describe("TuiInputFlow steer Draft handling", () => {
       false,
     );
 
-    expect(harness.inputListener?.("\x1a")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x1a')).toEqual({ consume: true });
     expect(harness.requestProcessSuspend).toHaveBeenCalledOnce();
     expect(harness.editor.setText).not.toHaveBeenCalled();
   });
 
-  it("keeps Ctrl+Z available while a feature screen or interaction owns focus", () => {
-    const featureHarness = createHarness("", { attachments: [] }, false, true);
+  it('keeps Ctrl+Z available while a feature screen or interaction owns focus', () => {
+    const featureHarness = createHarness('', { attachments: [] }, false, true);
     const interactionHarness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       true,
-      "consumed",
+      'consumed',
       true,
     );
 
-    expect(featureHarness.inputListener?.("\x1a")).toEqual({ consume: true });
-    expect(interactionHarness.inputListener?.("\x1a")).toEqual({
+    expect(featureHarness.inputListener?.('\x1a')).toEqual({ consume: true });
+    expect(interactionHarness.inputListener?.('\x1a')).toEqual({
       consume: true,
     });
     expect(featureHarness.requestProcessSuspend).toHaveBeenCalledOnce();
     expect(interactionHarness.requestProcessSuspend).toHaveBeenCalledOnce();
   });
 
-  it("ignores the Kitty Ctrl+Z release event before the focused Pi component", () => {
-    const harness = createHarness("", { attachments: [] });
+  it('ignores the Kitty Ctrl+Z release event before the focused Pi component', () => {
+    const harness = createHarness('', { attachments: [] });
 
-    expect(harness.inputListener?.("\u001B[122;5:3u")).toBeUndefined();
+    expect(harness.inputListener?.('\u001B[122;5:3u')).toBeUndefined();
     expect(harness.requestProcessSuspend).not.toHaveBeenCalled();
   });
 
-  it("routes Ctrl+T to the task list without opening another feature surface", () => {
-    const harness = createHarness("", { attachments: [] });
+  it('routes Ctrl+T to the task list without opening another feature surface', () => {
+    const harness = createHarness('', { attachments: [] });
 
-    expect(harness.inputListener?.("\x14")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x14')).toEqual({ consume: true });
     expect(harness.toggleTasks).toHaveBeenCalledOnce();
     expect(harness.onChanged).toHaveBeenCalledOnce();
     expect(harness.commandFlow.submit).not.toHaveBeenCalled();
   });
 
-  it("lets Ctrl+O use Pi incremental rendering while a response is streaming", () => {
-    const harness = createHarness("", { attachments: [] });
+  it('lets Ctrl+O use Pi incremental rendering while a response is streaming', () => {
+    const harness = createHarness('', { attachments: [] });
 
-    expect(harness.inputListener?.("\x0f")).toEqual({
+    expect(harness.inputListener?.('\x0f')).toEqual({
       consume: true,
       render: false,
     });
@@ -624,37 +594,21 @@ describe("TuiInputFlow steer Draft handling", () => {
     expect(harness.requestRender).not.toHaveBeenCalledWith(true);
   });
 
-  it("routes keyboard page scrolling only to an active interaction", () => {
-    const harness = createHarness(
-      "",
-      { attachments: [] },
-      false,
-      false,
-      false,
-      "consumed",
-      true,
-    );
+  it('routes keyboard page scrolling only to an active interaction', () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false, 'consumed', true);
     harness.scrollByPage.mockReturnValueOnce(-5).mockReturnValueOnce(5);
 
-    expect(harness.inputListener?.("\u001b[5~")).toEqual({ consume: true });
-    expect(harness.inputListener?.("\u001b[6~")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001b[5~')).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001b[6~')).toEqual({ consume: true });
 
     expect(harness.scrollByPage).toHaveBeenNthCalledWith(1, -1);
     expect(harness.scrollByPage).toHaveBeenNthCalledWith(2, 1);
   });
 
-  it("routes the full-view shortcut to an active interaction that supports it", () => {
-    const harness = createHarness(
-      '',
-      { attachments: [] },
-      false,
-      false,
-      false,
-      'consumed',
-      true,
-    );
+  it('routes the full-view shortcut to an active interaction that supports it', () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false, 'consumed', true);
 
-    expect(harness.inputListener?.("\x0f")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x0f')).toEqual({ consume: true });
     expect(harness.toggleFullView).toHaveBeenCalledOnce();
     expect(harness.toggleTranscriptDetails).not.toHaveBeenCalled();
 
@@ -662,68 +616,58 @@ describe("TuiInputFlow steer Draft handling", () => {
     expect(harness.inputListener?.('\x0f')).toBeUndefined();
   });
 
-  it("clears and restores text and attachments as one Draft", () => {
+  it('clears and restores text and attachments as one Draft', () => {
     const harness = createHarness(
-      "preserve everything",
-      { attachments: [{ fileName: "image.png" }] },
+      'preserve everything',
+      { attachments: [{ fileName: 'image.png' }] },
       false,
       false,
       false,
     );
 
-    expect(harness.inputListener?.("\u001B[99;5u")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001B[99;5u')).toEqual({ consume: true });
     expect(harness.editor.captureDraft).toHaveBeenCalledOnce();
     expect(harness.composerDraft.stashForClear).toHaveBeenCalledOnce();
-    expect(harness.editor.getText()).toBe("");
+    expect(harness.editor.getText()).toBe('');
     expect(harness.editor.restoreDraft).toHaveBeenCalledWith(
       expect.objectContaining({
-        text: "",
+        text: '',
         cursor: 0,
         pastes: [],
         attachmentPlaceholders: [],
       }),
     );
     expect(harness.setHint).toHaveBeenCalledWith(
-      `Draft cleared · ${formatTuiKeybinding("composer.restore-draft")} restore · ${formatTuiKeybinding("app.clear")} exit`,
+      `Draft cleared · ${formatTuiKeybinding('composer.restore-draft')} restore · ${formatTuiKeybinding('app.clear')} exit`,
     );
 
-    expect(harness.inputListener?.("\u001B[99;5:3u")).toBeUndefined();
+    expect(harness.inputListener?.('\u001B[99;5:3u')).toBeUndefined();
     expect(harness.composerDraft.discardClearedDraft).not.toHaveBeenCalled();
 
-    expect(harness.inputListener?.("\x1f")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x1f')).toEqual({ consume: true });
     expect(harness.composerDraft.restoreClearedDraft).toHaveBeenCalledOnce();
     expect(harness.editor.restoreDraft).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "preserve everything" }),
+      expect.objectContaining({ text: 'preserve everything' }),
     );
-    expect(harness.setHint).toHaveBeenLastCalledWith("Draft restored");
+    expect(harness.setHint).toHaveBeenLastCalledWith('Draft restored');
   });
 
-  it("keeps the first Ctrl+C armed across a Kitty release and a pause", () => {
+  it('keeps the first Ctrl+C armed across a Kitty release and a pause', () => {
     vi.useFakeTimers();
     try {
-      const harness = createHarness(
-        "",
-        { attachments: [] },
-        false,
-        false,
-        false,
-      );
+      const harness = createHarness('', { attachments: [] }, false, false, false);
 
-      expect(harness.inputListener?.("\u001B[99;5u")).toEqual({
+      expect(harness.inputListener?.('\u001B[99;5u')).toEqual({
         consume: true,
       });
-      expect(harness.setHint).toHaveBeenLastCalledWith(
-        "Press Ctrl+C again to exit",
-      );
+      expect(harness.setHint).toHaveBeenLastCalledWith('Press Ctrl+C again to exit');
 
-      expect(harness.inputListener?.("\u001B[99;5:3u")).toBeUndefined();
-      expect(harness.setHint).toHaveBeenLastCalledWith(
-        "Press Ctrl+C again to exit",
-      );
+      expect(harness.inputListener?.('\u001B[99;5:3u')).toBeUndefined();
+      expect(harness.setHint).toHaveBeenLastCalledWith('Press Ctrl+C again to exit');
       expect(harness.leaveUi).not.toHaveBeenCalled();
 
       vi.advanceTimersByTime(5_000);
-      expect(harness.inputListener?.("\u001B[99;5u")).toEqual({
+      expect(harness.inputListener?.('\u001B[99;5u')).toEqual({
         consume: true,
       });
       expect(harness.leaveUi).toHaveBeenCalledOnce();
@@ -732,166 +676,160 @@ describe("TuiInputFlow steer Draft handling", () => {
     }
   });
 
-  it("disarms Ctrl+C exit confirmation after another key press", () => {
-    const harness = createHarness("", { attachments: [] }, false, false, false);
+  it('disarms Ctrl+C exit confirmation after another key press', () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false);
 
-    expect(harness.inputListener?.("\u001B[99;5u")).toEqual({ consume: true });
-    expect(harness.inputListener?.("x")).toBeUndefined();
+    expect(harness.inputListener?.('\u001B[99;5u')).toEqual({ consume: true });
+    expect(harness.inputListener?.('x')).toBeUndefined();
 
-    expect(harness.inputListener?.("\u001B[99;5u")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001B[99;5u')).toEqual({ consume: true });
     expect(harness.leaveUi).not.toHaveBeenCalled();
-    expect(harness.setHint).toHaveBeenLastCalledWith(
-      "Press Ctrl+C again to exit",
-    );
+    expect(harness.setHint).toHaveBeenLastCalledWith('Press Ctrl+C again to exit');
   });
 
-  it("returns from a side session on empty Ctrl+C and disarms the exit latch", () => {
+  it('returns from a side session on empty Ctrl+C and disarms the exit latch', () => {
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       undefined,
       true,
     );
 
-    expect(harness.inputListener?.("\x03")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x03')).toEqual({ consume: true });
     expect(harness.returnFromSideSession).toHaveBeenCalledOnce();
     expect(harness.leaveUi).not.toHaveBeenCalled();
 
     // Now back in the parent: the next Ctrl+C arms exit instead of quitting.
-    expect(harness.inputListener?.("\x03")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x03')).toEqual({ consume: true });
     expect(harness.leaveUi).not.toHaveBeenCalled();
-    expect(harness.setHint).toHaveBeenLastCalledWith(
-      "Press Ctrl+C again to exit",
-    );
+    expect(harness.setHint).toHaveBeenLastCalledWith('Press Ctrl+C again to exit');
   });
 
-  it("clears a non-empty side-session draft without leaving", () => {
+  it('clears a non-empty side-session draft without leaving', () => {
     const harness = createHarness(
-      "keep me in btw",
+      'keep me in btw',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       undefined,
       true,
     );
 
-    expect(harness.inputListener?.("\x03")).toEqual({ consume: true });
-    expect(harness.editor.getText()).toBe("");
+    expect(harness.inputListener?.('\x03')).toEqual({ consume: true });
+    expect(harness.editor.getText()).toBe('');
     expect(harness.returnFromSideSession).not.toHaveBeenCalled();
   });
 
-  it("closes the side conversation on empty Ctrl+D instead of quitting MCode", () => {
+  it('closes the side conversation on empty Ctrl+D instead of quitting MCode', () => {
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       undefined,
       true,
     );
 
-    expect(harness.inputListener?.("\x04")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x04')).toEqual({ consume: true });
     expect(harness.returnFromSideSession).toHaveBeenCalledOnce();
     expect(harness.leaveUi).not.toHaveBeenCalled();
   });
 
-  it("keeps Ctrl+D as quit outside side mode", () => {
-    const harness = createHarness("", { attachments: [] }, false, false, false);
+  it('keeps Ctrl+D as quit outside side mode', () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false);
 
-    expect(harness.inputListener?.("\x04")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x04')).toEqual({ consume: true });
     expect(harness.leaveUi).toHaveBeenCalledOnce();
     expect(harness.returnFromSideSession).not.toHaveBeenCalled();
   });
 
-  it("switches between parent and side views on Ctrl+/ without closing the pair", async () => {
+  it('switches between parent and side views on Ctrl+/ without closing the pair', async () => {
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       undefined,
       true,
     );
 
-    expect(harness.inputListener?.("\u001B[47;5u")).toEqual({ consume: true });
-    await vi.waitFor(() =>
-      expect(harness.toggleSideConversation).toHaveBeenCalledOnce(),
-    );
+    expect(harness.inputListener?.('\u001B[47;5u')).toEqual({ consume: true });
+    await vi.waitFor(() => expect(harness.toggleSideConversation).toHaveBeenCalledOnce());
     expect(harness.returnFromSideSession).not.toHaveBeenCalled();
     expect(harness.leaveUi).not.toHaveBeenCalled();
     expect(harness.setHint).not.toHaveBeenCalled();
   });
 
-  it("hints at /btw when Ctrl+/ is pressed with no side conversation open", async () => {
-    const harness = createHarness("", { attachments: [] }, false, false, false);
+  it('hints at /side when Ctrl+/ is pressed with no side conversation open', async () => {
+    const harness = createHarness('', { attachments: [] }, false, false, false);
 
-    expect(harness.inputListener?.("\u001B[47;5u")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001B[47;5u')).toEqual({ consume: true });
     await vi.waitFor(() =>
       expect(harness.setHint).toHaveBeenCalledWith(
-        "No side conversation is open. Run /btw first; this shortcut only switches conversations.",
-        "warning",
+        'No side conversation is open. Run /side first; this shortcut only switches conversations.',
+        'warning',
       ),
     );
   });
 
-  it("does not interrupt a background parent run when Escape is pressed in an idle side session", () => {
+  it('does not interrupt a background parent run when Escape is pressed in an idle side session', () => {
     const harness = createHarness(
-      "",
+      '',
       { attachments: [] },
       false,
       false,
       false,
-      "consumed",
+      'consumed',
       false,
       vi.fn(() => false),
       undefined,
       true,
     );
 
-    expect(harness.inputListener?.("\u001B")).toBeUndefined();
+    expect(harness.inputListener?.('\u001B')).toBeUndefined();
     expect(harness.abortLiveTurn).not.toHaveBeenCalled();
   });
 
-  it("neither advertises nor opens Edit on double Escape in an idle side session", async () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  it('neither advertises nor opens Edit on double Escape in an idle side session', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
     try {
       const harness = createHarness(
-        "",
+        '',
         { attachments: [] },
         false,
         false,
         false,
-        "consumed",
+        'consumed',
         false,
         vi.fn(() => false),
         undefined,
         true,
       );
 
-      expect(harness.inputListener?.("\u001b")).toBeUndefined();
+      expect(harness.inputListener?.('\u001b')).toBeUndefined();
       now.mockReturnValue(1_200);
-      expect(harness.inputListener?.("\u001b")).toBeUndefined();
+      expect(harness.inputListener?.('\u001b')).toBeUndefined();
 
       expect(harness.setHint).not.toHaveBeenCalledWith(
-        "Press Esc again to edit the latest message",
+        'Press Esc again to edit the latest message',
       );
       await Promise.resolve();
       expect(harness.commandFlow.submit).not.toHaveBeenCalled();
@@ -901,102 +839,127 @@ describe("TuiInputFlow steer Draft handling", () => {
     }
   });
 
-  it("uses Pi app semantics: Ctrl+C clears while Escape interrupts a live turn", () => {
-    const harness = createHarness("keep this Draft", { attachments: [] });
+  it('uses Pi app semantics: Ctrl+C clears while Escape interrupts a live turn', () => {
+    const harness = createHarness('keep this Draft', { attachments: [] });
 
-    expect(harness.inputListener?.("\x03")).toEqual({ consume: true });
-    expect(harness.editor.getText()).toBe("");
+    expect(harness.inputListener?.('\x03')).toEqual({ consume: true });
+    expect(harness.editor.getText()).toBe('');
     expect(harness.abortLiveTurn).not.toHaveBeenCalled();
 
-    expect(harness.inputListener?.("\u001B")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\u001B')).toEqual({ consume: true });
     expect(harness.abortLiveTurn).toHaveBeenCalledOnce();
   });
 
-  it("opens Edit when Escape is pressed twice while chat is idle", async () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
-    try {
-      const harness = createHarness(
-        "",
-        { attachments: [] },
-        false,
-        false,
-        false,
-      );
+  it('interrupts an in-flight manual compaction on Escape when no ordinary live turn is active', () => {
+    let compacting = true;
+    const abortCompaction = vi.fn(async () => true);
+    const harness = createHarness('', { attachments: [] }, false, false, false);
+    const flow = new TuiInputFlow({
+      tui: harness.tui as never,
+      editor: harness.editor as never,
+      workspaceDir: '/workspace',
+      interaction: { isActive: () => false } as never,
+      interactionSurface: {} as never,
+      interactionFlow: {} as never,
+      featureFlow: {
+        isFeatureScreenActive: () => false,
+        isCompacting: () => compacting,
+        abortCompaction,
+        toggleTranscriptDetails: harness.toggleTranscriptDetails,
+      } as never,
+      commandFlow: harness.commandFlow as never,
+      permissionModeFlow: {} as never,
+      composerDraft: harness.composerDraft as never,
+      liveRunId: () => undefined,
+      hasWaitingMessage: () => false,
+      restoreWaitingMessage: harness.restoreWaitingMessage,
+      openQueueManager: vi.fn(),
+      toggleTasks: harness.toggleTasks,
+      isStopped: () => false,
+      abortLiveTurn: harness.abortLiveTurn,
+      leaveUi: harness.leaveUi,
+      append: vi.fn(),
+      setHint: harness.setHint,
+      onChanged: harness.onChanged,
+      requestInteractionRender: vi.fn(),
+    });
+    let listener: ((data: string) => unknown) | undefined;
+    (
+      harness.tui as { addInputListener: (fn: (data: string) => unknown) => () => void }
+    ).addInputListener = (fn) => {
+      listener = fn;
+      return () => undefined;
+    };
+    flow.attach();
 
-      expect(harness.inputListener?.("\u001b")).toBeUndefined();
+    expect(listener?.('\u001B')).toEqual({ consume: true });
+    expect(abortCompaction).toHaveBeenCalledOnce();
+    expect(harness.commandFlow.submit).not.toHaveBeenCalled();
+    compacting = false;
+  });
+
+  it('opens Edit when Escape is pressed twice while chat is idle', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const harness = createHarness('', { attachments: [] }, false, false, false);
+
+      expect(harness.inputListener?.('\u001b')).toBeUndefined();
       expect(harness.commandFlow.submit).not.toHaveBeenCalled();
 
       now.mockReturnValue(1_200);
-      expect(harness.inputListener?.("\u001b")).toEqual({ consume: true });
-      await vi.waitFor(() =>
-        expect(harness.commandFlow.submit).toHaveBeenCalledWith("/edit"),
-      );
+      expect(harness.inputListener?.('\u001b')).toEqual({ consume: true });
+      await vi.waitFor(() => expect(harness.commandFlow.submit).toHaveBeenCalledWith('/edit'));
       expect(harness.abortLiveTurn).not.toHaveBeenCalled();
     } finally {
       now.mockRestore();
     }
   });
 
-  it("does not open Edit when repeated Escape is late or a draft is present", () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  it('does not open Edit when repeated Escape is late or a draft is present', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
     try {
-      const late = createHarness("", { attachments: [] }, false, false, false);
-      late.inputListener?.("\u001b");
+      const late = createHarness('', { attachments: [] }, false, false, false);
+      late.inputListener?.('\u001b');
       now.mockReturnValue(1_500);
-      expect(late.inputListener?.("\u001b")).toBeUndefined();
+      expect(late.inputListener?.('\u001b')).toBeUndefined();
       expect(late.commandFlow.submit).not.toHaveBeenCalled();
 
-      const withDraft = createHarness(
-        "keep this draft",
-        { attachments: [] },
-        false,
-        false,
-        false,
-      );
+      const withDraft = createHarness('keep this draft', { attachments: [] }, false, false, false);
       now.mockReturnValue(2_000);
-      withDraft.inputListener?.("\u001b");
+      withDraft.inputListener?.('\u001b');
       now.mockReturnValue(2_200);
-      withDraft.inputListener?.("\u001b");
+      withDraft.inputListener?.('\u001b');
       expect(withDraft.commandFlow.submit).not.toHaveBeenCalled();
-      expect(withDraft.editor.getText()).toBe("keep this draft");
+      expect(withDraft.editor.getText()).toBe('keep this draft');
     } finally {
       now.mockRestore();
     }
   });
 
-  it("does not reuse Escape from cancellation or interruption to open Edit", () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  it('does not reuse Escape from cancellation or interruption to open Edit', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
     try {
-      const cancelSessionEdit = vi
-        .fn()
-        .mockReturnValueOnce(true)
-        .mockReturnValue(false);
+      const cancelSessionEdit = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
       const cancelling = createHarness(
-        "",
+        '',
         { attachments: [] },
         false,
         false,
         false,
-        "consumed",
+        'consumed',
         false,
         cancelSessionEdit,
       );
-      expect(cancelling.inputListener?.("\u001b")).toEqual({ consume: true });
+      expect(cancelling.inputListener?.('\u001b')).toEqual({ consume: true });
       now.mockReturnValue(1_200);
-      expect(cancelling.inputListener?.("\u001b")).toBeUndefined();
+      expect(cancelling.inputListener?.('\u001b')).toBeUndefined();
       expect(cancelling.commandFlow.submit).not.toHaveBeenCalled();
 
-      const running = createHarness(
-        "",
-        { attachments: [] },
-        false,
-        false,
-        true,
-      );
+      const running = createHarness('', { attachments: [] }, false, false, true);
       now.mockReturnValue(2_000);
-      running.inputListener?.("\u001b");
+      running.inputListener?.('\u001b');
       now.mockReturnValue(2_200);
-      running.inputListener?.("\u001b");
+      running.inputListener?.('\u001b');
       expect(running.abortLiveTurn).toHaveBeenCalledTimes(2);
       expect(running.commandFlow.submit).not.toHaveBeenCalled();
     } finally {
@@ -1004,169 +967,144 @@ describe("TuiInputFlow steer Draft handling", () => {
     }
   });
 
-  it("leaves interaction keys to the focused Pi component while honoring application suspend", () => {
+  it('leaves interaction keys to the focused Pi component while honoring application suspend', () => {
     const harness = createHarness(
-      "preserve this Draft",
+      'preserve this Draft',
       { attachments: [] },
       false,
       false,
       true,
-      "consumed",
+      'consumed',
       true,
     );
 
-    expect(harness.inputListener?.("\x03")).toBeUndefined();
-    expect(harness.inputListener?.("\u001B")).toBeUndefined();
-    expect(harness.inputListener?.("\x1a")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x03')).toBeUndefined();
+    expect(harness.inputListener?.('\u001B')).toBeUndefined();
+    expect(harness.inputListener?.('\x1a')).toEqual({ consume: true });
     expect(harness.editor.setText).not.toHaveBeenCalled();
     expect(harness.abortLiveTurn).not.toHaveBeenCalled();
     expect(harness.leaveUi).not.toHaveBeenCalled();
     expect(harness.requestProcessSuspend).toHaveBeenCalledOnce();
   });
 
-  it("uses Ctrl+D to exit only when the Composer is empty", () => {
-    const empty = createHarness("", { attachments: [] }, false, false, false);
-    expect(empty.inputListener?.("\x04")).toEqual({ consume: true });
+  it('uses Ctrl+D to exit only when the Composer is empty', () => {
+    const empty = createHarness('', { attachments: [] }, false, false, false);
+    expect(empty.inputListener?.('\x04')).toEqual({ consume: true });
     expect(empty.leaveUi).toHaveBeenCalledOnce();
 
-    const withText = createHarness(
-      "keep me",
-      { attachments: [] },
-      false,
-      false,
-      false,
-    );
-    expect(withText.inputListener?.("\x04")).toBeUndefined();
+    const withText = createHarness('keep me', { attachments: [] }, false, false, false);
+    expect(withText.inputListener?.('\x04')).toBeUndefined();
     expect(withText.leaveUi).not.toHaveBeenCalled();
 
-    const withAttachment = createHarness(
-      "",
-      { attachments: [{}] },
-      false,
-      false,
-      false,
-    );
-    expect(withAttachment.inputListener?.("\x04")).toBeUndefined();
+    const withAttachment = createHarness('', { attachments: [{}] }, false, false, false);
+    expect(withAttachment.inputListener?.('\x04')).toBeUndefined();
     expect(withAttachment.leaveUi).not.toHaveBeenCalled();
   });
 
-  it("submits the active Draft as guidance when Enter is pressed", async () => {
-    const harness = createHarness("focus on the failing test", {
+  it('submits the active Draft as guidance when Enter is pressed', async () => {
+    const harness = createHarness('focus on the failing test', {
       attachments: [],
     });
 
-    expect(harness.inputListener?.("\r")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\r')).toEqual({ consume: true });
 
     await vi.waitFor(() =>
       expect(harness.commandFlow.submit).toHaveBeenCalledWith(
-        "focus on the failing test",
+        'focus on the failing test',
         harness.submissionSeed,
-        expect.objectContaining({ busyAction: "steer" }),
+        expect.objectContaining({ busyAction: 'steer' }),
       ),
     );
-    expect(harness.editor.addToHistory).toHaveBeenCalledWith(
-      "focus on the failing test",
-    );
+    expect(harness.editor.addToHistory).toHaveBeenCalledWith('focus on the failing test');
     expect(harness.onSubmissionStarted).toHaveBeenCalledOnce();
-    await vi.waitFor(() =>
-      expect(harness.onSubmissionSettled).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.onSubmissionSettled).toHaveBeenCalledOnce());
   });
 
-  it("queues the active Draft when Tab is pressed", async () => {
-    const harness = createHarness("do this after the current turn", {
+  it('queues the active Draft when Tab is pressed', async () => {
+    const harness = createHarness('do this after the current turn', {
       attachments: [],
     });
 
-    expect(harness.inputListener?.("\x1b\r")).toEqual({ consume: true });
+    expect(harness.inputListener?.('\x1b\r')).toEqual({ consume: true });
 
     await vi.waitFor(() =>
       expect(harness.commandFlow.submit).toHaveBeenCalledWith(
-        "do this after the current turn",
+        'do this after the current turn',
         harness.submissionSeed,
-        expect.objectContaining({ busyAction: "queue" }),
+        expect.objectContaining({ busyAction: 'queue' }),
       ),
     );
   });
 
-  it.each(["\x1b[1;3A", "\x1b[1;2D"])(
-    "restores the latest waiting message for %j",
-    async (key) => {
-      const harness = createHarness("", { attachments: [] }, true);
+  it.each(['\x1b[1;3A', '\x1b[1;2D'])('restores the latest waiting message for %j', async (key) => {
+    const harness = createHarness('', { attachments: [] }, true);
 
-      expect(harness.inputListener?.(key)).toEqual({ consume: true });
+    expect(harness.inputListener?.(key)).toEqual({ consume: true });
 
-      await vi.waitFor(() =>
-        expect(harness.restoreWaitingMessage).toHaveBeenCalledOnce(),
-      );
-      expect(harness.commandFlow.submit).not.toHaveBeenCalled();
-    },
-  );
+    await vi.waitFor(() => expect(harness.restoreWaitingMessage).toHaveBeenCalledOnce());
+    expect(harness.commandFlow.submit).not.toHaveBeenCalled();
+  });
 
-  it("does not bind Ctrl+X while a turn is running", () => {
-    const harness = createHarness("keep editing", { attachments: [] });
+  it('does not bind Ctrl+X while a turn is running', () => {
+    const harness = createHarness('keep editing', { attachments: [] });
 
-    expect(harness.inputListener?.("\x18")).toBeUndefined();
+    expect(harness.inputListener?.('\x18')).toBeUndefined();
     expect(harness.editor.submit).not.toHaveBeenCalled();
     expect(harness.commandFlow.submit).not.toHaveBeenCalled();
   });
 
-  it("leaves retained Enter guidance pending for CommandFlow recovery", async () => {
+  it('leaves retained Enter guidance pending for CommandFlow recovery', async () => {
     const harness = createHarness(
-      "do not lose this guidance",
+      'do not lose this guidance',
       { attachments: [] },
       false,
       false,
       true,
-      "retained",
+      'retained',
     );
 
-    harness.inputListener?.("\r");
+    harness.inputListener?.('\r');
 
-    await vi.waitFor(() =>
-      expect(harness.commandFlow.submit).toHaveBeenCalledOnce(),
-    );
+    await vi.waitFor(() => expect(harness.commandFlow.submit).toHaveBeenCalledOnce());
     expect(harness.onSubmissionSettled).not.toHaveBeenCalled();
   });
 
-  it("removes the attachment when its inline placeholder is deleted from the editor", async () => {
-    const harness = createHarness("", {
-      attachments: [{ fileName: "first.png" }, { fileName: "second.png" }],
+  it('removes the attachment when its inline placeholder is deleted from the editor', async () => {
+    const harness = createHarness('', {
+      attachments: [{ fileName: 'first.png' }, { fileName: 'second.png' }],
     });
 
     const onDeleted = harness.editor.onAttachmentPlaceholderDeleted as
-      | ((id: string) => void)
-      | undefined;
-    onDeleted?.("/workspace/second.png");
+      ((id: string) => void) | undefined;
+    onDeleted?.('/workspace/second.png');
 
     await vi.waitFor(() =>
       expect(harness.composerDraft.removeAttachmentById).toHaveBeenCalledWith(
-        "/workspace/second.png",
+        '/workspace/second.png',
       ),
     );
   });
 
-  it("restores a detached attachment when Editor undo restores its element", () => {
-    const harness = createHarness("", {
+  it('restores a detached attachment when Editor undo restores its element', () => {
+    const harness = createHarness('', {
       attachments: [],
     });
 
     const onRestored = harness.editor.onAttachmentPlaceholderRestored as
-      | ((id: string) => void)
-      | undefined;
-    onRestored?.("/workspace/image.png");
+      ((id: string) => void) | undefined;
+    onRestored?.('/workspace/image.png');
 
     expect(harness.composerDraft.restoreAttachmentById).toHaveBeenCalledWith(
-      "/workspace/image.png",
+      '/workspace/image.png',
     );
   });
 });
 
-describe("shell cancellation", () => {
-  it.each(["\u001b", "\u0003", "\u001b[99;5u"])(
-    "cancels shell before Agent or draft actions with %j",
+describe('shell cancellation', () => {
+  it.each(['\u001b', '\u0003', '\u001b[99;5u'])(
+    'cancels shell before Agent or draft actions with %j',
     (key) => {
-      const harness = createHarness("draft", { attachments: [] });
+      const harness = createHarness('draft', { attachments: [] });
       harness.cancelBash.mockReturnValue(true);
       expect(harness.inputListener?.(key)).toEqual({ consume: true });
       expect(harness.cancelBash).toHaveBeenCalledOnce();

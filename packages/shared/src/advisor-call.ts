@@ -1,11 +1,35 @@
 /**
- * Timing of one advisor consultation, and the interval of proactive reviews. The runtime enforces
+ * Timing of one advisor consultation, and the schedule of proactive reviews. The runtime enforces
  * them; Desktop and the TUI use the same values to tell the user how long a call may still take
  * and which intervals the settings accept.
  */
 
-/** Limit on one whole advisor call; past it the call returns `timed_out` and the Turn goes on. */
+/** Default limit on one whole advisor call; past it the call returns `timed_out` and the Turn goes on. */
 export const ADVISOR_CALL_TIMEOUT_MS = 5 * 60_000;
+
+/** Upper bound for integer-seconds inputs in Desktop Settings (`1 .. 86_400` s = 24 hours). */
+export const ADVISOR_SETTINGS_MAX_SECONDS = 86_400;
+
+/** Upper bound for `advisor.timeoutMs` and `advisor.reviewIntervalMs` (24 hours in ms). */
+export const ADVISOR_MAX_DURATION_MS = ADVISOR_SETTINGS_MAX_SECONDS * 1_000;
+
+/** Whether a value is a millisecond limit `advisor.timeoutMs` accepts. */
+export function isAdvisorCallTimeoutMs(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 1 &&
+    (value as number) <= ADVISOR_MAX_DURATION_MS
+  );
+}
+
+/** Whether a value is an integer number of seconds Desktop Settings accepts (`1 .. 86_400`). */
+export function isAdvisorSettingsSeconds(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 1 &&
+    (value as number) <= ADVISOR_SETTINGS_MAX_SECONDS
+  );
+}
 
 /**
  * Consultation outcomes in which the advisor answered: its advice reached the main model, or a
@@ -32,21 +56,22 @@ export function isAdvisorAnsweredOutcome(outcome: unknown): boolean {
 export const ADVISOR_LIMIT_HINT_MS = 35_000;
 
 /**
- * How a proactive review opens in the conversation: the hidden message of a mid-work review and
- * the follow-up of a review before delivery both start with it. Read wherever user-role text must
- * be told apart from what the user wrote (the next-message suggestion, the advisor transcript).
+ * How a proactive review opens in the conversation: every hidden mid-work review message starts
+ * with it. Read wherever projected user-role text must be told apart from what the user wrote
+ * (the next-message suggestion, the advisor transcript).
  */
 export const ADVISOR_REVIEW_OPENING_TAG = '<advisor-review>';
 
 /** Closes what {@link ADVISOR_REVIEW_OPENING_TAG} opens. */
 export const ADVISOR_REVIEW_CLOSING_TAG = '</advisor-review>';
 
+/** Hidden history marker customType of one proactive review. */
+export const ADVISOR_REVIEW_CUSTOM_TYPE = 'advisor_review';
+
 /**
  * Whether user-role content is or carries a proactive advisor review: one of its text blocks starts
- * with {@link ADVISOR_REVIEW_OPENING_TAG}, as the runtime writes it. A review before delivery can
- * share its follow-up message with another hook's prompt, each in its own block, so any block
- * counts. String content counts as one text block. Every reader of user-role text uses this one
- * test, so they all agree on a review.
+ * with {@link ADVISOR_REVIEW_OPENING_TAG}, as the runtime writes it. String content counts as one
+ * text block. Every reader of user-role text uses this one test, so they all agree on a review.
  */
 export function isAdvisorReviewUserContent(content: unknown): boolean {
   const blocks: readonly unknown[] = Array.isArray(content)
@@ -61,6 +86,38 @@ export function isAdvisorReviewUserContent(content: unknown): boolean {
   });
 }
 
+/**
+ * Whether an AgentMessage or provider-visible Message is a proactive advisor review marker
+ * (`custom` `advisor_review` or projected `user` `<advisor-review>`). Shared by step counting
+ * and transcript cache-block breakpoint alignment.
+ */
+export function isAdvisorReviewMarker(message: { readonly role?: unknown } & object): boolean {
+  if (message.role === 'custom') {
+    return Reflect.get(message, 'customType') === ADVISOR_REVIEW_CUSTOM_TYPE;
+  }
+  return message.role === 'user' && isAdvisorReviewUserContent(Reflect.get(message, 'content'));
+}
+
+/**
+ * Number of projected messages that arrived between a background timed review's snapshot end and
+ * the boundary where its marker was inserted (`0` for synchronous step-boundary reviews).
+ */
+export function readAdvisorReviewLag(message: { readonly role?: unknown } & object): number {
+  const details = message.role === 'custom' ? Reflect.get(message, 'details') : undefined;
+  const lag =
+    details && typeof details === 'object' ? Reflect.get(details, 'lagMessages') : undefined;
+  return typeof lag === 'number' && Number.isSafeInteger(lag) && lag > 0 ? lag : 0;
+}
+
+/** How proactive reviews are scheduled: every N assistant steps, or every T milliseconds. */
+export type AdvisorReviewSchedule = 'steps' | 'time';
+
+export const ADVISOR_REVIEW_DEFAULT_SCHEDULE: AdvisorReviewSchedule = 'steps';
+
+export function isAdvisorReviewSchedule(value: unknown): value is AdvisorReviewSchedule {
+  return value === 'steps' || value === 'time';
+}
+
 /** Steps between proactive reviews when the user picked the mode without an interval. */
 export const ADVISOR_REVIEW_DEFAULT_EVERY_STEPS = 10;
 
@@ -73,5 +130,17 @@ export function isAdvisorReviewEverySteps(value: unknown): value is number {
     Number.isSafeInteger(value) &&
     (value as number) >= 1 &&
     (value as number) <= ADVISOR_REVIEW_MAX_EVERY_STEPS
+  );
+}
+
+/** Default wall-clock interval (4 minutes = 240s) for time-scheduled proactive reviews. */
+export const ADVISOR_REVIEW_DEFAULT_INTERVAL_MS = 4 * 60_000;
+
+/** Whether a value is a millisecond interval `advisor.reviewIntervalMs` accepts. */
+export function isAdvisorReviewIntervalMs(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 1 &&
+    (value as number) <= ADVISOR_MAX_DURATION_MS
   );
 }

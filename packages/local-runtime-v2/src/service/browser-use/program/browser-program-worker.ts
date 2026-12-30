@@ -29,6 +29,7 @@ async function start(message: BrowserProgramStartMessage): Promise<void> {
   let disposeFailure: string | undefined;
   const result = await runBrowserProgram({
     code: message.code,
+    ...(message.argJson === undefined ? {} : { argJson: message.argJson }),
     ...(message.initialStateJson === undefined
       ? {}
       : { initialStateJson: message.initialStateJson }),

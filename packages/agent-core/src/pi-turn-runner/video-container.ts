@@ -3,7 +3,7 @@
  * outright. The MiniMax gateway probes every video with ffprobe and decodes
  * frames from it; when either fails the whole request is rejected with
  * `invalid params ... (2013)`, and once such a video is in history every later
- * request replays it. Each problem
+ * request replays it (MCT-202611-IX0UFNBE, MCT-202611-E3ZW0XFK). Each problem
  * below was reproduced against the gateway:
  *
  * - `missing_moov`: an MP4 / QuickTime file without its `moov` box (sample

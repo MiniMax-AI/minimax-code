@@ -29,6 +29,7 @@ import {
   type PtcSaveScriptProfileFacts,
 } from './local-turn-tool-ptc-scripts.js';
 import type { PtcCatalogGates, PtcCatalogRules } from './ptc-catalog-rules.js';
+import { getHostCapabilityTarget } from '../host-capability/registry.js';
 
 export function resolvedTurnCatalog(
   tools: readonly RuntimeTool[],
@@ -169,7 +170,19 @@ function buildPtcCatalog(
   const onDemand = splitPtcOnDemandTools(tools);
   logPtcOnDemandTools(input, onDemand);
   const ptcChildren = onDemand.tools.filter(isPtcChildTool);
-  const observable = withPtcChildVariants(rules, ptcChildren, trustedNativeTools);
+  // Binding exposure replaces native objects, including hidden on-demand children.
+  // Trust only wrappers whose admitted target is in this turn's native catalog.
+  const nativeTargets = new Set(trustedNativeTools);
+  const boundNativeTools = [...ptcChildren, ...onDemand.callable].filter((tool) => {
+    const unattributed = onDemand.attributedTargets?.get(tool);
+    if (unattributed !== undefined && nativeTargets.has(unattributed)) return true;
+    const target = getHostCapabilityTarget(unattributed ?? tool)?.tool;
+    return target !== undefined && nativeTargets.has(target);
+  });
+  const observable = withPtcChildVariants(rules, ptcChildren, [
+    ...trustedNativeTools,
+    ...boundNativeTools,
+  ]);
   const { childTools, directTools } = withPtcMavisTools(
     observable.childTools,
     onDemand.tools.filter(isPtcDirectTool),

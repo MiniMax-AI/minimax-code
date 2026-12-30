@@ -98,9 +98,7 @@ function collectWebSourceCitationsInto(
       readString(record.description),
       readString(record.summary),
       readString(record.text),
-      readString(record.content)
-        ?.split(/(?:^|\n)\[(?:附加字段|additional fields?)[^\]]*\]/iu, 1)[0]
-        ?.trim(),
+      stripAdditionalFieldsSection(readString(record.content)),
     ]
       .filter((entry): entry is string => Boolean(entry))
       .join('\n')
@@ -150,17 +148,32 @@ function collectWebSourceCitationsInto(
 function collectTextWebCitations(value: string, output: ContextualWebCitation[]): void {
   if (!value.trim() || value.length > MAX_EVIDENCE_CHARS) return;
   const occupied = new Set<string>();
-  for (const match of value.matchAll(
-    /(?<!!)\[([^\]\n]+)\]\(\s*(https?:\/\/[^\s<>"')\]，。；：！？]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/giu,
-  )) {
-    const url = safeHttpUrl(match[2]);
+  const linkPattern = (() => {
+    try {
+      // eslint-disable-next-line prefer-regex-literals -- Old WebKit must catch unsupported syntax at runtime.
+      return new RegExp(
+        '(?<!!)\\[([^\\]\\n]+)\\]\\(\\s*(https?:\\/\\/[^\\s<>"\')\\]\uff0c\u3002\uff1b\uff1a\uff01\uff1f]+)(?:\\s+(?:"[^"]*"|\'[^\']*\'))?\\s*\\)',
+        'giu',
+      );
+    } catch {
+      return /\[([^\]\n]+)\]\(\s*(https?:\/\/[^\s<>"')\]，。；：！？]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/giu;
+    }
+  })();
+  let linkMatch: RegExpExecArray | null;
+  while ((linkMatch = linkPattern.exec(value)) !== null) {
+    if (value[linkMatch.index - 1] === '!') {
+      // Continue inside a rejected linkMatch, preserving nested-link linkMatching.
+      linkPattern.lastIndex = linkMatch.index + 1;
+      continue;
+    }
+    const url = safeHttpUrl(linkMatch[2]);
     if (!url) continue;
     occupied.add(url);
-    const label = match[1]?.trim();
+    const label = linkMatch[1]?.trim();
     output.push({
       name: label && !isFallbackWebSourceTitle(label, url) ? label : url,
       url,
-      evidence: evidenceLine(value, match.index ?? 0),
+      evidence: evidenceLine(value, linkMatch.index ?? 0),
     });
   }
   for (const match of value.matchAll(/https?:\/\/[^\s<>"')\]，。；：！？]+/giu)) {
@@ -181,10 +194,43 @@ function collectTextWebCitations(value: string, output: ContextualWebCitation[])
   }
 }
 
+function stripAdditionalFieldsSection(content: string | undefined): string | undefined {
+  if (!content) return undefined;
+  const lower = content.toLowerCase();
+  let earliest = content.length;
+  for (const prefix of ['[附加字段', '[additional field']) {
+    let from = 0;
+    while (from < lower.length) {
+      const idx = lower.indexOf(prefix, from);
+      if (idx === -1) break;
+      if ((idx === 0 || content[idx - 1] === '\n') && content.indexOf(']', idx + prefix.length) !== -1) {
+        if (idx < earliest) earliest = idx;
+        break;
+      }
+      from = idx + prefix.length;
+    }
+  }
+  return content.slice(0, earliest).trim();
+}
+
 function readWebDocumentTitle(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const htmlTitle = /<title[^>]*>\s*([^<]{2,120})\s*<\/title>/iu.exec(value)?.[1]?.trim();
-  if (htmlTitle) return htmlTitle;
+  const lower = value.toLowerCase();
+  const openIdx = lower.indexOf('<title');
+  if (openIdx !== -1) {
+    const afterName = lower[openIdx + 6];
+    if (afterName === '>' || (afterName !== undefined && /\s/u.test(afterName))) {
+      const gtIdx = value.indexOf('>', openIdx + 6);
+      const closeIdx = gtIdx === -1 ? -1 : lower.indexOf('</title>', gtIdx + 1);
+      if (gtIdx !== -1 && closeIdx !== -1 && closeIdx - (gtIdx + 1) <= 240) {
+        const body = value.slice(gtIdx + 1, closeIdx);
+        if (!body.includes('<')) {
+          const trimmed = body.trim();
+          if (trimmed.length >= 2 && trimmed.length <= 120) return trimmed;
+        }
+      }
+    }
+  }
   return /^#{1,2}\s+(.{2,120})$/mu.exec(value)?.[1]?.trim();
 }
 

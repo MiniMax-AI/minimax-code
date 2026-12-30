@@ -2,6 +2,7 @@ import { buildRuntimeWarningEvent, buildStreamRespEvent } from '@mavis/agent-cor
 import {
   createLLMCallPreemption,
   type LLMCallPreemption,
+  type LLMCallPreemptionSource,
   type RuntimeEvent,
 } from '@mavis/agent-core/pi-turn-runner';
 import { MsgType, RespDataType } from '@mavis/agent-core/protocol';
@@ -11,7 +12,13 @@ import {
   resolveInputWakeReason,
   resolveTurnWakeReasons,
 } from '../preparation/turn-wake-reasons.js';
-import type { AgentHostSteeringMessage, LocalTurnExecutionInput } from '../runner/contracts.js';
+import { readBunnyAssignmentOwner } from '../preparation/session-read.js';
+import {
+  isPreemptingAssignmentSteering,
+  isPreemptingUserSteering,
+  type AgentHostSteeringMessage,
+  type LocalTurnExecutionInput,
+} from '../runner/contracts.js';
 import { showsSendToUserText } from '../runner/output/send-to-user-display-projection.js';
 import type { TurnSideEventRouter } from '../events/turn-side-event-router.js';
 
@@ -55,15 +62,9 @@ export function isBunnyMainConversationTurn(
 }
 
 /**
- * Bunny's main conversation answers a user who types while it is generating
- * without waiting for that generation to end: on each admitted user steering
- * the provider call in flight is cancelled and resent with the new message.
- * A running tool is never interrupted; its steering joins the next call as
- * before. Machine steering (task reports, schedules, background completions,
- * peers) never preempts, and other Agents and child task Sessions do not opt in.
- *
- * When cancelling or preparing the resend fails the steering stays queued as
- * before and the user gets an immediate receipt instead.
+ * Human steering can interrupt Bunny or a local Worker. Only the Worker's own
+ * assigner can also interrupt it via assignment_send. It remains a machine
+ * producer for consumption, display and teardown. Pi only cancels a model call.
  */
 export function startUserSteeringPreemption(
   input: PreemptionTurnInput,
@@ -76,11 +77,10 @@ export function startUserSteeringPreemption(
    */
   sideEvents?: TurnSideEventRouter,
 ): UserSteeringPreemption | undefined {
-  if (!isBunnyMainConversationTurn(input)) return undefined;
-  const { control } = input;
-  const steeringSignal = control.steeringSignal;
-  const hasPendingUserSteering = control.hasPreemptingUserSteering ?? control.hasPendingUserSteering;
-  if (!steeringSignal || !hasPendingUserSteering) return undefined;
+  const { steeringSignal, peekLatestSteering } = input.control;
+  if (!steeringSignal || !peekLatestSteering) return undefined;
+  const assignerId = readBunnyAssignmentOwner(input.session);
+  if (!assignerId && !isBunnyMainConversationTurn(input)) return undefined;
   const { sessionId, turnId } = input.lease;
   const reporter = input.pluginHookEventReporter;
   const log = { session_id: sessionId, turn_id: turnId };
@@ -128,9 +128,9 @@ export function startUserSteeringPreemption(
       : {}),
   });
 
-  const preempt = (): void => {
+  const preempt = (source: LLMCallPreemptionSource): void => {
     try {
-      const result = llmPreemption.request();
+      const result = llmPreemption.request(source);
       logger?.info?.({ ...log, result }, '[user-steering] preemption requested');
       input.steeringPreemptionObserver?.({ sessionId, turnId }, result);
     } catch (error) {
@@ -156,7 +156,13 @@ export function startUserSteeringPreemption(
   function onSteering(): void {
     watched = undefined;
     if (closed) return;
-    if (hasPendingUserSteering?.() === true) preempt();
+    // An older eligible message may still be queued while a tool is running.
+    const latest = peekLatestSteering?.();
+    if (latest && isPreemptingUserSteering(latest)) {
+      preempt('user');
+    } else if (latest && assignerId && isPreemptingAssignmentSteering(latest, assignerId)) {
+      preempt('assignment');
+    }
     watch();
   }
   watch();

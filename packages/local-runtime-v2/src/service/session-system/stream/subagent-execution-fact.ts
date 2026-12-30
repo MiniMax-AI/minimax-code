@@ -14,6 +14,10 @@ export interface SubagentExecutionFact {
   child_session_id: string;
   turn_id: string;
   agent_name: string;
+  agent_display_name?: string;
+  plugin_name?: string;
+  plugin_icon_url?: string;
+  plugin_dark_icon_url?: string;
   status: SubagentExecutionStatus;
   /** Frozen `<providerId>/<modelId>` of the child Turn, when known. */
   sub_model?: string;
@@ -29,14 +33,31 @@ function optionalNonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-function sanitizeOptionalModelFields(
+function sanitizeOptionalFactFields(
   fact: Record<string, unknown>,
-): Pick<SubagentExecutionFact, 'sub_model' | 'parent_model' | 'sub_model_source'> {
+): Pick<
+  SubagentExecutionFact,
+  | 'agent_display_name'
+  | 'plugin_name'
+  | 'plugin_icon_url'
+  | 'plugin_dark_icon_url'
+  | 'sub_model'
+  | 'parent_model'
+  | 'sub_model_source'
+> {
+  const agentDisplayName = optionalNonEmpty(fact.agent_display_name);
+  const pluginName = optionalNonEmpty(fact.plugin_name);
+  const pluginIconUrl = optionalNonEmpty(fact.plugin_icon_url);
+  const pluginDarkIconUrl = optionalNonEmpty(fact.plugin_dark_icon_url);
   const subModel = optionalNonEmpty(fact.sub_model);
   const parentModel = optionalNonEmpty(fact.parent_model);
   const subModelSource =
     fact.sub_model_source === 'subagent_model_rule' ? ('subagent_model_rule' as const) : undefined;
   return {
+    ...(agentDisplayName ? { agent_display_name: agentDisplayName } : {}),
+    ...(pluginName ? { plugin_name: pluginName } : {}),
+    ...(pluginIconUrl ? { plugin_icon_url: pluginIconUrl } : {}),
+    ...(pluginDarkIconUrl ? { plugin_dark_icon_url: pluginDarkIconUrl } : {}),
     ...(subModel ? { sub_model: subModel } : {}),
     ...(parentModel ? { parent_model: parentModel } : {}),
     ...(subModelSource ? { sub_model_source: subModelSource } : {}),
@@ -62,6 +83,6 @@ export function parseSubagentExecutionFact(value: unknown): SubagentExecutionFac
     turn_id: fact.turn_id as string,
     agent_name: fact.agent_name as string,
     status: fact.status as SubagentExecutionStatus,
-    ...sanitizeOptionalModelFields(fact),
+    ...sanitizeOptionalFactFields(fact),
   };
 }

@@ -1,4 +1,6 @@
+import { constants as fsConstants } from 'node:fs';
 import {
+  access,
   chmod,
   cp,
   lstat,
@@ -9,12 +11,14 @@ import {
   rename,
   rm,
   rmdir,
+  stat as statPath,
   utimes,
   writeFile,
 } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
+import type { PluginId } from '@mavis/shared';
 import lockfile from 'proper-lockfile';
 
 import { PluginSystemError } from '../../errors.js';
@@ -25,15 +29,28 @@ import {
 } from '../../plugin-system-helpers.js';
 import {
   computeMiniAppPackageDigests,
-  computePluginDirectoryDigest,
+  materializeContentAddressedDirectory,
   pluginDigestCacheKey,
 } from '../package/package-contract.js';
-import { readMiniMaxPlugin, scanLocalPluginPackages } from '../package/package-readers.js';
+import {
+  readLinkedPluginPackage,
+  pluginPackageSizeLimits,
+  readMiniMaxPlugin,
+  scanLocalPluginPackages,
+} from '../package/package-readers.js';
 import type {
   ReadPluginPackage,
   RuntimeEligibleScannedReadPluginPackage,
+  ScannedLocalPluginPackage,
   ScannedReadPluginPackage,
 } from '../package/types.js';
+import { pluginIdFromInstallDirectory } from '../local/install-directory.js';
+import type { InstalledPluginOwnership } from '../local/local-plugin-install.js';
+import {
+  PluginLinkRegistry,
+  unavailableLinkedPackage,
+  type PluginLinkRecord,
+} from '../local/plugin-links.js';
 import {
   type StagedWorkspaceMiniAppCandidate,
   WorkspaceMiniAppStorage,
@@ -63,6 +80,10 @@ export interface PluginPackageSnapshotEntry {
 export interface LocalPluginPackageSnapshotEntry {
   readonly plugin: ScannedReadPluginPackage;
   readonly contentDigest: string;
+  readonly id: PluginId;
+  readonly ownership: InstalledPluginOwnership;
+  /** A linked root that no longer exists or cannot be read. */
+  readonly unavailableReason?: 'SOURCE_MISSING';
 }
 
 export interface StagedLocalPluginRoot {
@@ -82,6 +103,8 @@ interface PluginPackageStorageOptions {
   readonly officialCacheRoot: string;
   readonly repository: SqlitePluginRepository;
   readonly metrics: PluginPackageStorageMetrics;
+  /** Linked roots read in place; defaults to `${dataDir}/v2/plugin-links.json`. */
+  readonly links?: PluginLinkRegistry;
   /** @internal Direct-module test seam. */
   readonly hookCacheTtlMs?: number;
   /** @internal Direct-module test seam. */
@@ -114,6 +137,7 @@ const DEFAULT_HOOK_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const DEFAULT_HOOK_CACHE_MAX_BYTES = 512 * 1024 * 1024;
 const HOOK_CACHE_LOCK_STALE_MS = 30_000;
 const HOOK_CACHE_KEY = /^sha256-tree-v1-[0-9a-f]{64}$/;
+const QUARANTINED_ROOT = /^sha256-tree-v1-[0-9a-f]{64}\.corrupt-[0-9a-f-]+$/;
 const OWNED_TEMPORARY_ROOT = /^\.tmp-([1-9]\d*)-[0-9a-f-]+-/;
 
 interface HookProcessLeaseState {
@@ -139,12 +163,18 @@ interface HookCacheGcEntry {
   readonly safeToDelete: boolean;
 }
 
-/** Owns Plugin package discovery, cache restore, and local uninstall staging. */
+/**
+ * Owns Plugin package discovery, cache restore, and local uninstall staging.
+ * Local Plugins are the owned roots below `${dataDir}/plugins` plus the linked
+ * roots of the link registry; linked roots are only ever read.
+ */
 export class PluginPackageStorage {
   private readonly officialPackageReads = new Map<string, Promise<ReadPluginPackage | undefined>>();
   private readonly workspaceMiniAppStorage: WorkspaceMiniAppStorage;
+  readonly links: PluginLinkRegistry;
 
   constructor(private readonly options: PluginPackageStorageOptions) {
+    this.links = options.links ?? new PluginLinkRegistry(options.dataDir);
     this.workspaceMiniAppStorage = new WorkspaceMiniAppStorage(options.dataDir, {
       stageAccepted: (canonicalRoot) => this.stageAcceptedLocalRoot(canonicalRoot),
       acceptImported: (stagingRoot, pluginName) =>
@@ -153,11 +183,34 @@ export class PluginPackageStorage {
   }
 
   async scanLocalPackages(): Promise<readonly LocalPluginPackageSnapshotEntry[]> {
+    return (await this.scanLocalPackagesWithStatus()).packages;
+  }
+
+  async scanLocalPackagesWithStatus(): Promise<{
+    readonly packages: readonly LocalPluginPackageSnapshotEntry[];
+    readonly complete: boolean;
+  }> {
     const startedAt = Date.now();
     try {
-      const scan = await scanLocalPluginPackages(path.join(this.options.dataDir, 'plugins'));
+      const pluginsRoot = path.join(this.options.dataDir, 'plugins');
+      let skippedDirectories = 0;
+      const [scan, linked] = await Promise.all([
+        scanLocalPluginPackages(pluginsRoot, () => {
+          skippedDirectories += 1;
+        }),
+        this.scanLinkedPackages(),
+      ]);
+      const owned = scan.plugins.map(
+        (entry): LocalPluginPackageSnapshotEntry => ({
+          ...entry,
+          id: pluginIdFromInstallDirectory(path.basename(entry.plugin.rootPath), entry.plugin.name),
+          ownership: 'owned',
+        }),
+      );
       const materialized = await Promise.allSettled(
-        scan.plugins.map((entry) => this.materializeHookPackage(entry)),
+        [...owned, ...linked.packages].map(async (entry) =>
+          entry.unavailableReason ? entry : this.materializeHookPackage(entry),
+        ),
       );
       const plugins = materialized.flatMap((result) =>
         result.status === 'fulfilled' ? [result.value] : [],
@@ -165,17 +218,71 @@ export class PluginPackageStorage {
       await this.collectHookCacheGarbage();
       const diagnosticCount =
         scan.diagnostics.length +
+        skippedDirectories +
+        linked.diagnosticCount +
+        plugins.filter(({ plugin }) =>
+          plugin.diagnostics.some(({ code }) => code === 'MINIAPP_DECLARATION_UNREADABLE'),
+        ).length +
         materialized.filter((result) => result.status === 'rejected').length;
       const status = diagnosticCount > 0 ? 'partial' : 'success';
       this.options.metrics.localScan(status, startedAt, plugins.length, diagnosticCount);
-      return plugins;
+      return { packages: plugins, complete: status === 'success' };
     } catch (error) {
       this.options.metrics.localScan('error', startedAt);
       throw error;
     }
   }
 
-  async readLocalMiniAppPackageRoot(packageRoot: string): Promise<LocalPluginPackageSnapshotEntry> {
+  /** Where an installed local plugin of this name lives; it may not exist. */
+  localPluginRoot(pluginName: string): string {
+    return path.join(this.options.dataDir, 'plugins', pluginName);
+  }
+
+  /** Canonical linked roots, for change watching. */
+  async listLinkedRoots(): Promise<readonly string[]> {
+    return (await this.links.read()).map((record) => record.rootPath);
+  }
+
+  /**
+   * A linked root whose directory exists but cannot be read as a Plugin is left
+   * out, so the last good projection of an in-place edit stays published. A
+   * missing or unreadable directory stays listed as `SOURCE_MISSING`.
+   */
+  private async scanLinkedPackages(): Promise<{
+    readonly packages: readonly LocalPluginPackageSnapshotEntry[];
+    readonly diagnosticCount: number;
+  }> {
+    const { records, complete } = await this.links.readWithStatus();
+    const results = await Promise.all(records.map((record) => this.readLinkedRoot(record)));
+    return {
+      packages: results.flatMap((entry) => (entry ? [entry] : [])),
+      diagnosticCount:
+        results.filter((entry) => !entry || entry.unavailableReason).length + (complete ? 0 : 1),
+    };
+  }
+
+  private async readLinkedRoot(
+    record: PluginLinkRecord,
+  ): Promise<LocalPluginPackageSnapshotEntry | undefined> {
+    try {
+      const entry = await readLinkedPluginPackage(record.rootPath, {
+        dataDir: this.options.dataDir,
+        ...(record.manifest ? { declaredManifest: record.manifest } : {}),
+      });
+      return { ...entry, id: record.id, ownership: 'linked' };
+    } catch {
+      if (await isReadableDirectory(record.rootPath)) return undefined;
+      return {
+        plugin: unavailableLinkedPackage(record, 'PLUGIN_SOURCE_MISSING'),
+        contentDigest: '',
+        id: record.id,
+        ownership: 'linked',
+        unavailableReason: 'SOURCE_MISSING',
+      };
+    }
+  }
+
+  async readLocalMiniAppPackageRoot(packageRoot: string): Promise<ScannedLocalPluginPackage> {
     return this.workspaceMiniAppStorage.readPackageRoot(packageRoot);
   }
 
@@ -232,6 +339,19 @@ export class PluginPackageStorage {
     return restored;
   }
 
+  async readInstalledOfficialPluginStates(
+    installations: readonly OfficialPluginInstallationRecord[],
+  ) {
+    return Promise.all(
+      installations
+        .filter((item) => item.installed)
+        .map(async (installation) => ({
+          installation,
+          plugin: await this.readCurrentOfficialPlugin(installation),
+        })),
+    );
+  }
+
   async readCurrentOfficialPlugin(
     installation: OfficialPluginInstallationRecord,
   ): Promise<ReadPluginPackage | undefined> {
@@ -264,8 +384,10 @@ export class PluginPackageStorage {
     try {
       const { miniapp, ...plugin } = await readMiniMaxPlugin(packageRoot, { source: 'OFFICIAL' });
       if (!miniapp) return plugin;
+      const sizeLimits = pluginPackageSizeLimits(plugin);
       const digests = await computeMiniAppPackageDigests(plugin.rootPath, miniapp.artifacts, {
         rejectHardlinks: true,
+        ...(sizeLimits ? { sizeLimits } : {}),
       });
       return {
         ...plugin,
@@ -298,8 +420,7 @@ export class PluginPackageStorage {
       lease = await acquireHookPackageLease(cacheRoot, cacheKey);
       const taskKey = `${cacheRoot}\0${cacheKey}`;
       const existing = hookPackageMaterializationTasks.get(taskKey);
-      const materialization =
-        existing ?? this.ensureHookPackage(path.join(cacheRoot, cacheKey), cacheRoot, entry);
+      const materialization = existing ?? this.ensureHookPackage(cacheRoot, entry);
       if (!existing) hookPackageMaterializationTasks.set(taskKey, materialization);
       let immutableRoot: string;
       try {
@@ -361,37 +482,34 @@ export class PluginPackageStorage {
   }
 
   private async ensureHookPackage(
-    immutableRoot: string,
     cacheRoot: string,
     entry: PluginPackageSnapshotEntry,
   ): Promise<string> {
-    if (!(await this.isValidHookCache(immutableRoot, entry))) {
-      await rm(immutableRoot, { recursive: true, force: true });
-      const stagingRoot = await mkdtemp(
-        path.join(cacheRoot, `.tmp-${String(process.pid)}-${hookProcessInstanceId}-`),
-      );
-      await rmdir(stagingRoot);
-      try {
+    const sizeLimits = pluginPackageSizeLimits(entry.plugin);
+    const materialized = await materializeContentAddressedDirectory({
+      parent: cacheRoot,
+      stagingPrefix: `.tmp-${String(process.pid)}-${hookProcessInstanceId}-`,
+      expectedDigest: entry.contentDigest,
+      digestOptions: {
+        pathPolicy: entry.plugin.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
+        // Must match the scan digest, which an appearance package computes with its own limits.
+        ...(sizeLimits ? { sizeLimits } : {}),
+      },
+      populate: async (stagingRoot) => {
+        await rmdir(stagingRoot);
         await cp(entry.plugin.rootPath, stagingRoot, {
           recursive: true,
           errorOnExist: true,
           force: false,
         });
-        const digest = await computePluginDirectoryDigest(stagingRoot, {
-          pathPolicy: entry.plugin.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
-        });
-        if (digest.contentDigest !== entry.contentDigest) {
-          throw new PluginSystemError(
-            'LOCAL_PLUGIN_CHANGED_DURING_SCAN',
-            'local Plugin changed while its immutable Hook snapshot was materialized',
-          );
-        }
-        await this.commitHookPackage(stagingRoot, immutableRoot, entry);
-      } finally {
-        await rm(stagingRoot, { recursive: true, force: true });
-      }
-    }
-    return immutableRoot;
+      },
+      mismatchError: () =>
+        new PluginSystemError(
+          'LOCAL_PLUGIN_CHANGED_DURING_SCAN',
+          'local Plugin changed while its immutable Hook snapshot was materialized',
+        ),
+    });
+    return materialized.root;
   }
 
   private async initializeHookCache(): Promise<string> {
@@ -439,34 +557,6 @@ export class PluginPackageStorage {
     }
   }
 
-  private async commitHookPackage(
-    stagingRoot: string,
-    immutableRoot: string,
-    entry: PluginPackageSnapshotEntry,
-  ): Promise<void> {
-    try {
-      await rename(stagingRoot, immutableRoot);
-    } catch (error) {
-      if (!(await this.isValidHookCache(immutableRoot, entry))) throw error;
-    }
-  }
-
-  private async isValidHookCache(
-    root: string,
-    entry: PluginPackageSnapshotEntry,
-  ): Promise<boolean> {
-    try {
-      const stat = await lstat(root);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
-      const digest = await computePluginDirectoryDigest(root, {
-        pathPolicy: entry.plugin.manifestKind === 'MINIMAX' ? 'minimax-portable' : 'agent-plugin',
-      });
-      return digest.contentDigest === entry.contentDigest;
-    } catch {
-      return false;
-    }
-  }
-
   async stageAcceptedLocalRoot(canonicalRoot: string): Promise<StagedLocalPluginRoot> {
     const pluginsRoot = await realpath(path.join(this.options.dataDir, 'plugins'));
     const target = await realpath(canonicalRoot);
@@ -505,9 +595,10 @@ export class PluginPackageStorage {
     };
   }
 
+  /** Renames a staged package to `${dataDir}/plugins/<directoryName>`. */
   async acceptImportedLocalRoot(
     stagingRoot: string,
-    pluginName: string,
+    directoryName: string,
   ): Promise<AcceptedLocalPluginRoot> {
     const pluginsRoot = path.join(this.options.dataDir, 'plugins');
     await mkdir(pluginsRoot, { recursive: true });
@@ -524,7 +615,10 @@ export class PluginPackageStorage {
     ) {
       throw new PluginSystemError('LOCAL_IMPORT_UNSAFE', 'staged Plugin root is unsafe');
     }
-    const target = path.join(canonicalPluginsRoot, pluginName);
+    const target = path.join(canonicalPluginsRoot, directoryName);
+    if (path.dirname(target) !== canonicalPluginsRoot) {
+      throw new PluginSystemError('LOCAL_IMPORT_UNSAFE', 'Plugin directory name is unsafe');
+    }
     try {
       await lstat(target);
       throw new PluginSystemError('PLUGIN_ALREADY_EXISTS', 'local Plugin directory already exists');
@@ -780,7 +874,7 @@ async function inspectHookCacheEntry(
   const isCacheRoot = HOOK_CACHE_KEY.test(name);
   const temporaryOwnerPid = temporaryRootOwnerPid(name);
   const isTemporaryRoot = name.startsWith('.tmp-');
-  if (!isCacheRoot && !isTemporaryRoot) return undefined;
+  if (!isCacheRoot && !isTemporaryRoot && !QUARANTINED_ROOT.test(name)) return undefined;
   const rootPath = path.join(cacheRoot, name);
   const tree = await inspectHookCacheTree(rootPath);
   if (!tree) return undefined;
@@ -982,6 +1076,16 @@ async function makeTreeReadOnly(root: string): Promise<void> {
     }),
   );
   await chmod(root, 0o555);
+}
+
+async function isReadableDirectory(root: string): Promise<boolean> {
+  try {
+    if (!(await statPath(root)).isDirectory()) return false;
+    await access(root, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isWithin(root: string, candidate: string): boolean {

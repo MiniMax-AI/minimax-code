@@ -8,6 +8,38 @@ import {
   type SigninPanel,
 } from '@mavis/shared/daily-signin';
 
+export const SIGNIN_CREDITS_UNAVAILABLE_STATUS_CODE = 1406010471;
+export const SIGNIN_CREDITS_UNAVAILABLE_MESSAGE =
+  'Daily check-in Credits are unavailable for this account. An active MiniMax subscription is required.';
+
+export type TuiDailyCheckinErrorKind =
+  | 'credits-unavailable'
+  | 'auth-required'
+  | 'account-changed'
+  | 'http';
+
+export class TuiDailyCheckinError extends Error {
+  readonly kind: TuiDailyCheckinErrorKind;
+  readonly statusCode?: number;
+  readonly httpStatus?: number;
+
+  constructor(
+    kind: TuiDailyCheckinErrorKind,
+    message: string,
+    options?: {
+      readonly statusCode?: number;
+      readonly httpStatus?: number;
+      readonly cause?: unknown;
+    },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'TuiDailyCheckinError';
+    this.kind = kind;
+    this.statusCode = options?.statusCode;
+    this.httpStatus = options?.httpStatus;
+  }
+}
+
 export interface TuiDailyCheckinGateway {
   getSigninPanel(): Promise<SigninPanel>;
   claimSignin(): Promise<ClaimSigninData>;

@@ -32,6 +32,7 @@ import type {
 const FAILURE_REASONS: Readonly<Record<VerificationDispatchFailureCode, ThreadGoalStatusReason>> = {
   route_unavailable: 'paused(route_unavailable)',
   api_error: 'paused(verifier_unavailable)',
+  provider_quota: 'usage_limited(provider_quota)',
   timeout: 'paused(verifier_timeout)',
   schema_error: 'paused(verifier_protocol)',
   input_too_large: 'paused(verifier_protocol)',

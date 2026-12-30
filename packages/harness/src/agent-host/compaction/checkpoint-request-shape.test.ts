@@ -32,7 +32,7 @@ describe('checkpoint request shape', () => {
       expected: 'shared_prefix',
     },
     {
-      name: 'BYOK keeps isolated when Apollo turns it off',
+      name: 'keeps isolated when the Host turns shared prefix off',
       llm: { managedProvider: false },
       enabled: () => false,
       expected: 'isolated',

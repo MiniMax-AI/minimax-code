@@ -91,6 +91,7 @@ export function createHostTurnController(): HostTurnController {
       return entry.steering.splice(0);
     },
     steeringSignal: () => matching(lease)?.steeringWake.signal,
+    peekLatestSteering: () => matching(lease)?.steering.at(-1),
     hasPendingUserSteering: () => (matching(lease)?.steering.length ?? 0) > 0,
     ackSteering: () => undefined,
     restoreSteering: (messages) => {

@@ -2,6 +2,8 @@ export {
   MEMORY_SOFT_LIMIT_BYTES,
   MEMORY_HARD_LIMIT_BYTES,
   MEMORY_INJECTION_CAP_CHARS,
+  MEMORY_CONTEXT_CAP_CHARS,
+  MEMORY_TOOL_OUTPUT_MAX_BYTES,
   MEMORY_SUMMARY_INJECTION_CAP_CHARS,
   MEMORY_TAIL_INJECTION_CAP_CHARS,
   DAILY_RECENT_CAP_CHARS,
@@ -12,6 +14,7 @@ export {
   DAILY_DIGEST_TTL_DAYS,
   CLEANUP_DEDUP_WINDOW_MS,
 } from './memory-limits.js';
+export { createMemoryContextBudget, memoryContextCharsUsed } from './memory-context-budget.js';
 export { loadBetterSqlite3 } from './sqlite-driver.js';
 export {
   normalizeProductBuildEnvironment,
@@ -24,6 +27,25 @@ export type {
   ResolveProductBuildIdentityOptions,
 } from './product-build-identity.js';
 export { buildPluginSkillRuntimeName } from './plugin-skill-name.js';
+export {
+  getPluginPreparationReadiness,
+  PLUGIN_PREPARATION_READY_OPTION_ID,
+  PLUGIN_PREPARATION_STEP_ID,
+  QUESTIONNAIRE_TTL_MS,
+  type PluginPreparationReadiness,
+  type PluginPreparationRequest,
+} from './questionnaire.js';
+export {
+  formatPluginId,
+  isBuiltInPluginMarketplace,
+  isValidPluginMarketplaceName,
+  LOCAL_PLUGIN_MARKETPLACE,
+  OFFICIAL_PLUGIN_MARKETPLACE,
+  parsePluginSelector,
+  pluginIdKey,
+  samePluginId,
+} from './plugin-id.js';
+export type { PluginId, PluginSelector } from './plugin-id.js';
 export { toNavigationPlainText } from './navigation-text.js';
 export { collectFetchedWebSources } from './fetched-web-sources.js';
 export { collectUsedWebEvidenceIds } from './web-source-evidence.js';
@@ -58,25 +80,6 @@ export type {
   SessionLLMRetryScope,
   SessionLLMRetryStatus,
 } from './llm-retry-event.js';
-
-export {
-  MAVIS_BROWSER_EXTENSION_ID,
-  getHostName,
-  generateManifest,
-  serializeManifest,
-  getNativeHostDirs,
-  getManifestFileName,
-  getManifestPath,
-  generateHostWrapper,
-  getWindowsRegistryEntries,
-} from './browser-manifest.js';
-export type {
-  NativeMessagingManifest,
-  ManifestOptions,
-  BrowserName,
-  BrowserHostDir,
-  WindowsRegistryEntry,
-} from './browser-manifest.js';
 
 // Owner `<mavis-thinking>` and `<mavis-progress>` block helpers — single
 // source of truth for daemon, IM forwarders, and UI. Keep both packages on
@@ -135,6 +138,7 @@ export {
 
 export {
   DESKTOP_METRICS_BATCH_PATH,
+  DESKTOP_METRICS_REQUEST_TIMEOUT_MS,
   MetricsClient,
   MetricsReporter,
   MetricsReportError,
@@ -156,6 +160,7 @@ export {
 export type {
   CreateDesktopReporterOptions,
   CreateMetricsClientOptions,
+  MetricsBatchReportOptions,
   MetricsBatchReporter,
   MetricLabels,
   MetricPoint,
@@ -187,7 +192,11 @@ export type {
   ChannelSessionBinding,
 } from './channel-route.js';
 
-export { channelRoutingModeForStrategy, normalizeSessionStrategy } from './channel-route.js';
+export {
+  CHANNEL_STEER_PRODUCER_ID,
+  channelRoutingModeForStrategy,
+  normalizeSessionStrategy,
+} from './channel-route.js';
 
 export type {
   TraceContext,
@@ -427,23 +436,4 @@ export type IMDirectoryEntry = import('./channel-plugin.js').ChannelDirectoryEnt
 export type IMChannelPlugin = import('./channel-plugin.js').ChannelPlugin;
 
 export { withOpenCodeGoHeaders } from './opencode-go-headers.js';
-
-export {
-  formatPluginId,
-  isBuiltInPluginMarketplace,
-  isValidPluginMarketplaceName,
-  LOCAL_PLUGIN_MARKETPLACE,
-  OFFICIAL_PLUGIN_MARKETPLACE,
-  parsePluginSelector,
-  pluginIdKey,
-  samePluginId,
-  type PluginId,
-  type PluginSelector,
-} from './plugin-id.js';
 export { MINIMAX_CODE_USER_AGENT, withMiniMaxCodeUserAgent } from './minimax-code-user-agent.js';
-
-export { createMemoryContextBudget, memoryContextCharsUsed } from './memory-context-budget.js';
-
-export { CHANNEL_STEER_PRODUCER_ID } from './channel-route.js';
-
-export { MEMORY_CONTEXT_CAP_CHARS, MEMORY_TOOL_OUTPUT_MAX_BYTES } from './memory-limits.js';

@@ -13,9 +13,9 @@ import type {
  * unreadable switch keeps the isolated request.
  *
  * `_llm` is accepted and ignored: managed routes used to be pinned to the isolated
- * request here, and every caller already has its resolved route at hand. The switch
- * (Apollo `tool_result_compaction.checkpoint_shared_prefix`, plus the local
- * `compaction.requestShape`) is now the only thing that decides the shape.
+ * request here, and every caller already has its resolved route at hand. The Host's
+ * `checkpointSharedPrefixEnabled` (backed by local `compaction.requestShape`) is now
+ * the only thing that decides the shape.
  */
 export function resolveCheckpointRequestShape(
   _llm: { readonly managedProvider?: boolean },

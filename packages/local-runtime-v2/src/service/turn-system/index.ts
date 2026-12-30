@@ -58,6 +58,11 @@ export { steeringReceiptId } from './steering-identity.js';
 export { digestTurnInput } from './execution/turn-input-identity.js';
 export { THREAD_GOAL_PAUSED_ABORT_REASON } from './execution/queue-pause-on-abort.js';
 export { BUNNY_CONTEXT_RESET_REASON } from './execution/context-reset/requests.js';
+export {
+  createSystemResumeDetector,
+  type SystemResumeDetector,
+  type SystemResumeDetectorOptions,
+} from './network-recovery/system-resume-detector.js';
 export { BunnyContextResetError } from '@mavis/harness';
 export { contextResetSessions } from './runtime/emergency/context-reset.js';
 export { agentHostModelFromQueue, queueModelFromAgentHost } from './agent-host/index.js';
@@ -97,6 +102,7 @@ export {
   type TurnStatePrefixFacts,
 } from '@mavis/harness';
 export { createSideMessageFallbackLog } from './execution/steering/side-message/fallback-log.js';
+export * from '../memory-system/index.js';
 export * from './persistence/global-instructions.js';
 export {
   createLocalStaticPromptReader,
@@ -145,6 +151,13 @@ export type {
   ProductionAgentProductCapabilities,
   ProductionSessionTitleProductCapabilities,
 } from './production-composition.js';
+export {
+  createLocalNetworkRecovery,
+  NETWORK_OFFLINE_WAIT_LIMIT_MS,
+  type LocalNetworkRecovery,
+  type OfflineCheck,
+  type OfflineWaitObserver,
+} from './network-recovery/local-network-recovery.js';
 export type { ToolResultCompactionConfig } from '@mavis/harness/compaction';
 export type { LocalAgentHostComposition } from './agent-host/local-agent-host-binding.js';
 export type {
@@ -228,6 +241,11 @@ export type {
 export type { LocalAgentProfileSource } from './agent-host/index.js';
 export { resolveAgentPromptSurface } from '@mavis/harness';
 export {
+  supportsInlineActions,
+  supportsInteractiveInlineActions,
+  type InlineActionSessionFacts,
+} from './product-tools/host-turn-tools.js';
+export {
   readAdvisorBinding,
   readAdvisorToolBinding,
   readSessionAgentExecutionSnapshot,
@@ -246,6 +264,7 @@ export {
   wakeReasonsAllowSilence,
   type TurnWakeReason,
 } from '@mavis/harness';
+export { sendToUserCalls, type SendToUserCallFact } from '@mavis/harness';
 export {
   assistantReplyProgress,
   hasVisibleAssistantText,
@@ -266,16 +285,43 @@ export { normalizePtcScriptSpecifier } from '@mavis/harness';
 export { toQueueInput } from './turn-submission.service.js';
 
 export { normalizeModelSelection, type UserModelSelection } from '@mavis/harness';
+export type { MemoryModelCallObserver } from '../memory-system/index.js';
 
+export { LocalTurnDiffCapability } from './file-changes/diff-capability.js';
+export { LocalTurnDiffRewindCapability } from './file-changes/diff-rewind.js';
+export type { LocalRuntimeTurnOutcome } from './runtime/host.js';
+export { LocalTurnFileChangeCaptureService } from './file-changes/file-changes.js';
+export { buildLocalTurnToolSourcesForHost } from './product-tools/host-turn-tools.js';
+export {
+  memoryToolsRegistered,
+  namespacedToolGates,
+  type NamespacedToolAvailability,
+} from './product-tools/local-native-tools.js';
+export type { BuildOwnerTurnToolSourcesInput } from './product-tools/host-turn-tools.js';
+export type { OwnerTurnToolSources } from './product-tools/host-turn-tools.js';
+export { applyLocalRunLocation } from './runtime/run-location.js';
+export { LocalRunLocationError } from './runtime/run-location.js';
+export { readLocalRunLocationInput } from './runtime/run-location.js';
+export type { LocalRuntimeRetractionVariant } from './runtime/host.js';
+export type { LocalActiveTurnTimingReader } from '../../infra/observability/turn-timing-contracts.js';
+export type { LocalActiveTurnTiming } from '../../infra/observability/turn-timing-contracts.js';
 export type { AgentHostTurnHostBinding } from '@mavis/harness';
 export type { RemoteTokenCounter } from '@mavis/harness';
 export { messagesContainImageData } from '@mavis/harness';
 export { estimateMessagesTokens } from '@mavis/harness';
 export { estimateSystemPromptAndToolTokens } from '@mavis/harness';
+export { PI_TURN_RUNNER_LOGGER } from './runtime/reporting/pi-turn-observability.js';
 export { HttpRemoteTokenCounter } from '@mavis/harness';
 export { createContextUsageCapabilities } from '@mavis/harness';
+export type { DesktopTurnCapabilityView } from './product-tools/desktop-turn-capabilities.js';
+export { LocalRuntimeHost } from './runtime/host.js';
+export type { LocalRuntimeTurnInput } from './runtime/host.js';
+export type { LocalRuntimeTurnOutput } from './runtime/host.js';
+export type { LocalToolContext } from './runtime/host.js';
 export type { ContextUsageToolCalibration } from '@mavis/harness';
+export { deriveLocalRuntimeTurnOutcome } from './runtime/host.js';
 
+export { loadCliSunsetCandidates, type CliSunsetNoticeEvaluator } from '../memory-system/index.js';
 export {
   createPromptSuggestionService,
   type PromptSuggestionReadResult,
@@ -291,10 +337,9 @@ export {
   type PromptSuggestionPolicyDecision,
   type PromptSuggestionPolicyRefusal,
 } from '@mavis/harness';
+export { createMiniAppIdeasCompletion } from './agent-host/miniapp-ideas-completion.js';
 export { createProductionModelTextCompletion } from './execution/model-text-completion.js';
 export { PtcSessionStore } from '@mavis/harness';
 export type { PtcSessionStoreLogger } from '@mavis/harness';
 
 export { createMiniAppQualityReviewer, type MiniAppQualityReviewPort } from '@mavis/harness';
-
-export * from './persistence/cli-sunset-notice.js';

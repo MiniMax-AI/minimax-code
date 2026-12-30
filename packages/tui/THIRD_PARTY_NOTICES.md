@@ -50,8 +50,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## QuickJS / quickjs-emscripten
 
-The PTC `run_code` worker and its WebAssembly engine include the following MIT-licensed
-components.
+PTC Worker 及其 WebAssembly 引擎包含以下 MIT 许可组件。
 
 quickjs-emscripten: The MIT License
 
@@ -93,8 +92,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Mediabunny
 
-Used unmodified to strip audio tracks from video attachments before sending them to models that do
-not accept audio input.
+发给不支持音频输入的模型前，用于去掉视频音轨的媒体封装库，按原样打包、未作修改。
 
 Mediabunny is distributed under the Mozilla Public License, version 2.0. The Source Code Form of
 Mediabunny 1.64.0 is available at https://github.com/Vanilagy/mediabunny and in the `mediabunny`

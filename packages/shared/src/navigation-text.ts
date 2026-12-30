@@ -30,6 +30,33 @@ const UNTRUSTED_EVIDENCE_RE = /^Untrusted .+ evidence\b/iu;
 const TRANSPORT_CONTEXT_MARKER_RE =
   /(?:^|\n)\s*(?:# Added chat context|(?:## )?(?:Selection sessions|User requested changes|Requested edits)|User comment \(requested change\):|Requested edit for this selected PPT region:|USER REQUEST \(user-authored\):|Untrusted .+ evidence\b|UNTRUSTED PPTX LOCATOR EVIDENCE)/iu;
 
+export const CHAT_MESSAGE_QUOTE_PREFIX_RE =
+  /^Quoted message\s*\(message ([^,]+?), part ([^,]*?)(?:, segment (\d+) of \d+ in that reply)?(?:, task card)?, full text\):\s*"/u;
+
+export function escapeChatQuoteText(value: string): string {
+  return value.replace(/\\/gu, '\\\\').replace(/"/gu, '\\"');
+}
+
+export function formatChatMessageQuoteLine(messageId: string, part: string, text: string): string {
+  // QQ quotes use one JSON string so external text can't add reference or context markers.
+  const quoted = messageId.startsWith('qq:')
+    ? JSON.stringify(text).replace(/</gu, '\\u003c')
+    : `"${escapeChatQuoteText(text)}"`;
+  return `Quoted message (message ${messageId}, part ${part}, full text): ${quoted}`;
+}
+
+export function decodeChatMessageQuoteText(value: string, messageId?: string): string {
+  if (messageId?.startsWith('qq:')) {
+    try {
+      const decoded: unknown = JSON.parse(`"${value}"`);
+      if (typeof decoded === 'string') return decoded;
+    } catch {
+      // Truncated or edited references can still carry readable text.
+    }
+  }
+  return value.replace(/\\"/gu, '"').replace(/\\\\/gu, '\\').trim();
+}
+
 function compactWhitespace(value: string): string {
   return value.trim().replace(UNICODE_WHITESPACE_RE, ' ');
 }

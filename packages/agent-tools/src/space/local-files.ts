@@ -58,7 +58,7 @@ export interface SpaceLocalFileAccess {
   /** What `absolutePath` names (following symlinks), or undefined when nothing is there. */
   kind(absolutePath: string): Promise<SpaceLocalPathKind | undefined>;
   /** Create a folder and any missing parents; an existing folder is not an error. */
-  mkdirp(absolutePath: string): Promise<void>;
+  mkdirp(absolutePath: string, signal?: AbortSignal): Promise<void>;
   /**
    * Save one presigned GET at `destination`, creating parent folders as needed and replacing the
    * target only after the whole object arrived. Returns the SHA-256 of the saved bytes.

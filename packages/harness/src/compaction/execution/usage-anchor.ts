@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import {
+  readCachedAnchorContextFingerprint,
+  readCachedAssistantFallbackIdentity,
+} from './footprint-serialization-cache.js';
 
 export interface ContextUsageAnchorKey {
   readonly scope: string;
@@ -32,26 +36,44 @@ export interface ContextUsageAnchorKeyInput {
 }
 
 function createContextUsageAnchorKey(input: ContextUsageAnchorKeyInput): ContextUsageAnchorKey {
-  const context = JSON.stringify(
-    { systemPrompt: input.systemPrompt ?? '', tools: input.tools ?? [] },
+  const systemPrompt = input.systemPrompt ?? '';
+  const tools = input.tools ?? [];
+  const contextFingerprint = readCachedAnchorContextFingerprint(
+    systemPrompt,
+    tools,
     sortKeys,
+    () => {
+      const context = JSON.stringify({ systemPrompt, tools }, sortKeys);
+      if (context === undefined) {
+        throw new TypeError('Context usage anchor input is not serializable.');
+      }
+      return createHash('sha256').update(context).digest('hex');
+    },
   );
-  if (context === undefined) throw new TypeError('Context usage anchor input is not serializable.');
   const key = {
     scope: input.scope,
     provider: input.provider,
     api: input.api,
     model: input.model,
-    contextFingerprint: createHash('sha256').update(context).digest('hex'),
+    contextFingerprint,
   };
   if (!isValidKey(key)) throw new TypeError('Context usage anchor key is invalid.');
   return key;
+}
+
+interface ResponseIdentityTuple {
+  readonly provider: string;
+  readonly api: string;
+  readonly model: string;
+  readonly responseId: string;
+  readonly hasColon: boolean;
 }
 
 interface StoredAnchor {
   readonly key: ContextUsageAnchorKey;
   readonly historyEpoch: number;
   readonly assistantIdentity: string;
+  readonly responseTuple?: ResponseIdentityTuple;
   readonly absoluteTokens: number;
 }
 
@@ -139,14 +161,14 @@ export class ContextUsageAnchorState {
     readonly assistant: AgentMessage;
   }): boolean {
     const absoluteTokens = readAbsoluteTokens(input.assistant);
-    const assistantIdentity = identifyAssistant(input.assistant);
+    const identity = identifyAssistantWithTuple(input.assistant);
     if (
       !isValidKey(input.key) ||
       !Number.isSafeInteger(input.historyEpoch) ||
       input.historyEpoch < 0 ||
       !assistantMatchesKey(input.assistant, input.key) ||
       absoluteTokens === undefined ||
-      assistantIdentity === undefined
+      identity === undefined
     ) {
       return false;
     }
@@ -155,7 +177,8 @@ export class ContextUsageAnchorState {
     this.anchorsByScope.set(input.key.scope, {
       key: { ...input.key },
       historyEpoch: input.historyEpoch,
-      assistantIdentity,
+      assistantIdentity: identity.assistantIdentity,
+      ...(identity.responseTuple ? { responseTuple: identity.responseTuple } : {}),
       absoluteTokens,
     });
     this.touch(input.key.scope);
@@ -171,7 +194,7 @@ export class ContextUsageAnchorState {
     if (!anchor || anchor.historyEpoch !== input.historyEpoch || !sameKey(anchor.key, input.key)) {
       return undefined;
     }
-    const anchoredIndex = findUniqueAnchoredIndex(input.messages, anchor.assistantIdentity);
+    const anchoredIndex = findUniqueAnchoredIndex(input.messages, anchor);
     if (anchoredIndex === -1) return undefined;
     const anchoredMessage = input.messages[anchoredIndex];
     if (!matchesAnchorUsage(anchoredMessage, anchor)) return undefined;
@@ -308,35 +331,115 @@ function isNonNegativeSafeInteger(value: number | undefined): value is number {
  * Prefer the provider ID; providers without one retain a content-and-usage fingerprint.
  * Rewrites invalidate that fallback instead of silently reusing stale measurements.
  */
-function identifyAssistant(message: AgentMessage): string | undefined {
+function identifyAssistantWithTuple(
+  message: AgentMessage,
+):
+  | { readonly assistantIdentity: string; readonly responseTuple?: ResponseIdentityTuple }
+  | undefined {
   if (message.role !== 'assistant') return undefined;
   if (typeof message.responseId === 'string' && message.responseId.length > 0) {
-    return `response:${message.provider}:${message.api}:${message.model}:${message.responseId}`;
+    const provider = String(message.provider);
+    const api = String(message.api);
+    const model = String(message.model);
+    const responseId = message.responseId;
+    return {
+      assistantIdentity: `response:${provider}:${api}:${model}:${responseId}`,
+      responseTuple: {
+        provider,
+        api,
+        model,
+        responseId,
+        hasColon:
+          provider.includes(':') ||
+          api.includes(':') ||
+          model.includes(':') ||
+          responseId.includes(':'),
+      },
+    };
   }
-  try {
-    const serialized = JSON.stringify({
-      api: message.api,
-      provider: message.provider,
-      model: message.model,
-      timestamp: message.timestamp,
-      content: message.content,
-      usage: comparableUsage(message.usage),
-      stopReason: message.stopReason,
-    });
-    return `message:${createHash('sha256').update(serialized).digest('hex')}`;
-  } catch {
-    return undefined;
-  }
+  const fallback = identifyAssistantWithoutResponseId(message);
+  return fallback === undefined ? undefined : { assistantIdentity: fallback };
 }
 
-function findUniqueAnchoredIndex(
-  messages: readonly AgentMessage[],
+function identifyAssistantWithoutResponseId(
+  message: Extract<AgentMessage, { role: 'assistant' }>,
+): string | undefined {
+  return readCachedAssistantFallbackIdentity(message, () => {
+    try {
+      const serialized = JSON.stringify({
+        api: message.api,
+        provider: message.provider,
+        model: message.model,
+        timestamp: message.timestamp,
+        content: message.content,
+        usage: comparableUsage(message.usage),
+        stopReason: message.stopReason,
+      });
+      return `message:${createHash('sha256').update(serialized).digest('hex')}`;
+    } catch {
+      return undefined;
+    }
+  });
+}
+
+function hasColonlessFields(
+  message: Extract<AgentMessage, { role: 'assistant' }>,
+  responseId: string,
+): boolean {
+  return (
+    typeof message.provider === 'string' &&
+    typeof message.api === 'string' &&
+    typeof message.model === 'string' &&
+    !message.provider.includes(':') &&
+    !message.api.includes(':') &&
+    !message.model.includes(':') &&
+    !responseId.includes(':')
+  );
+}
+
+function matchesResponseTuple(
+  message: Extract<AgentMessage, { role: 'assistant' }>,
+  responseId: string,
+  tuple: ResponseIdentityTuple,
   assistantIdentity: string,
-): number {
+): boolean {
+  if (!tuple.hasColon && hasColonlessFields(message, responseId)) {
+    return (
+      responseId === tuple.responseId &&
+      message.model === tuple.model &&
+      message.api === tuple.api &&
+      message.provider === tuple.provider
+    );
+  }
+  return (
+    `response:${String(message.provider)}:${String(message.api)}:${String(message.model)}:${responseId}` ===
+    assistantIdentity
+  );
+}
+
+function matchesStoredAnchorIdentity(message: AgentMessage, anchor: StoredAnchor): boolean {
+  if (message.role !== 'assistant') return false;
+  const responseId =
+    typeof message.responseId === 'string' && message.responseId.length > 0
+      ? message.responseId
+      : undefined;
+  if (anchor.responseTuple) {
+    return (
+      responseId !== undefined &&
+      matchesResponseTuple(message, responseId, anchor.responseTuple, anchor.assistantIdentity)
+    );
+  }
+  return (
+    responseId === undefined &&
+    identifyAssistantWithoutResponseId(message) === anchor.assistantIdentity
+  );
+}
+
+function findUniqueAnchoredIndex(messages: readonly AgentMessage[], anchor: StoredAnchor): number {
   let anchoredIndex = -1;
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index];
-    if (!message || identifyAssistant(message) !== assistantIdentity) continue;
+    if (!message || !matchesStoredAnchorIdentity(message, anchor)) continue;
     if (anchoredIndex !== -1) return -1;
     anchoredIndex = index;
   }

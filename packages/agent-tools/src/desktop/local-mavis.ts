@@ -461,8 +461,8 @@ export class LocalMavisTool implements ToolImpl<
         error: {
           code: 'CRON_TOOL_MOVED',
           message: isCronCallableInRunCode(ctx)
-            ? 'Use self_reminder for task follow-up. Search for cron_create, cron_read, cron_update or cron_delete with tool_search, then call the chosen tool inside run_code, e.g. await tools.cron_read(args).'
-            : 'Use self_reminder for task follow-up. Search for cron_create, cron_read, cron_update or cron_delete with tool_search, then call mcp_invoke.',
+            ? 'Search for self_reminder, cron_create, cron_read, cron_update or cron_delete with tool_search, then call the chosen tool inside run_code, e.g. await tools.cron_read(args).'
+            : 'Search for self_reminder, cron_create, cron_read, cron_update or cron_delete with tool_search, then call mcp_invoke.',
         },
       });
       return mavisRefusal(text);
@@ -2175,6 +2175,8 @@ function cronCreationSessionId(rawArgs: Record<string, unknown> | undefined): un
 const INPUT_CONDITION_ERROR_CODES = new Set([
   'ASSIGNMENT_INVALID_WORKLINE',
   'ASSIGNMENT_NESTED_TASK',
+  'ASSIGNMENT_TAKEOVER_CROSS_RUNTIME',
+  'RUNTIME_CAPABILITY_MISSING',
   'ASSIGNMENT_TASK_TO_BUNNY',
   'WORKLINE_ALREADY_EXISTS',
   'SESSION_UPDATE_INVALID_FIELD',

@@ -1,6 +1,7 @@
 import { type AssistantMessage, type AssistantMessageEvent, EventStream, getModel } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
-import { Agent } from "../src/index.ts";
+import { Agent, type AgentTool } from "../src/index.ts";
 
 // Mock stream that mimics AssistantMessageEventStream
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -546,5 +547,45 @@ describe("Agent", () => {
 
 		await agent.prompt("hello again");
 		expect(receivedSessionId).toBe("session-def");
+	});
+
+	it("runs a tool resolved by resolveMissingTool without adding it to the model request", async () => {
+		const requestTools: string[][] = [];
+		let calls = 0;
+		const hidden: AgentTool = {
+			name: "hidden",
+			label: "hidden",
+			description: "hidden tool",
+			parameters: Type.Object({}),
+			async execute() {
+				return { content: [{ type: "text", text: "hidden ran" }], details: {} };
+			},
+		};
+		const agent = new Agent({
+			resolveMissingTool: (toolCall) => (toolCall.name === "hidden" ? hidden : undefined),
+			streamFn: (_model, context) => {
+				requestTools.push((context.tools ?? []).map((tool) => tool.name));
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					const message =
+						calls++ === 0
+							? {
+									...createAssistantMessage(""),
+									content: [{ type: "toolCall" as const, id: "call-1", name: "hidden", arguments: {} }],
+									stopReason: "toolUse" as const,
+								}
+							: createAssistantMessage("ok");
+					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+				});
+				return stream;
+			},
+		});
+
+		await agent.prompt("hello");
+
+		expect(requestTools).toEqual([[], []]);
+		expect(agent.state.tools).toEqual([]);
+		const result = agent.state.messages.find((message) => message.role === "toolResult");
+		expect(result).toMatchObject({ toolName: "hidden", isError: false, content: [{ type: "text", text: "hidden ran" }] });
 	});
 });

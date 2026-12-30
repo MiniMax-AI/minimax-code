@@ -12,9 +12,10 @@ import type {
 } from '../contracts.js';
 import { WorkspaceGitSnapshotChangedError } from '../contracts.js';
 import { gitDiffArgs, gitDiffScopes } from './changes.js';
-import { git, requireGitSuccess } from './git-process.js';
+import { git, isValidUtf8Bytes, requireGitSuccess, splitGitDiffBuffers } from './git-process.js';
+import { normalizeGitActionPath } from './mutations.js';
 import type { WorkspaceGitSnapshotManager } from '../snapshot/snapshot-manager.js';
-import { isKnownBinaryExtension, readWorkspaceFile } from './workspace-path.js';
+import { isKnownBinaryExtension, readWorkspaceFile } from './filesystem/workspace-path.js';
 
 type SnapshotManager = WorkspaceGitSnapshotManager<
   GitChangesBase,
@@ -43,7 +44,13 @@ export async function getWorkspaceFileDiff(
     scope,
     existingDiff: diffText,
   });
-  const binary = await detectBinaryFile({ workspace, filePath, scope, existingDiff: diffText });
+  const binary = await detectBinaryFile({
+    workspace,
+    filePath,
+    scope,
+    existingDiff: diffText,
+    lossyUtf8: Boolean(diffText) && !isValidUtf8Bytes(diff.stdoutBytes),
+  });
   assertStillCurrent(manager, workspace, snapshot?.snapshotId);
   return {
     ...content,
@@ -63,14 +70,17 @@ export async function listWorkspaceFileDiffs(
     throw new WorkspaceGitSnapshotChangedError(snapshot.snapshotId);
   }
   const requestedScopes = gitDiffScopes(scope);
-  const diffBlocksByScope = new Map<ScopedGitChangeScope, Map<string, string>>();
+  const diffBlocksByScope = new Map<
+    ScopedGitChangeScope,
+    Map<string, { diff: string; lossyUtf8: boolean }>
+  >();
   await Promise.all(
     requestedScopes.map(async (diffScope) => {
       const diff = requireGitSuccess(
         await git(gitBatchDiffArgs(diffScope, snapshot.value.hasHead), workspace),
         'diff',
       );
-      diffBlocksByScope.set(diffScope, splitDiffBlocksByFile(diff.stdout));
+      diffBlocksByScope.set(diffScope, splitDiffBlocksByFile(diff.stdout, diff.stdoutBytes));
     }),
   );
   const files = snapshot.value.files.filter(
@@ -88,15 +98,17 @@ export async function listWorkspaceFileDiffs(
 async function buildWorkspaceFileDiff(
   workspace: string,
   file: GitChangedFile & { changeScope: ScopedGitChangeScope },
-  diffBlocksByScope: Map<ScopedGitChangeScope, Map<string, string>>,
+  diffBlocksByScope: Map<ScopedGitChangeScope, Map<string, { diff: string; lossyUtf8: boolean }>>,
   untrackedPaths: ReadonlySet<string>,
 ): Promise<WorkspaceFileDiff> {
-  const block = diffBlocksByScope.get(file.changeScope)?.get(file.path);
+  const entry = diffBlocksByScope.get(file.changeScope)?.get(file.path);
+  const block = entry?.diff;
   const resolution = {
     workspace,
     filePath: file.path,
     scope: file.changeScope,
     existingDiff: block,
+    lossyUtf8: entry?.lossyUtf8 ?? false,
     knownUntrackedPaths: untrackedPaths,
   };
   const addedDiff = await maybeBuildAddedFileDiff(resolution);
@@ -146,6 +158,7 @@ interface DiffResolutionInput {
   filePath: string;
   scope: GitChangeScope;
   existingDiff?: string;
+  lossyUtf8?: boolean;
   knownUntrackedPaths?: ReadonlySet<string>;
 }
 
@@ -157,7 +170,7 @@ async function maybeBuildAddedFileDiff(
 }
 
 async function detectBinaryFile(input: DiffResolutionInput): Promise<boolean> {
-  if (input.existingDiff) return isBinaryDiff(input.existingDiff);
+  if (input.existingDiff) return Boolean(input.lossyUtf8) || isBinaryDiff(input.existingDiff);
   if (input.scope === 'staged') return false;
   return isUntrackedBinaryFile(input.workspace, input.filePath, input.knownUntrackedPaths);
 }
@@ -238,12 +251,14 @@ async function readWorkspaceTextFileFromGitIndex(
   if (isKnownBinaryExtension(filePath)) return undefined;
   let normalizedPath: string;
   try {
-    normalizedPath = normalizeGitPath(filePath);
+    normalizedPath = normalizeGitActionPath(filePath);
   } catch {
     return undefined;
   }
   const result = await git(['show', `:${normalizedPath}`], workspace);
-  if (result.code !== 0 || !isTextContent(result.stdout)) return undefined;
+  if (result.code !== 0 || !isValidUtf8Bytes(result.stdoutBytes) || !isTextContent(result.stdout)) {
+    return undefined;
+  }
   return { type: 'text', content: result.stdout };
 }
 
@@ -255,12 +270,26 @@ async function readTextFromGitIndex(
   return content?.content;
 }
 
+function isLosslessDiffEncoding(encoding: string | undefined): boolean {
+  return (
+    encoding === undefined ||
+    encoding === 'utf-8' ||
+    encoding === 'utf-16le' ||
+    encoding === 'utf-16be'
+  );
+}
+
 async function readTextForWorkspaceDiff(
   workspace: string,
   filePath: string,
 ): Promise<string | undefined> {
   const content = await readWorkspaceFile(workspace, filePath);
-  return content.type === 'text' && isTextContent(content.content) ? content.content : undefined;
+  if (content.type !== 'text' || !isTextContent(content.content)) return undefined;
+  if (!isLosslessDiffEncoding(content.encoding)) {
+    const untracked = await isUntrackedWorkspacePath(workspace, filePath);
+    if (!untracked) return undefined;
+  }
+  return content.content;
 }
 
 async function buildAddedFileDiff(
@@ -320,7 +349,12 @@ async function isUntrackedWorkspacePath(workspace: string, filePath: string): Pr
   return result.stdout.split('\0').filter(Boolean).includes(filePath);
 }
 
-function splitDiffBlocksByFile(diff: string): Map<string, string> {
+const RAW_PATH_BOUNDARY = Buffer.from('\0\0');
+
+function splitDiffBlocksByFile(
+  diff: string,
+  diffBytes?: Buffer,
+): Map<string, { diff: string; lossyUtf8: boolean }> {
   if (diff.length === 0) return new Map();
   const rawBoundary = diff.indexOf('\0\0');
   if (rawBoundary < 0) throw new Error('Git diff output is missing its raw path boundary');
@@ -334,10 +368,19 @@ function splitDiffBlocksByFile(diff: string): Map<string, string> {
       `Git diff returned ${paths.length} raw paths but ${patchBlocks.length} patch blocks`,
     );
   }
+  const rawBytesBoundary = diffBytes ? diffBytes.indexOf(RAW_PATH_BOUNDARY) : -1;
+  const patchBuffers =
+    diffBytes && rawBytesBoundary >= 0
+      ? splitGitDiffBuffers(diffBytes.subarray(rawBytesBoundary + 2), true)
+      : undefined;
   return new Map(
     paths.map((filePath, index) => {
       const block = patchBlocks[index] as string;
-      return [filePath, block.trimEnd()] as const;
+      const lossyUtf8 =
+        patchBuffers && patchBuffers.length === patchBlocks.length
+          ? !isValidUtf8Bytes(patchBuffers[index])
+          : !isValidUtf8Bytes(diffBytes);
+      return [filePath, { diff: block.trimEnd(), lossyUtf8 }] as const;
     }),
   );
 }
@@ -369,21 +412,8 @@ function parseRawDiffPaths(raw: string): string[] {
   return paths;
 }
 
-function normalizeGitPath(filePath: string): string {
-  const normalized = filePath.trim().replace(/\\/gu, '/');
-  if (
-    !normalized ||
-    normalized.includes('\0') ||
-    normalized.startsWith('/') ||
-    normalized.startsWith('../')
-  ) {
-    throw new Error(`Invalid git path: ${filePath}`);
-  }
-  return normalized;
-}
-
 function isTextContent(content: string): boolean {
-  return !/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/u.test(content);
+  return !/[\u0000-\u0008\u000B\u000E-\u001F\u007F]/u.test(content);
 }
 
 function isBinaryDiff(diff: string): boolean {

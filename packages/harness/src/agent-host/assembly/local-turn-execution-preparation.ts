@@ -1,7 +1,12 @@
-import type { PiBeforeToolCallHook, PiTurnRunnerLogger } from '@mavis/agent-core/pi-turn-runner';
+import {
+  hasExternalRequestMediaRefs,
+  resolveMaxImagesPerRequest,
+  type PiBeforeToolCallHook,
+  type PiTurnRunnerLogger,
+} from '@mavis/agent-core/pi-turn-runner';
 import { isRuntimeToolInputValid } from '@mavis/agent-core/tools';
 
-import { isComputerUseDefaultEligible } from '../assembly-context.js';
+import { isComputerUseAttendedTurn } from '../assembly-context.js';
 import type { AgentExecutionSnapshot } from '../preparation/contracts.js';
 import {
   computerUseGrantRoute,
@@ -9,7 +14,7 @@ import {
 } from '../preparation/computer-use-grant-policy.js';
 import { resolveTurnWakeLabel } from '../preparation/turn-wake-reasons.js';
 import {
-  resolveAskUserReminder,
+  resolveTurnAskUserReminders,
   type LocalTurnAskUserPolicySource,
 } from '../preparation/config/ask-user-reminder.js';
 import type { AgentHostSteeringMessage, LocalTurnExecutionInput } from '../runner/contracts.js';
@@ -25,6 +30,7 @@ import {
   detectReferencedOfficialHostCapabilityPlugins,
   matcherAliasesFor,
 } from './local-turn-plugin-capabilities.js';
+import { hasTrackedStaticWindow } from '../execution/model-hooks/static-first-user-message.js';
 import { readAuthorizedTurnTools } from '../execution/ptc/catalog.js';
 import type { PluginHookCoordinator } from '@mavis/plugin-hooks';
 import { emitLocalPluginHookWarnings } from './local-turn-plugin-hooks.js';
@@ -65,12 +71,7 @@ export class NativeLocalTurnExecutionPreparationSource<
     const tools = readAuthorizedTurnTools(execution.assembly.tools);
     if (!policy || !tools.some((tool) => tool.def.name.startsWith('computer_'))) return {};
     try {
-      if (
-        request.executionMode === 'continuation' ||
-        !isComputerUseDefaultEligible(execution.session, request) ||
-        request.provenance.sourceContext?.remoteControl === true
-      )
-        return {};
+      if (!isComputerUseAttendedTurn(execution.session, request)) return {};
       return (await policy.isGoalActive(execution.lease.sessionId))
         ? {}
         : { computerUseAttended: true };
@@ -107,129 +108,44 @@ export class NativeLocalTurnExecutionPreparationSource<
       history: (input.execution.runnerHistory ?? input.execution.history)?.messages ?? [],
       ...coordinatorInput(receiverIsCoordinator),
     });
-    const askUserReminder = await resolveAskUserReminder(
+    const mergedReminders = await resolveMergedTurnReminders(
+      prepared,
       input.execution,
       this.askUserPolicy,
       this.logger,
     );
+    const { eventWriter, pluginHookCoordinator } = input;
+    const execution = withoutPreparedExecutionHistory(input.execution);
     const browserAssets = [...(prepared.browserAssets ?? [])];
     const context: LocalRuntimeTurnToolContext = {
-      ...createToolContext(
-        input.execution,
-        input.eventWriter,
-        browserAssets,
-        prepared.channelContext,
-      ),
-      ...(await this.computerUseAttendance(input.execution)),
+      ...createToolContext(execution, eventWriter, browserAssets, prepared.channelContext),
+      ...(await this.computerUseAttendance(execution)),
     };
-    let nextSteeringMessageIndex =
-      input.execution.request.immediateSendBatch?.members.length ??
-      input.execution.canonicalUserInput.messages.length;
+    const nextSteeringMessageIndex =
+      execution.request.immediateSendBatch?.members.length ??
+      execution.canonicalUserInput.messages.length;
     // One per-Turn readiness guard for native bash. The guard is fresh
     // per Turn so resolved state and in-flight batches do not leak between
     // turns on a shared gate instance; on non-Windows hosts the injected
     // resolver is absent and the guard is a no-op for the existing Bash
     // permission path.
     const shellReadinessGuard = this.permission.createShellReadinessGuard({
-      hasShell: Boolean(input.execution.preparation.agentShell),
-      sessionId: input.execution.lease.sessionId,
+      hasShell: Boolean(execution.preparation.agentShell),
+      sessionId: execution.lease.sessionId,
     });
-    return {
-      promptText: prepared.promptText,
-      genuineUserQueryText: prepared.genuineUserQueryText,
-      initialBatchMessages: prepared.initialBatchMessages,
-      initialBatchGenuineUserQueryTexts: prepared.initialBatchGenuineUserQueryTexts,
-      userMessage: prepared.userMessage,
-      caller: prepared.caller,
-      agentKind: prepared.agentKind,
-      wake: resolveTurnWakeLabel(input.execution.request),
-      // AskUser blocks trail the other Turn reminders; order only matters for
-      // readability because history detection matches complete blocks.
-      reminderBlocks: askUserReminder
-        ? [...prepared.reminderBlocks, askUserReminder]
-        : prepared.reminderBlocks,
-      loadBackgroundReminder: prepared.loadBackgroundReminder,
-      ...(prepared.resumedTaskReminderIds
-        ? { resumedTaskReminderIds: prepared.resumedTaskReminderIds }
-        : {}),
-      ...(prepared.systemReminderDiagnostic !== undefined
-        ? { systemReminderDiagnostic: prepared.systemReminderDiagnostic }
-        : {}),
-      prepareSteering: async (steering: AgentHostSteeringMessage) => {
-        if (receiverIsCoordinator) {
-          applySteeredCoordinatorGrant(context, input.execution, steering);
-        }
-        const messageIndexOffset = nextSteeringMessageIndex;
-        nextSteeringMessageIndex += 1 + (steering.message.queuedMessages?.length ?? 0);
-        const preparedSteering = await this.inputPreparer.prepareSteering({
-          lease: input.execution.lease,
-          preparation: input.execution.preparation,
-          message: steering.message,
-          genuineUserQueryText: steering.genuineUserQueryText,
-          provenance: steering.provenance,
-          messageIndexOffset,
-          computerUseAvailable: readAuthorizedTurnTools(input.execution.assembly.tools).some(
-            (tool) => tool.def.name.startsWith('computer_'),
-          ),
-          desktopCapabilities: input.execution.desktopCapabilities,
-          ...coordinatorInput(receiverIsCoordinator),
-        });
-        browserAssets.push(...(preparedSteering.browserAssets ?? []));
-        return {
-          userMessage: preparedSteering.userMessage,
-          genuineUserQueryText: preparedSteering.genuineUserQueryText,
-        };
-      },
-      toolResolution: {
-        context,
-        disableBuiltinToolFallback: true,
-        permissionGuard: async (
-          toolContext: Parameters<PiBeforeToolCallHook>[0],
-          signal: Parameters<PiBeforeToolCallHook>[1],
-        ) => {
-          // Readiness runs FIRST so a missing binding can never reach the
-          // permission engine. A signal cancellation must not release the
-          // block; the guard keeps the call out of `beforeToolCall` and the
-          // tool executor regardless.
-          const readinessBlock = await shellReadinessGuard(
-            toolContext,
-            signal ?? input.execution.lease.signal,
-          );
-          if (readinessBlock) return readinessBlock;
-          return this.permission.beforeToolCall({
-            sessionId: input.execution.lease.sessionId,
-            turnId: input.execution.lease.turnId,
-            agentName: input.execution.agent.agentName,
-            model: `${input.execution.preparation.llm.model.provider}/${input.execution.preparation.llm.model.id}`,
-            cwd: input.execution.session.workspaceDir,
-            toolContext,
-            trustedExactWritePaths: context.trustedExactWritePaths,
-            ...(input.execution.pluginMcpRuleSubjects
-              ? { mcpRuleSubjects: input.execution.pluginMcpRuleSubjects }
-              : {}),
-            ...(context.workspaceRoots?.length
-              ? { trustedWorkspaceRoots: context.workspaceRoots }
-              : {}),
-            signal: signal ?? input.execution.lease.signal,
-            preToolPermission: input.execution.pluginApprovalRequests?.get(toolContext.toolCall.id),
-            sessionLineage: {
-              miniApp: input.execution.session.miniAppOrigin !== undefined,
-              parentSessionId: input.execution.session.parentSessionId,
-            },
-            sessionKind: input.execution.session.sessionKind,
-            ...(prepared.channelContext ? { channelContext: prepared.channelContext } : {}),
-            ...(input.execution.pluginHooks?.length
-              ? {
-                  beforeApproval: createPluginPermissionRequestHook(
-                    input.execution,
-                    input.pluginHookCoordinator,
-                  ),
-                }
-              : {}),
-          });
-        },
-      },
-    };
+    return buildPreparedExecutionOutput({
+      execution,
+      prepared,
+      mergedReminders,
+      receiverIsCoordinator,
+      browserAssets,
+      context,
+      initialSteeringMessageIndex: nextSteeringMessageIndex,
+      shellReadinessGuard,
+      inputPreparer: this.inputPreparer,
+      permission: this.permission,
+      pluginHookCoordinator,
+    });
   }
 }
 
@@ -238,8 +154,182 @@ export class NativeLocalTurnExecutionPreparationSource<
  * The key stays absent for an ordinary Agent, which reads as `=== true` there.
  * Extracted so `prepare` keeps its branching inside the complexity budget.
  */
+async function resolveMergedTurnReminders(
+  prepared: {
+    readonly staticReminderBlocks?: readonly string[];
+    readonly reminderBlocks: readonly string[];
+  },
+  execution: LocalTurnExecutionInput,
+  askUserPolicy: LocalTurnAskUserPolicySource | undefined,
+  logger: PiTurnRunnerLogger | undefined,
+): Promise<{
+  readonly staticReminderBlocks?: readonly string[];
+  readonly reminderBlocks: readonly string[];
+}> {
+  const baseStaticBlocks = prepared.staticReminderBlocks ?? [];
+  const historyMessages = (execution.runnerHistory ?? execution.history)?.messages ?? [];
+  const askUserReminders = await resolveTurnAskUserReminders(execution, askUserPolicy, logger, {
+    useStaticFirstMessage:
+      baseStaticBlocks.length > 0 ||
+      hasTrackedStaticWindow(execution.lease.sessionId, historyMessages),
+  });
+  const staticReminderBlocks = askUserReminders.staticReminder
+    ? [...baseStaticBlocks, askUserReminders.staticReminder]
+    : baseStaticBlocks;
+  const reminderBlocks = askUserReminders.dynamicReminder
+    ? [...prepared.reminderBlocks, askUserReminders.dynamicReminder]
+    : prepared.reminderBlocks;
+  return {
+    ...(staticReminderBlocks.length > 0 ? { staticReminderBlocks } : {}),
+    reminderBlocks,
+  };
+}
+
 function coordinatorInput(coordinator: boolean): { readonly receiverIsCoordinator?: true } {
   return coordinator ? { receiverIsCoordinator: true } : {};
+}
+
+function withoutPreparedExecutionHistory<T extends LocalTurnExecutionInput>(execution: T): T {
+  if (!execution.history && !execution.runnerHistory) return execution;
+  const copy = {
+    ...execution,
+    ...(execution.history
+      ? {
+          history: {
+            revision: execution.history.revision,
+            messages: [],
+            ...(execution.history.identityVector
+              ? { identityVector: execution.history.identityVector }
+              : {}),
+          },
+        }
+      : {}),
+  };
+  Reflect.deleteProperty(copy, 'runnerHistory');
+  return copy;
+}
+
+function buildPreparedExecutionOutput(options: {
+  readonly execution: LocalTurnExecutionInput;
+  readonly prepared: Awaited<ReturnType<LocalTurnInputPreparer['prepare']>>;
+  readonly mergedReminders: Awaited<ReturnType<typeof resolveMergedTurnReminders>>;
+  readonly receiverIsCoordinator: boolean;
+  readonly browserAssets: NonNullable<
+    Awaited<ReturnType<LocalTurnInputPreparer['prepare']>>['browserAssets']
+  >[number][];
+  readonly context: LocalRuntimeTurnToolContext;
+  readonly initialSteeringMessageIndex: number;
+  readonly shellReadinessGuard: ReturnType<LocalTurnPermissionGate['createShellReadinessGuard']>;
+  readonly inputPreparer: LocalTurnInputPreparer;
+  readonly permission: LocalTurnPermissionGate;
+  readonly pluginHookCoordinator: PluginHookCoordinator;
+}) {
+  const {
+    execution,
+    mergedReminders,
+    receiverIsCoordinator,
+    browserAssets,
+    context,
+    shellReadinessGuard,
+    inputPreparer,
+    permission,
+    pluginHookCoordinator,
+  } = options;
+  const {
+    promptText,
+    genuineUserQueryText,
+    initialBatchMessages,
+    initialBatchGenuineUserQueryTexts,
+    userMessage,
+    caller,
+    agentKind,
+    loadBackgroundReminder,
+    resumedTaskReminderIds,
+    systemReminderDiagnostic,
+    channelContext,
+  } = options.prepared;
+  let nextSteeringMessageIndex = options.initialSteeringMessageIndex;
+  return {
+    promptText,
+    genuineUserQueryText,
+    initialBatchMessages,
+    initialBatchGenuineUserQueryTexts,
+    userMessage,
+    caller,
+    agentKind,
+    wake: resolveTurnWakeLabel(execution.request),
+    ...mergedReminders,
+    loadBackgroundReminder,
+    ...(resumedTaskReminderIds ? { resumedTaskReminderIds } : {}),
+    ...(systemReminderDiagnostic !== undefined ? { systemReminderDiagnostic } : {}),
+    prepareSteering: async (steering: AgentHostSteeringMessage) => {
+      if (receiverIsCoordinator) {
+        applySteeredCoordinatorGrant(context, execution, steering);
+      }
+      const messageIndexOffset = nextSteeringMessageIndex;
+      nextSteeringMessageIndex += 1 + (steering.message.queuedMessages?.length ?? 0);
+      const preparedSteering = await inputPreparer.prepareSteering({
+        lease: execution.lease,
+        preparation: execution.preparation,
+        message: steering.message,
+        genuineUserQueryText: steering.genuineUserQueryText,
+        provenance: steering.provenance,
+        messageIndexOffset,
+        computerUseAvailable: readAuthorizedTurnTools(execution.assembly.tools).some((tool) =>
+          tool.def.name.startsWith('computer_'),
+        ),
+        desktopCapabilities: execution.desktopCapabilities,
+        ...coordinatorInput(receiverIsCoordinator),
+      });
+      browserAssets.push(...(preparedSteering.browserAssets ?? []));
+      return {
+        userMessage: preparedSteering.userMessage,
+        genuineUserQueryText: preparedSteering.genuineUserQueryText,
+      };
+    },
+    toolResolution: {
+      context,
+      disableBuiltinToolFallback: true,
+      permissionGuard: async (
+        toolContext: Parameters<PiBeforeToolCallHook>[0],
+        signal: Parameters<PiBeforeToolCallHook>[1],
+      ) => {
+        const readinessBlock = await shellReadinessGuard(
+          toolContext,
+          signal ?? execution.lease.signal,
+        );
+        if (readinessBlock) return readinessBlock;
+        return permission.beforeToolCall({
+          sessionId: execution.lease.sessionId,
+          turnId: execution.lease.turnId,
+          agentName: execution.agent.agentName,
+          model: `${execution.preparation.llm.model.provider}/${execution.preparation.llm.model.id}`,
+          cwd: execution.session.workspaceDir,
+          toolContext,
+          trustedExactWritePaths: context.trustedExactWritePaths,
+          ...(execution.pluginMcpRuleSubjects
+            ? { mcpRuleSubjects: execution.pluginMcpRuleSubjects }
+            : {}),
+          ...(context.workspaceRoots?.length
+            ? { trustedWorkspaceRoots: context.workspaceRoots }
+            : {}),
+          signal: signal ?? execution.lease.signal,
+          preToolPermission: execution.pluginApprovalRequests?.get(toolContext.toolCall.id),
+          sessionLineage: {
+            miniApp: execution.session.miniAppOrigin !== undefined,
+            parentSessionId: execution.session.parentSessionId,
+          },
+          sessionKind: execution.session.sessionKind,
+          ...(channelContext ? { channelContext } : {}),
+          ...(execution.pluginHooks?.length
+            ? {
+                beforeApproval: createPluginPermissionRequestHook(execution, pluginHookCoordinator),
+              }
+            : {}),
+        });
+      },
+    },
+  };
 }
 
 type PluginPermissionRequestHook = NonNullable<
@@ -425,6 +515,23 @@ function computerUseGrantContext(
   };
 }
 
+function resolvedModelMediaToolContext(
+  model: LocalTurnExecutionInput['preparation']['llm']['model'],
+): Pick<LocalRuntimeTurnToolContext, 'maxImagesPerRequest' | 'externalizesRequestMedia'> {
+  return {
+    maxImagesPerRequest: resolveMaxImagesPerRequest(model),
+    ...(hasExternalRequestMediaRefs(model) ? { externalizesRequestMedia: true } : {}),
+  };
+}
+
+function shouldForceReadOnlyFilesystem(
+  identity: ReturnType<typeof readTrustedBuiltinAgentProfileIdentity>,
+  execution: LocalTurnExecutionInput,
+): boolean {
+  if (identity.trustedBuiltin && identity.canonicalViewName === 'explore') return true;
+  return execution.planReadOnlyChild === true;
+}
+
 function createToolContext(
   execution: LocalTurnExecutionInput,
   eventWriter: Parameters<
@@ -439,13 +546,13 @@ function createToolContext(
   const identity = readTrustedBuiltinAgentProfileIdentity(
     execution.preparation.agentConfig.agent_profile,
   );
-  const forceReadOnlyFilesystem =
-    identity.trustedBuiltin && identity.canonicalViewName === 'explore';
+  const forceReadOnlyFilesystem = shouldForceReadOnlyFilesystem(identity, execution);
   return {
     sessionId: execution.lease.sessionId,
     turnId: execution.lease.turnId,
     agentName: execution.agent.agentName,
     parentAgentConfig: execution.preparation.agentConfig,
+    ...resolvedModelMediaToolContext(execution.preparation.llm.model),
     ...(execution.preparation.additionalWorkspaceRoots
       ? { workspaceRoots: [...execution.preparation.additionalWorkspaceRoots] }
       : {}),
@@ -456,17 +563,23 @@ function createToolContext(
     // trusted built-in profile, so an untrusted declaration never reaches tools.
     ...(identity.coordination ? { coordination: identity.coordination } : {}),
     ...(execution.pluginHookEventReporter ? { reporter: execution.pluginHookEventReporter } : {}),
-    trustedExactWritePaths: execution.assemblyContext.plan
-      ? [execution.assemblyContext.plan.canonicalPath]
-      : [],
-    // ask_user picks the Plan policy from the same fact the ask-user-policy
-    // reminder reads (assemblyContext.plan), so the two cannot disagree.
-    ...(execution.assemblyContext.plan?.active === true ? { askUserPlanActive: true } : {}),
+    ...planTurnToolContext(execution.assemblyContext.plan),
     // Same fact the permission gate reads as `sessionLineage.miniApp`.
     ...(execution.session.miniAppOrigin !== undefined ? { askUserMiniAppSession: true } : {}),
     ...computerUseGrantContext(execution, isTrustedCoordinator(identity)),
     ...(channelContext ? { channelContext } : {}),
     ...reportReplyChannel(execution.request),
+  };
+}
+
+function planTurnToolContext(
+  plan: LocalTurnExecutionInput['assemblyContext']['plan'],
+): Pick<LocalRuntimeTurnToolContext, 'trustedExactWritePaths' | 'askUserPlanActive'> {
+  return {
+    trustedExactWritePaths: plan ? [plan.canonicalPath] : [],
+    // ask_user picks the Plan policy from the same fact the ask-user-policy
+    // reminder reads (assemblyContext.plan), so the two cannot disagree.
+    ...(plan?.active === true ? { askUserPlanActive: true } : {}),
   };
 }
 
@@ -493,7 +606,6 @@ function reportReplyChannel(
   const senderId = text('senderId');
   const clientName = text('clientName');
   if (!platform || !chatType || !chatId || !senderId || !clientName) return {};
-  const threadId = text('threadId');
   return {
     reportReplyChannel: {
       platform,
@@ -501,8 +613,17 @@ function reportReplyChannel(
       chatId,
       senderId,
       clientName,
-      ...(threadId ? { threadId } : {}),
+      ...optionalReportReplyFields(platform, text),
     },
+  };
+}
+
+function optionalReportReplyFields(platform: string, text: (key: string) => string | undefined) {
+  const threadId = text('threadId');
+  const sourceMessageId = platform === 'qq' ? text('sourceMessageId') : undefined;
+  return {
+    ...(threadId ? { threadId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
   };
 }
 

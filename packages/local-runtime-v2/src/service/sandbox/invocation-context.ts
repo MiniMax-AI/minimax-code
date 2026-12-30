@@ -15,21 +15,38 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
-import type { SandboxEffectivePolicy, SandboxPolicyPathRoot } from './backend/types.js';
+import { resolveMcodeToolsHostBinDir } from '../../infra/process/mcode-tools-host-bin.js';
+import { CREDENTIAL_STATE_NAMES } from '../permission/index.js';
+import type {
+  SandboxAllowedAuthBrokerEndpoint,
+  SandboxEffectivePolicy,
+  SandboxPolicyPathRoot,
+} from './backend/types.js';
 import { SandboxError } from './sandbox-errors.js';
+import {
+  canonicalizeTargetVariants,
+  collectAllowedBrokerRunRoots,
+  validateAuthBrokerEndpointCandidate,
+} from './backend/shared-path-utils.js';
 
 const TEMP_MARKER = '.mcode-sandbox-owner.json';
 const TEMP_MARKER_SCHEMA_VERSION = 1;
 const INSTANCE_DIRECTORY_PATTERN = /^runtime-[a-f0-9]{32}$/;
 const DEFAULT_ORPHAN_GRACE_MS = 24 * 60 * 60 * 1_000;
+const TUI_BROKER_ENDPOINT_ENV = '__MAVIS_MCODE_TOOLS_BROKER_ENDPOINT';
+const TUI_BROKER_CAPABILITY_ENV = '__MAVIS_MCODE_TOOLS_BROKER_CAPABILITY_FILE';
 
 export interface SandboxInvocationContextInput {
   readonly workspaceRoot: string;
+  /** Additional Project folders exposed with the same scope as `workspaceRoot`. */
+  readonly workspaceRoots?: readonly string[];
   readonly cwd: string;
   readonly sessionTempDir: string;
   readonly runtimeTempInstanceDir: string;
   readonly sandboxTempRoot: string;
   readonly policy: SandboxEffectivePolicy;
+  /** Host runtime data directory (`<activeDataDir>`), used to shield `auth/` and `run/`. */
+  readonly dataDir?: string;
 }
 
 export interface ResolvedSandboxInvocationContext {
@@ -45,25 +62,298 @@ export interface ResolvedSandboxInvocationContext {
     readonly unlinkAllowOnly: readonly string[];
     readonly denyRead: readonly string[];
     readonly denyWrite: readonly string[];
+    readonly allowGitConfig?: boolean;
+    readonly protectedUnixSocketRoots?: readonly string[];
+    readonly protectedUnlinkLiterals?: readonly string[];
+    readonly allowedAuthBrokerEndpoints?: readonly SandboxAllowedAuthBrokerEndpoint[];
   };
   readonly git: { readonly safeDirectories: readonly string[] };
+}
+
+function absoluteOrUndefined(candidate: string | undefined): string | undefined {
+  return candidate && isAbsolute(candidate) ? candidate : undefined;
+}
+
+function collectRawHostCredentialAndSocketTargets(dataDir: string | undefined): {
+  readonly credentialDenyReads: readonly string[];
+  readonly hostConfigDenyWrites: readonly string[];
+  readonly socketRoots: readonly string[];
+} {
+  const home = absoluteOrUndefined(homedir());
+  const dataDirs = dedupe([
+    absoluteOrUndefined(dataDir),
+    absoluteOrUndefined(process.env.MINIMAX_DATA_DIR),
+    home ? join(home, '.minimax') : undefined,
+  ]);
+  const browserHomes = dedupe([
+    absoluteOrUndefined(process.env.MCODE_BROWSER_HOME),
+    home ? join(home, '.local', 'share', 'mcode-browser') : undefined,
+  ]);
+
+  const credentialDenyReads: string[] = [];
+  const hostConfigDenyWrites: string[] = [];
+  const socketRoots: string[] = [];
+
+  for (const dir of dataDirs) {
+    for (const sub of CREDENTIAL_STATE_NAMES) {
+      credentialDenyReads.push(join(dir, sub));
+    }
+    const runPath = join(dir, 'run');
+    credentialDenyReads.push(runPath);
+    socketRoots.push(runPath);
+    for (const cfgName of ['permission.json', 'hooks.json', 'mcp.json']) {
+      hostConfigDenyWrites.push(join(dir, cfgName));
+    }
+  }
+  for (const bHome of browserHomes) {
+    credentialDenyReads.push(bHome);
+    socketRoots.push(bHome);
+  }
+  return { credentialDenyReads, hostConfigDenyWrites, socketRoots };
+}
+
+/**
+ * Canonicalizes each host protection target before testing containment against
+ * `realpath`-resolved `workspaceRoots`. A target is exempted only when one of
+ * its canonical variants is equal to or an ancestor of a workspace root
+ * (e.g. a workspace nested under a symlinked `<dataDir>/auth/repo`); when a
+ * workspace is an ancestor such as `$HOME`, host credential/socket/config
+ * subdirectories remain protected.
+ */
+async function expandUnexemptedHostTargets(
+  targets: readonly string[],
+  workspaceRoots: readonly string[],
+): Promise<string[]> {
+  const expandedGroups = await Promise.all(targets.map((p) => canonicalizeTargetVariants(p)));
+  const protectedVariants: string[] = [];
+  for (const variants of expandedGroups) {
+    const enclosesWorkspace = variants.some((variant) =>
+      workspaceRoots.some((ws) => isSameOrWithinDirectory(ws, variant)),
+    );
+    if (!enclosesWorkspace) {
+      protectedVariants.push(...variants);
+    }
+  }
+  return dedupe(protectedVariants);
+}
+
+function isSameOrWithinDirectory(candidateChild: string, parentDir: string): boolean {
+  const comparable = (p: string) => {
+    const abs = resolve(p);
+    return process.platform === 'win32' ? abs.toLowerCase() : abs;
+  };
+  const child = comparable(candidateChild);
+  const parent = comparable(parentDir);
+  if (child === parent) return true;
+  return child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+
+async function inspectWorkspaceDotGitProtections(
+  ws: string,
+  allowGitConfig: boolean,
+): Promise<{ readonly denyWrites: readonly string[]; readonly unlinkLiterals: readonly string[] }> {
+  const dotGit = join(ws, '.git');
+  const denyWrites: string[] = [join(ws, '.mcp.json')];
+  const unlinkLiterals: string[] = [];
+  try {
+    const st = await lstat(dotGit);
+    if (st.isDirectory()) {
+      // Only a real repository `.git/` directory is pinned against unlink; a linked
+      // worktree `.git` gitfile must remain removable by `git worktree remove`
+      // (trailing regex rules still deny creating or modifying any `.git/hooks/*`).
+      unlinkLiterals.push(dotGit);
+      const hooksDir = join(dotGit, 'hooks');
+      denyWrites.push(hooksDir);
+      unlinkLiterals.push(hooksDir);
+      if (!allowGitConfig) denyWrites.push(join(dotGit, 'config'));
+    }
+  } catch {
+    if (!allowGitConfig) denyWrites.push(join(dotGit, 'config'));
+  }
+  return { denyWrites, unlinkLiterals };
+}
+
+function isLinkedWorktreeAdminDir(metaDir: string, commonDirSet: ReadonlySet<string>): boolean {
+  if (commonDirSet.has(metaDir)) return false;
+  return [...commonDirSet].some((commonDir) =>
+    isSameOrWithinDirectory(metaDir, join(commonDir, 'worktrees')),
+  );
+}
+
+function unquotePosixSingleQuoted(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith("'") || !trimmed.endsWith("'")) return undefined;
+  return trimmed.slice(1, -1).replaceAll("'\\''", "'");
+}
+
+/**
+ * Parses the POSIX `export MCODE_AUTH_BROKER_*` lines emitted by
+ * `renderPosixLauncher` (`packages/mcode-tools-host/src/resource.ts`).
+ * Kept dependency-free so `@mavis/local-runtime-v2` does not pull desktop-only
+ * host packages into cloud-compute-runtime Docker contexts; format mismatch fails closed.
+ */
+function parseLauncherBrokerCoordinates(
+  contents: string,
+): SandboxAllowedAuthBrokerEndpoint | undefined {
+  let socketPath: string | undefined;
+  let capabilityFile: string | undefined;
+  for (const line of contents.split(/\r?\n/u)) {
+    if (line.startsWith('export MCODE_AUTH_BROKER_ENDPOINT=')) {
+      socketPath = unquotePosixSingleQuoted(
+        line.slice('export MCODE_AUTH_BROKER_ENDPOINT='.length),
+      );
+    } else if (line.startsWith('export MCODE_AUTH_BROKER_CAPABILITY_FILE=')) {
+      capabilityFile = unquotePosixSingleQuoted(
+        line.slice('export MCODE_AUTH_BROKER_CAPABILITY_FILE='.length),
+      );
+    }
+  }
+  return socketPath && capabilityFile ? { socketPath, capabilityFile } : undefined;
+}
+
+function selectActiveLauncherDir(
+  absDataDir: string | undefined,
+  hasTuiBrokerEnv: boolean,
+): string | undefined {
+  if (!absDataDir) return undefined;
+  const hostBinDir = resolveMcodeToolsHostBinDir(absDataDir, process.env);
+  if (hostBinDir) return hostBinDir;
+  return hasTuiBrokerEnv ? undefined : join(absDataDir, 'bin');
+}
+
+async function readLauncherCandidate(
+  launcherPath: string,
+): Promise<SandboxAllowedAuthBrokerEndpoint | undefined> {
+  try {
+    const st = await lstat(launcherPath);
+    if (st.isSymbolicLink() || !st.isFile()) return undefined;
+    return parseLauncherBrokerCoordinates(await readFile(launcherPath, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+async function collectRawBrokerCandidates(
+  dataDir: string | undefined,
+): Promise<SandboxAllowedAuthBrokerEndpoint[]> {
+  const candidates: SandboxAllowedAuthBrokerEndpoint[] = [];
+  const tuiEndpoint = process.env[TUI_BROKER_ENDPOINT_ENV]?.trim();
+  const tuiCapability = process.env[TUI_BROKER_CAPABILITY_ENV]?.trim();
+  if (tuiEndpoint && tuiCapability) {
+    candidates.push({ socketPath: tuiEndpoint, capabilityFile: tuiCapability });
+  }
+  const launcherDir = selectActiveLauncherDir(absoluteOrUndefined(dataDir), Boolean(tuiEndpoint));
+  if (!launcherDir) return candidates;
+  const parsedList = await Promise.all(
+    (['mcode-tools-cn', 'mcode-tools-global'] as const).map((name) =>
+      readLauncherCandidate(join(launcherDir, name)),
+    ),
+  );
+  for (const parsed of parsedList) {
+    if (parsed) candidates.push(parsed);
+  }
+  return candidates;
+}
+
+async function resolveActiveMcodeToolsBrokerEndpoints(
+  dataDir: string | undefined,
+): Promise<readonly SandboxAllowedAuthBrokerEndpoint[]> {
+  if (process.platform === 'win32') return [];
+  const expandedRunRoots = await collectAllowedBrokerRunRoots([
+    dataDir,
+    process.env.MINIMAX_DATA_DIR,
+  ]);
+  if (expandedRunRoots.size === 0) return [];
+  const candidates = await collectRawBrokerCandidates(dataDir);
+  const seen = new Set<string>();
+  const validated: SandboxAllowedAuthBrokerEndpoint[] = [];
+  for (const cand of candidates) {
+    const ok = await validateAuthBrokerEndpointCandidate(cand, expandedRunRoots);
+    if (!ok) continue;
+    const key = `${ok.socketPath}\0${ok.capabilityFile}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      validated.push(ok);
+    }
+  }
+  return validated;
+}
+
+async function resolveMandatoryHostProtections(input: {
+  readonly dataDir?: string;
+  readonly workspaceRoots: readonly string[];
+  readonly gitDirs: readonly string[];
+  readonly commonDirs: readonly string[];
+  readonly allowGitConfig: boolean;
+}): Promise<{
+  readonly denyRead: readonly string[];
+  readonly denyWrite: readonly string[];
+  readonly protectedUnixSocketRoots: readonly string[];
+  readonly protectedUnlinkLiterals: readonly string[];
+  readonly allowedAuthBrokerEndpoints: readonly SandboxAllowedAuthBrokerEndpoint[];
+}> {
+  const expandAll = async (items: readonly string[]) =>
+    dedupe((await Promise.all(items.map((p) => canonicalizeTargetVariants(p)))).flat());
+
+  const hostTargets = collectRawHostCredentialAndSocketTargets(input.dataDir);
+  const [
+    wsProtections,
+    allowedAuthBrokerEndpoints,
+    mandatoryDenyRead,
+    hostConfigDenyWrite,
+    protectedUnixSocketRoots,
+  ] = await Promise.all([
+    Promise.all(
+      input.workspaceRoots.map((ws) => inspectWorkspaceDotGitProtections(ws, input.allowGitConfig)),
+    ),
+    resolveActiveMcodeToolsBrokerEndpoints(input.dataDir),
+    expandUnexemptedHostTargets(hostTargets.credentialDenyReads, input.workspaceRoots),
+    expandUnexemptedHostTargets(hostTargets.hostConfigDenyWrites, input.workspaceRoots),
+    expandUnexemptedHostTargets(hostTargets.socketRoots, input.workspaceRoots),
+  ]);
+  const rawRepoDenyWrites = wsProtections.flatMap((entry) => entry.denyWrites);
+  const rawUnlinkLiterals = wsProtections.flatMap((entry) => entry.unlinkLiterals);
+
+  const commonDirSet = new Set(input.commonDirs);
+  for (const metaDir of dedupe([...input.gitDirs, ...input.commonDirs])) {
+    if (isLinkedWorktreeAdminDir(metaDir, commonDirSet)) {
+      // Per-worktree `<commonDir>/worktrees/<name>` metadata must remain removable
+      // when `git worktree remove` cleans up a linked worktree; shared hooks live
+      // under `commonDir/hooks` and remain protected below.
+      if (!input.allowGitConfig) {
+        rawRepoDenyWrites.push(join(metaDir, 'config'), join(metaDir, 'config.worktree'));
+      }
+      continue;
+    }
+    const hooksDir = join(metaDir, 'hooks');
+    rawUnlinkLiterals.push(metaDir, hooksDir);
+    rawRepoDenyWrites.push(hooksDir);
+    if (!input.allowGitConfig) rawRepoDenyWrites.push(join(metaDir, 'config'));
+  }
+
+  return {
+    denyRead: mandatoryDenyRead,
+    denyWrite: dedupe([
+      ...mandatoryDenyRead,
+      ...hostConfigDenyWrite,
+      ...(await expandAll(rawRepoDenyWrites)),
+    ]),
+    protectedUnixSocketRoots,
+    protectedUnlinkLiterals: await expandAll(rawUnlinkLiterals),
+    allowedAuthBrokerEndpoints,
+  };
 }
 
 export async function resolveSandboxInvocationContext(
   input: SandboxInvocationContextInput,
 ): Promise<ResolvedSandboxInvocationContext> {
-  // The only preconditions left are the ones the resolver itself needs in order
-  // to produce real paths. Everything the agent is allowed to read, write or
-  // unlink comes from the four filesystem modes; this function deliberately
-  // adds no admission rule of its own.
-  //
-  // In particular there is NO "workspace must live outside the runtime dataDir"
-  // rule, and no "cwd must sit inside the workspace" rule. Both used to exist:
-  // the first was the companion of a mandatory deny-read of the runtime dataDir
-  // that was removed in b68afc99, and it fail-closed every session that uses the
-  // default workspace `<dataDir>/sessions/<id>/workspace` — no bash at all could
-  // start there, in any mode, because this runs before the mode is consulted.
   const workspaceRealPath = await existingDirectory(input.workspaceRoot, 'workspaceRoot');
+  const additionalRoots = await existingAdditionalRoots(
+    input.workspaceRoots,
+    input.workspaceRoot,
+    workspaceRealPath,
+  );
+  const workspaceRoots = [workspaceRealPath, ...additionalRoots];
   const cwdRealPath = await existingDirectory(input.cwd, 'cwd');
 
   const sandboxTempRootRealPath = await existingDirectory(input.sandboxTempRoot, 'sandboxTempRoot');
@@ -76,9 +366,26 @@ export async function resolveSandboxInvocationContext(
   assertDirectChild(sessionTempRealPath, runtimeTempInstanceRealPath, 'sessionTempDir');
 
   const git = await resolveGitMetadata(workspaceRealPath);
-  const linked = await discoverLinkedGitMetadata(workspaceRealPath, cwdRealPath);
+  const linked = await linkedGitMetadataForRoots(workspaceRealPath, additionalRoots, cwdRealPath);
+  const allGitDirs = dedupe([
+    ...(git.gitDirRealPath ? [git.gitDirRealPath] : []),
+    ...linked.gitDirs,
+  ]);
+  const allCommonDirs = dedupe([
+    ...(git.commonDirRealPath ? [git.commonDirRealPath] : []),
+    ...linked.commonDirs,
+  ]);
+  const allowGitConfig =
+    input.policy.filesystem.allowGitConfig ?? input.policy.filesystem.mode !== 'read_only';
+  const mandatory = await resolveMandatoryHostProtections({
+    dataDir: input.dataDir,
+    workspaceRoots,
+    gitDirs: allGitDirs,
+    commonDirs: allCommonDirs,
+    allowGitConfig,
+  });
   const surface = dedupe([
-    workspaceRealPath,
+    ...workspaceRoots,
     git.gitDirRealPath,
     git.commonDirRealPath,
     ...linked.gitDirs,
@@ -90,14 +397,11 @@ export async function resolveSandboxInvocationContext(
       scopes.flatMap((scope) => {
         switch (scope) {
           case 'workspace':
-            return [workspaceRealPath];
+            return workspaceRoots;
           case 'git-dir':
-            return [...(git.gitDirRealPath ? [git.gitDirRealPath] : []), ...linked.gitDirs];
+            return allGitDirs;
           case 'common-dir':
-            return [
-              ...(git.commonDirRealPath ? [git.commonDirRealPath] : []),
-              ...linked.commonDirs,
-            ];
+            return allCommonDirs;
           case 'session-temp':
             return [sessionTempRealPath];
           case 'trash':
@@ -121,26 +425,110 @@ export async function resolveSandboxInvocationContext(
       allowRead: surface,
       allowWrite: scopePaths(input.policy.filesystem.allowWrite),
       unlinkAllowOnly: scopePaths(input.policy.filesystem.unlinkAllowOnly),
-      // Preserve literal and glob entries exactly; SRT owns their precedence.
-      // These two are the user's own blacklist (axis two) and the only write or
-      // delete restrictions this layer contributes on top of the four modes.
-      denyRead: dedupe(input.policy.filesystem.denyRead),
-      denyWrite: dedupe(input.policy.filesystem.denyWrite),
+      denyRead: dedupe([...input.policy.filesystem.denyRead, ...mandatory.denyRead]),
+      denyWrite: dedupe([...input.policy.filesystem.denyWrite, ...mandatory.denyWrite]),
+      allowGitConfig,
+      protectedUnixSocketRoots: mandatory.protectedUnixSocketRoots,
+      protectedUnlinkLiterals: mandatory.protectedUnlinkLiterals,
+      ...(mandatory.allowedAuthBrokerEndpoints.length > 0
+        ? { allowedAuthBrokerEndpoints: mandatory.allowedAuthBrokerEndpoints }
+        : {}),
     },
-    // `safeDirectories` only injects git's `safe.directory` dubious-ownership
-    // bypass through GIT_CONFIG_*; it never widens `allowWrite`. A linked
-    // worktree keeps its gitdir and commondir outside the workspace, so git
-    // still refuses the repository unless those are listed as well.
     git: {
       safeDirectories: dedupe([
-        workspaceRealPath,
-        ...(git.gitDirRealPath ? [git.gitDirRealPath] : []),
-        ...(git.commonDirRealPath ? [git.commonDirRealPath] : []),
+        ...workspaceRoots,
+        ...allGitDirs,
+        ...allCommonDirs,
         ...linked.worktreeRoots,
-        ...linked.gitDirs,
-        ...linked.commonDirs,
       ]),
     },
+  };
+}
+
+/**
+ * Additional folders are best-effort: one removed while the Turn runs is
+ * skipped so the primary workspace keeps working; invalid input still fails.
+ *
+ * A folder that sits inside or contains the primary workspace or another
+ * folder is skipped, both by its stored path and by its real path. Otherwise
+ * the agent could replace a nested folder with a symlink from inside its
+ * writable parent and have the next Turn grant the link target.
+ */
+async function existingAdditionalRoots(
+  roots: readonly string[] | undefined,
+  workspaceRoot: string,
+  workspaceRealPath: string,
+): Promise<string[]> {
+  const accepted: string[] = [workspaceRoot, workspaceRealPath];
+  const resolved: string[] = [workspaceRealPath];
+  const result: string[] = [];
+  for (const root of roots ?? []) {
+    assertValidAdditionalRoot(root);
+    if (accepted.some((other) => pathsOverlap(root, other))) continue;
+    try {
+      const canonical = await realpath(root);
+      if (!(await stat(canonical)).isDirectory()) continue;
+      if (resolved.some((other) => pathsOverlap(canonical, other))) continue;
+      accepted.push(root);
+      resolved.push(canonical);
+      result.push(canonical);
+    } catch {
+      // Missing or unreadable folder: not exposed for this invocation.
+    }
+  }
+  return result;
+}
+
+function assertValidAdditionalRoot(root: string): void {
+  if (!isAbsolute(root) || root.includes('\0') || root.includes('\n') || root.includes('\r')) {
+    throw workspaceError(`Invalid workspaceRoots: ${root}`, 'workspaceRoots');
+  }
+}
+
+/** Same path, or one path is an ancestor of the other. */
+function pathsOverlap(left: string, right: string): boolean {
+  return isSameOrWithinDirectory(left, right) || isSameOrWithinDirectory(right, left);
+}
+
+/** Git metadata of every additional root joins the linked set of the primary workspace. */
+async function linkedGitMetadataForRoots(
+  workspaceRealPath: string,
+  additionalRoots: readonly string[],
+  cwdRealPath: string,
+): Promise<Awaited<ReturnType<typeof discoverLinkedGitMetadata>>> {
+  const primary = await discoverLinkedGitMetadata(workspaceRealPath, cwdRealPath);
+  if (additionalRoots.length === 0) return primary;
+  // An additional folder's own gitfile goes through the same `.git`-segment
+  // constraint as nested worktrees: the folder is user-chosen but its gitfile is
+  // agent-writable, so it must not point the git scopes at an arbitrary directory.
+  // Broken or offline metadata only skips that folder.
+  const own = await Promise.all(
+    additionalRoots.map(async (root): Promise<ResolvedGitMetadata> => {
+      const resolved = await resolveLinkedGitMetadataAt(root, root);
+      return {
+        ...(resolved?.gitDir ? { gitDirRealPath: resolved.gitDir } : {}),
+        ...(resolved?.commonDir ? { commonDirRealPath: resolved.commonDir } : {}),
+      };
+    }),
+  );
+  const linked = await Promise.all(
+    additionalRoots.map((root) => discoverLinkedGitMetadata(root, cwdRealPath)),
+  );
+  const present = (values: readonly (string | undefined)[]) =>
+    values.filter((value): value is string => value !== undefined);
+  return {
+    ...primary,
+    gitDirs: dedupe([
+      ...primary.gitDirs,
+      ...present(own.map((metadata) => metadata.gitDirRealPath)),
+      ...linked.flatMap((metadata) => metadata.gitDirs),
+    ]),
+    commonDirs: dedupe([
+      ...primary.commonDirs,
+      ...present(own.map((metadata) => metadata.commonDirRealPath)),
+      ...linked.flatMap((metadata) => metadata.commonDirs),
+    ]),
+    worktreeRoots: dedupe([...primary.worktreeRoots, ...linked.flatMap((m) => m.worktreeRoots)]),
   };
 }
 
@@ -151,7 +539,7 @@ interface ResolvedGitMetadata {
 
 /**
  * Platform recoverable-delete destinations, mirroring the `mavis-trash` script
- * exactly (see `packages/local-runtime/src/infra/trash-script.ts`):
+ * exactly (see `packages/local-runtime-v2/src/infra/process/trash-script.ts`):
  * macOS moves into `~/.Trash`, POSIX/XDG into `$XDG_DATA_HOME/Trash` with
  * `$HOME/.local/share` as the spec default.
  *

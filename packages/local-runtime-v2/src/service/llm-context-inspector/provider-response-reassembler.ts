@@ -71,6 +71,7 @@ function responseSnapshot(apiId: string, state: unknown): unknown {
   ) {
     return state.response;
   }
+  if (isGoogleApi(apiId) && isGoogleAssembly(state)) return finalizeGoogleResponse(state);
   return state;
 }
 
@@ -103,6 +104,9 @@ function responseFolder(apiId: string): ResponseFolder | undefined {
     case 'openai-responses':
     case 'openai-codex-responses':
       return foldOpenAIResponseEvent;
+    case 'google-generative-ai':
+    case 'google-vertex':
+      return foldGoogleChunk;
     default:
       return undefined;
   }
@@ -278,7 +282,7 @@ function mergeCompletionChoiceMetadata(choice: JsonObject, rawChoice: JsonObject
 function mergeCompletionDelta(message: JsonObject, rawDelta: unknown): void {
   const delta = isObject(rawDelta) ? rawDelta : {};
   if (typeof delta.role === 'string') message.role = delta.role;
-  appendString(message, 'content', delta.content);
+  foldCompletionContent(message, delta.content);
   appendString(message, 'refusal', delta.refusal);
   for (const key of ['reasoning_content', 'reasoning', 'reasoning_text']) {
     appendString(message, key, delta[key]);
@@ -306,6 +310,142 @@ const COMPLETION_DELTA_KEYS = new Set([
   'function_call',
   'tool_calls',
 ]);
+
+const SIMPLE_TEXT_PART_KEYS = new Set(['type', 'text']);
+const SIMPLE_THINKING_PART_KEYS = new Set(['type', 'thinking']);
+const MERGEABLE_TEXT_PART_TYPES = new Set(['text', 'output_text', 'reasoning', 'reasoning_text']);
+
+function foldCompletionContent(message: JsonObject, rawContent: unknown): void {
+  if (typeof rawContent === 'string') {
+    foldStringCompletionContent(message, rawContent);
+    return;
+  }
+  if (!Array.isArray(rawContent)) return;
+  const parts = seedCompletionContentParts(message.content);
+  for (const item of rawContent) {
+    foldCompletionContentItem(parts, item);
+  }
+  if (parts.length > 0 || Array.isArray(message.content)) {
+    message.content = parts;
+  }
+}
+
+function foldStringCompletionContent(message: JsonObject, text: string): void {
+  if (!Array.isArray(message.content)) {
+    appendString(message, 'content', text);
+    return;
+  }
+  if (text.length === 0) return;
+  const parts = [...message.content];
+  appendCompletionContentPart(parts, { type: 'text', text });
+  message.content = parts;
+}
+
+function seedCompletionContentParts(existing: unknown): unknown[] {
+  if (Array.isArray(existing)) return [...existing];
+  if (typeof existing === 'string' && existing.length > 0) {
+    return [{ type: 'text', text: existing }];
+  }
+  return [];
+}
+
+function foldCompletionContentItem(parts: unknown[], item: unknown): void {
+  if (typeof item === 'string') {
+    if (item.length > 0) appendCompletionContentPart(parts, { type: 'text', text: item });
+    return;
+  }
+  if (isObject(item)) {
+    appendCompletionContentPart(parts, item);
+  }
+}
+
+function appendCompletionContentPart(parts: unknown[], rawPart: JsonObject): void {
+  const last = parts.at(-1);
+  if (isObject(last) && tryMergeCompletionContentPart(last, rawPart)) {
+    return;
+  }
+  if (isArrayThinkingPart(rawPart)) {
+    parts.push({
+      type: 'thinking',
+      thinking: foldThinkingSubparts([], rawPart.thinking as unknown[]),
+    });
+    return;
+  }
+  parts.push({ ...rawPart });
+}
+
+function tryMergeCompletionContentPart(last: JsonObject, next: JsonObject): boolean {
+  if (continuesSimpleTextPart(last, next)) {
+    appendString(last, 'text', next.text);
+    return true;
+  }
+  if (isStringThinkingPart(last) && isStringThinkingPart(next)) {
+    appendString(last, 'thinking', next.thinking);
+    return true;
+  }
+  if (isArrayThinkingPart(last) && isArrayThinkingPart(next)) {
+    last.thinking = foldThinkingSubparts(last.thinking as unknown[], next.thinking as unknown[]);
+    return true;
+  }
+  return false;
+}
+
+function continuesSimpleTextPart(last: JsonObject, next: JsonObject): boolean {
+  return isSimpleTextContentPart(last) && isSimpleTextContentPart(next) && last.type === next.type;
+}
+
+function foldThinkingSubparts(
+  existing: readonly unknown[],
+  incoming: readonly unknown[],
+): unknown[] {
+  const subparts = [...existing];
+  for (const item of incoming) {
+    appendThinkingSubpart(subparts, item);
+  }
+  return subparts;
+}
+
+function appendThinkingSubpart(subparts: unknown[], item: unknown): void {
+  if (!isObject(item)) {
+    subparts.push(item);
+    return;
+  }
+  const last = subparts.at(-1);
+  if (isObject(last) && item.type === 'text' && continuesSimpleTextPart(last, item)) {
+    appendString(last, 'text', item.text);
+    return;
+  }
+  subparts.push({ ...item });
+}
+
+function isSimpleTextContentPart(part: JsonObject): boolean {
+  return (
+    typeof part.type === 'string' &&
+    MERGEABLE_TEXT_PART_TYPES.has(part.type) &&
+    typeof part.text === 'string' &&
+    hasOnlyKeys(part, SIMPLE_TEXT_PART_KEYS)
+  );
+}
+
+function isStringThinkingPart(part: JsonObject): boolean {
+  return (
+    part.type === 'thinking' &&
+    typeof part.thinking === 'string' &&
+    hasOnlyKeys(part, SIMPLE_THINKING_PART_KEYS)
+  );
+}
+
+function isArrayThinkingPart(part: JsonObject): boolean {
+  return (
+    part.type === 'thinking' &&
+    Array.isArray(part.thinking) &&
+    hasOnlyKeys(part, SIMPLE_THINKING_PART_KEYS)
+  );
+}
+
+function hasOnlyKeys(target: JsonObject, allowed: ReadonlySet<string>): boolean {
+  return Object.keys(target).every((key) => allowed.has(key));
+}
 
 function mergeCompletionLogprobs(choice: JsonObject, rawLogprobs: unknown): void {
   if (!isObject(rawLogprobs)) {
@@ -583,6 +723,109 @@ function responseContentPart(
   content[index] = part;
   item.content = content;
   return part;
+}
+
+/**
+ * Gemini streams `GenerateContentResponse` chunks. The folded result reads like
+ * one non-streaming response: each candidate keeps its latest metadata, and
+ * consecutive text deltas of the same kind (thought or answer) join one part.
+ */
+interface GoogleAssembly {
+  response: JsonObject;
+  candidates: Map<number, JsonObject>;
+}
+
+/** SDK-side additions to a chunk that are not part of the provider response. */
+const GOOGLE_SDK_ONLY_KEYS = new Set(['sdkHttpResponse']);
+const GOOGLE_TEXT_PART_KEYS = new Set(['text', 'thought', 'thoughtSignature']);
+
+function isGoogleApi(apiId: string): boolean {
+  return apiId === 'google-generative-ai' || apiId === 'google-vertex';
+}
+
+function foldGoogleChunk(rawState: unknown, rawEvent: unknown): unknown {
+  if (!isObject(rawEvent)) return rawState;
+  const state = asGoogleAssembly(rawState);
+  for (const [key, value] of Object.entries(rawEvent)) {
+    if (key !== 'candidates' && !GOOGLE_SDK_ONLY_KEYS.has(key)) state.response[key] = value;
+  }
+  const candidates = Array.isArray(rawEvent.candidates) ? rawEvent.candidates : [];
+  for (const [position, rawCandidate] of candidates.entries()) {
+    foldGoogleCandidate(state, rawCandidate, position);
+  }
+  return state;
+}
+
+function foldGoogleCandidate(state: GoogleAssembly, rawCandidate: unknown, position: number): void {
+  if (!isObject(rawCandidate)) return;
+  const index = integer(rawCandidate.index) ?? position;
+  const candidate = state.candidates.get(index) ?? {};
+  assignExcept(candidate, rawCandidate, 'content');
+  candidate.content = foldGoogleContent(candidate.content, rawCandidate.content);
+  state.candidates.set(index, candidate);
+}
+
+function foldGoogleContent(current: unknown, rawContent: unknown): JsonObject {
+  const content = isObject(current) ? current : {};
+  const incoming = isObject(rawContent) ? rawContent : {};
+  assignExcept(content, incoming, 'parts');
+  const parts = Array.isArray(content.parts) ? content.parts : [];
+  for (const rawPart of Array.isArray(incoming.parts) ? incoming.parts : []) {
+    appendGooglePart(parts, rawPart);
+  }
+  content.parts = parts;
+  return content;
+}
+
+function assignExcept(target: JsonObject, source: JsonObject, skippedKey: string): void {
+  for (const [key, value] of Object.entries(source)) {
+    if (key !== skippedKey) target[key] = value;
+  }
+}
+
+function appendGooglePart(parts: unknown[], rawPart: unknown): void {
+  if (!isObject(rawPart)) return;
+  const last = parts.at(-1);
+  if (!isObject(last) || !continuesGoogleTextPart(last, rawPart)) {
+    parts.push({ ...rawPart });
+    return;
+  }
+  appendString(last, 'text', rawPart.text);
+  if (rawPart.thoughtSignature !== undefined) last.thoughtSignature = rawPart.thoughtSignature;
+}
+
+/** A text delta continues the previous part unless its kind or signature differs. */
+function continuesGoogleTextPart(last: JsonObject, next: JsonObject): boolean {
+  if (!isGoogleTextPart(last) || !isGoogleTextPart(next)) return false;
+  if ((last.thought === true) !== (next.thought === true)) return false;
+  return (
+    last.thoughtSignature === undefined ||
+    next.thoughtSignature === undefined ||
+    last.thoughtSignature === next.thoughtSignature
+  );
+}
+
+function isGoogleTextPart(part: JsonObject): boolean {
+  return (
+    typeof part.text === 'string' &&
+    Object.keys(part).every((key) => GOOGLE_TEXT_PART_KEYS.has(key))
+  );
+}
+
+function finalizeGoogleResponse(state: GoogleAssembly): JsonObject {
+  const candidates = [...state.candidates.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([, candidate]) => candidate);
+  return candidates.length > 0 ? { ...state.response, candidates } : { ...state.response };
+}
+
+function asGoogleAssembly(value: unknown): GoogleAssembly {
+  if (isGoogleAssembly(value)) return value;
+  return { response: {}, candidates: new Map() };
+}
+
+function isGoogleAssembly(value: unknown): value is GoogleAssembly {
+  return isObject(value) && value.response instanceof Object && value.candidates instanceof Map;
 }
 
 function appendString(target: JsonObject, key: string, value: unknown): void {

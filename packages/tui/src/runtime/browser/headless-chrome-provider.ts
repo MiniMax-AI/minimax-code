@@ -246,6 +246,7 @@ export class HeadlessChromeBrowserProvider implements LocalBrowserAdapter {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (action === BROWSER_PROGRAM_OP_ACTION) return this.executeProgramOp(ctx, input, signal);
+    if (action === 'bind_handoff' || action === 'finish_handoff') return false;
     this.core.assertAction(action);
     this.core.assertNotAborted(signal);
     const sessionId = this.core.assertContext(ctx);

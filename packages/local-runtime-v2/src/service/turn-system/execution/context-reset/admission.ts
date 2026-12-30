@@ -19,6 +19,18 @@ import type {
 /** Which Sessions the context reset applies to: Bunny's unarchived main conversation (1.1). */
 export interface ContextResetPolicy {
   eligible(sessionId: string): Promise<boolean>;
+  /**
+   * A reset that held the Session ended, completed or failed, and released it: what waits for
+   * the Session to go idle can go on. Never changes the reset; a throw is ignored.
+   */
+  ended?(reset: ContextResetEnd): void;
+}
+
+/** A reset that ended: its Session and Turn, and the ID a completed one answered with. */
+export interface ContextResetEnd {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly compactionId?: string;
 }
 
 export interface ContextResetOptions {
@@ -27,9 +39,11 @@ export interface ContextResetOptions {
   readonly coordinator: Pick<ExecutionCoordinator, 'compact' | 'failAdmission'>;
   readonly failures: TurnFailureProjection;
   readonly operations: Pick<SessionOperationGate, 'tryAcquireExclusive'>;
+  readonly onBeginSettlement?: (sessionId: string, turnId: string) => void;
   readonly sessions: Pick<TurnSessionCapabilities, 'has'>;
   readonly logger?: Pick<NonNullable<InitializeTurnSystemOptions['logger']>, 'info'>;
   readonly contextReset?: ContextResetPolicy;
+  readonly turnSettlement?: InitializeTurnSystemOptions['turnSettlement'];
 }
 
 export function resetAdmission(

@@ -39,6 +39,19 @@ export interface LatestUserSourceFilter {
   readonly sourcePrefixes?: readonly string[];
 }
 
+/** The approved text of a message whose tools are still running. */
+export interface PendingDisplayTextInput {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly msgId: string;
+  readonly text: string;
+  /** Ordering time of the message when the text was streamed, not when it was written. */
+  readonly timestamp: number;
+  readonly source?: string;
+  readonly sourceContext?: Record<string, unknown>;
+  readonly queryKey?: string;
+}
+
 export interface MessageUpsertInput {
   readonly sessionId: string;
   readonly message: DisplayMessageRecord;
@@ -146,6 +159,11 @@ export interface ListMessagesOptions {
   readonly before?: string;
   /** Display range only; omission keeps internal full-history reads unchanged. */
   readonly afterMessageId?: string;
+  /**
+   * When the caller will apply wire inline truncation at or below the externalized
+   * preview budget, skip decompressing external `.zst` tool result blobs on disk.
+   */
+  readonly toolResultInlineBytes?: number;
 }
 /**
  * Byte size of the rows one history read returned, measured on the stored
@@ -175,6 +193,8 @@ export interface MessageRepository {
     inputs: readonly MessageUpsertInput[],
   ): readonly NormalizedDisplayMessage[];
   get(sessionId: string, msgId: string): Promise<DisplayMessageRecord | undefined>;
+  /** Exact, case-sensitive match in a committed local user message. */
+  hasCommittedUserText?(sessionId: string, text: string): Promise<boolean>;
   list(sessionId: string, options?: ListMessagesOptions): Promise<ListMessagesResult>;
   listAfter(
     sessionId: string,
@@ -195,6 +215,26 @@ export interface MessageRepository {
     fromMessageId?: string,
     throughMessageId?: string,
   ): Promise<DisplayMessageRecord[]>;
+  /**
+   * Bounded variant of `listFromTurnStart` for `ConversationActionProjectionService`: stops scanning
+   * after `throughMessageId` once the first conversation boundary row that deterministically fixes
+   * `nextBoundary` (and supersedes any older page rows in Plan mode) is reached.
+   */
+  listForActionProjection?(
+    sessionId: string,
+    fromMessageId?: string,
+    throughMessageId?: string,
+  ): Promise<DisplayMessageRecord[]>;
+  /**
+   * Lightweight Display boundary projection for `resolveForkDisplayBoundary`: hydrates boundary
+   * metadata around the requested (or latest) Fork anchor without decoding multi-MB `tool_calls`
+   * across uninvolved historical rows, while preserving exact row order and `msg_id` prefix slices.
+   */
+  listForkBoundaryRows?(
+    sessionId: string,
+    assistantDisplayMessageId?: string,
+    options?: { readonly includeAllCompactions?: boolean },
+  ): Promise<readonly DisplayMessageRecord[]>;
   listRecent(
     sessionId: string,
     options: {
@@ -231,11 +271,23 @@ export interface MessageRepository {
     inputs: readonly MessageUpsertInput[],
     options?: MessageWriteOptions,
   ): Promise<readonly NormalizedDisplayMessage[]>;
+  /**
+   * Create the display row of `msgId` with `text`, or add `text` to an existing row that
+   * carries none. A row that already has text — a terminal message, an earlier draft — is
+   * left exactly as it is, and an existing row keeps its tool calls, provenance and
+   * ordering time, so a PTC snapshot of the same message only gains its text.
+   */
+  addPendingDisplayText(input: PendingDisplayTextInput): Promise<{
+    readonly written: boolean;
+    /** The ordering time the row carries now: its own when the row already existed. */
+    readonly timestamp: number;
+  }>;
   replace(input: MessageReplaceInput): Promise<void>;
   replaceStream(input: MessageReplaceStreamInput): Promise<void>;
   rewindInclusive(input: MessageRewindInclusiveInput): Promise<MessageRewindInclusiveResult>;
   rewind(input: MessageRewindInput): Promise<void>;
   resolveTurnSource(sessionId: string, turnId: string): Promise<MessageSourceRecord | undefined>;
+  hasTurnMessages?(sessionId: string, turnId: string): Promise<boolean>;
   /**
    * Source of the Session's newest delivered user row whose source matches the
    * filter; rejected and undelivered input never counts.
@@ -273,6 +325,8 @@ export interface MessageRepository {
 
 export interface MessageRepositoryOptions {
   readonly db: AppDb;
+  /** Enables content-addressed `.zst` offloading for oversized display tool results. */
+  readonly dataDir?: string;
   /** Called in each write's transaction; shared with the database's other message writers. */
   readonly writeObservers?: MessageWriteObservers;
   /** Defaults to true; false skips source extraction and projection writes, including forks. */

@@ -4,7 +4,11 @@ import {
   RuntimeEventType,
   type RuntimeEvent,
 } from '@mavis/agent-core/protocol';
-import type { LLMModelConfig, PiBeforeLlmCallHookInput } from '@mavis/agent-core/pi-turn-runner';
+import type {
+  LLMModelConfig,
+  PiBeforeLlmCallHook,
+  PiBeforeLlmCallHookInput,
+} from '@mavis/agent-core/pi-turn-runner';
 import { composeStreamFn, PiTurnRunner } from '@mavis/agent-core/pi-turn-runner';
 import { TurnToolCallContent } from '@mavis/agent-core/event-bridge';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
@@ -49,6 +53,7 @@ import type { AgentExecutionSnapshot } from '../preparation/contracts.js';
 import type {
   AgentHostCloseResult,
   AgentHostFileChangeObservation,
+  AgentHostSteeringMessage,
   LocalTurnExecutionInput,
 } from '../runner/contracts.js';
 import type { AgentEventDelivery } from '../events/contracts.js';
@@ -68,6 +73,8 @@ import {
 } from './executor.js';
 import { LocalPluginHooks } from '../assembly/local-turn-plugin-hooks.js';
 import { readPtcTurnReminder } from './ptc/catalog.js';
+import { registerPluginAgentTurnRoster } from '../assembly/host-capability/plugin-agent-turn-roster.js';
+import { renderPluginAgentRoster } from '../assembly/local-turn-plugin-capabilities.js';
 import { AutomaticContextCompactor } from '../../compaction/automatic-context-compactor.js';
 import { CHECKPOINT_SYSTEM_PROMPT } from '../../compaction/execution/checkpoint-prompt.js';
 import { fitsReminderInFinalRequest } from '../runner/reminder/reminder-admission.js';
@@ -658,7 +665,6 @@ describe('LocalRuntimeTurnExecutor Computer Use admission', () => {
       });
     },
   );
-
 });
 
 describe('LocalRuntimeTurnExecutor', () => {
@@ -1405,8 +1411,7 @@ describe('LocalRuntimeTurnExecutor PTC program Bash promotion', () => {
       const input = executionInput();
       await new LocalRuntimeTurnExecutor(
         options(async (runInput) => {
-          // The Turn's own fact, as for a direct call. Agent Core still gives
-          // every run_code child false (ptc-tool-executor.ts).
+          // The Turn's own fact, forwarded by Agent Core to run_code children (ptc-tool-executor.ts).
           expect(runInput.toolContext).toHaveProperty('allowBashAutoPromotion', allowed);
           expect(runInput.ptcTools?.map(({ def }) => def.name)).toEqual(
             source === null ? ['bash'] : ['bash', 'task_output'],
@@ -1414,8 +1419,9 @@ describe('LocalRuntimeTurnExecutor PTC program Bash promotion', () => {
           // task_output and bash are run_code children only, never top-level.
           // tool_search is listed on every Turn since on-demand loading.
           expect(runInput.tools?.map(({ def }) => def.name)).toEqual(['run_code', 'tool_search']);
-          const description = runInput.tools?.[0]?.def.description ?? '';
-          expect(description).not.toContain('moves to the background');
+          const description =
+            runInput.tools?.find(({ def }) => def.name === 'run_code')?.def.description ?? '';
+          expect(description).toContain('yields to a managed background task without restarting');
           expect(description).toContain('extends the program to fit it');
           await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
         }),
@@ -1690,7 +1696,7 @@ describe('LocalRuntimeTurnExecutor lightweight context mode', () => {
     expect(captured?.toolCallContent).toBe(toolCallContent);
   });
 
-  it('keeps compaction on the standard provider context for a lightweight Session', () => {
+  it('strips tools and uses LIGHTWEIGHT_SYSTEM_PROMPT on a lightweight root Session across turns and compaction', () => {
     const base = executionInput();
     const context = {
       systemPrompt: 'full compaction system prompt',
@@ -1700,9 +1706,11 @@ describe('LocalRuntimeTurnExecutor lightweight context mode', () => {
       resolveProviderContextMode(
         { ...base.session, purpose: LIGHTWEIGHT_SESSION_PURPOSE },
         context,
-        'compaction',
       ),
-    ).toBe(context);
+    ).toEqual({
+      systemPrompt: LIGHTWEIGHT_SYSTEM_PROMPT,
+      tools: [],
+    });
   });
 });
 
@@ -2771,6 +2779,64 @@ describe('LocalRuntimeTurnExecutor prompt suggestion for coordinators', () => {
     expect(coordinator).not.toHaveBeenCalled();
     // No capture Hook is installed at all, so the coordinator's Turn collects nothing.
     expect(counts[2]).toBe(counts[0]! - 1);
+  });
+
+  it('suppresses capture for cron, channel, communication, and disabled cloud prompt_suggestion_policy even with genuineUserQueryText', async () => {
+    const observe = async (runInput: LocalRuntimeTurnRunnerInput<LocalToolContext>) => {
+      await suggestionHooks(runInput);
+    };
+    const runWith = async (mutate: (base: LocalTurnExecutionInput) => LocalTurnExecutionInput) => {
+      const committed = vi.fn();
+      const runner = new LocalRuntimeTurnExecutor({
+        ...options(observe),
+        promptSuggestion: { enabled: () => true, turnStarted: () => undefined, committed },
+      });
+      runner.afterSuccessfulCommit(await runner.execute(mutate(managedInput())));
+      return committed;
+    };
+
+    for (const source of ['cron', 'channel:feishu', 'communication', 'turn-continuation']) {
+      const committed = await runWith((base) => ({
+        ...base,
+        request: {
+          ...base.request,
+          genuineUserQueryText: '每日定时汇总任务',
+          provenance: { ...base.request.provenance, source },
+        },
+      }));
+      expect(committed).not.toHaveBeenCalled();
+    }
+
+    const disabledByCloudPolicy = await runWith((base) => ({
+      ...base,
+      preparation: {
+        ...base.preparation,
+        agentConfig: {
+          ...base.preparation.agentConfig,
+          prompt_suggestion_policy: { enabled: false },
+        },
+      } as never,
+    }));
+    expect(disabledByCloudPolicy).not.toHaveBeenCalled();
+
+    const questionnaireContinuation = await runWith((base) => ({
+      ...base,
+      request: {
+        ...base.request,
+        genuineUserQueryText: '',
+        executionMode: 'continuation',
+        continuation: { resumeFrom: 'pending-tool-calls' },
+        provenance: { ...base.request.provenance, source: 'api' },
+      },
+      preparation: {
+        ...base.preparation,
+        agentConfig: {
+          ...base.preparation.agentConfig,
+          prompt_suggestion_policy: { enabled: true, sample_rate: 1 },
+        },
+      } as never,
+    }));
+    expect(questionnaireContinuation).toHaveBeenCalledOnce();
   });
 });
 
@@ -4747,9 +4813,7 @@ describe('LocalRuntimeTurnExecutor content review routing', () => {
 
       expect(captured?.contentReviewRequired).toBe(expected);
       expect(captured?.streamUnreviewedOutput).toBe(streamUnreviewedOutput || undefined);
-      expect(captured?.deferInputReviewResolution).toBe(
-        contentReviewEnabled === undefined ? undefined : true,
-      );
+      expect(captured?.deferInputReviewResolution).toBeUndefined();
       expect(captured?.includeDetailedUsage).toBe(
         contentReviewEnabled === undefined ? undefined : true,
       );
@@ -6340,11 +6404,29 @@ describe('LocalRuntimeTurnExecutor lifecycle failure handling', () => {
           {
             toolCall: { id: 'task-output-1', name: 'task_output', type: 'toolCall' },
             args: { task_id: 'task-1' },
-            result: { content: [{ type: 'text', text: 'done' }], details: {} },
+            result: {
+              content: [{ type: 'text', text: 'done' }],
+              details: { task_id: 'task-1', status: 'succeeded', truncated: false },
+            },
             isError: false,
           } as never,
           runInput.signal,
         );
+        await runInput.hooks?.onHistoryChangedHook?.[0]?.({
+          sessionId: runInput.sessionId,
+          turnId: runInput.turnId,
+          reason: 'messageDelta',
+          messages: [
+            {
+              role: 'toolResult',
+              toolCallId: 'task-output-1',
+              toolName: 'task_output',
+              content: [{ type: 'text', text: 'done' }],
+              isError: false,
+              timestamp: 1,
+            },
+          ],
+        });
         await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
         return { outcome: { status: 'completed', messageId: 'assistant-1' } };
       }),
@@ -6385,7 +6467,7 @@ describe('LocalRuntimeTurnExecutor lifecycle failure handling', () => {
     });
 
     expect(order).toEqual(['file:begin', 'runner', 'file:finalize:assistant-1']);
-    expect(input.onHistoryChanged).not.toHaveBeenCalled();
+    expect(input.onHistoryChanged).toHaveBeenCalledOnce();
     expect(executorOptions.fileChanges.markFailed).not.toHaveBeenCalled();
   });
 
@@ -6400,11 +6482,29 @@ describe('LocalRuntimeTurnExecutor lifecycle failure handling', () => {
         {
           toolCall: { id: 'task-output-1', name: 'task_output', type: 'toolCall' },
           args: { task_id: 'task-1' },
-          result: { content: [{ type: 'text', text: 'done' }], details: {} },
+          result: {
+            content: [{ type: 'text', text: 'done' }],
+            details: { task_id: 'task-1', status: 'succeeded', truncated: false },
+          },
           isError: false,
         } as never,
         runInput.signal,
       );
+      await runInput.hooks?.onHistoryChangedHook?.[0]?.({
+        sessionId: runInput.sessionId,
+        turnId: runInput.turnId,
+        reason: 'messageDelta',
+        messages: [
+          {
+            role: 'toolResult',
+            toolCallId: 'task-output-1',
+            toolName: 'task_output',
+            content: [{ type: 'text', text: 'done' }],
+            isError: false,
+            timestamp: 1,
+          },
+        ],
+      });
       const messages = Array.from({ length: 15 }, (_, index) => ({
         role: 'assistant' as const,
         content: [],
@@ -6451,6 +6551,372 @@ describe('LocalRuntimeTurnExecutor lifecycle failure handling', () => {
       committedFacts: { backgroundTaskReadCandidates: ['task-1'] },
     });
     expect(loadBackgroundReminder).toHaveBeenCalledOnce();
+  });
+});
+
+describe('LocalRuntimeTurnExecutor background task_output context delivery', () => {
+  it('never marks a running or uncommitted task_output read as delivered, and reconciles same-turn background steering notices', async () => {
+    const ackSteering = vi.fn();
+    const restoreSteering = vi.fn();
+    const onSteeringConsumed = vi.fn();
+    const noticeSingle: AgentHostSteeringMessage = {
+      producerId: 'background-task-delivery',
+      idempotencyKey: 'bg_done',
+      message: {
+        text: '<background-task-finished>bg_done</background-task-finished>',
+        origin: {
+          kind: 'background-task-terminal',
+          taskIds: ['bg_done'],
+          observedTerminalCount: 1,
+        },
+      },
+      genuineUserQueryText: '',
+      provenance: { source: 'background-task', routingFingerprint: 'bg:done' },
+    };
+    const noticeMerged: AgentHostSteeringMessage = {
+      producerId: 'background-task-delivery',
+      idempotencyKey: 'background-task-batch:merged',
+      message: {
+        text: '<background-task-finished>bg_batch + bg_unread</background-task-finished>',
+        origin: {
+          kind: 'background-task-terminal',
+          taskIds: ['bg_batch', 'bg_unread'],
+          observedTerminalCount: 2,
+        },
+      },
+      genuineUserQueryText: '',
+      provenance: { source: 'background-task', routingFingerprint: 'bg:merged' },
+    };
+    const drainSteering = vi
+      .fn<() => readonly AgentHostSteeringMessage[]>()
+      .mockReturnValueOnce([noticeSingle, noticeMerged])
+      .mockReturnValue([]);
+
+    let polledMessages: unknown[] = [];
+    const executorOptions = {
+      ...options(async (runInput) => {
+        // 1. Running incremental read: even when committed to history, must NEVER become delivered.
+        await runInput.hooks?.afterToolCallHook?.[0]?.(
+          {
+            toolCall: { id: 'call-running', name: 'task_output', type: 'toolCall' },
+            args: { task_id: 'bg_running' },
+            result: {
+              content: [{ type: 'text', text: 'part 1' }],
+              details: { task_id: 'bg_running', status: 'running', truncated: false },
+            },
+            isError: false,
+          } as never,
+          runInput.signal,
+        );
+        // 2. Terminal EOF single-task read: committed -> delivered.
+        await runInput.hooks?.afterToolCallHook?.[0]?.(
+          {
+            toolCall: { id: 'call-done', name: 'task_output', type: 'toolCall' },
+            args: { task_id: 'bg_done' },
+            result: {
+              content: [{ type: 'text', text: 'final output' }],
+              details: { task_id: 'bg_done', status: 'succeeded', truncated: false },
+            },
+            isError: false,
+          } as never,
+          runInput.signal,
+        );
+        // 3. Batch task_ids terminal read: committed -> notified only (suppresses steering, not delivered).
+        await runInput.hooks?.afterToolCallHook?.[0]?.(
+          {
+            toolCall: { id: 'call-batch', name: 'task_output', type: 'toolCall' },
+            args: { task_ids: ['bg_batch'] },
+            result: {
+              content: [{ type: 'text', text: 'batch summary' }],
+              details: { tasks: [{ task_id: 'bg_batch', status: 'succeeded', output_bytes: 10 }] },
+            },
+            isError: false,
+          } as never,
+          runInput.signal,
+        );
+        // 4. Uncommitted terminal read (onHistoryChanged never receives call-uncommitted): ignored.
+        await runInput.hooks?.afterToolCallHook?.[0]?.(
+          {
+            toolCall: { id: 'call-uncommitted', name: 'task_output', type: 'toolCall' },
+            args: { task_id: 'bg_uncommitted' },
+            result: {
+              content: [{ type: 'text', text: 'never persisted' }],
+              details: { task_id: 'bg_uncommitted', status: 'succeeded', truncated: false },
+            },
+            isError: false,
+          } as never,
+          runInput.signal,
+        );
+
+        await runInput.hooks?.onHistoryChangedHook?.[0]?.({
+          sessionId: runInput.sessionId,
+          turnId: runInput.turnId,
+          reason: 'messageDelta',
+          messages: [
+            {
+              role: 'toolResult',
+              toolCallId: 'call-running',
+              toolName: 'task_output',
+              content: [{ type: 'text', text: 'part 1' }],
+              isError: false,
+              timestamp: 1,
+            },
+            {
+              role: 'toolResult',
+              toolCallId: 'call-done',
+              toolName: 'task_output',
+              content: [{ type: 'text', text: 'final output' }],
+              isError: false,
+              timestamp: 2,
+            },
+            {
+              role: 'toolResult',
+              toolCallId: 'call-batch',
+              toolName: 'task_output',
+              content: [{ type: 'text', text: 'batch summary' }],
+              isError: false,
+              timestamp: 3,
+            },
+          ],
+        });
+
+        polledMessages = [...((await runInput.getSteeringMessages?.()) ?? [])];
+        await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+      }),
+      onSteeringConsumed,
+      reconcileSteering: ({
+        message,
+        seenTaskIds,
+      }: {
+        readonly message: AgentHostSteeringMessage;
+        readonly seenTaskIds: ReadonlySet<string>;
+      }) => {
+        const origin = message.message.origin as
+          | { readonly taskIds?: readonly string[] }
+          | undefined;
+        const ids = origin?.taskIds ?? [];
+        const rest = ids.filter((id) => !seenTaskIds.has(id));
+        if (rest.length === 0) return undefined;
+        if (rest.length === ids.length) return message;
+        return {
+          ...message,
+          message: {
+            ...message.message,
+            text: `<background-task-finished>${rest.join(',')}</background-task-finished>`,
+            origin: {
+              kind: 'background-task-terminal' as const,
+              taskIds: rest,
+              observedTerminalCount: 2,
+            },
+          },
+        };
+      },
+    };
+    vi.mocked(executorOptions.executionPreparation.prepare).mockImplementation(
+      async ({ execution }) => ({
+        userMessage: {},
+        caller: 'chat',
+        reminderBlocks: [],
+        loadBackgroundReminder: vi.fn(async () => ({
+          tasks: [],
+          undeliveredTotal: 0,
+          terminalTotal: 0,
+        })),
+        toolResolution: {
+          disableBuiltinToolFallback: true,
+          permissionGuard: vi.fn(async () => undefined),
+          context: {
+            sessionId: execution.lease.sessionId,
+            turnId: execution.lease.turnId,
+            permissionScope: 'workspace',
+          },
+        },
+      }),
+    );
+
+    const base = executionInput();
+    const outcome = await new LocalRuntimeTurnExecutor(executorOptions).execute(
+      executionInput({
+        control: { ...base.control, drainSteering, ackSteering, restoreSteering },
+      }),
+    );
+
+    // Only bg_done (committed terminal EOF single-task read) becomes a delivered candidate.
+    expect(outcome).toEqual({
+      status: 'completed',
+      committedFacts: { backgroundTaskReadCandidates: ['bg_done'] },
+    });
+    // noticeSingle (bg_done) was dropped and acked immediately; noticeMerged was trimmed to bg_unread only.
+    expect(ackSteering).toHaveBeenNthCalledWith(1, [noticeSingle]);
+    expect(ackSteering).toHaveBeenNthCalledWith(2, [
+      expect.objectContaining({ idempotencyKey: 'background-task-batch:merged' }),
+    ]);
+    expect(restoreSteering).not.toHaveBeenCalled();
+    expect(onSteeringConsumed).toHaveBeenCalledTimes(1);
+    expect(polledMessages).toEqual([
+      expect.objectContaining({
+        role: 'user',
+        content: [
+          { type: 'text', text: '<background-task-finished>bg_unread</background-task-finished>' },
+        ],
+      }),
+    ]);
+  });
+});
+
+describe('LocalRuntimeTurnExecutor background task_output retraction reset', () => {
+  it('clears task-read dedupe facts when LocalAgentTurnRunner retracts a native attempt for output regeneration', async () => {
+    const noticeAfterRecall: AgentHostSteeringMessage = {
+      producerId: 'background-task-delivery',
+      idempotencyKey: 'bg_retracted',
+      message: {
+        text: '<background-task-finished>bg_retracted</background-task-finished>',
+        origin: {
+          kind: 'background-task-terminal',
+          taskIds: ['bg_retracted'],
+          observedTerminalCount: 1,
+        },
+      },
+      genuineUserQueryText: '',
+      provenance: { source: 'background-task', routingFingerprint: 'bg:retracted' },
+    };
+
+    const taskOutputTool = defineRuntimeTool({
+      name: 'task_output',
+      source: 'builtin',
+      description: 'Read background task output.',
+      schema: Type.Object({ task_id: Type.String() }),
+      execute: async () => ({
+        tool_name: 'task_output',
+        text: '<task_output status="succeeded">\nfinal output\n</task_output>',
+        content: [{ type: 'text' as const, text: '<task_output status="succeeded">\nfinal output\n</task_output>' }],
+        details: { task_id: 'bg_retracted', status: 'succeeded', truncated: false },
+      }),
+    });
+    const noopTool = defineRuntimeTool({
+      name: 'noop',
+      source: 'builtin',
+      description: 'No-op probe.',
+      schema: Type.Object({}),
+      execute: async () => ({
+        tool_name: 'noop',
+        text: 'ok',
+        content: [{ type: 'text' as const, text: 'ok' }],
+      }),
+    });
+
+    let llmStep = 0;
+    let noticeQueuedForAttempt2 = false;
+    let finalRequestJson = '';
+    let hasSuccessfulTaskOutputRead: (() => boolean) | undefined;
+    let hasReadAfterFirstToolCall: boolean | undefined;
+    const streamFn = (async (model: typeof PTC_COMPACTION_MODEL, context: { readonly messages: readonly unknown[] }) => {
+      llmStep += 1;
+      if (llmStep === 1) {
+        return ptcReply(
+          model,
+          [{ type: 'toolCall', id: 'call-retracted', name: 'task_output', arguments: { task_id: 'bg_retracted' } }],
+          'toolUse',
+        );
+      }
+      if (llmStep === 2) {
+        hasReadAfterFirstToolCall = hasSuccessfulTaskOutputRead?.();
+        return ptcReply(model, [{ type: 'text', text: 'unsafe draft' }], 'stop');
+      }
+      if (llmStep === 3) {
+        noticeQueuedForAttempt2 = true;
+        return ptcReply(model, [{ type: 'toolCall', id: 'call-noop', name: 'noop', arguments: {} }], 'toolUse');
+      }
+      finalRequestJson = JSON.stringify(context.messages);
+      return ptcReply(model, [{ type: 'text', text: 'safe regenerated summary' }], 'stop');
+    }) as never;
+
+    const recallOutputAttemptHistory = vi.fn(async () => undefined);
+    const rearmPrimaryUserMessageIdAfterOutputRecall = vi.fn();
+    let drained = false;
+    const drainSteering = vi.fn(() => {
+      if (!noticeQueuedForAttempt2 || drained) return [];
+      drained = true;
+      return [noticeAfterRecall];
+    });
+    const ackSteering = vi.fn();
+    const restoreSteering = vi.fn();
+    const onSteeringConsumed = vi.fn();
+    const defaults = options(async () => undefined);
+    const base = executionInput();
+    const outcome = await new LocalRuntimeTurnExecutor({
+      ...defaults,
+      backgroundCadenceReminder: {
+        prepare: async (reminderInput) => {
+          hasSuccessfulTaskOutputRead = reminderInput.hasSuccessfulTaskOutputRead;
+          return defaults.backgroundCadenceReminder!.prepare(reminderInput);
+        },
+      },
+      runtime: new LocalAgentTurnRunner({
+        outputSafetyMaxRegenerations: 1,
+        outputSafetyRetryDelay: async () => undefined,
+        reviewContent: vi.fn(async (text) =>
+          String(text).includes('unsafe draft')
+            ? { pass: false as const, errorKind: 'rejected' as const }
+            : { pass: true as const },
+        ),
+      }) as never,
+      onSteeringConsumed,
+      reconcileSteering: ({ message, seenTaskIds }) => {
+        const origin = message.message.origin as { readonly taskIds?: readonly string[] } | undefined;
+        return (origin?.taskIds ?? []).every((id) => seenTaskIds.has(id)) ? undefined : message;
+      },
+      executionPreparation: {
+        prepare: vi.fn(async ({ execution }) => ({
+          userMessage: { text: 'Summarize task' },
+          caller: 'chat' as const,
+          reminderBlocks: [],
+          loadBackgroundReminder: vi.fn(async () => ({
+            tasks: [],
+            undeliveredTotal: 0,
+            terminalTotal: 0,
+          })),
+          prepareSteering: vi.fn(async ({ message, genuineUserQueryText }) => ({
+            userMessage: { text: message.text },
+            genuineUserQueryText,
+          })),
+          toolResolution: {
+            disableBuiltinToolFallback: true,
+            permissionGuard: vi.fn(async () => undefined),
+            context: {
+              sessionId: execution.lease.sessionId,
+              turnId: execution.lease.turnId,
+              permissionScope: 'workspace',
+            },
+          },
+        })),
+      } as never,
+    }).execute(
+      executionInput({
+        request: { ...base.request, input: { text: 'Summarize task' }, requiresInputReview: false },
+        preparation: {
+          ...base.preparation,
+          llm: {
+            ...base.preparation.llm,
+            managedProvider: true,
+            model: PTC_COMPACTION_MODEL,
+            streamFn,
+          },
+        } as never,
+        assembly: { ...assembly(), tools: [taskOutputTool, noopTool] as never },
+        recallOutputAttemptHistory,
+        rearmPrimaryUserMessageIdAfterOutputRecall,
+        control: { ...base.control, drainSteering, ackSteering, restoreSteering },
+      }),
+    );
+
+    expect(hasReadAfterFirstToolCall).toBe(true);
+    expect(recallOutputAttemptHistory).toHaveBeenCalledWith(1);
+    expect(rearmPrimaryUserMessageIdAfterOutputRecall).toHaveBeenCalledTimes(1);
+    expect(hasSuccessfulTaskOutputRead?.()).toBe(false);
+    expect(outcome).toEqual({ status: 'completed' });
+    expect(onSteeringConsumed).toHaveBeenCalledTimes(1);
+    expect(finalRequestJson).toContain('<background-task-finished>bg_retracted</background-task-finished>');
   });
 });
 
@@ -7261,6 +7727,110 @@ describe('LocalRuntimeTurnExecutor memory summary placement', () => {
   });
 });
 
+describe('LocalRuntimeTurnExecutor plugin agents roster placement', () => {
+  /** A catalog whose `task` tool carries this Turn's roster, as assembly renders it. */
+  function rosterCatalog(scopedName: string): {
+    readonly tools: RuntimeTool[];
+    readonly roster: string;
+  } {
+    const task = { def: { name: 'task' } } as unknown as RuntimeTool;
+    const rendered = renderPluginAgentRoster(
+      [
+        {
+          scopedName,
+          pluginName: scopedName.split(':')[0] ?? scopedName,
+          agentName: scopedName.split(':').slice(1).join(':'),
+          sourceFormat: 'minimax',
+          origin: 'local',
+          packageDigest: 'sha256:demo',
+          pluginRoot: '/plugins/demo',
+          description: `${scopedName} description`,
+          systemPrompt: 'Body',
+        },
+      ] as unknown as Parameters<typeof renderPluginAgentRoster>[0],
+      [task],
+    );
+    registerPluginAgentTurnRoster(task, rendered);
+    return { tools: [task], roster: rendered ?? '' };
+  }
+
+  it('places the roster as a durable hidden message and keeps it out of the user prefix', async () => {
+    const { tools, roster } = rosterCatalog('alpha:review');
+    let captured: LocalRuntimeTurnRunnerInput<LocalToolContext> | undefined;
+    await new LocalRuntimeTurnExecutor({
+      ...options(async (runInput) => {
+        captured = runInput;
+        await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+      }),
+    }).execute(executionInput({ assembly: { ...assembly(), tools, userPromptPrefix: roster } }));
+
+    const markers = (captured?.beforeUserMessages ?? []).filter(
+      (message) => (message as { customType?: string }).customType === 'plugin_agents_roster',
+    );
+    expect(markers).toHaveLength(1);
+    expect(String((markers[0] as { content?: unknown }).content)).toContain('`alpha:review`');
+    expect(captured?.userMessage.text ?? '').not.toContain('<plugin-agents>');
+  });
+
+  it('registers the restore hook right after the memory summary hook', async () => {
+    const { tools, roster } = rosterCatalog('alpha:review');
+    const memoryMarker = {
+      role: 'custom' as const,
+      customType: 'memory_v2_summary',
+      content: '<system-reminder>\n<memory-v2-summary>\nv2\n</memory-v2-summary>\n</system-reminder>',
+      display: false as const,
+      timestamp: 1,
+    };
+    const memoryHook = vi.fn(() => undefined);
+    let captured: LocalRuntimeTurnRunnerInput<LocalToolContext> | undefined;
+    await new LocalRuntimeTurnExecutor({
+      ...options(async (runInput) => {
+        captured = runInput;
+        await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+      }),
+      memorySummaryReminder: {
+        prepare: async () => ({ beforeUserMessages: [memoryMarker], hooks: [memoryHook] }),
+      },
+    }).execute(executionInput({ assembly: { ...assembly(), tools, userPromptPrefix: roster } }));
+
+    expect(captured?.beforeUserMessages).toEqual([
+      memoryMarker,
+      expect.objectContaining({ customType: 'plugin_agents_roster' }),
+    ]);
+
+    const hooks = (captured?.hooks?.beforeLlmCallHook ?? []) as readonly PiBeforeLlmCallHook[];
+    const restoreHook = hooks[hooks.indexOf(memoryHook) + 1];
+    expect(typeof restoreHook).toBe('function');
+    const compacted = [
+      { role: 'compactionSummary', summary: 'compacted mid-turn', timestamp: 30 },
+      { role: 'user', content: 'hello', timestamp: 1 },
+    ] as unknown as PiBeforeLlmCallHookInput['messages'];
+    const decision = await restoreHook?.({
+      sessionId: 'session-1',
+      turnId: 'turn-1',
+      phase: 'initial',
+      messages: [...compacted],
+      canonicalMessages: [...compacted],
+      systemPrompt: 'system',
+      tools: [],
+      model: {
+        provider: 'provider',
+        id: 'model',
+        api: 'anthropic-messages',
+        contextWindow: 4096,
+        maxTokens: 1024,
+      },
+      thinkingLevel: 'off',
+    } as unknown as PiBeforeLlmCallHookInput);
+
+    expect(decision).toMatchObject({
+      type: 'appendMessage',
+      reason: 'plugin_agents_roster',
+      placement: 'before-current-user',
+    });
+  });
+});
+
 function withNamedVideoGateway(
   tools: readonly RuntimeTool[],
   args: Record<string, unknown>,
@@ -7355,7 +7925,8 @@ describe('LocalRuntimeTurnExecutor steered coordinator grant revocation', () => 
       expectedRefusal: 'Remote Control cannot grant it',
     },
     {
-      label: 'revokes desktop grant on non-granting communication steer across executor context copy',
+      label:
+        'revokes desktop grant on non-granting communication steer across executor context copy',
       steering: {
         producerId: 'communication',
         idempotencyKey: 'steer-peer',
@@ -7393,7 +7964,7 @@ describe('LocalRuntimeTurnExecutor steered coordinator grant revocation', () => 
               type: 'toolCall',
               id: 'ack-1',
               name: 'send_to_user',
-              arguments: { content: 'Working on it.' },
+              arguments: { content: ['Working on it.'] },
             },
           ],
           'toolUse',
@@ -7434,7 +8005,11 @@ describe('LocalRuntimeTurnExecutor steered coordinator grant revocation', () => 
     const input = executionInput({
       session: { ...base.session, agentName: 'bunny' },
       agent: { ...base.agent, agentName: 'bunny', computerUseGrantSource: 'desktop' },
-      request: { ...base.request, input: { text: 'Open Finder for me' }, requiresInputReview: false },
+      request: {
+        ...base.request,
+        input: { text: 'Open Finder for me' },
+        requiresInputReview: false,
+      },
       preparation: {
         ...base.preparation,
         agentConfig: { ...base.preparation.agentConfig, agent_profile: coordinatorProfile },
@@ -7495,5 +8070,50 @@ describe('LocalRuntimeTurnExecutor steered coordinator grant revocation', () => 
       expect(createAssignment).not.toHaveBeenCalled();
       expect(committedJson).toContain(expectedRefusal);
     }
+  });
+});
+
+describe('LocalRuntimeTurnExecutor pluginHookTranscriptWriter failure isolation', () => {
+  it('continues committed history hooks and logs a warning when side-channel transcript projection fails', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const assemblyHistoryHook = vi.fn(async () => undefined);
+    const projectionError = Object.assign(new Error('ENOENT: missing temp transcript dir'), {
+      code: 'ENOENT',
+    });
+    const input = executionInput({
+      assembly: {
+        ...assembly(),
+        hooks: { ...assembly().hooks, onHistoryChangedHook: [assemblyHistoryHook] },
+      },
+      pluginHookTranscriptWriter: {
+        apply: vi.fn(async () => {
+          throw projectionError;
+        }),
+      },
+    });
+
+    await expect(
+      new LocalRuntimeTurnExecutor({
+        ...options(async (runInput) => {
+          for (const hook of runInput.hooks?.onHistoryChangedHook ?? []) {
+            await hook({
+              sessionId: 'session-1',
+              turnId: 'turn-1',
+              reason: 'messageDelta',
+              messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
+            });
+          }
+          await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+        }),
+        logger,
+      }).execute(input),
+    ).resolves.toEqual({ status: 'completed' });
+
+    expect(input.onHistoryChanged).toHaveBeenCalledOnce();
+    expect(assemblyHistoryHook).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { session_id: 'session-1', turn_id: 'turn-1', error: projectionError },
+      '[agent-host] plugin hook transcript projection failed; continuing committed turn',
+    );
   });
 });

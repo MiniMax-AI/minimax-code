@@ -1,8 +1,8 @@
-# Third-party notices
+# 第三方声明
 
-## MIT-licensed third-party code
+## MIT 许可的第三方代码
 
-Portions of the reply-stream loop detection (`src/pi-turn-runner/llm-reply-loop-guard.ts`) and empty-reply retry / reasoning hold safeguards (`src/pi-turn-runner/llm-retry.ts`) are ported or adapted from an MIT-licensed open-source project.
+回复流保护的循环检测（`src/pi-turn-runner/llm-reply-loop-guard.ts`）部分移植自一个 MIT 许可的开源项目，`src/pi-turn-runner/llm-retry.ts` 中的空回复重试与推理暂存参考了同一项目。
 
 MIT License
 

@@ -16,8 +16,6 @@
 
 import type { ToolExecutionContext, ToolImpl, ToolResult } from '@mavis/agent-core/tools';
 
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
-
 import {
   defaultScanNoiseDirectoriesInSearchRoot,
   defaultScanExcludeArgs,
@@ -29,12 +27,21 @@ import {
   resolveGlobStaticSearchRoot,
 } from '../shared/rg-scan-policy.js';
 import { withCompatibleGlobToolResponse } from '../plugin-hooks/vendor-tool-response.js';
-import { isSensitiveSearchRoot, sensitiveExcludeArgs } from '../desktop/local-sensitive.js';
+import {
+  isSensitiveSearchRoot,
+  privateRuntimeExcludeArgs,
+  sensitiveExcludeArgs,
+} from '../desktop/local-sensitive.js';
 import { createDesktopOutputContinuation } from '../desktop/output-limit.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import { LocalGlobToolDef, type LocalGlobToolInput } from './defs.js';
 import type { CoreSearchToolOptions } from './grep-tool.js';
-import { resolveSearchRoot, textResult } from './paths.js';
+import {
+  isConnectorAvailabilityError,
+  resolveSearchRoot,
+  textResult,
+  workspacePathImpl,
+} from './paths.js';
 import type { CoreRgOptions, CoreToolHost } from './ports.js';
 
 const DEFAULT_GLOB_LIMIT = 200;
@@ -56,6 +63,8 @@ export type GlobArgsInput = Pick<LocalGlobToolInput, 'pattern' | 'sort' | 'inclu
   broadFileScan?: boolean;
   includeDirectoryNoise?: boolean;
   allowedDirectoryNoise?: readonly string[];
+  /** Extra `--iglob=!…` excludes that prune private runtime directories. */
+  privateRuntimeExcludeArgs?: readonly string[];
 };
 
 export function buildGlobArgs(input: GlobArgsInput): string[] {
@@ -82,6 +91,9 @@ export function buildGlobArgs(input: GlobArgsInput): string[] {
     // Keep the security deny-list last so later scan-policy changes cannot
     // accidentally re-include sensitive paths.
     ...sensitiveExcludeArgs(),
+    // Private runtime directories stay last of all: nothing a caller passes may
+    // re-include them.
+    ...(input.privateRuntimeExcludeArgs ?? []),
   ];
 }
 
@@ -90,12 +102,16 @@ export function buildGlobArgs(input: GlobArgsInput): string[] {
 // rg --glob 只匹配相对路径：模型传 `/Users/x/src/**/*.ts` 会静默零结果。
 // 把 pattern 的静态前缀提取为搜索根、剩余部分作相对 pattern。
 
-export function splitAbsoluteGlob(pattern: string): { root?: string; pattern: string } {
-  if (!isAbsolute(pattern)) return { pattern };
+export function splitAbsoluteGlob(
+  pattern: string,
+  workspaceRoot = '',
+): { root?: string; pattern: string } {
+  const pathImpl = workspacePathImpl(workspaceRoot);
+  if (!pathImpl.isAbsolute(pattern)) return { pattern };
   const magicIndex = findGlobMagicIndex(pattern);
   if (magicIndex < 0) {
     // Literal absolute path: search its directory for its basename.
-    return { root: dirname(pattern), pattern: basename(pattern) };
+    return { root: pathImpl.dirname(pattern), pattern: pathImpl.basename(pattern) };
   }
   const prefix = pattern.slice(0, magicIndex);
   const cut = Math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('\\'));
@@ -106,10 +122,13 @@ export function splitAbsoluteGlob(pattern: string): { root?: string; pattern: st
   return { root, pattern: pattern.slice(cut + 1) };
 }
 
-export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContext>
-  implements ToolImpl<typeof LocalGlobToolDef.schema, Ctx>
-{
+// ─── 工具编排 ──────────────────────────────────────────────────────────
+
+export class CoreGlobTool<
+  Ctx extends ToolExecutionContext = ToolExecutionContext,
+> implements ToolImpl<typeof LocalGlobToolDef.schema, Ctx> {
   private readonly rgOptions: Pick<CoreRgOptions, 'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'>;
+  private readonly privateRuntimeRoots: readonly string[];
 
   constructor(
     private readonly workspaceRoot: string,
@@ -117,18 +136,18 @@ export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContex
     options: CoreSearchToolOptions = {},
   ) {
     this.rgOptions = options.rgOptions ?? {};
+    this.privateRuntimeRoots = options.privateRuntimeRoots
+      ? [...new Set(options.privateRuntimeRoots)]
+      : [];
   }
 
-  async execute(
-    _ctx: Ctx,
-    input: LocalGlobToolInput,
-    signal?: AbortSignal,
-  ): Promise<ToolResult> {
+  async execute(_ctx: Ctx, input: LocalGlobToolInput, signal?: AbortSignal): Promise<ToolResult> {
     const startedAt = Date.now();
     if (!input.pattern) throw new Error('glob pattern is required');
     const limit = Math.max(1, Math.floor(input.limit ?? DEFAULT_GLOB_LIMIT));
     const offset = input.offset && input.offset > 0 ? Math.floor(input.offset) : 0;
-    const split = splitAbsoluteGlob(input.pattern);
+    const pathImpl = workspacePathImpl(this.workspaceRoot);
+    const split = splitAbsoluteGlob(input.pattern, this.workspaceRoot);
     const patternRoot = split.root;
     let effectivePattern = split.pattern;
     // The permission gate reviews `input.path` — an absolute pattern is only
@@ -144,12 +163,13 @@ export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContex
       let patternRootReal: string;
       try {
         baseReal = await this.host.fs.realpath(base);
-        patternRootReal = await this.host.fs.realpath(resolve(patternRoot));
-      } catch {
+        patternRootReal = await this.host.fs.realpath(pathImpl.resolve(patternRoot));
+      } catch (err) {
+        if (isConnectorAvailabilityError(err)) throw err;
         throw new Error(`glob path does not exist: ${input.path ?? patternRoot}`);
       }
-      const rel = relative(baseReal, patternRootReal);
-      const inside = rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+      const rel = pathImpl.relative(baseReal, patternRootReal);
+      const inside = rel === '' || (!rel.startsWith('..') && !pathImpl.isAbsolute(rel));
       if (!inside) {
         throw new Error(
           `glob absolute pattern escapes the approved search path (${base}); pass the directory via "path" so the permission gate can review it`,
@@ -169,7 +189,8 @@ export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContex
     let rootStats;
     try {
       rootStats = await this.host.fs.stat(searchRoot);
-    } catch {
+    } catch (err) {
+      if (isConnectorAvailabilityError(err)) throw err;
       throw new Error(`glob path does not exist: ${input.path ?? searchRoot}`);
     }
     if (!rootStats.isDirectory()) {
@@ -213,6 +234,11 @@ export class CoreGlobTool<Ctx extends ToolExecutionContext = ToolExecutionContex
           input.include_ignored && narrowSearchRoot && !exactFilePattern,
         ),
         allowedDirectoryNoise,
+        privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(
+          searchRoot,
+          this.privateRuntimeRoots,
+          this.host.fs.realpath,
+        ),
       }),
       searchRoot,
       {

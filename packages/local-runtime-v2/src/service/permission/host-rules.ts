@@ -91,8 +91,9 @@ function looksLikeUrl(value: string): boolean {
 function extractUrlHost(url: string): string {
   try {
     const parsed = new URL(url);
-    // parsed.host includes port if non-default (e.g. "localhost:3000")
-    return parsed.host;
+    const hostname = parsed.hostname.replace(/\.$/u, '');
+    // Keep non-default port (e.g. "localhost:3000") while canonicalising FQDN trailing dots.
+    return parsed.port ? `${hostname}:${parsed.port}` : hostname;
   } catch {
     // Malformed URL — best-effort extraction
     const protoEnd = url.indexOf('://');

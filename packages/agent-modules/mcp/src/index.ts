@@ -31,12 +31,24 @@ export {
   type ResolvedMcpServer,
   type SseTransportConfig,
   type StderrLineObserver,
+  type StdioEnvPolicy,
   type StdioTransportConfig,
   type TransportConfig,
 } from './runtime/types.js';
 export { createTransport, type McpTransportFactoryOptions } from './runtime/transport/factory.js';
 export { createHttpTransport } from './runtime/transport/http.js';
 export { buildProcessEnv, createStdioTransport } from './runtime/transport/stdio.js';
+export {
+  McpPrivateNetworkError,
+  assertMcpTransportUrlAllowed,
+  isBlockedPrivateDestination,
+  isLoopbackHost,
+  isPrivateAddress,
+  isUnspecifiedIpAddress,
+  stripHostBrackets,
+  type McpHostResolver,
+  type McpPrivateNetworkPolicy,
+} from './runtime/transport/network-guard.js';
 export {
   MCP_RUNTIME_TOOL_NAME_MAX_LENGTH,
   buildMcpServerRuntimeName,
@@ -49,3 +61,8 @@ export {
   pluginMcpNameKey,
   type McpNameAssignments,
 } from './runtime/name-registry.js';
+
+export {
+  createMcpJsonSchemaValidator,
+  normalizeMcpNumericSchemaFormats,
+} from './runtime/schema-validator.js';

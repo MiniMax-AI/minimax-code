@@ -290,6 +290,22 @@ export function normalizeAbortSource(value: unknown): AbortSource {
     case 'abort_requested':
     case 'lease_stale':
       return value;
+    // archon-server's AbortSession / IM stop spell an explicit stop as user_aborted.
+    case 'user_aborted':
+      return 'user_stop';
+    // archon-server aborts with steer_new_turn when a steered message switches model or safety guide.
+    case 'steer_new_turn':
+      return 'immediate_send';
+    // archon-server aborts with file_violation when async attachment moderation recalls a turn.
+    case 'file_violation':
+      return 'input_safety';
+    // Session teardown or history rewind (archon-server snake_case, desktop kebab-case).
+    case 'session_deleted':
+    case 'user_rewind':
+    case 'session-delete':
+    case 'session-archive':
+    case 'conversation-mutation':
+      return 'lifecycle';
     default:
       return 'unknown';
   }
@@ -340,6 +356,14 @@ export interface RunTurnInput<TCtx extends ToolExecutionContext = ToolExecutionC
   history?: AgentMessage[];
   /** Hidden Host messages appended immediately before the current real user. */
   beforeUserMessages?: readonly (
+    | PiBeforeLlmCallAppendMessage
+    | import('@earendil-works/pi-ai').UserMessage
+  )[];
+  /**
+   * Hidden Host tail messages appended after any pending tool results settle and
+   * immediately before `continue()` samples, keeping prefix indices `0..N-1` intact.
+   */
+  continuationMessages?: readonly (
     | PiBeforeLlmCallAppendMessage
     | import('@earendil-works/pi-ai').UserMessage
   )[];

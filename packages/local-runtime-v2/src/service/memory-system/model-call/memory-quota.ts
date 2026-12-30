@@ -20,8 +20,11 @@ export class MemorySubscriptionQuota {
     this.quota = createSubscriptionQuota(options);
   }
 
-  async read(modelName: string): Promise<MemoryModelQuota> {
-    const result = await this.quota.read(modelName);
+  async read(
+    modelName: string,
+    options?: { readonly bypassCache?: boolean },
+  ): Promise<MemoryModelQuota> {
+    const result = await this.quota.read(modelName, options);
     if (result.status === 'available') {
       return {
         status: 'available',

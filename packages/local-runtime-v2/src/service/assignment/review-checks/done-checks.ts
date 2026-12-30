@@ -6,8 +6,8 @@
  * `⟦check:{json}⟧` mark, so `done_when_json` keeps its `string[]` shape and nothing migrates.
  * A production version stores checks in a column of their own.
  */
-import { readFile, stat } from 'node:fs/promises';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename } from 'node:path';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 
 /** A check the runtime runs against the delivered files, without a model. */
 type DoneCheck =
@@ -60,7 +60,7 @@ const MARK = /\s*⟦check:(\{.*\})⟧\s*$/u;
  * larger file is not read into memory and its check is reported as not run, with its size,
  * so its criterion goes to judgement instead of failing.
  */
-const MAX_CHECK_BYTES = 32 * 1024 * 1024;
+export const MAX_CHECK_BYTES = 32 * 1024 * 1024;
 
 function texts(value: unknown): value is readonly string[] {
   return (
@@ -131,41 +131,6 @@ export function matchDeliverable(file: string, delivered: readonly string[]): st
   return named.length === 1 ? named[0] : undefined;
 }
 
-function errorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code: unknown }).code)
-    : undefined;
-}
-
-/** A reader for one task's deliveries: relative paths resolve against its workspace. */
-export function deliverableReader(workspaceDir: string): ReadDeliverable {
-  return async (path) => {
-    const file = isAbsolute(path) ? path : resolve(workspaceDir, path);
-    try {
-      const info = await stat(file);
-      if (!info.isFile()) return { unreadable: 'failed', error: 'not a regular file' };
-      if (info.size > MAX_CHECK_BYTES) return { unreadable: 'too_large', bytes: info.size };
-      return (await readFile(file)).toString('utf8');
-    } catch (error) {
-      const code = errorCode(error);
-      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
-      return { unreadable: 'failed', error: code ?? String(error) };
-    }
-  };
-}
-
-/** File sizes for one task's deliveries, without reading them. */
-export function deliverableSize(workspaceDir: string): SizeDeliverable {
-  return async (path) => {
-    try {
-      const info = await stat(isAbsolute(path) ? path : resolve(workspaceDir, path));
-      return info.isFile() ? info.size : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-}
-
 function megabytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
@@ -174,11 +139,25 @@ function megabytes(bytes: number): string {
  * Why a check could not run, in the user's language: the file was never delivered, is no longer
  * on disk, is too large to read, or failed to read. Each names its file.
  */
+function uncheckedDetailEn(
+  file: string,
+  path: string | undefined,
+  result: UnreadableDeliverable | undefined,
+): string {
+  if (path === undefined)
+    return `${file} is not among the delivered files; machine check cannot run`;
+  if (!result) return `Delivered file ${path} is no longer on disk; machine check cannot run`;
+  if (result.unreadable === 'too_large')
+    return `Delivered file ${path} is ${megabytes(result.bytes ?? 0)}, exceeding the machine check limit of ${megabytes(MAX_CHECK_BYTES)}; machine check not run`;
+  return `Failed to read delivered file ${path} (${result.error ?? 'unknown error'}); machine check cannot run`;
+}
+
 function uncheckedDetail(
   file: string,
   path: string | undefined,
   result: UnreadableDeliverable | undefined,
 ): string {
+  if (isBunnyEnglishLocale()) return uncheckedDetailEn(file, path, result);
   if (path === undefined) return `交付文件里没有 ${file}，无法机器检查`;
   if (!result) return `交付文件 ${path} 已不在磁盘上，无法机器检查`;
   if (result.unreadable === 'too_large')
@@ -193,22 +172,35 @@ function headings(text: string): string[] {
     .filter((line): line is string => line !== undefined);
 }
 
+function formatOutcomeItems(items: readonly string[], zhPrefix: string, enPrefix: string): string {
+  if (!items.length) return '';
+  const en = isBunnyEnglishLocale();
+  return `${en ? enPrefix : zhPrefix}${items.join(en ? ', ' : '、')}`;
+}
+
 function outcome(check: DoneCheck, content: string): string {
   switch (check.kind) {
     case 'file_exists':
       return '';
-    case 'contains': {
-      const missing = check.all.filter((needle) => !content.includes(needle));
-      return missing.length ? `缺少：${missing.join('、')}` : '';
-    }
-    case 'not_contains': {
-      const found = check.any.filter((needle) => content.includes(needle));
-      return found.length ? `不应出现：${found.join('、')}` : '';
-    }
+    case 'contains':
+      return formatOutcomeItems(
+        check.all.filter((needle) => !content.includes(needle)),
+        '缺少：',
+        'Missing: ',
+      );
+    case 'not_contains':
+      return formatOutcomeItems(
+        check.any.filter((needle) => content.includes(needle)),
+        '不应出现：',
+        'Must not appear: ',
+      );
     case 'heading': {
       const titles = headings(content);
-      const missing = check.all.filter((needle) => !titles.some((title) => title.includes(needle)));
-      return missing.length ? `缺少标题：${missing.join('、')}` : '';
+      return formatOutcomeItems(
+        check.all.filter((needle) => !titles.some((title) => title.includes(needle))),
+        '缺少标题：',
+        'Missing heading: ',
+      );
     }
   }
 }

@@ -78,7 +78,7 @@ function liftLocalTurnControl(control: AgentHostScopedTurnControl): HarnessTurnC
     setComputerUseAvailable:
       control.setComputerUseAvailable &&
       ((available) => control.setComputerUseAvailable?.(available)),
-    hasPreemptingUserSteering: control.hasPreemptingUserSteering?.bind(control),
+    peekLatestSteering: control.peekLatestSteering?.bind(control),
     steeringSignal: control.steeringSignal && (() => control.steeringSignal?.()),
     drainSteering: async () => control.drainSteering(),
     ackSteering: async (messages) => control.ackSteering(messages),

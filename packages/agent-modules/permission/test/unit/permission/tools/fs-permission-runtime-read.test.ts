@@ -45,6 +45,139 @@ function grantedContext(overrides: Partial<PathCheckContext> = {}): PathCheckCon
   return makeContext({ sessionOwnedReadablePaths: [currentToolOutputs], ...overrides });
 }
 
+/**
+ * A search root that merely *contains* the private runtime root — a home
+ * directory opened as the workspace, a drive root — is not private data: the
+ * grep and glob tools prune every private root below their search root before
+ * ripgrep runs, so nothing under it is ever searched. Only a path at or below a
+ * private root is judged here. Incident: 21k+ `engine_ask` cards a week from
+ * `grep` in a home-directory workspace, none of which the classifier could
+ * approve and 97.5% of which the user allowed.
+ */
+describe('a search root that contains the private runtime root', () => {
+  let root: string;
+  let dataDir: string;
+  // Place fixtures outside `os.tmpdir()` so `isTempDirectory` (Step 3.5) cannot
+  // mask the Step 4 `workingDirectory` boundary check under test.
+  const nonTempParent = path.resolve(import.meta.dirname, '.tmp-ancestor-search');
+
+  const writeFixture = (filePath: string) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, 'synthetic\n');
+  };
+
+  afterEach(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(nonTempParent, { recursive: true, force: true });
+    root = '';
+  });
+
+  function layout() {
+    fs.mkdirSync(nonTempParent, { recursive: true });
+    root = fs.mkdtempSync(path.join(nonTempParent, 'home-'));
+    dataDir = path.join(root, '.minimax');
+    writeFixture(path.join(dataDir, 'config.yaml'));
+    writeFixture(path.join(dataDir, 'auth', 'token.json'));
+    writeFixture(path.join(root, 'project', 'src', 'app.ts'));
+    return { dataDir, home: root, project: path.join(root, 'project') };
+  }
+
+  function contextFor(overrides: Partial<PathCheckContext> = {}): PathCheckContext {
+    return {
+      workingDirectory: root,
+      dataDir,
+      homeDir: root,
+      agentName: 'mavis',
+      ...overrides,
+    };
+  }
+
+  function verdict(filePath: string, toolName: string, context = contextFor()): string {
+    const result = isPathAllowed(filePath, [], context, toolName);
+    if (result.allowed) return `allow:${result.reason.type}`;
+    const category = result.reason.type === 'safetyCheck' ? `:${result.reason.category}` : '';
+    return `deny:${result.reason.type}${category}`;
+  }
+
+  it('lets grep search the home directory workspace via workingDirectory without a private-data ask', () => {
+    const { home } = layout();
+
+    expect(verdict(home, 'grep')).toBe('allow:workingDirectory');
+  });
+
+  it('asks through the ordinary boundary when the folder is outside the workspace', () => {
+    layout();
+    // The volume root is neither the workspace nor the system temp directory.
+    const outside = path.parse(process.cwd()).root;
+
+    const result = isPathAllowed(outside, [], contextFor({ workingDirectory: root }), 'grep');
+
+    expect(result.allowed).toBe(false);
+    // An ordinary boundary ask the auto-mode classifier may approve, not the
+    // classifier-proof private-data card that produced the incident.
+    expect(result.reason.type).toBe('workingDirectory');
+  });
+
+  it.each(['read', 'grep', 'glob', 'list'])(
+    'gates %s inside the private root and reserves classifierApprovable=false for all private runtime files and root scans',
+    (toolName) => {
+      const { dataDir: data } = layout();
+      writeFixture(path.join(data, 'credentials', 'feishu.json'));
+      writeFixture(path.join(data, 'mcp-oauth', 'server.json'));
+      writeFixture(path.join(data, 'cli-auth', 'identity.json'));
+      writeFixture(path.join(data, 'local-runtime.auth.json'));
+      writeFixture(path.join(data, 'codex-auth.json'));
+      writeFixture(path.join(data, 'mcp.json'));
+      writeFixture(path.join(data, 'v2', 'observability', 'logs', 'runtime.log'));
+
+      for (const privateTarget of [
+        path.join(data, 'auth', 'token.json'),
+        path.join(data, 'credentials', 'feishu.json'),
+        path.join(data, 'mcp-oauth', 'server.json'),
+        path.join(data, 'cli-auth', 'identity.json'),
+        path.join(data, 'local-runtime.auth.json'),
+        path.join(data, 'codex-auth.json'),
+        path.join(data, 'config.yaml'),
+        path.join(data, 'mcp.json'),
+        path.join(data, 'v2', 'observability', 'logs', 'runtime.log'),
+        data,
+      ]) {
+        expect(verdict(privateTarget, toolName)).toBe('deny:safetyCheck:privateRuntimeData');
+        const result = isPathAllowed(privateTarget, [], contextFor(), toolName);
+        expect(result.reason).toMatchObject({ classifierApprovable: false });
+      }
+
+      for (const rootGlob of [path.join(data, '*'), path.join(data, '*.json'), path.join(data, 'a*', 'token.json')]) {
+        const globResult = isPathAllowed(rootGlob, [], contextFor(), toolName);
+        expect(globResult.allowed, rootGlob).toBe(false);
+        expect(globResult.reason, rootGlob).toMatchObject({ classifierApprovable: false });
+      }
+    },
+  );
+
+  it('keeps a symlink from the searched folder into private state blocked', () => {
+    const { dataDir: data, project } = layout();
+    const alias = path.join(project, 'notes.txt');
+    fs.symlinkSync(path.join(data, 'config.yaml'), alias);
+
+    // ripgrep never follows symlinks, but a direct read through the alias must
+    // still be refused.
+    expect(verdict(alias, 'read')).toBe('deny:safetyCheck:privateRuntimeData');
+  });
+
+  it('keeps a custom dataDir outside the home directory searchable but private', () => {
+    const { home } = layout();
+    const custom = path.join(home, 'profiles', 'dev');
+    writeFixture(path.join(custom, 'config.yaml'));
+    const context = contextFor({ dataDir: custom });
+
+    expect(verdict(home, 'grep', context)).toBe('allow:workingDirectory');
+    expect(verdict(path.join(custom, 'config.yaml'), 'read', context)).toBe(
+      'deny:safetyCheck:privateRuntimeData',
+    );
+  });
+});
+
 describe('runtime-private read boundaries', () => {
   it('reads the current Session own tool-output artifact when the host grants it', () => {
     const target = path.join(currentToolOutputs, 'abc.readable.v1.jsonl');
@@ -300,7 +433,17 @@ describe('runtime-handed paths under the private data directory', () => {
     const dayDir = path.join(data, 'v2', 'assets', '2026', '10', '21');
     const ownAsset = path.join(dayDir, '01-47-28-870-asset_own-calendar.pdf');
     const otherAsset = path.join(dayDir, '01-50-00-000-asset_other-notes.pdf');
-    const plan = path.join(data, 'v2', 'sessions', '2026', '10', '21', 'own', 'artifacts', 'plan.md');
+    const plan = path.join(
+      data,
+      'v2',
+      'sessions',
+      '2026',
+      '10',
+      '21',
+      'own',
+      'artifacts',
+      'plan.md',
+    );
     for (const file of [path.join(workspace, 'notes.md'), ownAsset, otherAsset, plan]) {
       writeFixture(file);
     }
@@ -424,5 +567,62 @@ describe('runtime-handed paths under the private data directory', () => {
     expect(decideIn(path.join(paths.data, 'agents', 'mavis', 'MEMORY.md'), 'write', context)).toBe(
       'allow:internalWhitelist',
     );
+  });
+
+  it('rejects a candidate session grant that traverses a symlink pointing back to the private root', () => {
+    const paths = layout();
+    const internalLoop = path.join(paths.workspace, 'LOOP~1');
+    fs.symlinkSync(paths.data, internalLoop);
+    const externalLoop = path.join(root, 'EXT~1');
+    fs.symlinkSync(root, externalLoop);
+
+    const candidateGrants = [
+      path.join(internalLoop, 'auth'),
+      path.join(externalLoop, '.minimax', 'auth'),
+    ];
+    const context = contextFor(paths, { sessionOwnedReadablePaths: candidateGrants });
+
+    for (const target of [
+      path.join(paths.data, 'auth', 'token.json'),
+      path.join(internalLoop, 'auth', 'token.json'),
+      path.join(externalLoop, '.minimax', 'auth', 'token.json'),
+    ]) {
+      expect(decideIn(target, 'read', context)).toBe('deny:safetyCheck:privateRuntimeData');
+    }
+  });
+
+  it('treats global, agent and session permission.json as private runtime data rather than internalWhitelist', () => {
+    const paths = layout();
+    const policyFiles = [
+      path.join(paths.data, 'permission.json'),
+      path.join(paths.data, 'agents', 'mavis', 'permission.json'),
+      path.join(paths.data, 'sessions', 'mvs_own', 'permission.json'),
+    ];
+    for (const file of policyFiles) writeFixture(file);
+    const context = contextFor(paths, { sessionOwnedReadablePaths: [paths.workspace] });
+
+    for (const file of policyFiles) {
+      expect(decideIn(file, 'read', context)).toBe('deny:safetyCheck:privateRuntimeData');
+      expect(decideIn(file, 'write', context)).not.toBe('allow:internalWhitelist');
+      expect(decideIn(file, 'edit', context)).not.toBe('allow:internalWhitelist');
+    }
+
+    // Negated shell character classes (`[!v]*`) and arbitrary `*.auth.json` wildcard stems keep manual approval (F-1cd284, F-ac2b9e).
+    for (const glob of ['[!v]*', '*tok*', 'oau*', '*.auth.json', '??.auth.json', '[ab]*.auth.json', '[0-9]*.auth.json', 'oauth-[0-9]*.auth.json']) {
+      const res = isPathAllowed(path.join(paths.data, glob), [], context, 'read');
+      expect(res.allowed, glob).toBe(false);
+      expect(res.reason, glob).toMatchObject({
+        type: 'safetyCheck',
+        category: 'privateRuntimeData',
+        classifierApprovable: false,
+      });
+    }
+    const yamlOnly = isPathAllowed(path.join(paths.data, '*.yaml'), [], context, 'read');
+    expect(yamlOnly.allowed).toBe(false);
+    expect(yamlOnly.reason).toMatchObject({
+      type: 'safetyCheck',
+      category: 'privateRuntimeData',
+      classifierApprovable: false,
+    });
   });
 });

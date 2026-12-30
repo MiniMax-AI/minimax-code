@@ -89,8 +89,23 @@ interface GatewayTurnScope {
 export class GatewayTurnRunner {
   constructor(private readonly deps: GatewayTurnDependencies) {}
 
-  async runTurnCore(
+  runTurnCore(
+    rawInput: LocalRuntimeTurnRunnerInput,
+    observation: { regenerations: number },
+    externalHistoryHolder?: { history?: LocalRuntimeTurnRunnerInput['history'] },
+  ): Promise<LocalAgentTurnRunnerResult> {
+    const historyHolder: { history?: LocalRuntimeTurnRunnerInput['history'] } =
+      externalHistoryHolder ?? {
+        ...(rawInput.history ? { history: rawInput.history } : {}),
+      };
+    const input: LocalRuntimeTurnRunnerInput =
+      rawInput.history === undefined ? rawInput : { ...rawInput, history: undefined };
+    return this.executeTurnCore(input, historyHolder, observation);
+  }
+
+  private async executeTurnCore(
     input: LocalRuntimeTurnRunnerInput,
+    historyHolder: { history?: LocalRuntimeTurnRunnerInput['history'] },
     observation: { regenerations: number },
   ): Promise<LocalAgentTurnRunnerResult> {
     const baseToolContext = requireToolContext(input);
@@ -102,6 +117,7 @@ export class GatewayTurnRunner {
     const state = createGatewayRunnerState(input);
     const toolContext = withTurnEventReporter(baseToolContext, state);
     if (input.signal?.aborted) {
+      delete historyHolder.history;
       await appendCancelledTurn(input, state);
       return buildGatewayRunnerResult(input, state);
     }
@@ -116,7 +132,7 @@ export class GatewayTurnRunner {
     await input.sideEventRouter?.attach(writer);
     const turnAbort = new AbortController();
     const scope = { input, toolContext, observedLlm, state, writer, turnAbort, observation };
-    const result = await this.runPi({ ...scope, acceptance });
+    const result = await this.runPi({ ...scope, acceptance }, historyHolder);
     if (state.recallFailure) throw state.recallFailure.error;
     // 只有 onRejected 收过尾（writer 已 block）的结果才接管终态；否则 Pi 的终态帧已经照常下发。
     await settleGatewayTurn(
@@ -128,7 +144,10 @@ export class GatewayTurnRunner {
     return buildGatewayRunnerResult(input, state);
   }
 
-  private async runPi(scope: GatewayTurnScope): Promise<RunTurnResult | void> {
+  private async runPi(
+    scope: GatewayTurnScope,
+    historyHolder: { history?: LocalRuntimeTurnRunnerInput['history'] },
+  ): Promise<RunTurnResult | void> {
     const { input, toolContext, observedLlm, state, writer, turnAbort } = scope;
     const displayWriter = sendToUserDisplayWriter(input, writer);
     const contextUsageAttempt = this.deps.prepareContextUsageAttempt(
@@ -148,29 +167,21 @@ export class GatewayTurnRunner {
     let result: RunTurnResult | void;
     const signal = combineAbortSignals(input.signal, turnAbort.signal);
     try {
-      result = await this.deps.piRunner.runTurn({
-        ...toPiRunTurnInput(input),
-        ...observeSteering(input, state),
-        ...(hooks ? { hooks } : {}),
-        ...(contentReview ? { contentReview } : {}),
-        ...turnTimingField(input),
-        ...state.visibleText.runInput(),
-        llm: contextUsageAttempt?.llm ?? observedLlm,
-        eventWriter: contextUsageAttempt?.eventWriter ?? displayWriter,
-        signal: signal.signal,
-        captureToolTiming: getRuntimeBuildEnv() !== 'prod',
-        eventIdGenerator: state.eventIdGenerator,
-        runtimeSeqGenerator: state.runtimeSeqGenerator,
-        toolConfig: {
-          tools: input.tools ?? [],
-          ...direct.toolConfig,
-          ...deferred,
+      result = await this.deps.piRunner.runTurn(
+        consumeAndBuildPiRunTurnInput(input, historyHolder, {
+          state,
+          hooks,
+          contentReview,
+          llm: contextUsageAttempt?.llm ?? observedLlm,
+          eventWriter: contextUsageAttempt?.eventWriter ?? displayWriter,
+          signal: signal.signal,
+          directToolConfig: direct.toolConfig,
+          deferredToolConfig: deferred,
           resolveMissingTool,
-          missingToolMessage: (toolName) => missingTurnToolMessage(toolName, ptcTools),
-          disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
-          context: toolContext,
-        },
-      });
+          ptcTools,
+          toolContext,
+        }),
+      );
     } catch (runFailure) {
       throw await attemptFailureAfterDrain(writer, runFailure);
     } finally {
@@ -338,6 +349,52 @@ function sendToUserDisplayWriter(
  * 用户中止时压住 Pi 的终态帧：Pi 中止时不发最后一条 assistant 完成帧，由 runner 先把已显示的部分
  * 按原消息 id 落库，再写中止终态（见 `appendCancelledTurn`）。
  */
+function consumeAndBuildPiRunTurnInput(
+  input: LocalRuntimeTurnRunnerInput,
+  historyHolder: { history?: LocalRuntimeTurnRunnerInput['history'] },
+  options: {
+    readonly state: GatewayRunnerState;
+    readonly hooks: PiRunTurnInput['hooks'];
+    readonly contentReview: ContentReviewTurnOptions | undefined;
+    readonly llm: LLMModelConfig;
+    readonly eventWriter: PiEventWriter;
+    readonly signal: AbortSignal | undefined;
+    readonly directToolConfig: ReturnType<typeof directPtcChildCallWiring>['toolConfig'];
+    readonly deferredToolConfig: ReturnType<typeof deferredToolDirectCallWiring>;
+    readonly resolveMissingTool: PiRunTurnInput['toolConfig']['resolveMissingTool'];
+    readonly ptcTools: LocalRuntimeTurnRunnerInput['ptcTools'];
+    readonly toolContext: LocalRuntimeTurnToolContext;
+  },
+): PiRunTurnInput {
+  const history = historyHolder.history;
+  delete historyHolder.history;
+  return {
+    ...toPiRunTurnInput(input),
+    ...(history ? { history } : {}),
+    ...observeSteering(input, options.state),
+    ...(options.hooks ? { hooks: options.hooks } : {}),
+    ...(options.contentReview ? { contentReview: options.contentReview } : {}),
+    ...turnTimingField(input),
+    ...options.state.visibleText.runInput(),
+    llm: options.llm,
+    eventWriter: options.eventWriter,
+    signal: options.signal,
+    captureToolTiming: getRuntimeBuildEnv() !== 'prod',
+    eventIdGenerator: options.state.eventIdGenerator,
+    runtimeSeqGenerator: options.state.runtimeSeqGenerator,
+    toolConfig: {
+      tools: input.tools ?? [],
+      ...options.directToolConfig,
+      ...options.deferredToolConfig,
+      resolveMissingTool: options.resolveMissingTool,
+      missingToolMessage: (toolName) =>
+        missingTurnToolMessage(toolName, options.ptcTools, options.toolContext.coordination),
+      disableBuiltinToolFallback: input.disableBuiltinToolFallback ?? true,
+      context: options.toolContext,
+    },
+  };
+}
+
 function gateTerminalOnAbort(input: LocalRuntimeTurnRunnerInput): PiEventWriter {
   const suppressTerminal = (): boolean => input.signal?.aborted === true;
   return {

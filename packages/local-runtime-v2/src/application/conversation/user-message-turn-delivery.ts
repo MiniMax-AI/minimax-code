@@ -15,13 +15,19 @@ import {
   type UserMessageId,
   type QueueImmediateSendBatch,
 } from '../../service/session-system/index.js';
+import { CHANNEL_STEER_PRODUCER_ID } from '../../service/channel-system/index.js';
 import {
   isUserSteeringProducer,
   resolveGenuineUserQueryText,
+  resolveInputWakeReason,
   type ActivateTurnResult,
   type AgentHostSteeringMessage,
   type SubmitTurnSubmission,
 } from '../../service/turn-system/index.js';
+import {
+  sessionClioDirectQueryId,
+  sessionClioSteeringQueryId,
+} from '../../service/session-clio/index.js';
 import { queryCollapseQueryKey } from './query-collapse-identity.js';
 
 const STEERED_USER_MESSAGE_KIND = 'steered_user';
@@ -34,7 +40,12 @@ interface UserMessageTurnAdmission {
 }
 
 export interface UserMessageTurnDeliveryInput {
-  /** Queue owns retryable input until the Host start fence is released. */
+  /**
+   * Queue owns retryable input until the Host start fence is released. A
+   * deterministic Message commit rejection is not retryable: it settles the
+   * accepted Turn as failed instead, so the Queue does not hand the same input
+   * back to its front.
+   */
   readonly propagateDeliveryFailure?: true;
   readonly unstartedFromTurnIds?: readonly string[];
   readonly beforeSubmit?: (turnId: string) => Promise<void>;
@@ -51,6 +62,14 @@ export interface UserMessageTurnDeliveryInput {
   readonly hideUserMessage?: boolean;
   readonly displayContent?: string;
   readonly displayAttachments?: readonly UserMessageAttachment[];
+  /**
+   * Real submission instant of this query. The queue path carries the item's
+   * enqueue time; the direct path leaves it unset and delivery stamps its own
+   * entry, which is the earliest instant the runtime observes the submission.
+   */
+  readonly queryOccurredAtMs?: number;
+  /** Stable id of the already-admitted Query this delivery consumes, if any. */
+  readonly admittedQueryId?: string;
   readonly submit: (input: UserMessageTurnAdmission) => Promise<ActivateTurnResult>;
   readonly onAccepted?: (
     result: Extract<ActivateTurnResult, { readonly accepted: true }>,
@@ -62,6 +81,29 @@ export interface ConsumedSteeringMessageInput {
   readonly sessionId: string;
   readonly turnId: string;
   readonly message: AgentHostSteeringMessage;
+}
+
+/**
+ * Durable QA capture seam.
+ *
+ * Structurally the subset of the Session Clio capture that delivery needs; it is
+ * declared here so the conversation layer does not depend on the capture module.
+ */
+export interface SessionClioDeliveryCapture {
+  admitQuery(input: {
+    readonly sessionId: string;
+    readonly queryId: string;
+    readonly genuineUserQueryText: string;
+    readonly originalInstructionText: string;
+    readonly source: string;
+    readonly occurredAtMs: number;
+    readonly turnId?: string;
+  }): Promise<void>;
+  bindTurn(input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly queryIds: readonly string[];
+  }): Promise<void>;
 }
 
 export interface UserMessageTurnDelivery {
@@ -89,7 +131,16 @@ export interface UserMessageTurnDeliveryServiceOptions {
     readonly turnId: string;
     readonly provenance: SubmitTurnSubmission['provenance'];
   }) => void | Promise<void>;
+  /**
+   * Durable QA capture, awaited on the real delivery path.
+   *
+   * This is deliberately not a detached best-effort observer: a Query must be
+   * durable before its Turn executes, and an observer that is never drained at
+   * shutdown cannot promise that.
+   */
+  readonly sessionClio?: SessionClioDeliveryCapture;
   readonly makeTurnId?: () => string;
+  readonly nowMs?: () => number;
 }
 
 /** Commits visible user Messages only after durable Turn acceptance or steer consumption. */
@@ -104,21 +155,32 @@ export class UserMessageTurnDeliveryService implements UserMessageTurnDelivery {
     return executeDelivery(this.options, {
       ...input,
       requestedTurnId: input.requestedTurnId ?? this.makeTurnId(),
+      submittedAtMs: input.queryOccurredAtMs ?? (this.options.nowMs ?? Date.now)(),
     });
   }
 
   async consumeSteering(input: ConsumedSteeringMessageInput): Promise<void> {
+    // Steering binds at actual consumption, before the visible projection gate:
+    // a hidden steer that carried no admitted Query is a no-op inside bindTurn,
+    // so ordering here cannot invent one.
+    await this.options.sessionClio?.bindTurn({
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      queryIds: [sessionClioSteeringQueryId(input.message)],
+    });
     const delivery = input.message.delivery;
     if (!shouldProjectMessage(delivery)) return;
     const attachments = deliveryAttachments(delivery, input.message.message.attachments);
     const queryKey = await resolveQueryKeyForTurn(this.options, input.sessionId, input.turnId);
+    // 此处只处理当前 Turn 的追加消息；启动新 Turn 的 task 输入走 deliver()。
+    // task 追加、IM 追加（channel-steer）与用户 steer 使用相同的展示标记，
+    // 避免被拆成新的对话轮次。只影响展示，不改变 channel-steer 的执行语义。
+    const displayAsUserSteer = displaysAsUserSteer(input.message);
     const commit = await commitMessage(this.options, {
       sessionId: input.sessionId,
       turnId: input.turnId,
       queryKey,
-      ...(isUserSteeringProducer(input.message.producerId)
-        ? { kind: STEERED_USER_MESSAGE_KIND }
-        : {}),
+      ...(displayAsUserSteer ? { kind: STEERED_USER_MESSAGE_KIND } : {}),
       messageKey:
         input.message.messageKey ??
         `steer:${input.message.producerId}:${input.message.idempotencyKey}`,
@@ -138,8 +200,22 @@ export class UserMessageTurnDeliveryService implements UserMessageTurnDelivery {
   }
 }
 
+function displaysAsUserSteer(message: AgentHostSteeringMessage): boolean {
+  return (
+    isUserSteeringProducer(message.producerId) ||
+    message.producerId === CHANNEL_STEER_PRODUCER_ID ||
+    message.provenance.source === 'task'
+  );
+}
+
 type PreparedDeliveryInput = UserMessageTurnDeliveryInput & {
   readonly requestedTurnId: string;
+  /**
+   * Submission instant. The queue path supplies the item's enqueue time; the
+   * direct path is stamped at delivery entry, which is the earliest instant the
+   * runtime observes the submission and is before any prompt assembly.
+   */
+  readonly submittedAtMs: number;
 };
 
 async function executeDelivery(
@@ -148,31 +224,41 @@ async function executeDelivery(
 ): Promise<ActivateTurnResult> {
   const start = createStartFence();
   const visibleQuery = shouldProjectMessage(input);
+  const genuineUserQueryText = resolveGenuineUserQueryText({
+    input: input.input,
+    provenance: input.provenance,
+    delivery: input,
+  });
+  let result: ActivateTurnResult | undefined;
   let accepted: Extract<ActivateTurnResult, { readonly accepted: true }> | undefined;
   try {
-    const requiresInputReview = shouldProjectMessage(input);
-    const genuineUserQueryText = resolveGenuineUserQueryText({
-      input: input.input,
-      provenance: input.provenance,
-      delivery: input,
-    });
     await input.beforeSubmit?.(input.requestedTurnId);
-    const result = await input.submit({
+    result = await input.submit({
       requestedTurnId: input.requestedTurnId,
       executionStart: start.promise,
       genuineUserQueryText,
-      requiresInputReview,
+      // A completion summary is visible, but its input remains an internal continuation.
+      requiresInputReview: visibleQuery && input.provenance.source !== 'background-task',
     });
     if (!result.accepted) {
+      if (result.reason !== 'duplicate') {
+        await captureSessionClioQuery(options, input, undefined, genuineUserQueryText);
+      }
       start.release();
       await repairDuplicateMessage(options, input, result);
       return result;
     }
     accepted = result;
+    // Capture before acceptance callbacks or projection can fail. The start
+    // fence still prevents the Turn from consuming input until delivery ends.
+    await captureSessionClioQuery(options, input, result.turnId, genuineUserQueryText);
     await completeAcceptedDelivery(options, input, result, visibleQuery);
     start.release();
     return result;
   } catch (error) {
+    // A submission error is still a genuine unanswered Query, not a duplicate
+    // or evidence that a Turn consumed it.
+    if (!result) await captureSessionClioQuery(options, input, undefined, genuineUserQueryText);
     if (
       accepted &&
       input.propagateDeliveryFailure &&
@@ -209,6 +295,43 @@ async function completeAcceptedDelivery(
   await startQueryCollapse(options, input.sessionId, result.turnId, queryKey);
   await input.beforeStart?.();
   await observeBeforeExecution(options, input, result.turnId);
+}
+
+/**
+ * Records an accepted or failed submission before execution or projection.
+ *
+ * Queued/steering Queries are already admitted and are only bound on acceptance.
+ * A rejected or throwing direct submission remains unbound; sealing preserves
+ * it as unanswered without inventing consumption. Duplicate submissions skip
+ * this helper entirely.
+ */
+async function captureSessionClioQuery(
+  options: UserMessageTurnDeliveryServiceOptions,
+  input: PreparedDeliveryInput,
+  turnId: string | undefined,
+  genuineUserQueryText: string,
+): Promise<void> {
+  const clio = options.sessionClio;
+  if (!clio) return;
+  if (input.admittedQueryId) {
+    if (turnId) {
+      await clio.bindTurn({
+        sessionId: input.sessionId,
+        turnId,
+        queryIds: [input.admittedQueryId],
+      });
+    }
+    return;
+  }
+  await clio.admitQuery({
+    sessionId: input.sessionId,
+    queryId: sessionClioDirectQueryId(turnId ?? input.requestedTurnId),
+    genuineUserQueryText,
+    originalInstructionText: input.input.text,
+    source: input.provenance.source,
+    occurredAtMs: input.submittedAtMs,
+    ...(turnId ? { turnId } : {}),
+  });
 }
 
 async function startQueryCollapse(
@@ -362,6 +485,13 @@ function commitMessage(
   },
 ): Promise<CommittedUserMessage> {
   const context = sourceContext(input.provenance);
+  // History repair reads the original input from editContent when the display row differs.
+  const editContent =
+    input.inputContent !== input.content &&
+    (resolveInputWakeReason(input) === 'task_report' ||
+      parsePluginMentions(input.inputContent).length > 0)
+      ? { editContent: input.inputContent }
+      : {};
   return retryUserMessageCommit(() =>
     options.messages.commit({
       sessionId: input.sessionId,
@@ -370,9 +500,7 @@ function commitMessage(
       messageKey: input.messageKey,
       ...(input.userMessageId ? { userMessageId: input.userMessageId } : {}),
       content: input.content,
-      ...(input.inputContent !== input.content && parsePluginMentions(input.inputContent).length > 0
-        ? { editContent: input.inputContent }
-        : {}),
+      ...editContent,
       ...(input.timestamp !== undefined ? { timestamp: input.timestamp } : {}),
       ...(input.unconsumedFromTurnIds
         ? { unconsumedFromTurnIds: input.unconsumedFromTurnIds }
@@ -388,7 +516,7 @@ function commitMessage(
   );
 }
 
-function shouldProjectMessage(
+export function shouldProjectMessage(
   input:
     | {
         readonly hideUserMessage?: boolean;
@@ -401,7 +529,7 @@ function shouldProjectMessage(
   return input.hideUserMessage !== true || hasDisplayContent(input);
 }
 
-function projectedMessageContent(
+export function projectedMessageContent(
   input: { readonly displayContent?: string } | undefined,
   fallback: string,
 ): string {

@@ -1,6 +1,7 @@
 import { isHardLinkUnsupportedError } from '@mavis/shared/hard-link-support';
 import { NestedRuntimeUnsupportedError } from '@mavis/shared/nested-runtime-guard';
 
+import { ACCOUNT_ON_HOLD_EXEC_ERROR_CODE, ACCOUNT_ON_HOLD_MESSAGE } from '../account-hold.js';
 import {
   isOutputLimitExhaustedFailure,
   OUTPUT_LIMIT_EXHAUSTED_SUMMARY,
@@ -69,6 +70,10 @@ export function formatTuiExecResultFailure(result: ExecResult): string {
     return 'The run reached its step limit. Increase --max-steps or narrow the task.';
   }
   if (result.status === 'cancelled') return 'The run was cancelled.';
+  if (result.error?.code === ACCOUNT_ON_HOLD_EXEC_ERROR_CODE) {
+    // 重试也会被拒，不给「等连接恢复再重试」的提示；text 格式带上结构化错误码。
+    return `${ACCOUNT_ON_HOLD_MESSAGE} (${ACCOUNT_ON_HOLD_EXEC_ERROR_CODE})`;
+  }
   if (result.error?.category === 'config') {
     const reason = result.error.message ? `: ${tuiErrorDiagnostic(result.error.message)}` : '';
     return `The run could not start with the current configuration${reason}. Open MCode and run /doctor.`;

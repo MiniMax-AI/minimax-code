@@ -7,14 +7,11 @@ import {
   type WriteReviewOutcome,
   type WriteReviewPort,
 } from './contracts.js';
-import { narrowBlockedSpan, trimSpan, type SpanProbe } from './narrow.js';
 
 export interface WriteReviewGateOptions {
   /** The review transport. Absent means the host wired no safety: every write fails open. */
   readonly review?: WriteReviewPort;
   readonly scene?: SafetyScene;
-  /** Cap on the extra review calls spent locating a blocked substring. */
-  readonly maxProbes?: number;
   /** Records a write that went ahead without a verdict, so a degraded write is never silent. */
   readonly onDegraded?: (info: {
     readonly reason: WriteReviewDegradedReason;
@@ -34,17 +31,11 @@ type DegradedSink = NonNullable<WriteReviewGateOptions['onDegraded']>;
 
 interface WriteReviewCheckOptions {
   /**
-   * False judges only: a refusal is reported as the whole text, with no narrowing calls. For a
-   * review nobody can act on a location from (a compactor operation that is dropped anyway).
-   */
-  readonly locate?: boolean;
-  /**
    * `checkAll` only. Once this settles, a text still without an answer is let through as
    * `allow-degraded` (`deadline`) instead of being waited for, each text on its own: a verdict
    * that is already in still counts. Every text is still reviewed: reviews already sent run to
    * their end, and texts still queued are sent afterwards under the same concurrency cap. A
-   * refusal arriving after the caller stopped waiting goes to `onLateRefusal`. Implies
-   * `locate: false`: a review left behind must not narrow in the background. Must not reject.
+   * refusal arriving after the caller stopped waiting goes to `onLateRefusal`. Must not reject.
    */
   readonly until?: Promise<unknown>;
   /**
@@ -142,9 +133,16 @@ export function createWriteReviewGate(options: WriteReviewGateOptions): WriteRev
 
   const reportDegraded: DegradedSink = (info) => options.onDegraded?.(info);
 
+  const wholeHit = (text: string): WriteReviewHit => ({
+    fragment: text,
+    index: 0,
+    length: text.length,
+    scene,
+  });
+
   const check = async (
     text: string,
-    checkOptions: WriteReviewCheckOptions = {},
+    _checkOptions: WriteReviewCheckOptions = {},
     onDegraded: DegradedSink = reportDegraded,
   ): Promise<WriteReviewOutcome> => {
     // Nothing to judge, and nothing to store that could be replayed into a later prompt.
@@ -165,54 +163,14 @@ export function createWriteReviewGate(options: WriteReviewGateOptions): WriteRev
       return { kind: 'allow-degraded', reason };
     }
 
-    // Blocked. The gateway names no substring, so narrow one out of the same text: the writer
-    // is told where to rewrite. The location is only reported, never stored.
-    if (checkOptions.locate === false) return { kind: 'block', hit: unlocated(text) };
-    return { kind: 'block', hit: await locate(text) };
-  };
-
-  const probe: SpanProbe = async (slice) => {
-    if (!slice.trim()) return false;
-    const sliceResult = await reviewOnce(slice);
-    if (!sliceResult) return undefined;
-    const sliceVerdict = verdictOf(sliceResult);
-    if (sliceVerdict === 'unavailable') return undefined;
-    return sliceVerdict === 'block';
-  };
-
-  const unlocated = (text: string): WriteReviewHit => ({
-    fragment: text,
-    index: 0,
-    length: text.length,
-    scene,
-    located: false,
-  });
-
-  const locate = async (text: string): Promise<WriteReviewHit> => {
-    try {
-      const span = await narrowBlockedSpan(text, probe, { maxProbes: options.maxProbes });
-      const window = span ? trimSpan(text, span) : { fragment: text, index: 0 };
-      // A window narrowing could not finish is still a real blocked range, reported as one.
-      return {
-        fragment: window.fragment,
-        index: window.index,
-        length: window.fragment.length,
-        scene,
-        located: span?.exact === true,
-      };
-    } catch (error) {
-      // Narrowing is a convenience; a failure inside it must still refuse the write.
-      options.warn?.(error);
-      return unlocated(text);
-    }
+    // Blocked in one review request; no binary-search slicing probes are sent.
+    return { kind: 'block', hit: wholeHit(text) };
   };
 
   const checkAll = async (texts: readonly string[], checkOptions?: WriteReviewCheckOptions) => {
     const until = checkOptions?.until;
     if (!until)
       return boundedMap(texts, MAX_REVIEWS_IN_FLIGHT, (text) => check(text, checkOptions));
-    // A deadline only judges (see `until`), whatever `locate` the caller passed.
-    const judgeOnly = { ...checkOptions, locate: false };
     let returned = false;
     // A text the deadline overtook already counts as `deadline`: it must not report a second
     // degraded reason when its review finally fails.
@@ -227,7 +185,7 @@ export function createWriteReviewGate(options: WriteReviewGateOptions): WriteRev
       MAX_REVIEWS_IN_FLIGHT,
       async ({ text, index }) => {
         try {
-          const outcome = await check(text, judgeOnly, whileOpen);
+          const outcome = await check(text, checkOptions, whileOpen);
           if (!returned) settled[index] = outcome;
           else if (outcome.kind === 'block') {
             options.onLateRefusal?.({ scene, length: text.length });

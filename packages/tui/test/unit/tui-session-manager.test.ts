@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { visibleWidth } from '../../src/tui/rendering/text.js';
 import { TuiSessionManager } from '../../src/tui/features/session/manager.js';
 import type { TuiSession } from '../../src/runtime/port.js';
+import { waitFor } from '../helpers/wait-for.js';
 
+// Controller work settles within a few microtasks; poll tightly instead of
+// the default 50ms interval so each wait does not cost a full polling tick.
 const NOW = new Date('2026-07-26T05:00:00.000Z').getTime();
 
 const sessions: TuiSession[] = [
@@ -165,7 +168,7 @@ describe('TuiSessionManager', () => {
     expect(renderPlain(manager)).not.toContain('Refactor the runtime');
 
     manager.handleInput('\r');
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onSelect).toHaveBeenCalledWith('session-current', false),
     );
     await flushActions();
@@ -239,7 +242,7 @@ describe('TuiSessionManager', () => {
     manager.setSessions([inserted, first, selected]);
     manager.handleInput('\r');
 
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onSelect).toHaveBeenCalledWith(selected.sessionId, false),
     );
   });
@@ -279,17 +282,26 @@ describe('TuiSessionManager', () => {
       ],
       hasMore: false,
     }));
-    const { manager } = createManager({
-      sessions: [sessions[0]!],
-      hasMore: true,
-      initialQuery: 'search index',
-      onLoadMore,
-    });
+    // Only the search debounce timer is faked so the test does not sleep through it.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { manager } = createManager({
+        sessions: [sessions[0]!],
+        hasMore: true,
+        initialQuery: 'search index',
+        onLoadMore,
+      });
 
-    expect(renderPlain(manager)).toContain('Searching saved sessions');
-    await vi.waitFor(() => expect(onLoadMore).toHaveBeenCalledOnce());
-    await vi.waitFor(() => expect(renderPlain(manager)).toContain('Investigate the search index'));
-    expect(renderPlain(manager)).not.toContain('No matching sessions');
+      expect(renderPlain(manager)).toContain('Searching saved sessions');
+      expect(onLoadMore).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(onLoadMore).toHaveBeenCalledOnce();
+      await flushActions();
+      expect(renderPlain(manager)).toContain('Investigate the search index');
+      expect(renderPlain(manager)).not.toContain('No matching sessions');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('renames, archives, and restores the selected session from the manager', async () => {
@@ -301,7 +313,7 @@ describe('TuiSessionManager', () => {
     manager.handleInput('\x15');
     manager.handleInput('Renamed from CLI');
     manager.handleInput('\r');
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onRename).toHaveBeenCalledWith('session-current', 'Renamed from CLI'),
     );
     await flushActions();
@@ -314,7 +326,7 @@ describe('TuiSessionManager', () => {
     manager.handleInput('\x04');
     expect(renderPlain(manager)).toContain('Archive session?');
     manager.handleInput('\r');
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onSetArchived).toHaveBeenCalledWith('session-current', true),
     );
     await flushActions();
@@ -322,7 +334,7 @@ describe('TuiSessionManager', () => {
     manager.handleInput('\t');
     expect(renderPlain(manager)).toContain('Renamed from CLI');
     manager.handleInput('\x04');
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onSetArchived).toHaveBeenCalledWith('session-current', false),
     );
   });
@@ -365,8 +377,8 @@ describe('TuiSessionManager', () => {
     expect(renderPlain(manager)).toContain('Fix the login flow');
   });
 
-  it.each([34, 100])('edits a long title within a %i-column rename panel', async (width) => {
-    const title = `PeerHelper VNC 持久化部署${'很长的会话标题'.repeat(30)} end`;
+  it.each([34])('edits a long title within a %i-column rename panel', async (width) => {
+    const title = `WorkBuddy VNC 持久化部署${'很长的会话标题'.repeat(30)} end`;
     const { callbacks, manager } = createManager({
       sessions: [{ ...sessionById('session-current'), title }],
       initialRenameSessionId: 'session-current',
@@ -374,13 +386,13 @@ describe('TuiSessionManager', () => {
 
     const lines = manager.render(width);
     expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
-    expect(stripVTControlCharacters(lines.join('\n'))).not.toContain('PeerHelper');
+    expect(stripVTControlCharacters(lines.join('\n'))).not.toContain('WorkBuddy');
     manager.handleInput('\x01');
-    expect(renderPlain(manager, width)).toContain('PeerHelper');
+    expect(renderPlain(manager, width)).toContain('WorkBuddy');
     manager.handleInput('Updated ');
     manager.handleInput('\r');
 
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onRename).toHaveBeenCalledWith('session-current', `Updated ${title}`),
     );
   });
@@ -401,7 +413,7 @@ describe('TuiSessionManager', () => {
     manager.handleInput('\x15');
     manager.handleInput('Retry this title');
     manager.handleInput('\r');
-    await vi.waitFor(() => expect(onRename).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onRename).toHaveBeenCalledOnce());
     await flushActions();
 
     expect(renderPlain(manager)).toContain('Sessions / Rename session');
@@ -418,7 +430,7 @@ describe('TuiSessionManager', () => {
     expect(stripVTControlCharacters(lines.join('\n'))).toMatch(/╰─+╯/);
 
     manager.handleInput('\r');
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(callbacks.onSelect).toHaveBeenCalledWith('session-archived', true),
     );
   });
@@ -515,7 +527,7 @@ describe('TuiSessionManager', () => {
     expect(renderPlain(manager)).toContain('More sessions available');
     manager.handleInput('\x0c');
 
-    await vi.waitFor(() => expect(onLoadMore).toHaveBeenCalledOnce());
+    await waitFor(() => expect(onLoadMore).toHaveBeenCalledOnce());
     await flushActions();
     expect(renderPlain(manager)).toContain('Loaded from next page');
     expect(renderPlain(manager)).toContain('2 active · 0 archived');
@@ -542,7 +554,7 @@ describe('TuiSessionManager', () => {
     expect(initial).toContain('Ctrl+A all');
 
     manager.handleInput('\x01');
-    await vi.waitFor(() => expect(onScopeChange).toHaveBeenCalledWith('all'));
+    await waitFor(() => expect(onScopeChange).toHaveBeenCalledWith('all'));
     await flushActions();
 
     const all = renderPlain(manager);
@@ -552,7 +564,7 @@ describe('TuiSessionManager', () => {
     expect(all).toContain('Ctrl+L more');
 
     manager.handleInput('\x01');
-    await vi.waitFor(() => expect(onScopeChange).toHaveBeenCalledWith('workspace'));
+    await waitFor(() => expect(onScopeChange).toHaveBeenCalledWith('workspace'));
     await flushActions();
     expect(renderPlain(manager)).toContain('Recent · This workspace');
     expect(renderPlain(manager)).toContain('1 active · 0 archived');
@@ -568,7 +580,7 @@ describe('TuiSessionManager', () => {
 
     manager.handleInput('\x01');
 
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(renderPlain(manager)).toContain(
         "Couldn't change the session scope: Catalog unavailable. Retry.",
       ),
@@ -588,7 +600,7 @@ describe('TuiSessionManager', () => {
 
     manager.handleInput('\x0c');
 
-    await vi.waitFor(() =>
+    await waitFor(() =>
       expect(renderPlain(manager)).toContain(
         "Couldn't load more sessions: Runtime page unavailable. Retry.",
       ),

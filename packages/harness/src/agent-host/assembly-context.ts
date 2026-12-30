@@ -1,8 +1,4 @@
-import type {
-  ModelContextAssemblyCtx,
-  PromptReadScope,
-  TurnAssemblyCtx,
-} from '@mavis/agent-runtime';
+import type { ModelContextAssemblyCtx, TurnAssemblyCtx } from '@mavis/agent-runtime';
 
 import type { SessionContext } from '../contracts/session.js';
 import type { AgentHostRunInput } from './contracts.js';
@@ -38,6 +34,7 @@ const AGENT_CONFIG_ALLOWLIST = [
   'computerUseActive',
   'hostCapabilityNeedsTools',
   'computerUseGrantable',
+  'operatorToolsBlocked',
   'desktopPluginSkills',
   'ptc_enabled',
   'capability_ceiling',
@@ -79,22 +76,20 @@ export function createSecretFreeTurnAssemblyContext<TAgent extends AgentExecutio
   readonly history: TurnAssemblyCtx['history'];
   readonly canonicalUserInput: AgentHostCanonicalUserInput;
   readonly plan?: TurnAssemblyCtx['plan'];
-  readonly promptRead?: PromptReadScope;
 }): TurnAssemblyCtx {
   const { input, canonicalUserInput } = scope;
-  const context = createSecretFreeModelContextAssemblyContext({
+  const sideChat = isSideChatSession(scope.session);
+  const { plan: _modelPlan, ...context } = createSecretFreeModelContextAssemblyContext({
     sessionId: input.lease.sessionId,
     turnId: input.lease.turnId,
     session: scope.session,
     agent: scope.agent,
     preparation: scope.preparation,
     history: scope.history,
+    ...(scope.plan ? { plan: scope.plan } : {}),
   });
+  void _modelPlan;
   const turnIntent = projectTurnIntent(input.request.provenance);
-  // The session record is the source of truth: a promoted SideChat keeps the
-  // sidechat_mode marker in its history but becomes visible. Same rule as
-  // isConversationMutationEligibleSession.
-  const sideChat = Boolean(scope.session.sideChatOrigin) && scope.session.visibility === 'hidden';
   const outputSchema =
     input.request.outputContract?.type === 'json_schema'
       ? input.request.outputContract.schema
@@ -119,8 +114,16 @@ export function createSecretFreeTurnAssemblyContext<TAgent extends AgentExecutio
       : {}),
     ...(turnIntent ? { turnIntent } : {}),
     ...(scope.plan ? { plan: scope.plan } : {}),
-    ...(scope.promptRead ? { promptRead: scope.promptRead } : {}),
   };
+}
+
+/**
+ * The session record is the source of truth: a promoted SideChat keeps the
+ * sidechat_mode marker in its history but becomes visible. Same rule as
+ * isConversationMutationEligibleSession.
+ */
+function isSideChatSession(session: SessionContext): boolean {
+  return Boolean(session.sideChatOrigin) && session.visibility === 'hidden';
 }
 
 export function createSecretFreeModelContextAssemblyContext<
@@ -132,14 +135,19 @@ export function createSecretFreeModelContextAssemblyContext<
   readonly agent: TAgent;
   readonly preparation: CredentialedTurnPreparation;
   readonly history: ModelContextAssemblyCtx['history'];
+  readonly plan?: ModelContextAssemblyCtx['plan'];
 }): ModelContextAssemblyCtx {
   const { sessionId, turnId, session, agent, preparation, history } = scope;
   const model = projectResolvedModel(preparation);
+  const sideChat = isSideChatSession(session);
+  const plan =
+    scope.plan ?? (session.interactionMode === 'plan' ? { active: true as const } : undefined);
   return {
     sessionId,
     turnId,
     agentName: agent.agentName,
     workspaceDir: session.workspaceDir,
+    nextStepSessionEligible: isNextStepSession(session, sideChat),
     agentConfig: {
       ...projectAllowedFields(preparation.agentConfig, AGENT_CONFIG_ALLOWLIST),
       model,
@@ -150,6 +158,7 @@ export function createSecretFreeModelContextAssemblyContext<
     },
     model,
     history,
+    ...(plan ? { plan } : {}),
     ...(session.miniAppOrigin
       ? { sessionOrigin: { miniApp: { pluginId: session.miniAppOrigin.pluginId } } }
       : {}),
@@ -301,26 +310,125 @@ export function arrivedThroughChannel(request: AgentHostRunInput['request']): bo
 }
 
 /**
- * A user's own send (or its continuation) to an ordinary visible conversation: no cron, IM,
- * task child or other origin. Positive admission only: background producers can target ordinary
- * sessions too.
+ * Foreground local user input (send, questionnaire answer, edited resend, or continuation) to an
+ * ordinary visible conversation. Reuses `isForegroundUserConversationInput` for the shared source,
+ * channel, input-origin, and Goal-questionnaire baseline, then layers Computer Use's stricter
+ * local-attendance, `sourceContext.origin` allowlist, and per-member batch checks (Canvas keeps
+ * the broader `isForegroundUserConversationInput` rule so local Mini App / background turns on the
+ * same desktop session retain document rules).
  */
 export function isComputerUseDefaultEligible(
   session: SessionContext,
   request: AgentHostRunInput['request'],
 ): boolean {
+  if (
+    !isSessionComputerUseDefaultEligible(session) ||
+    !isComputerUseDefaultInputEligible(request)
+  ) {
+    return false;
+  }
+  const members = request.immediateSendBatch?.members;
+  if (!members || members.length === 0) return true;
+  return members.every((member) =>
+    isComputerUseDefaultInputEligible({ input: member.input, provenance: member.provenance }),
+  );
+}
+
+/**
+ * Whether a Turn that already carries `computer_*` tools has a person watching at this desktop who
+ * can answer a first-time setup card (`computerUseAttended`). Preserves the exact pre-MR top-level
+ * `api` rule (`steering-requeue.ts` and `queueRoutingProvenance` already compute the envelope
+ * `remoteControl` and `unattended` marks for requeued batches).
+ */
+export function isComputerUseAttendedTurn(
+  session: SessionContext,
+  request: AgentHostRunInput['request'],
+): boolean {
+  const context = readRecord(request.provenance.sourceContext);
+  return (
+    isSessionComputerUseDefaultEligible(session) &&
+    request.executionMode !== 'continuation' &&
+    request.provenance.source === 'api' &&
+    context.remoteControl !== true &&
+    context.unattended !== true &&
+    !hasExternalInputOrigin(request)
+  );
+}
+
+function isSessionComputerUseDefaultEligible(session: SessionContext): boolean {
   return (
     session.sessionKind === 'conversation' &&
     !session.originCronId &&
     session.visibility !== 'hidden' &&
-    !session.archived &&
-    request.provenance.sourceContext?.remoteControl !== true &&
-    request.provenance.sourceContext?.unattended !== true &&
-    (request.executionMode === 'continuation'
-      ? request.provenance.source === 'turn-continuation'
-      : request.provenance.source === 'api') &&
-    !hasExternalInputOrigin(request)
+    !session.archived
   );
+}
+
+function isComputerUseDefaultInputEligible(
+  request: Pick<AgentHostRunInput['request'], 'executionMode' | 'input' | 'provenance'>,
+): boolean {
+  if (!isForegroundUserConversationInput(request as AgentHostRunInput['request'])) return false;
+  const { source, sourceContext } = request.provenance;
+  if ((request.executionMode === 'continuation') !== (source === 'turn-continuation')) return false;
+  const context = readRecord(sourceContext);
+  return (
+    !hasDisallowedTurnProvenanceContext(context) &&
+    isAllowedComputerUseOrigin(source, context.origin)
+  );
+}
+
+function hasDisallowedTurnProvenanceContext(context: Readonly<Record<string, unknown>>): boolean {
+  return (
+    context.remoteControl === true ||
+    context.unattended === true ||
+    isRecord(context.channelContext)
+  );
+}
+
+/**
+ * Positive admission only: an unlisted `sourceContext.origin` on `api` or `questionnaire` fails
+ * closed so a new machine producer cannot silently inherit local desktop control.
+ */
+function isAllowedComputerUseOrigin(source: string, origin: unknown): boolean {
+  if (origin === undefined) return true;
+  if (source === 'questionnaire') return isOrdinaryQuestionnaireAnswerOrigin(origin);
+  if (source === 'api') {
+    return isOrdinaryQuestionnaireAnswerOrigin(origin) || isUndeliveredRetryOrigin(origin);
+  }
+  return false;
+}
+
+function isUndeliveredRetryOrigin(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length === 2 &&
+    value.kind === 'undelivered_retry' &&
+    hasNonEmptyStringField(value, 'message_id')
+  );
+}
+
+/**
+ * Shape check for `@mavis/shared/questionnaire`'s `OrdinaryQuestionnaireResponseOrigin`, kept
+ * self-contained so the AgentHost orchestration core stays free of product-package imports.
+ */
+function isOrdinaryQuestionnaireAnswerOrigin(value: unknown): boolean {
+  if (!isRecord(value) || !hasNonEmptyStringField(value, 'requestId')) return false;
+  if (
+    value.kind !== 'questionnaire-response' ||
+    value.mode !== 'questionnaire' ||
+    value.purpose !== 'ordinary'
+  ) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  return (
+    keys.length === 4 || (keys.length === 5 && hasNonEmptyStringField(value, 'continuedFromTurnId'))
+  );
+}
+
+function hasNonEmptyStringField(record: Readonly<Record<string, unknown>>, key: string): boolean {
+  const field = record[key];
+  return typeof field === 'string' && field.length > 0;
 }
 
 function isDirectUserInput(request: AgentHostRunInput['request']): boolean {
@@ -341,6 +449,19 @@ const FOREGROUND_USER_SOURCES: ReadonlySet<string> = new Set([
   'questionnaire',
   'turn-continuation',
 ]);
+
+/** Direct user input, including a questionnaire answer, resend or Continue. */
+export function isForegroundUserConversationInput(request: AgentHostRunInput['request']): boolean {
+  const { source, sourceContext } = request.provenance;
+  return (
+    FOREGROUND_USER_SOURCES.has(source) &&
+    (source !== 'api' || request.executionMode !== 'continuation') &&
+    !arrivedThroughChannel(request) &&
+    !request.input.origin &&
+    !request.input.queuedMessages?.some((message) => message.origin) &&
+    readRecord(sourceContext?.questionnaireOwner).kind !== 'thread-goal'
+  );
+}
 
 /**
  * Nobody is waiting, but the card stays in the Session until the user reads the result.

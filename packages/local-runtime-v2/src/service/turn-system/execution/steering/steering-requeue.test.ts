@@ -1257,6 +1257,30 @@ describe('createSteeringRequeue questionnaire answer tagging (spec 12.4)', () =>
     });
   });
 
+  it('preserves unattended on a requeued automatic-timeout questionnaire answer and mixed batch', async () => {
+    const autoAnswer: AgentHostSteeringMessage = {
+      ...answerSteering(),
+      provenance: {
+        source: 'questionnaire',
+        routingFingerprint: 'questionnaire:ask_auto',
+        sourceContext: { origin: answerOrigin, unattended: true },
+      },
+    };
+    const single = await requeueClosed([autoAnswer]);
+    expect(single.message.unattended).toBe(true);
+    expect(single.immediateSendBatch?.members[0]?.message.unattended).toBe(true);
+
+    const mixed = await requeueClosed([
+      autoAnswer,
+      steering('composer-steer', 'user_1', 'follow up'),
+    ]);
+    expect(mixed.message.unattended).toBe(true);
+    expect(mixed.immediateSendBatch?.members.map((m) => m.message.unattended)).toEqual([
+      true,
+      undefined,
+    ]);
+  });
+
   it('keeps each member of a mixed requeued batch on its own authorship', async () => {
     const input = await requeueClosed([
       answerSteering(),
@@ -1974,6 +1998,40 @@ describe('createSteeringRequeue identity restore', () => {
         },
       }),
     );
+  });
+
+  it('preserves per-member genUi snapshots across steering requeue immediateSendBatch', async () => {
+    const enqueue = enqueueOk();
+    const requeue = createSteeringRequeue({
+      queue: queuePorts({ enqueue }),
+      released: { publish: vi.fn(async () => undefined) },
+    });
+
+    const w1GenUi = {
+      states: [{ widgetId: 'call_w1', title: 'Widget 1', stateJson: '{"batch":"W1"}' }],
+    };
+    const w2GenUi = {
+      states: [{ widgetId: 'call_w2', title: 'Widget 2', stateJson: '{"batch":"W2"}' }],
+    };
+
+    requeue.discard(
+      batch([
+        {
+          ...steering('queue-immediate-send', 'claim-1', 'first steered message'),
+          message: { text: 'first steered message', genUi: w1GenUi },
+        },
+        {
+          ...steering('queue-immediate-send', 'claim-2', 'second steered message'),
+          message: { text: 'second steered message', genUi: w2GenUi },
+        },
+      ]),
+    );
+
+    await waitFor(() => expect(enqueue).toHaveBeenCalledTimes(1));
+    const requeued = enqueue.mock.calls[0]?.[0];
+    expect(requeued?.immediateSendBatch?.members).toHaveLength(2);
+    expect(requeued?.immediateSendBatch?.members[0]?.message.genUi).toEqual(w1GenUi);
+    expect(requeued?.immediateSendBatch?.members[1]?.message.genUi).toEqual(w2GenUi);
   });
 });
 

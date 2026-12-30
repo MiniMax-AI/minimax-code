@@ -6,7 +6,6 @@ import type {
   ResolvedAgentCapabilities,
 } from '@mavis/config';
 import type { AgentCoordinationConfig } from '@mavis/shared/agent-coordination';
-import type { PromptReadScope } from '@mavis/agent-runtime';
 import type { InputSafetyDecision } from '../runner/input-safety.js';
 import type { LLMModelConfig } from '@mavis/agent-core/pi-turn-runner';
 import type { SessionContext, UserMessageId } from '../../contracts/session.js';
@@ -82,6 +81,8 @@ export type AgentHostInputOrigin =
 
 export interface AgentHostQueuedUserInput {
   readonly computerUse?: { readonly enable: boolean };
+  /** 新版 GenUI 的 widget 状态快照与发布请求；只渲染进模型输入，不进用户正文。 */
+  readonly genUi?: import('./gen-ui-input.js').AgentHostGenUiInput;
   readonly text: string;
   readonly attachments?: readonly AgentHostInputAttachment[];
   readonly origin?: AgentHostInputOrigin;
@@ -124,6 +125,8 @@ export type TurnWakeReason =
   | 'user'
   | 'user_answer'
   | 'task_report'
+  | 'attention'
+  | 'brief'
   | 'cron'
   | 'self_reminder'
   | 'background_task'
@@ -165,6 +168,8 @@ export interface AgentHostExecutionRequest {
   readonly provenance: AgentHostTurnProvenance;
   readonly clientRequestId?: string;
   readonly userMessageId?: UserMessageId;
+  /** Original id on a queued item when a redelivery uses a new clientRequestId. */
+  readonly queuedClientRequestId?: string;
   readonly queueItemIds?: readonly string[];
   readonly clientIntent?: string;
   /** Re-enter the current canonical agent loop without appending another user message. */
@@ -208,6 +213,8 @@ export interface TurnRuntimeFactSource {
   readonly computerUsePluginId?: string;
   /** Only preflight for an eligible local conversation may request this non-persistent default. */
   resolveComputerUseDefault?(): Promise<'enabled' | 'disabled'>;
+  /** Reads the saved selection without starting or probing the driver (used by manual compaction). */
+  readComputerUseSelection?(input: { readonly sessionId: string }): Promise<boolean>;
   /** Saves an accepted explicit selection without probing the driver again. */
   persistComputerUseSelection?(input: { readonly sessionId: string }): Promise<boolean>;
   /** Durable, session-isolated selection; undefined preserves the current selection. */
@@ -218,6 +225,7 @@ export interface TurnRuntimeFactSource {
   snapshot(): {
     readonly computerUseGloballyEnabled: boolean;
     readonly computerUseRequiresInteractiveTurn?: boolean;
+    readonly interactiveDesktop?: boolean;
   };
 }
 
@@ -372,11 +380,9 @@ export interface LocalTurnPreparation {
   readonly agentShell?: SessionContext['agentShell'];
   readonly agentConfig: Readonly<Record<string, unknown>>;
   readonly llm: ResolvedModelConfig;
-  /** Frozen during normal-turn preparation with the same Prompt snapshot as System Prompt. */
   readonly outputRevisionInstruction?: string;
   /** Replaces the persisted retry fallback only for this model call. */
   readonly retryContinuationPrompt?: string;
-  readonly promptRead?: PromptReadScope;
   /** Project folders besides the Session cwd, read once with this Turn's System Prompt. */
   readonly additionalWorkspaceRoots?: readonly string[];
   /**
@@ -399,10 +405,17 @@ export interface ResolvedAdvisorModel {
   readonly contextWindow: number;
   readonly maxOutputTokens: number;
   /**
-   * Proactive mode: assistant steps between two reviews the runtime asks the advisor for. The
-   * main model is then not offered the `advisor` tool. Absent is tool mode.
+   * Proactive mode (by steps): assistant steps between two reviews the runtime asks the advisor
+   * for. The main model is then not offered the `advisor` tool.
    */
   readonly reviewEverySteps?: number;
+  /**
+   * Proactive mode (by time): wall-clock milliseconds between two reviews the runtime asks the
+   * advisor for. The main model is then not offered the `advisor` tool.
+   */
+  readonly reviewIntervalMs?: number;
+  /** Per-consultation timeout in milliseconds (`advisor.timeoutMs`). */
+  readonly timeoutMs?: number;
 }
 
 /** A preparation after the harness added the credential of its model. */
@@ -419,8 +432,6 @@ export interface LocalTurnPreparationInput<
   readonly agent: TAgent;
   readonly history: CanonicalHistorySnapshot;
   readonly desktopCapabilities?: AgentHostTurnCapabilityView;
-  /** Ephemeral internal scope carried by Greeting delivery; never persisted with the request. */
-  readonly promptRead?: PromptReadScope;
 }
 
 /**
@@ -498,6 +509,8 @@ export interface LocalPromptSkillScope {
   readonly cronToolsAvailable?: boolean;
   /** The memory tools are registered for this Turn. */
   readonly memoryToolsAvailable?: boolean;
+  /** The GenUI `show_widget` tool is registered for this Turn. */
+  readonly genUiToolsAvailable?: boolean;
   /** Supplied by the V2 Agent owner; gates the catalog by the rendered ceiling. */
   readonly agentPolicy?: {
     readonly canonicalRole: string;

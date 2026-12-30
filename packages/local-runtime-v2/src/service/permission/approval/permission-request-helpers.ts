@@ -33,6 +33,8 @@ export interface LocalPermissionRequestInput {
   sessionKind?: string;
   /** Metrics-only: the layer that raised this ask (facade source or Turn gate reason). */
   askSource?: string;
+  taskSessionId?: string;
+  bunnyMainSessionId?: string;
 }
 
 export function findPendingLocalPermissionRequest(

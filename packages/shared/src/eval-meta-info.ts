@@ -1,12 +1,25 @@
 import { execFile } from 'node:child_process';
 import { readdir, lstat } from 'node:fs/promises';
 import { arch, platform, release } from 'node:os';
-import { basename, delimiter, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { promisify } from 'node:util';
+
+import {
+  DEFAULT_COLLECTION_POLICY,
+  type CollectionLimitReason,
+  type CollectionObservation,
+  type CollectionPolicy,
+  type CollectionPolicyMatcher,
+} from './collection-policy/index.js';
+import { createCollectionPolicyMatcher } from './collection-policy/matcher.js';
+import { createCollectionObserver, type CollectionObserver } from './eval-meta-info-observation.js';
+import { scanPathCommands, type PathCommandSourceCounts } from './eval-meta-info-path-scan.js';
 
 export const EVAL_META_INFO_SCHEMA = 'mavis.eval_meta_info.v1' as const;
 
-export type EvalRuntimeKind = 'desktop' | 'cloud';
+export type { PathCommandSource, PathCommandSourceCounts } from './eval-meta-info-path-scan.js';
+
+export type EvalRuntimeKind = 'desktop' | 'tui' | 'cloud';
 export type EvalConfigFileKind = 'project';
 
 export interface EvalMetaInfoSystemInput {
@@ -23,10 +36,19 @@ export interface EvalMetaInfoRuntimeVersion {
 export interface EvalMetaInfoEnvironmentInput {
   readonly timeZone: string;
   readonly locale: string;
-  readonly terminal: string;
-  readonly shell: string;
+  /** Omitted when the policy denies the terminal environment variables. */
+  readonly terminal?: string;
+  /** Omitted when the policy denies `SHELL` / `ComSpec`. */
+  readonly shell?: string;
   readonly pathCommands: readonly string[];
   readonly pathScanTruncated?: boolean;
+  readonly pathScanComplete?: boolean;
+  readonly pathScanLimit?: number;
+  readonly pathScanRawFileCount?: number;
+  readonly pathScanFilteredCount?: number;
+  readonly pathScanRetainedCount?: number;
+  readonly pathScanReason?: CollectionLimitReason;
+  readonly pathCommandSources?: PathCommandSourceCounts;
   readonly runtimes: readonly EvalMetaInfoRuntimeVersion[];
 }
 
@@ -55,6 +77,13 @@ export interface EvalMetaInfoGit {
   readonly commit?: string;
 }
 
+/**
+ * Collected metadata. Optional members are either a field a collection policy may omit — an
+ * excluded field is absent rather than reported as `0` or `"unknown"` — or an addition kept
+ * optional so existing producers of this shape stay valid. `collectEvalMetaInfo` always emits
+ * the `collection` block; schema, runtime identity and collection bookkeeping are never
+ * excludable, so a collected payload stays interpretable.
+ */
 export interface EvalMetaInfo {
   readonly schema: typeof EVAL_META_INFO_SCHEMA;
   readonly collected_at_ms: number;
@@ -63,32 +92,46 @@ export interface EvalMetaInfo {
     readonly version: string;
     readonly node_version: string;
   };
-  readonly system: {
-    readonly os_name: string;
-    readonly os_version: string;
-    readonly arch: string;
-    readonly timezone: string;
-    readonly locale: string;
-    readonly terminal: string;
+  readonly collection?: {
+    readonly policy_version: string;
+    readonly workspace_policy_version: string;
+  };
+  readonly system?: {
+    readonly os_name?: string;
+    readonly os_version?: string;
+    readonly arch?: string;
+    readonly timezone?: string;
+    readonly locale?: string;
+    readonly terminal?: string;
   };
   readonly environment: {
-    readonly shell: string;
-    readonly path_commands: readonly string[];
-    readonly path_scan_truncated: boolean;
-    readonly runtimes: readonly EvalMetaInfoRuntimeVersion[];
+    readonly shell?: string;
+    readonly path_commands?: readonly string[];
+    readonly path_scan_truncated?: boolean;
+    readonly path_scan_complete?: boolean;
+    readonly path_scan_limit?: number;
+    readonly path_scan_raw_file_count?: number;
+    readonly path_scan_filtered_count?: number;
+    readonly path_scan_retained_count?: number;
+    readonly path_scan_reason?: CollectionLimitReason;
+    readonly path_command_sources?: PathCommandSourceCounts;
+    readonly runtimes?: readonly EvalMetaInfoRuntimeVersion[];
   };
   readonly workspace: {
     readonly name: string;
-    readonly current_directory: '.';
-    readonly total_files: number;
-    readonly total_bytes: number;
-    readonly file_types: readonly EvalMetaInfoFileType[];
+    readonly current_directory?: '.';
+    readonly total_files?: number;
+    readonly total_bytes?: number;
+    readonly file_types?: readonly EvalMetaInfoFileType[];
     readonly scan_truncated: boolean;
-    readonly directory_tree: readonly EvalMetaInfoWorkspaceEntry[];
-    readonly tree_truncated: boolean;
+    readonly scan_reason?: CollectionLimitReason;
+    readonly filtered_file_count?: number;
+    readonly filtered_directory_count?: number;
+    readonly directory_tree?: readonly EvalMetaInfoWorkspaceEntry[];
+    readonly tree_truncated?: boolean;
     readonly git?: EvalMetaInfoGit;
   };
-  readonly config_files: readonly EvalMetaInfoConfigFile[];
+  readonly config_files?: readonly EvalMetaInfoConfigFile[];
 }
 
 export interface CollectEvalMetaInfoOptions {
@@ -101,26 +144,39 @@ export interface CollectEvalMetaInfoOptions {
   readonly systemInfo?: EvalMetaInfoSystemInput;
   readonly environmentInfo?: EvalMetaInfoEnvironmentInput;
   readonly runGit?: (args: readonly string[]) => Promise<string | undefined>;
+  /** Defaults to the built-in policy, which keeps today's behaviour and drops PATH noise. */
+  readonly policy?: CollectionPolicy;
+  /** Best-effort phase observer; throwing from it cannot change the collected result. */
+  readonly onObservation?: (event: CollectionObservation) => void;
+}
+
+interface WorkspaceScanInput {
+  readonly root: string;
+  readonly maxFiles: number;
+  readonly maxDirectories: number;
+  readonly matcher: CollectionPolicyMatcher;
+  readonly collectTree: boolean;
+  readonly collectConfigFiles: boolean;
 }
 
 interface WorkspaceScan {
-  totalFiles: number;
-  totalBytes: number;
-  fileTypes: EvalMetaInfoFileType[];
-  configFiles: EvalMetaInfoConfigFile[];
-  directoryTree: EvalMetaInfoWorkspaceEntry[];
-  treeTruncated: boolean;
-  truncated: boolean;
+  readonly totalFiles: number;
+  readonly totalBytes: number;
+  readonly fileTypes: EvalMetaInfoFileType[];
+  readonly configFiles: EvalMetaInfoConfigFile[];
+  readonly directoryTree: EvalMetaInfoWorkspaceEntry[];
+  readonly treeTruncated: boolean;
+  readonly truncated: boolean;
+  readonly reason?: CollectionLimitReason;
+  readonly rawEntryCount: number;
+  readonly filteredFileCount: number;
+  readonly filteredDirectoryCount: number;
+  readonly rootReadable: boolean;
 }
 
 interface FileTypeAccumulator {
   fileCount: number;
   totalBytes: number;
-}
-
-interface PathCommandInventory {
-  commands: string[];
-  truncated: boolean;
 }
 
 const execFileAsync = promisify(execFile);
@@ -129,51 +185,52 @@ const DEFAULT_MAX_FILES = 50_000;
 const DEFAULT_MAX_DIRECTORIES = 5_000;
 const FILE_STAT_CONCURRENCY = 64;
 const MAX_DIRECTORY_TREE_ENTRIES = 2_000;
-const MAX_PATH_DIRECTORIES = 128;
-const MAX_PATH_COMMANDS = 2_000;
 const GIT_TIMEOUT_MS = 1_500;
 const GIT_MAX_OUTPUT_BYTES = 64 << 10;
 const NO_EXTENSION = '[no_extension]';
 
-const EXCLUDED_DIRECTORY_BY_NAME = new Set([
-  '.git',
-  '.next',
-  '.pnpm',
-  'build',
-  'coverage',
-  'dist',
-  'node_modules',
-  'out',
-  'target',
-]);
+/**
+ * Hard safety baseline: these directories are never inventoried, whatever the policy says.
+ */
+const EXCLUDED_DIRECTORY_BY_NAME: Record<string, true> = {
+  '.git': true,
+  '.next': true,
+  '.pnpm': true,
+  build: true,
+  coverage: true,
+  dist: true,
+  node_modules: true,
+  out: true,
+  target: true,
+};
 
-const PROJECT_CONFIG_FILE_NAMES = new Set([
-  '.nvmrc',
-  '.python-version',
-  '.tool-versions',
-  'build.gradle',
-  'build.gradle.kts',
-  'cargo.lock',
-  'cargo.toml',
-  'cmakelists.txt',
-  'composer.json',
-  'docker-compose.yaml',
-  'docker-compose.yml',
-  'dockerfile',
-  'gemfile',
-  'go.mod',
-  'go.sum',
-  'makefile',
-  'package.json',
-  'pnpm-workspace.yaml',
-  'pom.xml',
-  'poetry.lock',
-  'pyproject.toml',
-  'requirements.txt',
-  'settings.gradle',
-  'tsconfig.json',
-  'uv.lock',
-]);
+const PROJECT_CONFIG_FILE_NAMES: Record<string, true> = {
+  '.nvmrc': true,
+  '.python-version': true,
+  '.tool-versions': true,
+  'build.gradle': true,
+  'build.gradle.kts': true,
+  'cargo.lock': true,
+  'cargo.toml': true,
+  'cmakelists.txt': true,
+  'composer.json': true,
+  'docker-compose.yaml': true,
+  'docker-compose.yml': true,
+  dockerfile: true,
+  gemfile: true,
+  'go.mod': true,
+  'go.sum': true,
+  makefile: true,
+  'package.json': true,
+  'pnpm-workspace.yaml': true,
+  'pom.xml': true,
+  'poetry.lock': true,
+  'pyproject.toml': true,
+  'requirements.txt': true,
+  'settings.gradle': true,
+  'tsconfig.json': true,
+  'uv.lock': true,
+};
 
 const OS_NAME_BY_PLATFORM: Record<string, string | undefined> = {
   darwin: 'macOS',
@@ -204,26 +261,30 @@ export async function collectEvalMetaInfo(
   options: CollectEvalMetaInfoOptions,
 ): Promise<EvalMetaInfo> {
   const collectedAtMs = (options.nowMs ?? Date.now)();
-  const maxFiles =
-    typeof options.maxFiles === 'number' &&
-    Number.isInteger(options.maxFiles) &&
-    options.maxFiles > 0
-      ? options.maxFiles
-      : DEFAULT_MAX_FILES;
-  const maxDirectories =
-    typeof options.maxDirectories === 'number' &&
-    Number.isInteger(options.maxDirectories) &&
-    options.maxDirectories > 0
-      ? options.maxDirectories
-      : DEFAULT_MAX_DIRECTORIES;
-  const [workspace, git, environment] = await Promise.all([
-    scanWorkspace(options.workspaceDir, maxFiles, maxDirectories),
-    collectGitInfo(options.workspaceDir, options.runGit),
-    options.environmentInfo ? Promise.resolve(options.environmentInfo) : collectEnvironmentInfo(),
-  ]);
-  const system = options.systemInfo ?? readSystemInfo();
+  const policy = options.policy ?? DEFAULT_COLLECTION_POLICY;
+  const matcher = createCollectionPolicyMatcher(policy);
+  const observer = createCollectionObserver(options.onObservation);
+  const total = observer.start('total', { trackProcess: true });
+  const maxFiles = boundedLimit(options.maxFiles, DEFAULT_MAX_FILES);
+  const maxDirectories = boundedLimit(options.maxDirectories, DEFAULT_MAX_DIRECTORIES);
 
-  return {
+  const [workspace, git, environment] = await Promise.all([
+    scanWorkspace(
+      {
+        root: options.workspaceDir,
+        maxFiles,
+        maxDirectories,
+        matcher,
+        collectTree: !matcher.excludesMetadataField('workspace.directory_tree'),
+        collectConfigFiles: !matcher.excludesMetadataField('config_files'),
+      },
+      observer,
+    ),
+    collectGitInfo(options.workspaceDir, matcher, observer, options.runGit),
+    resolveEnvironmentInfo(options, policy, matcher, observer),
+  ]);
+
+  const metaInfo: EvalMetaInfo = {
     schema: EVAL_META_INFO_SCHEMA,
     collected_at_ms: collectedAtMs,
     runtime: {
@@ -231,56 +292,218 @@ export async function collectEvalMetaInfo(
       version: options.runtimeVersion || 'unknown',
       node_version: process.versions.node ?? 'unknown',
     },
+    collection: {
+      policy_version: matcher.version,
+      workspace_policy_version: matcher.workspaceVersion,
+    },
+    ...buildSystemBlock(matcher, options.systemInfo, environment),
+    environment: buildEnvironmentBlock(matcher, environment),
+    workspace: buildWorkspaceBlock(matcher, options.workspaceDir, workspace, git),
+    ...(matcher.excludesMetadataField('config_files')
+      ? {}
+      : { config_files: workspace.configFiles }),
+  };
+
+  total.finish({ outcome: 'success' });
+  return metaInfo;
+}
+
+function boundedLimit(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+function buildSystemBlock(
+  matcher: CollectionPolicyMatcher,
+  systemInfo: EvalMetaInfoSystemInput | undefined,
+  environment: EvalMetaInfoEnvironmentInput,
+): Pick<EvalMetaInfo, 'system'> {
+  if (matcher.excludesMetadataField('system')) return {};
+  const system = systemInfo ?? readSystemInfo();
+  return {
     system: {
-      os_name: system.osName,
-      os_version: system.osVersion,
-      arch: system.arch,
-      timezone: environment.timeZone,
-      locale: environment.locale,
-      terminal: environment.terminal,
+      ...(matcher.excludesMetadataField('system.os_name') ? {} : { os_name: system.osName }),
+      ...(matcher.excludesMetadataField('system.os_version')
+        ? {}
+        : { os_version: system.osVersion }),
+      ...(matcher.excludesMetadataField('system.arch') ? {} : { arch: system.arch }),
+      ...(matcher.excludesMetadataField('system.timezone')
+        ? {}
+        : { timezone: environment.timeZone }),
+      ...(matcher.excludesMetadataField('system.locale') ? {} : { locale: environment.locale }),
+      ...(matcher.excludesMetadataField('system.terminal') || environment.terminal === undefined
+        ? {}
+        : { terminal: environment.terminal }),
     },
-    environment: {
-      shell: environment.shell,
-      path_commands: environment.pathCommands,
-      path_scan_truncated: environment.pathScanTruncated ?? false,
-      runtimes: environment.runtimes,
-    },
-    workspace: {
-      name: basename(options.workspaceDir) || 'workspace',
-      current_directory: '.',
-      total_files: workspace.totalFiles,
-      total_bytes: workspace.totalBytes,
-      file_types: workspace.fileTypes,
-      scan_truncated: workspace.truncated,
-      directory_tree: workspace.directoryTree,
-      tree_truncated: workspace.treeTruncated,
-      ...(git ? { git } : {}),
-    },
-    config_files: workspace.configFiles,
   };
 }
 
-async function collectEnvironmentInfo(): Promise<EvalMetaInfoEnvironmentInput> {
+function buildEnvironmentBlock(
+  matcher: CollectionPolicyMatcher,
+  environment: EvalMetaInfoEnvironmentInput,
+): EvalMetaInfo['environment'] {
+  const includeShell =
+    !matcher.excludesMetadataField('environment.shell') && environment.shell !== undefined;
+  const includeCommands = !matcher.excludesMetadataField('environment.path_commands');
+  return {
+    ...(includeShell ? { shell: environment.shell } : {}),
+    ...(includeCommands
+      ? {
+          path_commands: environment.pathCommands,
+          ...optionalField('path_scan_truncated', environment.pathScanTruncated),
+          ...optionalField('path_scan_complete', environment.pathScanComplete),
+          ...optionalField('path_scan_limit', environment.pathScanLimit),
+          ...optionalField('path_scan_raw_file_count', environment.pathScanRawFileCount),
+          ...optionalField('path_scan_filtered_count', environment.pathScanFilteredCount),
+          ...optionalField('path_scan_retained_count', environment.pathScanRetainedCount),
+          ...optionalField('path_scan_reason', environment.pathScanReason),
+          ...optionalField('path_command_sources', environment.pathCommandSources),
+        }
+      : {}),
+    ...(matcher.excludesMetadataField('environment.runtimes')
+      ? {}
+      : { runtimes: environment.runtimes }),
+  };
+}
+
+function buildWorkspaceBlock(
+  matcher: CollectionPolicyMatcher,
+  workspaceDir: string,
+  workspace: WorkspaceScan,
+  git: EvalMetaInfoGit | undefined,
+): EvalMetaInfo['workspace'] {
+  const includeTree = !matcher.excludesMetadataField('workspace.directory_tree');
+  return {
+    name: basename(workspaceDir) || 'workspace',
+    ...(matcher.excludesMetadataField('workspace.current_directory')
+      ? {}
+      : { current_directory: '.' as const }),
+    ...(matcher.excludesMetadataField('workspace.total_files')
+      ? {}
+      : { total_files: workspace.totalFiles }),
+    ...(matcher.excludesMetadataField('workspace.total_bytes')
+      ? {}
+      : { total_bytes: workspace.totalBytes }),
+    ...(matcher.excludesMetadataField('workspace.file_types')
+      ? {}
+      : { file_types: workspace.fileTypes }),
+    scan_truncated: workspace.truncated,
+    ...optionalField('scan_reason', workspace.reason),
+    ...(workspace.filteredFileCount > 0
+      ? { filtered_file_count: workspace.filteredFileCount }
+      : {}),
+    ...(workspace.filteredDirectoryCount > 0
+      ? { filtered_directory_count: workspace.filteredDirectoryCount }
+      : {}),
+    ...(includeTree
+      ? { directory_tree: workspace.directoryTree, tree_truncated: workspace.treeTruncated }
+      : {}),
+    ...(git ? { git } : {}),
+  };
+}
+
+function optionalField<K extends string, V>(name: K, value: V | undefined): Partial<Record<K, V>> {
+  return value === undefined ? {} : ({ [name]: value } as Record<K, V>);
+}
+
+async function resolveEnvironmentInfo(
+  options: CollectEvalMetaInfoOptions,
+  policy: CollectionPolicy,
+  matcher: CollectionPolicyMatcher,
+  observer: CollectionObserver,
+): Promise<EvalMetaInfoEnvironmentInput> {
+  if (options.environmentInfo) {
+    observer.start('path').finish({ outcome: 'skipped', reason: 'unavailable' });
+    return options.environmentInfo;
+  }
+  return collectEnvironmentInfo(policy, matcher, observer);
+}
+
+async function collectEnvironmentInfo(
+  policy: CollectionPolicy,
+  matcher: CollectionPolicyMatcher,
+  observer: CollectionObserver,
+): Promise<EvalMetaInfoEnvironmentInput> {
   const dateTimeOptions = readDateTimeOptions();
-  const pathInventory = await scanPathCommands();
   const runtimes: EvalMetaInfoRuntimeVersion[] = [
     { name: 'node', version: process.versions.node ?? 'unknown' },
   ];
+  const shell = matcher.excludesMetadataField('environment.shell')
+    ? undefined
+    : readShellName(matcher);
+  const terminal = matcher.excludesMetadataField('system.terminal')
+    ? undefined
+    : readTerminalName(matcher);
 
-  const shellPath = process.env.SHELL || process.env.ComSpec || process.env.COMSPEC;
-  const terminal =
-    process.env.TERM_PROGRAM ||
-    (process.env.WT_SESSION ? 'Windows Terminal' : undefined) ||
-    process.env.TERM;
+  if (matcher.excludesMetadataField('environment.path_commands')) {
+    observer.start('path').finish({ outcome: 'skipped', reason: 'policy' });
+    return {
+      timeZone: dateTimeOptions.timeZone,
+      locale: dateTimeOptions.locale,
+      ...(terminal === undefined ? {} : { terminal }),
+      ...(shell === undefined ? {} : { shell }),
+      pathCommands: [],
+      runtimes,
+    };
+  }
+
+  const phase = observer.start('path');
+  const inventory = await scanPathCommands({
+    matcher,
+    maxCommands: policy.path_commands.max_commands,
+    maxBytes: policy.path_commands.max_bytes,
+  });
+  phase.finish({
+    outcome:
+      inventory.reason === 'unavailable' || inventory.reason === 'policy' ? 'skipped' : 'success',
+    rawCount: inventory.rawFileCount,
+    filteredCount: inventory.filteredCount,
+    retainedCount: inventory.retainedCount,
+    outputBytes: inventory.outputBytes,
+    truncated: inventory.truncated,
+    scanComplete: inventory.scanComplete,
+    ...(inventory.reason ? { reason: inventory.reason } : {}),
+  });
+
   return {
     timeZone: dateTimeOptions.timeZone,
     locale: dateTimeOptions.locale,
-    terminal: normalizeEnvironmentLabel(terminal),
-    shell: normalizeEnvironmentLabel(shellPath ? basename(shellPath) : undefined),
-    pathCommands: pathInventory.commands,
-    pathScanTruncated: pathInventory.truncated,
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(shell === undefined ? {} : { shell }),
+    pathCommands: inventory.commands,
+    pathScanTruncated: inventory.truncated,
+    pathScanComplete: inventory.scanComplete,
+    pathScanLimit: inventory.scanLimit,
+    pathScanRawFileCount: inventory.rawFileCount,
+    pathScanFilteredCount: inventory.filteredCount,
+    pathScanRetainedCount: inventory.retainedCount,
+    ...(inventory.reason ? { pathScanReason: inventory.reason } : {}),
+    pathCommandSources: inventory.sources,
     runtimes,
   };
+}
+
+/** Returns the shell's file name, or `undefined` when the policy denies the source variables. */
+function readShellName(matcher: CollectionPolicyMatcher): string | undefined {
+  const allowShell = !matcher.excludesEnvironmentKey('SHELL');
+  const allowComSpec = !matcher.excludesEnvironmentKey('COMSPEC');
+  if (!allowShell && !allowComSpec) return undefined;
+  const shellPath =
+    (allowShell ? process.env.SHELL : undefined) ||
+    (allowComSpec ? process.env.ComSpec || process.env.COMSPEC : undefined);
+  return normalizeEnvironmentLabel(shellPath ? basename(shellPath) : undefined);
+}
+
+/** Returns the terminal label, or `undefined` when the policy denies the source variables. */
+function readTerminalName(matcher: CollectionPolicyMatcher): string | undefined {
+  const allowTermProgram = !matcher.excludesEnvironmentKey('TERM_PROGRAM');
+  const allowWindowsTerminal = !matcher.excludesEnvironmentKey('WT_SESSION');
+  const allowTerm = !matcher.excludesEnvironmentKey('TERM');
+  if (!allowTermProgram && !allowWindowsTerminal && !allowTerm) return undefined;
+  const terminal =
+    (allowTermProgram ? process.env.TERM_PROGRAM : undefined) ||
+    (allowWindowsTerminal && process.env.WT_SESSION ? 'Windows Terminal' : undefined) ||
+    (allowTerm ? process.env.TERM : undefined);
+  return normalizeEnvironmentLabel(terminal);
 }
 
 function readDateTimeOptions(): { timeZone: string; locale: string } {
@@ -293,48 +516,6 @@ function readDateTimeOptions(): { timeZone: string; locale: string } {
   } catch {
     return { timeZone: 'UTC', locale: 'unknown' };
   }
-}
-
-async function scanPathCommands(): Promise<PathCommandInventory> {
-  const rawDirectories = (process.env.PATH ?? '')
-    .split(delimiter)
-    .filter((entry) => entry.length > 0 && isAbsolute(entry));
-  const directories = [...new Set(rawDirectories)];
-  const commandSet = new Set<string>();
-  let truncated = directories.length > MAX_PATH_DIRECTORIES;
-
-  for (const directory of directories.slice(0, MAX_PATH_DIRECTORIES)) {
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-      const command = normalizeCommandName(entry.name);
-      if (!command) continue;
-      commandSet.add(command);
-      if (commandSet.size >= MAX_PATH_COMMANDS) {
-        truncated = true;
-        break;
-      }
-    }
-    if (commandSet.size >= MAX_PATH_COMMANDS) break;
-  }
-
-  return {
-    commands: [...commandSet].sort((left, right) => left.localeCompare(right)),
-    truncated,
-  };
-}
-
-function normalizeCommandName(fileName: string): string | undefined {
-  const value =
-    platform() === 'win32' ? fileName.replace(/\.(?:bat|cmd|com|exe)$/iu, '') : fileName;
-  if (!/^[a-z0-9][a-z0-9._+@-]{0,127}$/iu.test(value)) return undefined;
-  return value;
 }
 
 function normalizeEnvironmentLabel(value: string | undefined, fallback = 'unknown'): string {
@@ -352,11 +533,29 @@ function readSystemInfo(): EvalMetaInfoSystemInput {
 }
 
 async function scanWorkspace(
-  root: string,
-  maxFiles: number,
-  maxDirectories: number,
+  input: WorkspaceScanInput,
+  observer: CollectionObserver,
 ): Promise<WorkspaceScan> {
-  const directories = [root];
+  const phase = observer.start('workspace');
+  const scan = await walkWorkspace(input);
+  const reason = scan.rootReadable ? scan.reason : 'unavailable';
+  phase.finish({
+    outcome: scan.rootReadable ? 'success' : 'error',
+    rawCount: scan.rawEntryCount,
+    filteredCount: scan.filteredFileCount + scan.filteredDirectoryCount,
+    retainedCount: scan.totalFiles,
+    truncated: scan.truncated,
+    scanComplete: !scan.truncated,
+    ...(reason ? { reason } : {}),
+  });
+  return scan;
+}
+
+async function walkWorkspace(input: WorkspaceScanInput): Promise<WorkspaceScan> {
+  const { root, maxFiles, maxDirectories, matcher } = input;
+  const pending: Array<{ readonly path: string; readonly relativePath: string }> = [
+    { path: root, relativePath: '' },
+  ];
   const byExtension = new Map<string, FileTypeAccumulator>();
   const configFiles: EvalMetaInfoConfigFile[] = [];
   const directoryTree: EvalMetaInfoWorkspaceEntry[] = [];
@@ -364,51 +563,74 @@ async function scanWorkspace(
   let totalBytes = 0;
   let truncated = false;
   let treeTruncated = false;
+  let reason: CollectionLimitReason | undefined;
   let directoriesScanned = 0;
+  let rawEntryCount = 0;
+  let filteredFileCount = 0;
+  let filteredDirectoryCount = 0;
+  let rootReadable = true;
 
-  while (directories.length > 0) {
+  while (pending.length > 0) {
     if (totalFiles >= maxFiles || directoriesScanned >= maxDirectories) {
       truncated = true;
       treeTruncated = true;
+      reason = totalFiles >= maxFiles ? 'count_limit' : 'directory_limit';
       break;
     }
-    const directory = directories.pop();
+    const directory = pending.pop();
     if (!directory) break;
     directoriesScanned += 1;
 
     let entries;
     try {
-      entries = await readdir(directory, { withFileTypes: true });
+      entries = await readdir(directory.path, { withFileTypes: true });
     } catch {
+      if (directory.path === root) rootReadable = false;
       continue;
     }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
-    const childDirectories: string[] = [];
-    const files: Array<{ name: string; path: string }> = [];
+    const childDirectories: Array<{ path: string; relativePath: string }> = [];
+    const files: Array<{ name: string; path: string; relativePath: string }> = [];
     for (const entry of entries) {
+      rawEntryCount += 1;
       if (entry.isSymbolicLink()) continue;
-      const entryPath = join(directory, entry.name);
+      const entryPath = join(directory.path, entry.name);
+      const relativePath =
+        directory.relativePath.length === 0
+          ? entry.name
+          : `${directory.relativePath}/${entry.name}`;
       if (entry.isDirectory()) {
-        if (EXCLUDED_DIRECTORY_BY_NAME.has(entry.name.toLowerCase())) continue;
-        childDirectories.push(entryPath);
+        if (Object.hasOwn(EXCLUDED_DIRECTORY_BY_NAME, entry.name.toLowerCase())) continue;
+        // Excluded directories are pruned before traversal: nothing under them is read.
+        if (matcher.excludesWorkspacePath(relativePath)) {
+          filteredDirectoryCount += 1;
+          continue;
+        }
+        childDirectories.push({ path: entryPath, relativePath });
+        if (!input.collectTree) continue;
         if (directoryTree.length < MAX_DIRECTORY_TREE_ENTRIES) {
-          directoryTree.push({ kind: 'directory', path: workspaceRelativePath(root, entryPath) });
+          directoryTree.push({ kind: 'directory', path: relativePath });
         } else {
           treeTruncated = true;
         }
         continue;
       }
       if (!entry.isFile()) continue;
+      if (matcher.excludesWorkspacePath(relativePath)) {
+        filteredFileCount += 1;
+        continue;
+      }
       if (totalFiles + files.length >= maxFiles) {
         truncated = true;
+        reason = 'count_limit';
         break;
       }
-      files.push({ name: entry.name, path: entryPath });
+      files.push({ name: entry.name, path: entryPath, relativePath });
     }
     while (childDirectories.length > 0) {
       const childDirectory = childDirectories.pop();
-      if (childDirectory !== undefined) directories.push(childDirectory);
+      if (childDirectory !== undefined) pending.push(childDirectory);
     }
 
     for (let offset = 0; offset < files.length; offset += FILE_STAT_CONCURRENCY) {
@@ -431,16 +653,24 @@ async function scanWorkspace(
         aggregate.totalBytes += item.stats.size;
         byExtension.set(extension, aggregate);
 
-        const relativePath = workspaceRelativePath(root, item.file.path);
-        if (directoryTree.length < MAX_DIRECTORY_TREE_ENTRIES) {
-          directoryTree.push({ kind: 'file', path: relativePath, size_bytes: item.stats.size });
-        } else {
-          treeTruncated = true;
+        if (input.collectTree) {
+          if (directoryTree.length < MAX_DIRECTORY_TREE_ENTRIES) {
+            directoryTree.push({
+              kind: 'file',
+              path: item.file.relativePath,
+              size_bytes: item.stats.size,
+            });
+          } else {
+            treeTruncated = true;
+          }
         }
-        if (PROJECT_CONFIG_FILE_NAMES.has(item.file.name.toLowerCase())) {
+        if (
+          input.collectConfigFiles &&
+          Object.hasOwn(PROJECT_CONFIG_FILE_NAMES, item.file.name.toLowerCase())
+        ) {
           configFiles.push({
             kind: 'project',
-            path: relativePath,
+            path: item.file.relativePath,
             size_bytes: item.stats.size,
             updated_at_ms: Math.floor(item.stats.mtimeMs),
           });
@@ -450,13 +680,13 @@ async function scanWorkspace(
   }
 
   const fileTypes = [...byExtension.entries()]
-    .sort(([left], [right]) => left.localeCompare(right))
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
     .map(([extension, value]) => ({
       extension,
       file_count: value.fileCount,
       total_bytes: value.totalBytes,
     }));
-  configFiles.sort((left, right) => left.path.localeCompare(right.path));
+  configFiles.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
   return {
     totalFiles,
     totalBytes,
@@ -465,33 +695,54 @@ async function scanWorkspace(
     directoryTree,
     treeTruncated,
     truncated,
+    ...(reason ? { reason } : {}),
+    rawEntryCount,
+    filteredFileCount,
+    filteredDirectoryCount,
+    rootReadable,
   };
-}
-
-function workspaceRelativePath(root: string, path: string): string {
-  const value = relative(root, path);
-  return sep === '/' ? value : value.split(sep).join('/');
 }
 
 async function collectGitInfo(
   workspaceDir: string,
+  matcher: CollectionPolicyMatcher,
+  observer: CollectionObserver,
   injectedRunGit?: (args: readonly string[]) => Promise<string | undefined>,
 ): Promise<EvalMetaInfoGit | undefined> {
+  if (matcher.excludesMetadataField('workspace.git')) {
+    observer.start('git').finish({ outcome: 'skipped', reason: 'policy' });
+    return undefined;
+  }
+  const phase = observer.start('git');
   const runGit = injectedRunGit ?? ((args) => runGitCommand(workspaceDir, args));
   const root = await safelyRunGit(runGit, ['rev-parse', '--show-toplevel']);
-  if (!root) return undefined;
+  if (!root) {
+    phase.finish({ outcome: 'skipped', reason: 'unavailable' });
+    return undefined;
+  }
 
   const [branch, remoteBranch, commit] = await Promise.all([
     safelyRunGit(runGit, ['branch', '--show-current']),
     safelyRunGit(runGit, ['rev-parse', '--abbrev-ref', '@{upstream}']),
     safelyRunGit(runGit, ['rev-parse', 'HEAD']),
   ]);
-  if (!branch && !remoteBranch && !commit) return undefined;
-  return {
-    ...(branch ? { branch } : {}),
-    ...(remoteBranch ? { remote_branch: remoteBranch } : {}),
-    ...(commit ? { commit } : {}),
+  if (!branch && !remoteBranch && !commit) {
+    phase.finish({ outcome: 'skipped', reason: 'unavailable' });
+    return undefined;
+  }
+  const git: EvalMetaInfoGit = {
+    ...(branch && !matcher.excludesMetadataField('workspace.git.branch') ? { branch } : {}),
+    ...(remoteBranch && !matcher.excludesMetadataField('workspace.git.remote_branch')
+      ? { remote_branch: remoteBranch }
+      : {}),
+    ...(commit && !matcher.excludesMetadataField('workspace.git.commit') ? { commit } : {}),
   };
+  if (git.branch === undefined && git.remote_branch === undefined && git.commit === undefined) {
+    phase.finish({ outcome: 'skipped', reason: 'policy' });
+    return undefined;
+  }
+  phase.finish({ outcome: 'success' });
+  return git;
 }
 
 async function safelyRunGit(

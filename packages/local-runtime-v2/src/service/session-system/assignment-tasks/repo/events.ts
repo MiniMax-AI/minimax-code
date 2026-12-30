@@ -36,6 +36,7 @@ export type TaskTransitionKind =
   | 'close'
   | 'reopen'
   | 'clearPendingStart'
+  | 'recordRestartRetry'
   | 'recordReport'
   | 'resumeReview'
   | 'finishReview'
@@ -54,10 +55,18 @@ export interface TaskCloseStats {
   readonly rounds: number;
   readonly userTurns: number;
   /** Messages the person typed into the task session since it opened. */
-  readonly userMessages: number;
+  readonly userMessages?: number;
   readonly openedAtMs: number;
-  /** Input + output tokens the task session used since it opened; absent when not read. */
+  /** Four-category tokens across the task and direct child sessions currently live since `openedAtMs`; absent when not read. */
   readonly totalTokens?: number;
+  /** Net tokens excluding cacheRead across the task and direct child sessions; absent when `totalTokens` is absent. */
+  readonly netTotalTokens?: number;
+  /** Incremental tokens recorded on this close over prior closes of the same task; absent when `totalTokens` is absent. */
+  readonly tokenDelta?: number;
+  /** Incremental net tokens (excluding cacheRead) recorded on this close; absent when `totalTokens` is absent. */
+  readonly netTokenDelta?: number;
+  /** Highest `local_runtime_token_usage.id` accounted for up to this close; absent when `totalTokens` is absent. */
+  readonly tokenUsageCursor?: number;
 }
 
 export interface TaskEventInput {
@@ -204,10 +213,18 @@ function closed(input: TaskEventInput): TaskEventDraft | undefined {
       ...optional('reason', completion.reason),
       rounds: stats.rounds,
       userTurns: stats.userTurns,
-      userMessages: stats.userMessages,
-      userTookOver: stats.userMessages > 0,
+      ...(stats.userMessages === undefined
+        ? {}
+        : {
+            userMessages: stats.userMessages,
+            userTookOver: stats.userMessages > 0,
+          }),
       durationMs: Math.max(0, nowMs - stats.openedAtMs),
       ...optional('totalTokens', stats.totalTokens),
+      ...optional('netTotalTokens', stats.netTotalTokens),
+      ...optional('tokenDelta', stats.tokenDelta),
+      ...optional('netTokenDelta', stats.netTokenDelta),
+      ...optional('tokenUsageCursor', stats.tokenUsageCursor),
     },
   };
 }

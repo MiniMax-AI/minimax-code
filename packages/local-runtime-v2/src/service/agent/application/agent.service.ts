@@ -4,7 +4,6 @@ import {
   resolveCanonicalSubagentRole,
   toAgentRequestRef,
 } from '@mavis/agent-tools/desktop/subagent-roles';
-import type { PromptReadScope } from '@mavis/agent-runtime';
 import { usesSegmentContextProfile } from '@mavis/shared/agent-coordination';
 
 import {
@@ -118,7 +117,6 @@ import {
   materializeLegacyCustomAgentRows,
 } from './legacy-custom-materialization.js';
 import { markAgentGreetingSent, readAgentGreetingState } from './greeting-state.js';
-import { type PromptConfigService } from '../../prompt-config/index.js';
 
 export type { LegacyCustomAgentMaterializationEvent } from './legacy-custom-materialization.js';
 export interface LocalAgentServiceOptions extends BuiltinCatalogOptions {
@@ -135,16 +133,13 @@ export interface LocalAgentServiceOptions extends BuiltinCatalogOptions {
   readonly reportLegacyCustomMaterialization?: LegacyCustomAgentMaterializationReporter;
   /** Startup Builtin source repair sink; the Agent composition binds it to the runtime logger. */
   readonly reportBuiltinConfigRepair?: BuiltinAgentConfigRepairReporter;
-  readonly promptConfig?: PromptContextSource;
 }
 
-export type PromptContextSource = Pick<PromptConfigService, 'capture' | 'captureBuiltin'>;
 export class LocalAgentService extends AgentConfigDocuments {
   private readonly nowMs: () => number;
   private readonly primaryAgentName: string;
   private readonly primaryDisplayName: string | undefined;
   protected readonly catalog: BuiltinAgentCatalog;
-  private promptConfig: PromptContextSource | undefined;
   private readonly selectPrompt: (input: AgentProfileRequest) => AgentProfileRequest;
   private readonly roleObservationKeys = new Set<string>();
   private legacyIdentityDetachPromise: Promise<void> | undefined;
@@ -161,7 +156,6 @@ export class LocalAgentService extends AgentConfigDocuments {
       ...options,
       freezeLocalPrompts: options.promptMode !== undefined || options.freezeLocalPrompts,
     });
-    this.promptConfig = options.promptConfig;
   }
 
   protected override withConfigDocumentWriteLock<T>(
@@ -195,10 +189,6 @@ export class LocalAgentService extends AgentConfigDocuments {
     const currentDisplayName = input.current.configured.mavis?.displayName ?? input.meta.name;
     if (sameDisplayName(currentDisplayName, nextDisplayName)) return;
     await this.assertDisplayNameIsAvailable(nextDisplayName, input.meta.name);
-  }
-
-  bindPromptConfig(promptConfig: PromptContextSource): void {
-    this.promptConfig = promptConfig;
   }
 
   /** Binds the ready Desktop Model System for the next Builtin rebuild. */
@@ -784,16 +774,8 @@ export class LocalAgentService extends AgentConfigDocuments {
     return exact;
   }
 
-  frozenPromptSource() {
-    return this.catalog.frozenPromptSource();
-  }
-
   async renderProfile(input: AgentProfileRequest): Promise<AgentExecutionProfile> {
-    return renderAgentProfile(
-      this.profileRendererDependencies(),
-      this.selectPrompt(input),
-      this.promptConfig,
-    );
+    return renderAgentProfile(this.profileRendererDependencies(), this.selectPrompt(input));
   }
 
   private async resolveProfileRenderContext(input: AgentProfileRequest) {
@@ -853,7 +835,7 @@ export class LocalAgentService extends AgentConfigDocuments {
   }
 
   listBuiltinDefinitions(): Promise<readonly BuiltinAgentDefinition[]> {
-    return this.catalog.listDefinitions();
+    return this.catalog.listDefinitions(resolveLocale());
   }
 
   async materializeLegacyCustomAgents(): Promise<{
@@ -1033,27 +1015,19 @@ export class LocalAgentService extends AgentConfigDocuments {
     return markAgentGreetingSent(this.options.repository, exactOwnerName, this.nowMs());
   }
 
-  async buildGreetingReminder(
-    exactOwnerName: string,
-    promptRead?: PromptReadScope,
-  ): Promise<string> {
-    return buildAgentGreetingReminder(
-      {
-        readView: () =>
-          this.get(`agent:${validateLookupName(exactOwnerName)}`, { includeContent: true }),
-        renderProfile: (promptReadContext) =>
-          this.renderProfile({
-            exactOwnerName,
-            surface: 'interactive',
-            appMode: 'coding',
-            promptChannel: 'online',
-            ...(promptReadContext === undefined ? {} : { promptReadContext }),
-          }),
-        catalog: this.catalog,
-        ...(this.promptConfig ? { promptConfig: this.promptConfig } : {}),
-      },
-      promptRead,
-    );
+  async buildGreetingReminder(exactOwnerName: string): Promise<string> {
+    return buildAgentGreetingReminder({
+      readView: () =>
+        this.get(`agent:${validateLookupName(exactOwnerName)}`, { includeContent: true }),
+      renderProfile: () =>
+        this.renderProfile({
+          exactOwnerName,
+          surface: 'interactive',
+          appMode: 'coding',
+          promptChannel: 'online',
+        }),
+      catalog: this.catalog,
+    });
   }
 
   close(): void {

@@ -13,7 +13,11 @@ import { createDefaultTokenEstimator, type TokenEstimator } from './token-estima
 const LOCAL_SKILL_CATALOG_MAX_BUDGET_TOKENS = 5_000;
 /** Longest description a non-protected Skill shows, in code points. */
 const SKILL_DESCRIPTION_MAX_CODE_POINTS = 1_024;
-const PROTECTED_SKILL_NAMES = new Set(['mcode-tools-master', 'minimax-code-product']);
+export const PROTECTED_SKILL_NAMES: ReadonlySet<string> = new Set([
+  'mcode-tools-master',
+  'minimax-code-product',
+  'visualize',
+]);
 /**
  * Official Office plugin Skills replaced the bundled `docx` / `xlsx` / `pdf` /
  * `pptx` Skills. Hosts project plugin Skills as non-builtin, so keep these four
@@ -75,8 +79,11 @@ export interface LocalSkillsCatalogRenderResult {
 
 interface PreparedSkill {
   readonly name: string;
+  readonly renderedName: string;
   /** Normalized and, unless protected, capped. */
   readonly description: string;
+  /** XML-escaped description as rendered inside `<available_skills>`. */
+  readonly renderedDescription: string;
   readonly protected: boolean;
   readonly builtinTier: boolean;
 }
@@ -98,20 +105,51 @@ export function resolveSkillCatalogBudgetTokens(contextWindowTokens?: number): n
   return Math.min(Math.floor(contextWindowTokens * 0.02), LOCAL_SKILL_CATALOG_MAX_BUDGET_TOKENS);
 }
 
-/** A description as the catalog shows it before any cap: whitespace collapsed and trimmed. */
+/** A description as the catalog shows it before any cap: control chars and whitespace collapsed and trimmed. */
 export function normalizeSkillCatalogDescription(description: string): string {
-  return description.replace(/\s+/gu, ' ').trim();
+  return description.replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, ' ').trim();
+}
+
+/**
+ * Escapes XML delimiter characters and strips line-break / control characters in a
+ * Skill name while preserving internal ASCII spaces verbatim so the shown name
+ * matches `readSkillByName`.
+ */
+export function escapeSkillCatalogName(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/gu, ' ')
+    .trim()
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;');
+}
+
+/** Escapes XML delimiter characters and collapses control/newline characters for single-line catalog descriptions. */
+export function escapeSkillCatalogText(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f\s]+/gu, ' ')
+    .trim()
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;');
+}
+
+/** Only genuine builtin Skills with a protected name receive uncapped, top-pinned catalog treatment. */
+export function isProtectedSkillEntry(
+  entry: Pick<LocalSkillsCatalogEntry, 'name'> & { readonly builtin?: boolean },
+): boolean {
+  return entry.builtin === true && PROTECTED_SKILL_NAMES.has(normalizeSkillUsageKey(entry.name));
 }
 
 /**
  * The description as catalog lines, signatures and updates show it: normalized,
- * whole for protected Skills, capped at 1,024 code points for the others.
+ * whole for protected builtin Skills, capped at 1,024 code points for the others.
  */
 export function skillCatalogDescription(
-  entry: Pick<LocalSkillsCatalogEntry, 'name' | 'description'>,
+  entry: Pick<LocalSkillsCatalogEntry, 'name' | 'description'> & { readonly builtin?: boolean },
 ): string {
   const normalized = normalizeSkillCatalogDescription(entry.description);
-  if (isProtectedSkill(entry.name)) return normalized;
+  if (isProtectedSkillEntry(entry)) return normalized;
   const codePoints = Array.from(normalized);
   return codePoints.length > SKILL_DESCRIPTION_MAX_CODE_POINTS
     ? codePoints.slice(0, SKILL_DESCRIPTION_MAX_CODE_POINTS).join('')
@@ -157,7 +195,7 @@ export function renderLocalSkillsCatalogResult(
 
   const everyIndex = new Set(prepared.keys());
   const droppable = prepared.flatMap((skill, index) =>
-    !skill.protected && skill.description ? [index] : [],
+    !skill.protected && skill.renderedDescription ? [index] : [],
   );
   if (tokensOf(everyIndex) <= budgetTokens || droppable.length === 0) {
     return result(renderCatalog(prepared, everyIndex), new Set());
@@ -168,7 +206,7 @@ export function renderLocalSkillsCatalogResult(
   let remaining = budgetTokens - tokensOf(described);
   const added: number[] = [];
   for (const index of keepOrder(prepared, droppable, options)) {
-    const cost = estimator.estimateTextTokens(`: ${prepared[index]!.description}`);
+    const cost = estimator.estimateTextTokens(`: ${prepared[index]!.renderedDescription}`);
     if (cost > remaining) continue;
     remaining -= cost;
     described.add(index);
@@ -218,7 +256,7 @@ export function measureSkillCatalogDescriptionTokens(
   return descriptionTokens(prepared, indexes, options.tokenEstimator ?? DEFAULT_TOKEN_ESTIMATOR);
 }
 
-/** Listing order: protected Skills first, then by name. */
+/** Listing order: protected builtin Skills first, then by name. */
 function prepareSkills(skills: readonly LocalSkillsCatalogEntry[]): {
   prepared: PreparedSkill[];
   descriptionCapTruncated: boolean;
@@ -226,8 +264,12 @@ function prepareSkills(skills: readonly LocalSkillsCatalogEntry[]): {
   let descriptionCapTruncated = false;
   const prepared = [...skills]
     .sort((left, right) => {
-      const priority = Number(isProtectedSkill(right.name)) - Number(isProtectedSkill(left.name));
-      return priority || left.name.localeCompare(right.name);
+      const priority = Number(isProtectedSkillEntry(right)) - Number(isProtectedSkillEntry(left));
+      return (
+        priority ||
+        left.name.localeCompare(right.name) ||
+        Number(right.builtin) - Number(left.builtin)
+      );
     })
     .map((skill): PreparedSkill => {
       const description = skillCatalogDescription(skill);
@@ -236,8 +278,10 @@ function prepareSkills(skills: readonly LocalSkillsCatalogEntry[]): {
       }
       return {
         name: skill.name,
+        renderedName: escapeSkillCatalogName(skill.name),
         description,
-        protected: isProtectedSkill(skill.name),
+        renderedDescription: description ? escapeSkillCatalogText(description) : '',
+        protected: isProtectedSkillEntry(skill),
         builtinTier: isBuiltinTierSkill(skill),
       };
     });
@@ -293,19 +337,15 @@ function isNewSkill(firstSeenAtMs: number | undefined, nowMs: number | undefined
   );
 }
 
-function isProtectedSkill(name: string): boolean {
-  return PROTECTED_SKILL_NAMES.has(name);
-}
-
 function renderCatalog(
   skills: readonly PreparedSkill[],
   described: ReadonlySet<number>,
   notice?: string,
 ): string {
   const entries = skills.map((skill, index) =>
-    described.has(index) && skill.description
-      ? `- ${skill.name}: ${skill.description}`
-      : `- ${skill.name}`,
+    described.has(index) && skill.renderedDescription
+      ? `- ${skill.renderedName}: ${skill.renderedDescription}`
+      : `- ${skill.renderedName}`,
   );
   return `<available_skills>\n${[...(notice ? [notice] : []), ...entries].join('\n')}\n</available_skills>`;
 }

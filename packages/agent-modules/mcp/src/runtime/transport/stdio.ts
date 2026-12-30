@@ -14,22 +14,28 @@
  *     hook would silently no-op. We also attach an error handler to the raw
  *     child stderr pipe because Node does not forward source stream errors
  *     through `.pipe()`.
- *   * `env` constructed as `{ ...process.env, ...config.env, ...injected.env }`
- *     (names compared case-insensitively on Windows, see `buildProcessEnv`)
- *     — injected env wins so host-provided identity or policy data can
- *     override any stale value baked into config or leaking from the parent
- *     process env.
+ *   * `env` starts from either a sanitized copy of `process.env` (`envPolicy: 'inherit'`)
+ *     or a strict OS/runtime allowlist (`envPolicy: 'minimal'`, enforced for repository
+ *     `.mcp.json` servers), then overlays `config.env` and `injected.env`
+ *     (case-insensitively on Windows; see `buildProcessEnv`).
  *   * `maxBufferSize: MCP_STDIO_MAX_MESSAGE_BYTES` — the SDK default (10 MiB)
  *     closes the connection when one JSON-RPC message is larger, which a single
  *     full-resolution image result easily exceeds. Oversized images are
  *     re-encoded later, before they reach a model request.
  */
 import { homedir } from 'node:os';
+import {
+  SHARED_HOST_CREDENTIAL_SCRUB_KEYS,
+  expandWithGitHubActionInputAliases,
+  stripRuntimeBoundaryKeysFrom,
+} from '@mavis/shared/runtime-boundary-env';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { StdioTransportConfig } from '../types.js';
+import type { StdioEnvPolicy, StdioTransportConfig } from '../types.js';
 
-export const MCP_STDIO_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+import { MCP_MAX_MESSAGE_BYTES } from './message-limits.js';
+
+export const MCP_STDIO_MAX_MESSAGE_BYTES = MCP_MAX_MESSAGE_BYTES;
 
 export interface McpStdioTransportOptions {
   env?: Record<string, string>;
@@ -42,7 +48,7 @@ export function createStdioTransport(
   return new SafeStdioClientTransport({
     command: config.command,
     args: config.args,
-    env: buildProcessEnv(config.env, options?.env),
+    env: buildProcessEnv(config.env, options?.env, process.env, process.platform, config.envPolicy),
     cwd: config.cwd ?? homedir(),
     stderr: 'pipe',
     maxBufferSize: MCP_STDIO_MAX_MESSAGE_BYTES,
@@ -64,8 +70,72 @@ class SafeStdioClientTransport extends StdioClientTransport {
 }
 
 /**
- * Environment of a stdio MCP child: `base` (the Host process env), then the server's config env,
- * then the injected env; later layers win. Windows names are case-insensitive, so there a layer's
+ * Host-level LLM, cloud, telemetry, and CI credentials that may exist in the
+ * parent process / user login shell for the host's own use, but must not leak
+ * implicitly to arbitrary stdio MCP children unless explicitly configured on
+ * the MCP server (`configEnv`) or injected by the host (`injectedEnv`).
+ */
+const HOST_CREDENTIAL_PATTERN_RE =
+  /(?:^|_)(?:API_?KEY|API_?TOKEN|AUTH_TOKEN|OAUTH_TOKEN|ACCESS_TOKEN|ACCESS_KEY(?:_ID)?|SECRET_ACCESS_KEY|SESSION_TOKEN|CLIENT_SECRET|PRIVATE_?KEY|CUSTOM_HEADERS)S?(?:_|$)/i;
+
+const HOST_CREDENTIAL_SCRUB_NAMES = new Set<string>(
+  expandWithGitHubActionInputAliases(SHARED_HOST_CREDENTIAL_SCRUB_KEYS).map((key) =>
+    key.toUpperCase(),
+  ),
+);
+
+/**
+ * Minimal host environment allowlist for repository-defined `.mcp.json` stdio processes:
+ * only basic OS/process lookup, locale, terminal, temp directory, XDG directories,
+ * TLS/CA certificates, and proxy variables may be inherited implicitly from the host.
+ * Any business or service variable must be declared in `.mcp.json` `env` and approved.
+ */
+const MINIMAL_HOST_ENV_EXACT_NAMES = new Set<string>([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'TERM',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'PATHEXT',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+]);
+
+const MINIMAL_HOST_ENV_PREFIX_RE = /^(?:LC_|XDG_|SSL_CERT_)[A-Z0-9_]+$/iu;
+
+function isAllowedMinimalHostEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return MINIMAL_HOST_ENV_EXACT_NAMES.has(upper) || MINIMAL_HOST_ENV_PREFIX_RE.test(upper);
+}
+
+function stripHostCredentialKeys(env: Record<string, string>): void {
+  for (const key of Object.keys(env)) {
+    if (
+      HOST_CREDENTIAL_PATTERN_RE.test(key) ||
+      HOST_CREDENTIAL_SCRUB_NAMES.has(key.toUpperCase())
+    ) {
+      delete env[key];
+    }
+  }
+}
+
+/**
+ * Environment of a stdio MCP child: sanitized `base` (either inherited host env with
+ * runtime-boundary keys and host-only credentials stripped, or the minimal OS/proxy/CA
+ * allowlist when `envPolicy === 'minimal'`), then the server's config env, then the
+ * injected env; later layers win. Windows names are case-insensitive, so there a layer's
  * `PATH` replaces the Host's `Path` instead of sitting next to it.
  */
 export function buildProcessEnv(
@@ -73,11 +143,16 @@ export function buildProcessEnv(
   injectedEnv?: Readonly<Record<string, string>>,
   base: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  envPolicy: StdioEnvPolicy = 'inherit',
 ): Record<string, string> {
   let env: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
-    if (typeof value === 'string') env[key] = value;
+    if (typeof value !== 'string') continue;
+    if (envPolicy === 'minimal' && !isAllowedMinimalHostEnvKey(key)) continue;
+    env[key] = value;
   }
+  stripRuntimeBoundaryKeysFrom(env, 'agent-runtime');
+  stripHostCredentialKeys(env);
   for (const layer of [configEnv, injectedEnv]) {
     if (layer) env = overlayEnv(env, layer, platform);
   }

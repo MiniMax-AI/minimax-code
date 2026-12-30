@@ -17,10 +17,10 @@ export interface BunnyConfig {
    */
   memory?: { enabled?: boolean };
   /**
-   * Local-only switch for Bunny's read-only helper sub-agents, on unless set to `false` in
-   * config.yaml: gives Bunny's main conversation the read-only explore / verifier sub-agents
-   * (foreground `task`) and the prompt paragraphs that steer it to them. Settings never write it;
-   * a Bench profile sets it directly.
+   * Local-only switch for Bunny's read-only verification helper sub-agent, on unless set to `false`
+   * in config.yaml: gives Bunny's main conversation the read-only verifier sub-agent (foreground
+   * `task`) and the prompt paragraphs that steer verification to it. Settings never write it; a
+   * Bench profile sets it directly.
    */
   helperAgents?: boolean;
   /**
@@ -38,6 +38,11 @@ export interface BunnyConfig {
    * distinct from an explicit boolean so {@link isBunnyVerdictGateEnabledInConfig} owns the default.
    */
   verdictGate?: boolean;
+  /** 关闭后保留已有外部任务的历史和删除能力。 */
+  externalHarness?: boolean;
+  /** 只由 Runtime 从 Apollo 填入，不接受 config.yaml 覆盖。 */
+  readonly externalAssistantIds?: readonly string[];
+  readonly recommendedExternalAssistantIds?: readonly string[];
   /**
    * `bunny.reviewChecks`: the `<review-checks>` block on task reports (review tier and typed
    * completion checks' results, as hints only). On unless config.yaml sets it to false.
@@ -66,6 +71,9 @@ export function parseBunnyConfig(raw: Record<string, unknown>): BunnyConfig {
       : {}),
     ...(typeof record.helperAgents === 'boolean' ? { helperAgents: record.helperAgents } : {}),
     ...(typeof record.verdictGate === 'boolean' ? { verdictGate: record.verdictGate } : {}),
+    ...(typeof record.externalHarness === 'boolean'
+      ? { externalHarness: record.externalHarness }
+      : {}),
     ...(typeof record.reviewChecks === 'boolean' ? { reviewChecks: record.reviewChecks } : {}),
   };
 }

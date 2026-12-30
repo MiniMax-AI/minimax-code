@@ -53,12 +53,17 @@ export interface MatrixMediaClient {
 }
 
 /**
- * Which credential a Matrix client lacks: the managed MiniMax login, or the
- * MATRIX_TOKEN a custom MATRIX_BASE_URL requires.
+ * Why a Matrix client has no usable credential: the managed MiniMax login is
+ * missing, the MATRIX_TOKEN a custom MATRIX_BASE_URL requires is missing, or the
+ * account is on hold and the platform refuses the request before it is sent.
  */
-export type MatrixAuthRequiredReason = 'managed_login' | 'matrix_token';
+export type MatrixAuthRequiredReason = 'managed_login' | 'matrix_token' | 'account_on_hold';
 
-const MATRIX_AUTH_REQUIRED_REASONS: readonly string[] = ['managed_login', 'matrix_token'];
+const MATRIX_AUTH_REQUIRED_REASONS: readonly string[] = [
+  'managed_login',
+  'matrix_token',
+  'account_on_hold',
+];
 
 /**
  * Which Matrix backend answered: the managed MiniMax gateway, whose credential

@@ -35,7 +35,9 @@ import type {
   PluginMcpRuleSubject,
 } from '../assembly/turn-capability-lifecycle.js';
 import type { PluginHookEventInput } from '@mavis/plugin-hooks';
+import type { TurnSafetyWithdrawal } from './gateway/safety-withdrawal.js';
 import { CHANNEL_STEER_PRODUCER_ID } from '@mavis/shared';
+import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { QUESTIONNAIRE_ANSWER_STEERING_PRODUCER } from '@mavis/shared/questionnaire';
 
 type BeforeToolCallContext = Parameters<PiBeforeToolCallHook>[0];
@@ -113,6 +115,7 @@ export type AgentHostTurnOutcome =
       /** Durable product wait; settlement must not wake ordinary Queue work. */
       readonly waitingForUser?: true;
       readonly historyReconcile?: HistoryReconcileIntent;
+      readonly safetyWithdrawal?: TurnSafetyWithdrawal;
       readonly committedFacts?: AgentHostCommittedFacts;
     }
   | {
@@ -234,7 +237,6 @@ export function isPreemptingUserSteering(message: {
   );
 }
 
-
 /**
  * Machine producers whose steering carries input the user already gave and
  * was already acknowledged for: an AskUser v2 answer, and an IM follow-up
@@ -255,6 +257,31 @@ const TEARDOWN_DURABLE_MACHINE_PRODUCERS: ReadonlySet<string> = new Set([
  * would ever send it again: teardown has to keep it like any acknowledged input.
  */
 const SESSION_SEND_STEERING_PRODUCER_PREFIX = 'session-send:';
+
+export function isPreemptingAssignmentSteering(
+  item: AgentHostSteeringMessage,
+  assignerId: string,
+): boolean {
+  if (
+    item.provenance.source !== 'communication' ||
+    item.producerId !== `${SESSION_SEND_STEERING_PRODUCER_PREFIX}${assignerId}`
+  ) {
+    return false;
+  }
+  const origin = item.provenance.sourceContext?.['origin'];
+  if (!isRecord(origin)) return false;
+  const assignment = origin['assignment'];
+  return (
+    isRecord(assignment) &&
+    assignment['via'] === 'send' &&
+    assignment['assignerAgentName'] === BUNNY_AGENT_NAME &&
+    assignment['assignerSessionId'] === assignerId
+  );
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function isTeardownDurableMachineProducer(producerId: string): boolean {
   return (
@@ -333,8 +360,8 @@ export interface AgentHostScopedTurnControl {
   readonly drainSteering: () => MaybePromise<readonly AgentHostSteeringMessage[]>;
   /** Snapshot before draining; aborts when new ordinary steering is admitted. */
   readonly steeringSignal?: () => AbortSignal | undefined;
-  /** Whether a person has queued input that can interrupt the current model request. */
-  readonly hasPreemptingUserSteering?: () => boolean;
+  /** Read synchronously on a steering wake, before claiming any pending messages. */
+  readonly peekLatestSteering?: () => AgentHostSteeringMessage | undefined;
   /** Whether undrained ordinary steering holds a user producer's message. */
   readonly hasPendingUserSteering?: () => boolean;
   /** Releases an ordinary claim only after required consumption projection succeeds. */
@@ -366,8 +393,12 @@ export interface LocalTurnExecutionInput<
   readonly lease: AcceptedTurnLease;
   readonly request: AgentHostExecutionRequest;
   readonly session: SessionContext;
+  /** True when a Task child Turn starts while its parent Session is in Plan Mode. */
+  readonly planReadOnlyChild?: true;
   readonly agent: TAgent;
   readonly preparation: CredentialedTurnPreparation;
+  /** Recheck the session choice only when desktop input would join this running Turn. */
+  readonly steeringModelChanged?: (selection: AgentHostUserInput['model']) => Promise<boolean>;
   /** Preparation marks so far (acceptance, host start, assembly); the executor adds its own. */
   readonly turnTiming?: PiTurnTiming;
   readonly assemblyContext: TurnAssemblyCtx;
@@ -441,7 +472,10 @@ export interface LocalTurnExecutionInput<
    * Resolves the authoritative Host outcome from the terminal state owned by
    * TurnCommitPipeline. The executor must not keep a second terminal buffer.
    */
-  readonly resolveTerminalOutcome: (reconcile?: HistoryReconcileIntent) => AgentHostTurnOutcome;
+  readonly resolveTerminalOutcome: (
+    reconcile?: HistoryReconcileIntent,
+    safetyWithdrawal?: TurnSafetyWithdrawal,
+  ) => AgentHostTurnOutcome;
   /**
    * True once a yield stopped the run at waiting tool calls: the kernel writes
    * no aborted output or terminal of its own, the `resume-tool-calls`
@@ -481,6 +515,7 @@ export interface LocalTurnExecutionInput<
 export interface LocalTurnToolPolicyGuard {
   beforeToolCall(input: {
     readonly plan?: TurnAssemblyCtx['plan'];
+    readonly planReadOnlyChild?: boolean;
     /** Exact visible user-authored query; empty for autonomous and hidden turns. */
     readonly genuineUserQueryText: string;
     readonly turn: { readonly sessionId: string; readonly turnId: string };

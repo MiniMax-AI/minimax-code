@@ -13,7 +13,7 @@ export function resolveHostedCuModeActive(
   disableComputerUse: boolean,
 ): boolean {
   return (
-    !disableComputerUse && isCuModeActive(config.beta?.cuMode, isCuEnabled())
+    !disableComputerUse && isCuModeActive((config.beta as Record<string, unknown> | undefined)?.cuMode as any, isCuEnabled())
   );
 }
 

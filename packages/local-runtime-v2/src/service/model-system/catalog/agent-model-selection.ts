@@ -570,9 +570,7 @@ function resolveSelectionContext(input: {
   const inheritedSource = modelSource.inheritSameModelSource
     ? findSameModelFallbackSource(input.config, sources.slice(modelIndex + 1), model)
     : undefined;
-  const contributors = inheritedSource
-    ? [...baseContributors, inheritedSource]
-    : baseContributors;
+  const contributors = inheritedSource ? [...baseContributors, inheritedSource] : baseContributors;
   assertRequiredCatalogModel(modelSource, modelConfig, model);
   return { sources, modelIndex, modelSource, model, modelConfig, contributors, inheritedSource };
 }
@@ -649,7 +647,7 @@ function assertExplicitEffort(
 }
 
 /** 模型可以选的思考强度，和强度解析接受的值保持一致；没有可选值时返回 undefined。 */
-function selectableEfforts(
+export function selectableEfforts(
   config: LocalConversationRuntimeConfig,
   model: { readonly providerId: string; readonly modelId: string },
   modelConfig: LocalModelConfig | undefined,

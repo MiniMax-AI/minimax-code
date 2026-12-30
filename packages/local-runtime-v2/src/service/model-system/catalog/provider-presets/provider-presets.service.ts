@@ -61,6 +61,7 @@ export interface ProviderPresetCatalogOptions extends ProviderPresetRepositoryOp
   readonly previewSecret?: string;
   readonly lane?: string;
   readonly now?: () => number;
+  readonly remoteRefreshEnabled?: () => boolean;
 }
 
 interface ModelsDevCatalogSnapshot {
@@ -89,6 +90,7 @@ export class ProviderPresetCatalog {
 
   private startRefresh(): void {
     if (isBackgroundNetworkDisabled()) return;
+    if (isBackgroundNetworkDisabled() || this.options.remoteRefreshEnabled?.() === false) return;
     if (refreshInFlight.has(this.refreshKey)) return;
     refreshAttemptedAt.set(this.refreshKey, (this.options.now ?? Date.now)());
     refreshInFlight.set(
@@ -134,13 +136,15 @@ export class ProviderPresetCatalog {
     const latest = await latestCatalogSnapshot(this.options);
     if (!latest) throw new Error('No valid models.dev catalog snapshot is available');
     const pinnedProviderIds =
-      (await resolvePinnedProviderIds({
-        fetchImpl: this.options.commonConfigFetch,
-        originGetter: this.options.commonConfigOriginGetter,
-        timeoutMs: this.options.commonConfigTimeoutMs,
-        previewSecret: this.options.previewSecret,
-        lane: this.options.lane,
-      })) ?? REGION_PINNED_PROVIDER_IDS[(this.options.regionGetter ?? getRuntimeRegion)()];
+      (isBackgroundNetworkDisabled() || this.options.remoteRefreshEnabled?.() === false
+        ? undefined
+        : await resolvePinnedProviderIds({
+            fetchImpl: this.options.commonConfigFetch,
+            originGetter: this.options.commonConfigOriginGetter,
+            timeoutMs: this.options.commonConfigTimeoutMs,
+            previewSecret: this.options.previewSecret,
+            lane: this.options.lane,
+          })) ?? REGION_PINNED_PROVIDER_IDS[(this.options.regionGetter ?? getRuntimeRegion)()];
     return orderProviderPresets(latest.presets, pinnedProviderIds);
   }
 }

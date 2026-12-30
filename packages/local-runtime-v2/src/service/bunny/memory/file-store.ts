@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { GLOBAL_SCOPE_KEY, MemoryScopeMutationCoordinator } from '../../memory-system/index.js';
-import { MEMORY_STATE_BROKEN } from '../../coordinator-text/index.js';
+import { resolveMemoryStateBroken } from '../../coordinator-text/index.js';
 import type { MemoryEntry, MemoryFiles, RememberInput } from './contracts.js';
 import {
   ARCHIVE_DISK_NAME,
@@ -206,7 +206,7 @@ export class BunnyMemoryFileStore {
     try {
       return parseState(text);
     } catch (error) {
-      throw new BunnyMemoryStateError(MEMORY_STATE_BROKEN, error);
+      throw new BunnyMemoryStateError(resolveMemoryStateBroken(), error);
     }
   }
   /**

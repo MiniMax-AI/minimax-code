@@ -1,3 +1,4 @@
+import { observeMetric } from '../../infra/logging/metrics.js';
 import type { PluginServiceMetrics } from './contracts.js';
 import type { PluginSnapshot } from './plugin/runtime/snapshot-builder.js';
 
@@ -52,9 +53,12 @@ export class PluginSystemMetrics {
     this.client?.latency('plugin_publication_wait_duration_ms', Date.now() - queuedAt, { status });
   }
 
+  /** One observation per component of every published snapshot. */
   snapshot(snapshot: PluginSnapshot): void {
+    const client = this.client;
+    if (!client) return;
     const appProviders = new Set(snapshot.enabledPlugins.flatMap((plugin) => plugin.appProviders));
-    const counts: Record<string, number> = {
+    const counts = {
       official_plugin: snapshot.officialPackages.length,
       local_plugin: snapshot.localPlugins.length,
       enabled_plugin: snapshot.enabledPlugins.length,
@@ -65,9 +69,11 @@ export class PluginSystemMetrics {
         (binding) => binding.kind === 'mcp',
       ).length,
       diagnostic: snapshot.diagnostics.length,
-    };
-    for (const [component, count] of Object.entries(counts)) {
-      this.client?.gauge('plugin_snapshot_component_count', count, { component });
+    } as const;
+    // The port's latency() is the client's histogram().
+    const sink = { histogram: client.latency.bind(client) };
+    for (const component of Object.keys(counts) as Array<keyof typeof counts>) {
+      observeMetric(sink, 'plugin_snapshot_component_items', counts[component], { component });
     }
   }
 }

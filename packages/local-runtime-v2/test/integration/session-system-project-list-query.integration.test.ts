@@ -183,10 +183,11 @@ describe('Project list and sidebar SQL aggregation plans', () => {
     );
     expect(existenceProbe).toBeDefined();
     expect(existenceProbe?.sql).toContain(
-      'in (select "local_runtime_sessions"."project_id" from "local_runtime_sessions"',
+      'exists (select 1 from "local_runtime_sessions"',
     );
-    expect(existenceProbe?.sql).toContain('"local_runtime_sessions"."project_id" = ?');
+    expect(existenceProbe?.sql).toContain('"local_runtime_projects"."project_id" = ?');
     expect(existenceProbe?.sql.toLowerCase()).toContain('limit ?');
+    assertNoUnindexedCorrelatedSessionScan(existenceProbe!);
   });
 });
 

@@ -12,9 +12,11 @@
  */
 
 import type { ReminderPolicyEntry, ReminderProviderFn, SystemReminderInput } from './types.js';
-import { boundMap } from './evolution.js';
+import { boundMap } from './bound-map.js';
 import {
   buildAgentContextBlock,
+  buildDynamicAgentContextBlock,
+  buildStaticAgentContextBlock,
   buildSlimAgentContextBlock,
   buildPeersUpdateBlock,
   buildCliSunsetMemoryNoticeBlock,
@@ -24,7 +26,6 @@ import {
   buildPersonaMissingBlock,
   buildBootstrapBlock,
   buildTeamMemoryBlock,
-  buildEvolutionReminderBlock,
   buildRelevantMemoryBlock,
   buildUserMemoryUpdateBlock,
   buildAgentMemoryUpdateBlock,
@@ -35,16 +36,12 @@ import {
   buildInboundMetaBlock,
   buildActivePlanReminderBlock,
   buildSkillEvolutionChannelsBlock,
-  buildAsyncAuditBlock,
   buildMediaOutputReminderBlock,
-  buildTaskCompletionReminderBlock,
   buildBoardNudgeBlock,
   buildWorktreeReminderBlock,
-  buildSecretEnvBlock,
 } from './blocks.js';
 import { SystemReminderRegistry } from './registry.js';
 import type { NudgeRegistry, DateFormatter } from './dependencies.js';
-import { shouldInjectTodoCompletionReminder } from './todo-state.js';
 
 // ─── Threshold Constants ─────────────────────────────────────────────────────
 
@@ -110,7 +107,7 @@ export function effectiveInterval(
 ): number {
   const src = override && override.length > 0 ? override : defaultIntervals;
   // src.length > 0 guaranteed: override branch checked; defaultIntervals branch
-  // is statically non-empty at every call site (ASYNC_AUDIT_DEFAULTS / etc).
+  // is statically non-empty at every call site (MEMORY_SKILL_REMINDER_DEFAULTS / etc).
   // tsconfig has noUncheckedIndexedAccess so widen via nullish-coalesce + last-elem fallback.
   const idx = Math.min(level, src.length - 1);
   const raw = src[idx] ?? src[src.length - 1] ?? 0;
@@ -190,6 +187,9 @@ function isColdStartAudience(input: SystemReminderInput): boolean {
 /** Inject <agent-context> block with session/agent metadata. */
 export const agentContextProvider: ReminderProviderFn = (input) => {
   if (!input.env) return undefined;
+  if (input.splitStatic) {
+    return buildDynamicAgentContextBlock(input.env);
+  }
   if (input.turnCount !== undefined && input.turnCount > 1) {
     return buildSlimAgentContextBlock(input.env);
   }
@@ -410,26 +410,6 @@ export const pendingSessionRemindersProvider: ReminderProviderFn = (input) => {
     .join('\n\n');
 };
 
-/** Remind agents to reconcile active TodoWrite items before final delivery. */
-export const taskCompletionReminderProvider: ReminderProviderFn = (input) => {
-  const sessionId = input.env?.sessionId;
-  const turn = input.turnCount ?? 0;
-  if (!input.activeTodoState) return undefined;
-  if (!sessionId || turn < 1) return undefined;
-
-  const policy = findReminderPolicy(input, 'taskCompletionReminderProvider');
-  const intervalTurns = effectiveMs(policy?.thresholds?.todo_reminder_interval_turns, 5);
-  const summary = shouldInjectTodoCompletionReminder(sessionId, turn, intervalTurns);
-  if (!summary) return undefined;
-  return buildTaskCompletionReminderBlock(summary);
-};
-
-/** Inject evolution reminder (memory-write reminder only). */
-export const evolutionReminderProvider: ReminderProviderFn = (input) => {
-  if (!input.evolutionReminder?.trim()) return undefined;
-  return buildEvolutionReminderBlock(input.evolutionReminder.trim());
-};
-
 /**
  * Inject <bootstrap_check> for cold-start audiences in uninitialized workspaces.
  * Cool-down: 6h default per (session, kind); Apollo `thresholds.cooldown_ms` overrides.
@@ -549,215 +529,35 @@ export const skillSignalReportingProvider = skillEvolutionChannelsProvider;
 // teamModeProvider — removed: team-mode hint is now injected directly into system_prompt
 // via transformSystemPrompt() in the legacy local-runtime plugin for better reliability.
 
-// ─── Async Audit Provider ────────────────────────────────────────────────────
-//
-// Periodically reminds agents to check for unmonitored async operations.
-//
-// Schedule: inject on turn 1, then every N turns with exponential backoff:
-//   5 → 10 → 20 → 20 → 20... (cap at 20)
-//
-// Reset triggers:
-//   - Compaction: turnCount drops below lastInjectedAt → reset + inject
-//   - New session (no state yet) → inject on first turn
-//
-// State is in-process memory, keyed by sessionId. Non-persistent intentionally.
-
-interface AsyncAuditState {
-  lastInjectedAt: number;
-  backoffLevel: number;
-}
-
-const asyncAuditState = new Map<string, AsyncAuditState>();
-
-/** Default backoff schedule: 5, 10, 20 (cap). Apollo `intervals` overrides this. */
-const ASYNC_AUDIT_DEFAULTS = [5, 10, 20] as const;
-
-export function _resetAsyncAuditStateForTests(): void {
-  asyncAuditState.clear();
-}
-
-/**
- * Inject <async-audit> reminder on a turn-based schedule with exponential backoff.
- *
- * - Always fires on turn 1 (session start)
- * - Then every 5 → 10 → 20 → 20... turns (default; Apollo `intervals` overrides)
- * - Resets when turnCount drops (compaction detected)
- * - Silent when the current host or Agent disables Cron.
- */
-export const asyncAuditProvider: ReminderProviderFn = (input) => {
-  if (input.mavisEnabled === false) return undefined;
-  if (input.cronEnabled === false) return undefined;
-  const turn = input.turnCount ?? 0;
-  if (turn < 1) return undefined;
-
-  const sessionId = input.env?.sessionId ?? 'unknown';
-  const state = asyncAuditState.get(sessionId);
-  const policy = findReminderPolicy(input, 'asyncAuditProvider');
-  const overrideIntervals = policy?.frequency?.intervals;
-
-  if (turn <= 1 || !state) {
-    asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildAsyncAuditBlock();
-  }
-
-  // Compaction detected: turnCount dropped below last injection point → reset
-  if (turn < state.lastInjectedAt) {
-    asyncAuditState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildAsyncAuditBlock();
-  }
-
-  const interval = effectiveInterval(state.backoffLevel, overrideIntervals, ASYNC_AUDIT_DEFAULTS);
-  if (turn - state.lastInjectedAt >= interval) {
-    asyncAuditState.set(sessionId, {
-      lastInjectedAt: turn,
-      backoffLevel: state.backoffLevel + 1,
-    });
-    return buildAsyncAuditBlock();
-  }
-
-  return undefined;
-};
-
 // ─── Media Output Reminder Provider ──────────────────────────────────────────
 //
-// Periodically reminds agents to deliver files using the current surface's
-// system-prompt protocol and verify their current state.
-//
-// Schedule: inject on turn 1, then every N turns with exponential backoff:
-//   10 → 20 → 40 → 40 → 40... (cap at 40)
+// Reminds agents to deliver files using the current surface's system-prompt
+// protocol and verify their current state.
 //
 // Audience: orchestrator or manually-created agents only — workers don't
 // send deliverables directly to the user.
 
-interface MediaOutputState {
-  lastInjectedAt: number;
-  backoffLevel: number;
-}
-
-const mediaOutputState = new Map<string, MediaOutputState>();
-
-/** Default backoff schedule: 10, 20, 40 (cap). Apollo `intervals` overrides this. */
-const MEDIA_OUTPUT_DEFAULTS = [10, 20, 40] as const;
-
-export function _resetMediaOutputStateForTests(): void {
-  mediaOutputState.clear();
-}
-
 /**
- * Inject <media-output-reminder> on a turn-based schedule with exponential backoff.
+ * Inject <media-output-reminder> on turn 1, for a caller with no static first
+ * message.
  *
- * - Always fires on turn 1 (session start)
- * - Then every 10 → 20 → 40 → 40... turns (default; Apollo `intervals` overrides)
- * - Resets when turnCount drops (compaction detected)
- * - Only for orchestrators or manually-created agents
+ * `splitStatic` callers carry the block in the window's static first user
+ * message (`buildStaticReminderBlocks`), which states it again in every new
+ * window after a compaction, so a dynamic block there would only repeat it. The
+ * registration stays for the allowlist / development-override gate and as the
+ * first-Turn fallback for a caller that has no static first message at all.
  */
 export const mediaOutputReminderProvider: ReminderProviderFn = (input) => {
-  const turn = input.turnCount ?? 0;
-  if (turn < 1) return undefined;
+  // The window's static first user message already carries the block.
+  if (input.splitStatic === true) return undefined;
+  if (input.turnCount !== 1) return undefined;
 
   // Only for orchestrator or manual agents — workers don't send deliverables to users
   if (input.env?.agentRole !== 'orchestrator' && input.creationSource !== 'manual') {
     return undefined;
   }
 
-  const sessionId = input.env?.sessionId ?? 'unknown';
-  const state = mediaOutputState.get(sessionId);
-  const policy = findReminderPolicy(input, 'mediaOutputReminderProvider');
-  const overrideIntervals = policy?.frequency?.intervals;
-
-  if (turn <= 1 || !state) {
-    mediaOutputState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildMediaOutputReminderBlock({ scene: input.env?.scene });
-  }
-
-  // Compaction detected: turnCount dropped below last injection point → reset
-  if (turn < state.lastInjectedAt) {
-    mediaOutputState.set(sessionId, { lastInjectedAt: turn, backoffLevel: 0 });
-    return buildMediaOutputReminderBlock({ scene: input.env?.scene });
-  }
-
-  const interval = effectiveInterval(state.backoffLevel, overrideIntervals, MEDIA_OUTPUT_DEFAULTS);
-  if (turn - state.lastInjectedAt >= interval) {
-    mediaOutputState.set(sessionId, {
-      lastInjectedAt: turn,
-      backoffLevel: state.backoffLevel + 1,
-    });
-    return buildMediaOutputReminderBlock({ scene: input.env?.scene });
-  }
-
-  return undefined;
-};
-
-// ─── Secret Env Reminder Provider ────────────────────────────────────────────
-//
-// Tells the agent which encrypted secret env var names are available this
-// turn (e.g. `OPENAI_API_KEY`). The values themselves are never surfaced —
-// they're resolved at shell-command time by the cloud-runtime export prefix
-// and masked on outbound text by SecretMasker.
-//
-// Schedule: emit on turn 1 (cold start) and whenever the sorted name set
-// has changed since the last emission for this session. Steady-state turns
-// stay silent so we don't reprint the same list every turn.
-//
-// State: per-session djb2 hash of the sorted name list, kept in process
-// memory. Non-persistent — mirrors the rest of this module. Resets when a
-// session is removed (collector takes care of that for memoryDeltaTracker
-// etc.; this state map relies on the cooldown/hash table never growing
-// without bound because it's keyed by the same finite session set).
-//
-// Empty store → return undefined (no point reminding the agent about
-// nothing). Source data must be a NAME LIST ONLY — the caller MUST NOT pass
-// secret values into `SystemReminderInput.secretNames`.
-
-interface SecretEnvReminderState {
-  /** djb2 hash of the sorted name list at last injection. */
-  hash: number;
-}
-
-const secretEnvReminderState = new Map<string, SecretEnvReminderState>();
-
-/** djb2 hash — same primitive the cloud-runtime peer-change detector uses. */
-function djb2Hash(str: string): number {
-  let hash = 5381;
-  for (let i = 0; i < str.length; i++) {
-    hash = ((hash << 5) + hash + str.charCodeAt(i)) | 0;
-  }
-  return hash >>> 0;
-}
-
-export function _resetSecretEnvReminderStateForTests(): void {
-  secretEnvReminderState.clear();
-}
-
-/**
- * Inject <secret-env> on turn 1 and whenever the secret name set changes
- * mid-session. Stays silent when:
- *   - `secretNames` is undefined (daemon / legacy path with no SecretStore wiring)
- *   - `secretNames` is empty (cloud store wired but no secrets configured)
- *   - The sorted name set is identical to the last emission for this session
- *     AND we're not on turn 1
- *
- * Names are sorted before hashing AND before rendering — same sort order
- * keeps the block visually stable across turns and the hash deterministic
- * regardless of the input order the host happens to supply.
- */
-export const secretEnvReminderProvider: ReminderProviderFn = (input) => {
-  if (input.secretNames === undefined) return undefined;
-  if (input.secretNames.length === 0) return undefined;
-
-  const sessionId = input.env?.sessionId ?? 'unknown';
-  const sorted = [...input.secretNames].sort();
-  const hash = djb2Hash(sorted.join('|'));
-  const state = secretEnvReminderState.get(sessionId);
-  const turn = input.turnCount ?? 0;
-  const firstTurn = turn <= 1 || !state;
-  const namesChanged = !!state && state.hash !== hash;
-
-  if (!firstTurn && !namesChanged) return undefined;
-
-  secretEnvReminderState.set(sessionId, { hash });
-  boundMap(secretEnvReminderState);
-  return buildSecretEnvBlock(sorted);
+  return buildMediaOutputReminderBlock({ scene: input.env?.scene });
 };
 
 // ─── Board Nudge Provider (closure-based) ────────────────────────────────────
@@ -802,6 +602,27 @@ export function createBoardNudgeProvider(nudgeRegistry: NudgeRegistry): Reminder
  * @param formatLocalDateTime host-injected local-date formatter (the host owns
  *   the timezone) used by the branch-finish-alert provider.
  */
+/**
+ * Build cross-session static reminder blocks for the window's first user message,
+ * respecting the exact filtered provider set (`activeProviderNames`) of this Turn.
+ */
+export function buildStaticReminderBlocks(
+  input: SystemReminderInput,
+  activeProviderNames: ReadonlySet<string>,
+): string[] {
+  const blocks: string[] = [];
+  if (activeProviderNames.has('agentContextProvider') && input.env) {
+    blocks.push(buildStaticAgentContextBlock(input.env, { teamModeOff: input.teamModeOff }));
+  }
+  if (
+    activeProviderNames.has('mediaOutputReminderProvider') &&
+    (input.env?.agentRole === 'orchestrator' || input.creationSource === 'manual')
+  ) {
+    blocks.push(buildMediaOutputReminderBlock({ scene: input.env?.scene }));
+  }
+  return blocks;
+}
+
 export function createDefaultRegistry(formatLocalDateTime: DateFormatter): SystemReminderRegistry {
   return (
     new SystemReminderRegistry()
@@ -815,8 +636,6 @@ export function createDefaultRegistry(formatLocalDateTime: DateFormatter): Syste
       .append('personaMissingProvider', personaMissingProvider)
       .append('branchNotificationProvider', createBranchNotificationProvider(formatLocalDateTime))
       .appendCritical('pendingSessionRemindersProvider', pendingSessionRemindersProvider)
-      .appendCritical('taskCompletionReminderProvider', taskCompletionReminderProvider)
-      .append('evolutionReminderProvider', evolutionReminderProvider)
       .append('bootstrapProvider', bootstrapProvider)
       .append('worktreeReminderProvider', worktreeReminderProvider)
       .append('teamMemoryProvider', teamMemoryProvider)
@@ -830,7 +649,5 @@ export function createDefaultRegistry(formatLocalDateTime: DateFormatter): Syste
       .append('inboundMetaProvider', inboundMetaProvider)
       .append('skillEvolutionChannelsProvider', skillEvolutionChannelsProvider)
       .appendCritical('mediaOutputReminderProvider', mediaOutputReminderProvider)
-      .appendCritical('asyncAuditProvider', asyncAuditProvider)
-      .append('secretEnvReminderProvider', secretEnvReminderProvider)
   );
 }

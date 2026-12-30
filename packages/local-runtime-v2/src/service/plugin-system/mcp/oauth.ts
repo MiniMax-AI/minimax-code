@@ -13,7 +13,7 @@ import {
   type PluginMcpAuthPort,
   type PluginMcpAuthTarget,
 } from '../../mcp/index.js';
-import { settleInBackground } from '../../../infra/async/settle.js';
+import { settleInBackground } from '../plugin-system-helpers.js';
 import type { PluginMcpOAuthDescriptor } from '../plugin/package/types.js';
 import type { PluginSnapshotMcpServer } from '../plugin/runtime/snapshot-builder.js';
 import type { PluginMcpRuntimeAuth, PluginMcpServerCredential } from './runtime.js';

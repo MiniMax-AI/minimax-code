@@ -1,22 +1,26 @@
 /**
  * Where the review checks meet the report path: the `<review-checks>` block a completed round's
- * report carries. It only informs Bunny's review; nothing here refuses or holds a conclusion.
+ * report carries. External rounds with gaps remain open for a decision after the report.
  *
  * Off unless the host passes `reviewChecks` answering true, so a host that never opted in
  * reports exactly as before.
  */
 import { isHttpUrl } from '@mavis/shared/asset-markup';
-import type { SessionAssignment, SessionRecord } from '../../session-system/index.js';
-import type { AssignmentAsset, AssignmentOptions } from '../contracts.js';
 import {
-  deliverableReader,
-  deliverableSize,
-  type ReadDeliverable,
-  type SizeDeliverable,
-} from './done-checks.js';
+  isRemoteAssignment,
+  type SessionAssignment,
+  type SessionRecord,
+} from '../../session-system/index.js';
+import type { AssignmentAsset, AssignmentOptions } from '../contracts.js';
+import { deliverableReader, deliverableSize } from '../remote/task-files.js';
+import type { ReadDeliverable, SizeDeliverable } from './done-checks.js';
+import { externalReview } from './external-review.js';
 import { buildReviewPlan, renderReviewChecks, type ReviewPlan } from './review-plan.js';
 
-export type ReviewBlockOptions = Pick<AssignmentOptions, 'assets' | 'reviewChecks'> & {
+export type ReviewBlockOptions = Pick<
+  AssignmentOptions,
+  'assets' | 'reviewChecks' | 'externalHarness' | 'externalChanges'
+> & {
   /** Test seams: how delivered files are read and sized. Default: from the task's workspace. */
   readonly reader?: (workspaceDir: string) => ReadDeliverable;
   readonly size?: (workspaceDir: string) => SizeDeliverable;
@@ -26,7 +30,7 @@ export type ReviewBlockOptions = Pick<AssignmentOptions, 'assets' | 'reviewCheck
 async function reviewPlanFor(
   options: ReviewBlockOptions,
   task: Pick<SessionRecord, 'sessionId' | 'workspaceDir'>,
-  assignment: Pick<SessionAssignment, 'doneWhen'>,
+  assignment: Pick<SessionAssignment, 'doneWhen' | 'executorRuntimeId'>,
   turnId: string,
 ): Promise<ReviewPlan | undefined> {
   if (options.reviewChecks?.() !== true) return undefined;
@@ -52,16 +56,43 @@ async function reviewPlanFor(
 export interface ReportDeliveries {
   readonly assets: readonly AssignmentAsset[];
   readonly reviewChecks?: string;
+  /** 本轮仍需用户决断，不能因 Bunny 回报轮次结束就默认结案。 */
+  readonly needsDecision?: true;
 }
 
 /** What a report shows of a round's deliveries: its files, then the review checks' block. */
 export async function reportDeliveries(
   options: ReviewBlockOptions,
   task: Pick<SessionRecord, 'sessionId' | 'workspaceDir'>,
-  assignment: Pick<SessionAssignment, 'doneWhen'>,
-  round: { readonly turnId: string; readonly state: string; readonly initiator?: string },
+  assignment: Pick<SessionAssignment, 'doneWhen' | 'executorRuntimeId' | 'external' | 'completion'>,
+  round: {
+    readonly turnId: string;
+    readonly state: string;
+    readonly initiator?: string;
+    readonly reply?: string;
+    readonly withheld?: true;
+  },
 ): Promise<ReportDeliveries> {
   const assets = await options.assets(task.sessionId, round.turnId);
+  if (assignment.external) {
+    if (
+      assignment.completion ||
+      round.initiator === 'user' ||
+      isRemoteAssignment(assignment) ||
+      !options.reviewChecks?.()
+    )
+      return { assets };
+    return {
+      assets,
+      ...(await externalReview(options, {
+        task,
+        round,
+        criteria: assignment.doneWhen ?? [],
+        assets,
+        phase: assignment.external.phase,
+      })),
+    };
+  }
   return { assets, ...(await reviewChecksPart(options, task, assignment, round)) };
 }
 
@@ -73,10 +104,12 @@ export async function reportDeliveries(
 async function reviewChecksPart(
   options: ReviewBlockOptions,
   task: Pick<SessionRecord, 'sessionId' | 'workspaceDir'>,
-  assignment: Pick<SessionAssignment, 'doneWhen'>,
+  assignment: Pick<SessionAssignment, 'doneWhen' | 'executorRuntimeId'>,
   round: { readonly turnId: string; readonly state: string; readonly initiator?: string },
 ): Promise<{ reviewChecks?: string }> {
-  if (round.state !== 'completed' || round.initiator === 'user') return {};
+  // The machine checks use the local filesystem. The SSH report still lists its deliveries.
+  if (round.state !== 'completed' || round.initiator === 'user' || isRemoteAssignment(assignment))
+    return {};
   try {
     const plan = await reviewPlanFor(options, task, assignment, round.turnId);
     if (!plan || (!plan.files.length && !plan.checks.length)) return {};

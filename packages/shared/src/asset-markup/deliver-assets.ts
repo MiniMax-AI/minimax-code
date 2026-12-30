@@ -22,6 +22,10 @@ export interface DeliverAssetItem {
   status?: 'available' | 'deleted';
   artifactId?: string;
   driveNodeId?: string;
+  /** Share-scoped identity resolved by the public Session Share API. */
+  shareAssetId?: string;
+  /** Public share metadata, separate from the delivery label. */
+  shareFile?: { id: string; name?: string; mimeType?: string };
   /** Runtime-trusted identity for a deployed website. */
   nodeId?: string;
   /** Runtime-materialized local screenshot used by the PC delivery card. */
@@ -94,6 +98,7 @@ export interface ParseDeliverAssetsOptions {
 }
 
 export const COMMIT_ID_PREFIX = 'commit-id-';
+export const SHARE_ASSET_PREFIX = 'share-asset-';
 
 const SESSION_DELIVERABLE_CANVAS_REFERENCE_PREFIX = 'mavis-session-deliverable:';
 const CANVAS_DELIVERABLE_DIRECTORY = '.mavis/canvas-assets';
@@ -124,9 +129,7 @@ export function decodeSessionDeliverableCanvasReference(reference: string): stri
 /** Stable workspace-local identity used after a Session deliverable is imported. */
 function trimTrailingDotsAndSpaces(value: string): string {
   let end = value.length;
-  while (end > 0 && (value[end - 1] === '.' || value[end - 1] === ' ')) {
-    end -= 1;
-  }
+  while (end > 0 && (value[end - 1] === '.' || value[end - 1] === ' ')) end -= 1;
   return value.slice(0, end);
 }
 
@@ -147,9 +150,9 @@ export function getCanvasAssetRelativePath(assetId: string, fileName: string): s
       .replace(/[^A-Za-z0-9_-]/gu, '-')
       .slice(0, 256) || 'asset';
   const safeName =
-    trimTrailingDotsAndSpaces(
-      fileName.trim().replace(/[<>:"/\\|?*\u0000-\u001F]/gu, '-'),
-    ).slice(-120) || 'asset';
+    trimTrailingDotsAndSpaces(fileName.trim().replace(/[<>:"/\\|?*\u0000-\u001F]/gu, '-')).slice(
+      -120,
+    ) || 'asset';
   return `${CANVAS_DELIVERABLE_DIRECTORY}/${safeAssetId}-${safeName}`;
 }
 
@@ -171,9 +174,24 @@ export function stripCommitIdPrefix(id: string): string {
   return trimmed.startsWith(COMMIT_ID_PREFIX) ? trimmed.slice(COMMIT_ID_PREFIX.length) : trimmed;
 }
 
+export function isShareAssetTransportId(value?: string | null): boolean {
+  return value?.trim().startsWith(SHARE_ASSET_PREFIX) === true;
+}
+
+export function stripShareAssetPrefix(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.startsWith(SHARE_ASSET_PREFIX)
+    ? trimmed.slice(SHARE_ASSET_PREFIX.length)
+    : trimmed;
+}
+
 export function getCloudDriveNodeId(item: DeliverAssetItem): string | null {
+  if (item.shareAssetId || isShareAssetTransportId(item.path)) {
+    return null;
+  }
   const driveNodeId = item.driveNodeId?.trim();
   if (driveNodeId) {
+    if (isShareAssetTransportId(driveNodeId)) return null;
     return stripCommitIdPrefix(driveNodeId);
   }
   const websiteNodeId = item.nodeId?.trim();
@@ -254,8 +272,11 @@ function isPathLikeMediaSource(src: string): boolean {
   );
 }
 
-function isCloudDriveMediaSource(src: string, cloudDrivePathDetection: boolean): boolean {
+export function isCloudDriveMediaSource(src: string, cloudDrivePathDetection: boolean): boolean {
   const trimmed = src.trim();
+  if (isShareAssetTransportId(trimmed)) {
+    return false;
+  }
   if (isCommitIdTransportId(trimmed)) {
     return true;
   }
@@ -514,6 +535,8 @@ function parseMediaItem(
         attrs[key] = decodeAssetMarkupText(value);
       }
       index = closeQuote + 1;
+    } else {
+      index += 1;
     }
   }
 
@@ -523,12 +546,23 @@ function parseMediaItem(
     return null;
   }
 
+  const shareAssetId = isShareAssetTransportId(src) ? stripShareAssetPrefix(src) : undefined;
   const status = attrs['status']?.trim().toLowerCase();
   const deleted = status === 'deleted' || attrs['deleted']?.trim().toLowerCase() === 'true';
   const role = parseDeliverAssetRole(attrs['role']);
 
   return normalizeInlineDataImageItem({
     path: src,
+    ...(shareAssetId ? { shareAssetId } : {}),
+    ...(attrs['share_file_id']
+      ? {
+          shareFile: {
+            id: attrs['share_file_id'],
+            name: attrs['share_file_name'],
+            mimeType: attrs['share_mime_type'],
+          },
+        }
+      : {}),
     ...(status === 'deleted' ? { status: 'deleted' as const } : {}),
     ...(isCloudDriveMediaSource(src, cloudDrivePathDetection)
       ? { driveNodeId: stripCommitIdPrefix(src) }
@@ -672,7 +706,9 @@ export function parseDeliverAssetsContent(
 
   const filterNewItems = (items: DeliverAssetItem[]): DeliverAssetItem[] =>
     items.filter((item) => {
-      const key = item.artifactId?.trim() || item.path.trim();
+      const key = item.shareFile
+        ? SHARE_ASSET_PREFIX + item.shareFile.id
+        : item.artifactId?.trim() || item.path.trim();
       if (!key || seenAssetPaths.has(key)) {
         return false;
       }

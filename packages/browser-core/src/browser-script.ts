@@ -1,11 +1,10 @@
-import { buttonName, modifierBit } from './browser-action-helpers.js';
+import { buttonName } from './browser-action-helpers.js';
 import {
-  browserKeyDescriptor,
-  browserPhysicalKeyDescriptor,
-  browserPrintableKeyDescriptor,
-  browserShiftedKey,
-  type BrowserKeyDescriptor,
-} from './browser-keyboard.js';
+  BROWSER_INPUT_RELEASE_BUDGET_MS,
+  BrowserHeldInput,
+  deliverInputRelease,
+  limitedInputText,
+} from './browser-held-input.js';
 import {
   BrowserScriptOperationError,
   BROWSER_SCRIPT_MAX_LOG_ENTRIES,
@@ -18,7 +17,6 @@ import {
   asNumber,
   asString,
   delay,
-  inputCoordinate,
   isRecord,
   stringArray,
   type BrowserSessionState,
@@ -50,7 +48,6 @@ export function browserScriptActionDeadlineMs(input: Record<string, unknown>): n
   return browserScriptTimeoutMs(input) + BROWSER_SCRIPT_CLEANUP_BUDGET_MS;
 }
 
-const SHIFT_MODIFIER = 8;
 const MAX_SCRIPT_CALLS = 20_000;
 const MAX_SCREENSHOTS = 4;
 const MAX_FAILURE_SCREENSHOTS = 1;
@@ -58,7 +55,6 @@ const MAX_RETURN_BYTES = 16 * 1024;
 const MAX_EVALUATE_RESULT_BYTES = 256 * 1024;
 const MAX_EVALUATE_SOURCE_BYTES = 64 * 1024;
 const MAX_EVALUATE_RECORDS = 50;
-const MAX_HELD_KEYS = 16;
 /** Bridge operations behind the script's keyboard.* and mouse.* APIs. */
 const SCRIPT_INPUT_OPERATIONS: Readonly<Record<string, true>> = {
   key: true,
@@ -69,11 +65,9 @@ const SCRIPT_INPUT_OPERATIONS: Readonly<Record<string, true>> = {
   mouseUp: true,
   wheel: true,
 };
-const MAX_TYPE_CHARS = 2_000;
 const MAX_CONSOLE_ENTRIES = 100;
 const MAX_ERROR_STACK_LINES = 8;
 const EVALUATE_TIMEOUT_MS = 10_000;
-const RELEASE_BUDGET_MS = 2_000;
 /** Ends interception after a stalled call; with the stall wait and the input release it fits the cleanup budget. */
 const FORCED_FETCH_DISABLE_MS = 1_000;
 const MAX_ERROR_CHARS = 2_000;
@@ -200,11 +194,6 @@ export interface BrowserScriptRunOptions {
   readonly signal: AbortSignal;
   /** Page JavaScript sent a non-GET request, submitted a form or navigated on the page at `url`. */
   readonly recordPageScriptWrite: (url: string) => void;
-}
-
-interface HeldKey {
-  readonly descriptor: BrowserKeyDescriptor;
-  readonly modifier: number;
 }
 
 interface OpenedPageWindow {
@@ -425,18 +414,8 @@ class RunScriptPageWindows {
  * CDP session that pressed them.
  */
 export class BrowserScriptRun {
-  private readonly heldKeys = new Map<string, HeldKey>();
-  private readonly heldButtons = new Set<string>();
-  private modifiers = 0;
-  /**
-   * Pointer position this script has set. The real pointer position is not
-   * known at script start (single-step actions and earlier scripts move it),
-   * so positionless operations (mouse.down/up/wheel) require an explicit
-   * mouse.move or mouse.click first instead of silently acting at (0, 0).
-   */
-  private pointer: { x: number; y: number } | undefined;
-  private keyEvents = 0;
-  private mouseEvents = 0;
+  /** The keyboard and mouse of this script: what it holds, released when it ends. */
+  private readonly input: BrowserHeldInput;
   private inputApiCalls = 0;
   private readonly logs: { level: string; text: string }[] = [];
   private omittedLogs = 0;
@@ -471,6 +450,7 @@ export class BrowserScriptRun {
     private readonly session: BrowserSessionState,
     private readonly options: BrowserScriptRunOptions,
   ) {
+    this.input = new BrowserHeldInput(session, (method, params) => this.send(method, params));
     const forward = (): void => this.operations.abort();
     if (options.signal.aborted) forward();
     else options.signal.addEventListener('abort', forward, { once: true });
@@ -650,34 +630,42 @@ export class BrowserScriptRun {
         await delay(Math.max(0, asNumber(args.ms)), this.operationSignal);
         return undefined;
       case 'key':
-        return this.serializeInput(() => this.key(asString(args.type), asString(args.key)));
+        return this.serializeInput(() =>
+          this.input.key(asString(args.type) === 'down' ? 'down' : 'up', asString(args.key)),
+        );
       case 'type':
         return this.serializeInput(() =>
-          this.type(asString(args.text), Math.max(0, asNumber(args.delay))),
+          this.input.type(asString(args.text), Math.max(0, asNumber(args.delay)), (ms) =>
+            delay(ms, this.operationSignal),
+          ),
         );
       case 'insertText':
         return this.serializeInput(async () => {
-          await this.send('Input.insertText', { text: limitedText(asString(args.text)) });
+          await this.send('Input.insertText', { text: limitedInputText(asString(args.text)) });
         });
       case 'mouseMove':
-        return this.serializeInput(() =>
-          this.mouseMove(asNumber(args.x), asNumber(args.y), asNumber(args.steps, 1)),
-        );
+        return this.serializeInput(async () => {
+          const x = asNumber(args.x);
+          const y = asNumber(args.y);
+          // Present the destination once; interpolation must not wait for an animation per step.
+          await this.session.beforePointerAction?.(
+            { action: 'run_script', point: { x, y } },
+            this.operationSignal,
+          );
+          await this.input.move(x, y, asNumber(args.steps, 1));
+        });
       case 'mouseDown':
         return this.serializeInput(() =>
-          this.mouseButton('mousePressed', buttonName(args.button), asNumber(args.clickCount, 1)),
+          this.input.button('mousePressed', buttonName(args.button), asNumber(args.clickCount, 1)),
         );
       case 'mouseUp':
         return this.serializeInput(() =>
-          this.mouseButton('mouseReleased', buttonName(args.button), asNumber(args.clickCount, 1)),
+          this.input.button('mouseReleased', buttonName(args.button), asNumber(args.clickCount, 1)),
         );
       case 'wheel':
-        return this.serializeInput(async () => {
-          await this.dispatchMouse('mouseWheel', {
-            deltaX: asNumber(args.deltaX),
-            deltaY: asNumber(args.deltaY),
-          });
-        });
+        return this.serializeInput(() =>
+          this.input.wheel(asNumber(args.deltaX), asNumber(args.deltaY)),
+        );
       case 'evaluate':
         return this.evaluate(args);
       case 'screenshot':
@@ -706,167 +694,6 @@ export class BrowserScriptRun {
       ),
       { code: 'BROWSER_OPERATION_TIMEOUT' },
     );
-  }
-
-  private async key(type: string, key: string): Promise<void> {
-    if (!key)
-      throw new BrowserScriptOperationError('INVALID_KEY', 'Key must be a non-empty string');
-    const descriptor = scriptKeyDescriptor(key);
-    if (type === 'down') {
-      if (!this.heldKeys.has(descriptor.code) && this.heldKeys.size >= MAX_HELD_KEYS) {
-        throw new BrowserScriptOperationError(
-          'TOO_MANY_HELD_KEYS',
-          `At most ${MAX_HELD_KEYS} keys can be held at once`,
-        );
-      }
-      const modifier = modifierBit(descriptor.key);
-      const autoRepeat = this.heldKeys.has(descriptor.code);
-      this.heldKeys.set(descriptor.code, { descriptor, modifier });
-      this.modifiers |= modifier;
-      await this.dispatchKey('keyDown', descriptor, autoRepeat);
-      return;
-    }
-    const held = this.heldKeys.get(descriptor.code);
-    if (held?.modifier) this.modifiers &= ~held.modifier;
-    await this.dispatchKey('keyUp', held?.descriptor ?? descriptor, false);
-    // Forget the key only once its keyUp reached the page; an aborted
-    // dispatch leaves it for releaseHeldInput.
-    this.heldKeys.delete(descriptor.code);
-  }
-
-  private async dispatchKey(
-    type: 'keyDown' | 'keyUp',
-    descriptor: BrowserKeyDescriptor,
-    autoRepeat: boolean,
-  ): Promise<void> {
-    this.keyEvents += 1;
-    await this.send('Input.dispatchKeyEvent', this.keyEventParams(type, descriptor, autoRepeat));
-  }
-
-  /**
-   * Key event as a physical US keyboard reports it under the current
-   * modifiers: Shift selects the key's shifted character (D, !, ?), and
-   * Ctrl/Alt/Meta shortcuts insert no text. Script input and automatic release
-   * share this so a page that tracks `event.key` sees matching pairs.
-   */
-  private keyEventParams(
-    type: 'keyDown' | 'keyUp',
-    descriptor: BrowserKeyDescriptor,
-    autoRepeat: boolean,
-  ): Record<string, unknown> {
-    const shiftedKey =
-      (this.modifiers & SHIFT_MODIFIER) !== 0 && descriptor.text !== undefined
-        ? browserShiftedKey(descriptor.code)
-        : undefined;
-    const key = shiftedKey ?? descriptor.key;
-    const text =
-      type === 'keyDown' &&
-      descriptor.text !== undefined &&
-      (this.modifiers & ~SHIFT_MODIFIER) === 0
-        ? (shiftedKey ?? descriptor.text)
-        : undefined;
-    return {
-      type,
-      key,
-      code: descriptor.code,
-      modifiers: this.modifiers,
-      ...(descriptor.windowsVirtualKeyCode === undefined
-        ? {}
-        : { windowsVirtualKeyCode: descriptor.windowsVirtualKeyCode }),
-      ...(text === undefined ? {} : { text, unmodifiedText: descriptor.text }),
-      ...(autoRepeat ? { autoRepeat: true } : {}),
-    };
-  }
-
-  private async type(text: string, delayMs: number): Promise<void> {
-    // Same rule as the virtual-editor typing path: characters with a physical
-    // US-layout key are typed as key events; everything else (CJK, emoji,
-    // control characters) is inserted with Input.insertText, which is how
-    // Chrome receives IME-committed text.
-    const strokes = Array.from(limitedText(text)).map((char) => typedStroke(char));
-    // Typing a key the script is holding would send a keyUp and end the hold
-    // early while the runtime still records it as down. Reject the call up
-    // front so the page and the held-key record cannot diverge.
-    const conflict = strokes
-      .flatMap((stroke) => (stroke.key ? [stroke.key.code] : []))
-      .find((code) => this.heldKeys.has(code));
-    if (conflict) {
-      throw new BrowserScriptOperationError(
-        'KEY_ALREADY_HELD',
-        `keyboard.type would release held key ${conflict}; call keyboard.up('${conflict}') first`,
-      );
-    }
-    for (const stroke of strokes) {
-      if (stroke.key) {
-        // Track each typed key like a held key so cancellation between
-        // keyDown and keyUp still releases it.
-        this.heldKeys.set(stroke.key.code, { descriptor: stroke.key, modifier: 0 });
-        await this.dispatchKey('keyDown', stroke.key, false);
-        await this.dispatchKey('keyUp', stroke.key, false);
-        this.heldKeys.delete(stroke.key.code);
-      } else {
-        await this.send('Input.insertText', { text: stroke.text });
-      }
-      if (delayMs > 0) await delay(delayMs, this.operationSignal);
-    }
-  }
-
-  private async mouseMove(x: number, y: number, steps: number): Promise<void> {
-    // Present the destination once; interpolation must not wait for an animation per step.
-    await this.session.beforePointerAction?.(
-      { action: 'run_script', point: { x, y } },
-      this.operationSignal,
-    );
-    // Without a known start the first move jumps straight to the target.
-    const from = this.pointer ?? { x, y };
-    const count = this.pointer ? Math.max(1, Math.min(100, Math.floor(steps))) : 1;
-    for (let step = 1; step <= count; step += 1) {
-      this.pointer = {
-        x: from.x + ((x - from.x) * step) / count,
-        y: from.y + ((y - from.y) * step) / count,
-      };
-      await this.dispatchMouse('mouseMoved', {});
-    }
-  }
-
-  private async mouseButton(
-    type: 'mousePressed' | 'mouseReleased',
-    button: string,
-    clickCount: number,
-  ): Promise<void> {
-    // Reject before recording the press: a refused mouse.down must leave no
-    // held state behind (no later release at (0, 0), no stray button mask).
-    this.requirePointer();
-    if (type === 'mousePressed') this.heldButtons.add(button);
-    await this.dispatchMouse(type, {
-      button,
-      clickCount: Math.max(1, Math.floor(clickCount)),
-      // The release event reports the buttons still down after it.
-      ...(type === 'mouseReleased' ? { buttons: heldButtonMask(this.heldButtons, button) } : {}),
-    });
-    if (type === 'mouseReleased') this.heldButtons.delete(button);
-  }
-
-  private requirePointer(): { x: number; y: number } {
-    if (!this.pointer) {
-      throw new BrowserScriptOperationError(
-        'POINTER_POSITION_UNKNOWN',
-        'Call page.mouse.move(x, y) or page.mouse.click(x, y) before mouse.down/up/wheel; the pointer position is not carried between actions',
-      );
-    }
-    return this.pointer;
-  }
-
-  private async dispatchMouse(type: string, extra: Record<string, unknown>): Promise<void> {
-    const pointer = this.requirePointer();
-    this.mouseEvents += 1;
-    await this.send('Input.dispatchMouseEvent', {
-      type,
-      ...inputCoordinate(this.session, pointer),
-      modifiers: this.modifiers,
-      buttons: heldButtonMask(this.heldButtons),
-      ...extra,
-    });
   }
 
   private async evaluate(args: Record<string, unknown>): Promise<unknown> {
@@ -920,7 +747,9 @@ export class BrowserScriptRun {
           // A waitForFunction poll is bounded inside the page by its remaining
           // condition budget; the transport deadline only needs to outlast that
           // plus a response margin. The script deadline still cancels it.
-          pageTimeoutMs > 0 ? Math.ceil(pageTimeoutMs) + RELEASE_BUDGET_MS : EVALUATE_TIMEOUT_MS,
+          pageTimeoutMs > 0
+            ? Math.ceil(pageTimeoutMs) + BROWSER_INPUT_RELEASE_BUDGET_MS
+            : EVALUATE_TIMEOUT_MS,
           pageTimeoutMs <= 0,
         );
       } catch (error) {
@@ -1113,36 +942,7 @@ export class BrowserScriptRun {
 
   /** Release every held key and button. Runs on all exit paths. */
   private async releaseHeldInput(): Promise<{ released: string[]; failed: boolean }> {
-    const released: string[] = [];
-    const events: Array<{ method: string; params: Record<string, unknown> }> = [];
-    for (const button of [...this.heldButtons]) {
-      this.heldButtons.delete(button);
-      released.push(`mouse:${button}`);
-      events.push({
-        method: 'Input.dispatchMouseEvent',
-        params: {
-          type: 'mouseReleased',
-          // A held button implies the press set a position; fall back to the
-          // origin only to keep the release itself unconditional.
-          ...inputCoordinate(this.session, this.pointer ?? { x: 0, y: 0 }),
-          button,
-          clickCount: 1,
-          modifiers: this.modifiers,
-          buttons: heldButtonMask(this.heldButtons),
-        },
-      });
-    }
-    for (const [code, held] of [...this.heldKeys].reverse()) {
-      this.heldKeys.delete(code);
-      // Same order as keyboard.up(): a modifier's own bit clears before its
-      // keyUp, while other held modifiers still apply (D under Shift is "D").
-      if (held.modifier) this.modifiers &= ~held.modifier;
-      released.push(held.descriptor.code);
-      events.push({
-        method: 'Input.dispatchKeyEvent',
-        params: this.keyEventParams('keyUp', held.descriptor, false),
-      });
-    }
+    const { released, events } = this.input.takeRelease();
     const undelivered = await deliverInputRelease(this.session, events);
     // Whatever did not reach the page stays on the session: Browser Core
     // retries it once the connection is recovered.
@@ -1198,8 +998,8 @@ export class BrowserScriptRun {
         ...(this.interruptedEvaluations > 0 ? { interrupted: this.interruptedEvaluations } : {}),
       },
       input: {
-        keyEvents: this.keyEvents,
-        mouseEvents: this.mouseEvents,
+        keyEvents: this.input.keyEvents,
+        mouseEvents: this.input.mouseEvents,
         autoReleased,
       },
       inputApiCalls: this.inputApiCalls,
@@ -1272,7 +1072,7 @@ export class BrowserScriptRun {
  * Uses its own short deadline: callers usually hold an aborted signal.
  */
 export async function stopPageExecution(session: BrowserSessionState): Promise<boolean> {
-  const options = { timeoutMs: RELEASE_BUDGET_MS };
+  const options = { timeoutMs: BROWSER_INPUT_RELEASE_BUDGET_MS };
   const sessionId = session.commandSessionId;
   await session.transport
     .send('Runtime.terminateExecution', {}, sessionId, options)
@@ -1288,87 +1088,6 @@ export async function stopPageExecution(session: BrowserSessionState): Promise<b
   } catch {
     return false;
   }
-}
-
-/**
- * Send release events in order on a fresh bounded budget, independent of any
- * aborted script signal. Returns the events that did not reach the page, in
- * order, so a caller can retry them after the connection is recovered.
- */
-export async function deliverInputRelease(
-  session: BrowserSessionState,
-  events: ReadonlyArray<{ method: string; params: Record<string, unknown> }>,
-): Promise<Array<{ method: string; params: Record<string, unknown> }>> {
-  const deadline = Date.now() + RELEASE_BUDGET_MS;
-  const undelivered: Array<{ method: string; params: Record<string, unknown> }> = [];
-  for (const event of events) {
-    try {
-      const timeoutMs = Math.max(1, deadline - Date.now());
-      await withTimeout(
-        session.transport.send(event.method, event.params, undefined, { timeoutMs }),
-        timeoutMs,
-        event.method,
-      );
-    } catch {
-      undelivered.push(event);
-    }
-  }
-  return undelivered;
-}
-
-const MODIFIER_KEYS: Readonly<Record<string, BrowserKeyDescriptor>> = {
-  shift: { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 },
-  control: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
-  ctrl: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
-  alt: { key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
-  meta: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
-  command: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
-};
-
-/**
- * Resolve Playwright-style key names: `KeyW`/`Digit5` codes, modifier names,
- * and the shared named/printable keys. Physical codes are kept distinct so
- * games listening to `event.code` see the key the script asked for.
- */
-function scriptKeyDescriptor(key: string): BrowserKeyDescriptor {
-  const modifier = MODIFIER_KEYS[key.toLowerCase()];
-  if (modifier) return modifier;
-  return (
-    browserPhysicalKeyDescriptor(key) ??
-    (Array.from(key).length === 1 ? characterKeyDescriptor(key) : browserKeyDescriptor(key))
-  );
-}
-
-/**
- * A single character keeps its own `key` and `text` ("!" stays "!"), as
- * Playwright sends it, but reports the physical US-layout `code` (Digit1) so
- * pages reading `event.code` and the Shift layer agree.
- */
-function characterKeyDescriptor(char: string): BrowserKeyDescriptor {
-  const printable = browserPrintableKeyDescriptor(char);
-  if (!printable) return browserKeyDescriptor(char);
-  return {
-    key: char,
-    code: printable.code,
-    windowsVirtualKeyCode: printable.windowsVirtualKeyCode,
-    text: char,
-  };
-}
-
-/**
- * How keyboard.type delivers one character: a key event when the character
- * has a physical US-layout key, otherwise a text insertion. Control
- * characters such as \n and \t are inserted as text too: a synthetic
- * Enter/Tab key event does not insert a line break or a tab. Without this,
- * browserKeyDescriptor would produce a text-less key event for an emoji (two
- * UTF-16 units) and the character would be lost.
- */
-function typedStroke(
-  char: string,
-): { key: BrowserKeyDescriptor; text?: never } | { key?: never; text: string } {
-  return browserPrintableKeyDescriptor(char)
-    ? { key: characterKeyDescriptor(char) }
-    : { text: char };
 }
 
 function returnValue(json: string | undefined): { value?: unknown; valueTruncated?: boolean } {
@@ -1412,25 +1131,6 @@ function locationFromFrame(
   const index = frame.lastIndexOf(`${filename}:`);
   const match = /^:(\d+):(\d+)/u.exec(frame.slice(index + filename.length));
   return match ? { line: Number(match[1]), column: Number(match[2]) } : undefined;
-}
-
-/** Buttons still down, optionally excluding one being released. */
-function heldButtonMask(buttons: ReadonlySet<string>, releasing?: string): number {
-  let mask = 0;
-  if (buttons.has('left') && releasing !== 'left') mask |= 1;
-  if (buttons.has('right') && releasing !== 'right') mask |= 2;
-  if (buttons.has('middle') && releasing !== 'middle') mask |= 4;
-  return mask;
-}
-
-function limitedText(text: string): string {
-  if (text.length > MAX_TYPE_CHARS) {
-    throw new BrowserScriptOperationError(
-      'TEXT_TOO_LONG',
-      `Text input is limited to ${MAX_TYPE_CHARS} characters per call`,
-    );
-  }
-  return text;
 }
 
 function firstLine(text: string): string {

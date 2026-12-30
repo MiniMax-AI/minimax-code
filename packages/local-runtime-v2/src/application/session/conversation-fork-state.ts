@@ -2,7 +2,7 @@ import type {
   CopyPendingQuestionnaireForForkInput,
   PreparedQuestionnaireForkSource,
   QuestionnaireRequestRecord,
-} from '@mavis/local-runtime';
+} from '../../service/questionnaire/index.js';
 import type { AskQuestionnaireRequest } from '@mavis/shared/questionnaire';
 
 import type { ForkSessionStatePort } from './conversation-fork-contracts.js';
@@ -31,6 +31,16 @@ interface ForkStateOwners {
     }): Promise<void>;
     deleteSession(sessionId: string): Promise<void>;
   };
+  /**
+   * PTC session values. The copy takes every record of the source and lets the
+   * child's first use filter it down to the Turns its copied history kept; the
+   * compensation removes the child's directory again.
+   *
+   * `throughAssistantMessageId` says where the Fork stopped, so the owner can
+   * leave out a Turn the Fork cut in half: that Turn still has source messages
+   * the child never received, and whatever the source stored after the boundary
+   * is not part of the child's history.
+   */
   readonly ptcStore?: {
     copySession(input: {
       readonly sourceSessionId: string;
@@ -39,12 +49,31 @@ interface ForkStateOwners {
     }): Promise<void>;
     deleteSession(sessionId: string): Promise<void>;
   };
+  /**
+   * 新版 GenUI 的 widget 状态。复制父会话的整份记录；子会话没有的 widget 在发送时
+   * 按“只带仍存在的 widget”过滤，不需要在这里按边界裁剪。
+   */
+  readonly genUi?: {
+    copyForFork(input: {
+      readonly sourceSessionId: string;
+      readonly targetSessionId: string;
+    }): Promise<void>;
+    deleteSession(sessionId: string): Promise<void>;
+  };
 }
 
 /** Adapts owner-level state capabilities into the Application Fork participant. */
 export function createForkState(owners: ForkStateOwners): ForkSessionStatePort {
   return {
-    copy: async ({ operationId, sourceSessionId, targetSessionId, latestBoundary, planState }) => {
+    copy: async (forkInput) => {
+      const {
+        operationId,
+        sourceSessionId,
+        targetSessionId,
+        latestBoundary,
+        planState,
+      } = forkInput;
+      const throughAssistantMessageId = (forkInput as { throughAssistantMessageId?: string }).throughAssistantMessageId;
       const planCopy = planState
         ? await requirePlanOwner(owners).documents.copyForFork({
             sourceSessionId,
@@ -72,7 +101,12 @@ export function createForkState(owners: ForkStateOwners): ForkSessionStatePort {
         }
       }
       await owners.permissions.copyForFork({ sourceSessionId, targetSessionId });
-      await owners.ptcStore?.copySession({ sourceSessionId, targetSessionId });
+      await owners.ptcStore?.copySession({
+        sourceSessionId,
+        targetSessionId,
+        ...(throughAssistantMessageId ? { throughAssistantMessageId } : {}),
+      });
+      await owners.genUi?.copyForFork({ sourceSessionId, targetSessionId });
     },
     compensate: async ({ targetSessionId }) => {
       await Promise.all([
@@ -80,6 +114,7 @@ export function createForkState(owners: ForkStateOwners): ForkSessionStatePort {
         owners.questionnaires.deleteSession(targetSessionId),
         owners.permissions.deleteSession(targetSessionId),
         owners.ptcStore?.deleteSession(targetSessionId) ?? Promise.resolve(),
+        owners.genUi?.deleteSession(targetSessionId) ?? Promise.resolve(),
       ]);
     },
   };

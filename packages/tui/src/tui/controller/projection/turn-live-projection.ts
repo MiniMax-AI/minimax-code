@@ -442,9 +442,7 @@ export class TuiLiveTurnProjection {
   }
 
   private placeBeforeQuestion(id: string, turnId: string, timestamp: number): void {
-    const question = this.transcript
-      .snapshot()
-      .find((cell) => cell.kind === 'question' && cell.turnId === turnId);
+    const question = this.transcript.findTurnQuestion(turnId);
     if (question && timestamp < question.createdAtMs) this.transcript.moveBefore(id, question.id);
   }
 

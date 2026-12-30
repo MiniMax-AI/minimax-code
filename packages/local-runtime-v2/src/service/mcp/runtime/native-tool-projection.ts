@@ -1,11 +1,62 @@
+import type { RuntimeTool, ToolResult } from '@mavis/agent-core/tools';
 import { configuredMcpNameKey, type McpNameRegistry } from '@mavis/mcp';
 import type {
+  LocalMcpCallOptions,
+  LocalMcpCallResult,
   LocalMcpNativeToolInfo,
+  LocalMcpRuntimeContext,
   LocalMcpServerConfig,
   LocalMcpToolInfo,
 } from '../contracts.js';
+import { withMcpProgrammatic } from '../tools/programmatic-result.js';
+import { mapMcpContent } from '../tools/result-mapping.js';
 import { isBuiltinMatrixConfig, BUILTIN_MATRIX_WEB_SEARCH_TOOL_NAME } from './builtin-matrix.js';
-import { buildNativeToolName, inferTransport } from './config.js';
+import { buildNativeToolName, inferTransport, readRecord } from './config.js';
+import { toTypeSchema } from './settings-config.js';
+
+export function buildRuntimeToolsFromNative(
+  nativeTools: LocalMcpNativeToolInfo[],
+  context: LocalMcpRuntimeContext | undefined,
+  callTool: (
+    server: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    options: LocalMcpCallOptions,
+  ) => Promise<LocalMcpCallResult>,
+): RuntimeTool[] {
+  return nativeTools.map((tool) => {
+    const def = {
+      name: tool.nativeName,
+      description:
+        tool.description ?? `Call MCP tool ${tool.toolName} on local MCP server ${tool.server}.`,
+      schema: toTypeSchema(tool.inputSchema),
+    };
+    return {
+      def,
+      impl: {
+        execute: async (_ctx, input, signal): Promise<ToolResult> => {
+          if (signal?.aborted) {
+            throw new Error(`MCP tool aborted: ${tool.server}/${tool.toolName}`);
+          }
+          const result = await callTool(tool.server, tool.toolName, readRecord(input) ?? {}, {
+            context,
+            signal,
+          });
+          const mapped = mapMcpContent(result);
+          return withMcpProgrammatic(result, {
+            tool_name: def.name,
+            text: mapped.text,
+            content: mapped.content,
+            ...(result.isError !== undefined ? { isError: result.isError } : {}),
+            details: { mcp: result, server: tool.server, tool: tool.toolName },
+            output: { mcp: result },
+          });
+        },
+      },
+      source: tool.source,
+    };
+  });
+}
 
 export function reserveConfiguredServerNames(
   registry: McpNameRegistry,

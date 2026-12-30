@@ -1,4 +1,6 @@
 import type { RuntimeTool, ToolResult } from '@mavis/agent-core/tools';
+import { parseBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
+import { hasBrowserHandoffConfirmation } from '@mavis/shared/questionnaire';
 import {
   buildLocalBrowserRuntimeTools,
   CONTROL_IN_APP_BROWSER_SKILL_NAME,
@@ -10,6 +12,7 @@ import { logger } from '../../infra/logging/logger.js';
 
 import {
   isOfficialBrowserUseHostBinding,
+  type BrowserUseQuestionnaireAdmissionInput,
   type BrowserUseService,
   type BrowserUseServiceOptions,
   type BrowserUseTurnToolSafetyGuard,
@@ -23,7 +26,6 @@ import {
 import {
   readBrowserUseBuiltinSkillAsset,
   readBrowserUseProgramSkillAsset,
-  readBrowserUseShortSkillAsset,
   withBrowserToolName,
 } from './assets/browser-skill-asset.js';
 import {
@@ -60,11 +62,7 @@ export class LocalBrowserUseService implements BrowserUseService {
   private readonly ephemeralBrowserSessions = new Set<string>();
   private readonly screenshotPreprocessor: BrowserScreenshotPreprocessor;
   private builtinSkillFailed = false;
-  /**
-   * Skill variants (program, short, Plugin program section) whose assets did
-   * not fit: their turns use the plain Skill instead, logged once per Runtime.
-   */
-  private readonly failedSkillVariants = new Set<string>();
+  private programSkillFailed = false;
   private readonly metrics: BrowserUseMetrics | undefined;
   private readonly programState = new BrowserProgramStateStore();
   private readonly programExecutor = createBrowserProgramExecutor({
@@ -111,10 +109,16 @@ export class LocalBrowserUseService implements BrowserUseService {
   }
 
   resolveTurnCapability(input: BrowserUseTurnCapabilityInput): BrowserUseTurnCapability {
+    if (input.operatorToolsBlocked === true) {
+      // Operator tools are blocked for this Session: hand back the base tools untouched. The
+      // wrapped `skill` tool would otherwise serve the bound Browser Skill that the Skill
+      // catalog already hides, and Browser tools must not reach the catalog either.
+      this.requiredSkillByTurn.delete(turnKey(input.sessionId, input.turnId));
+      return { tools: input.baseTools, controlAuthorized: false };
+    }
     // PTC on = Browser programs (the provider must declare programOps).
     // ARCHON_BROWSER_PROGRAM=0 is an internal evaluation control only.
     const wantPrograms = input.ptc === true && process.env.ARCHON_BROWSER_PROGRAM !== '0';
-    const short = this.usesShortTexts();
     const { skill: requiredSkill, programs } = this.turnSkill(
       this.resolveRequiredSkill(
         input.desktopCapabilities,
@@ -122,7 +126,6 @@ export class LocalBrowserUseService implements BrowserUseService {
         input.surface,
       ),
       wantPrograms,
-      short,
     );
     const key = turnKey(input.sessionId, input.turnId);
     if (requiredSkill) this.requiredSkillByTurn.set(key, requiredSkill.name);
@@ -142,6 +145,30 @@ export class LocalBrowserUseService implements BrowserUseService {
     if (!providerAdapter || !requiredSkill) {
       return { tools: baseTools, controlAuthorized: false };
     }
+    const browserAdapter = this.createTurnBrowserAdapter(providerAdapter, input);
+    const receipt = bindTurnSkillReceipt(this.skillSessionStore, requiredSkill);
+    const exposure = this.toolExposure();
+    const browserTools = buildLocalBrowserRuntimeTools(browserAdapter, {
+      ...(exposure ? { exposure } : {}),
+      browserSkillSessionStore: receipt,
+      preprocessScreenshot: this.screenshotPreprocessor,
+      ...(this.metrics ? { observer: this.metrics } : {}),
+      postActionVisualInPtc: () => this.options.readConfig().ptcPostActionScreenshot !== false,
+      compactInspect: () => this.options.readConfig().compactInspect === true,
+      shortDescription: exposure !== 'full' && this.options.readConfig().compactInspect === true,
+      ...(programs ? { programRunner: this.programExecutor } : {}),
+    }).map((tool) => bindRequiredSkillDescription(tool, requiredSkill.name));
+    return {
+      tools: insertBrowserTools(baseTools, browserTools),
+      requiredSkill,
+      controlAuthorized: true,
+    };
+  }
+
+  private createTurnBrowserAdapter(
+    providerAdapter: LocalBrowserAdapter,
+    input: BrowserUseTurnCapabilityInput,
+  ): LocalBrowserAdapter {
     // A sub-Agent gets its own private Browser, closed when its turn ends.
     const ephemeral = input.surface === 'task-child';
     if (ephemeral) this.ephemeralBrowserSessions.add(input.sessionId);
@@ -150,32 +177,19 @@ export class LocalBrowserUseService implements BrowserUseService {
       this.options.activationMode === 'explicit-config'
         ? this.isExplicitlyEnabled()
         : this.isProviderAvailable();
-    const guardedDelegate = createLiveBrowserUseAdapter(delegate, assertLiveAvailability);
+    const guardedDelegate = createLiveBrowserUseAdapter(
+      delegate,
+      assertLiveAvailability,
+      !ephemeral &&
+        input.bunnyAssignment === true &&
+        this.options.activationMode === 'desktop-plugin',
+    );
     const workspaceAdapter = createWorkspaceBrowserAssetAdapter(guardedDelegate, {
       workspaceRoot: input.workspaceRoot,
     });
-    const receipt = bindTurnSkillReceipt(this.skillSessionStore, requiredSkill);
-    const exposure = this.toolExposure();
-    const browserTools = buildLocalBrowserRuntimeTools(
-      // Keep the live kill switch outside every action-specific adapter so a
-      // revoked Turn performs no workspace I/O before failing closed.
-      createLiveBrowserUseAdapter(workspaceAdapter, assertLiveAvailability),
-      {
-        ...(exposure ? { exposure } : {}),
-        browserSkillSessionStore: receipt,
-        preprocessScreenshot: this.screenshotPreprocessor,
-        ...(this.metrics ? { observer: this.metrics } : {}),
-        postActionVisualInPtc: () => this.options.readConfig().ptcPostActionScreenshot !== false,
-        compactInspect: () => this.options.readConfig().compactInspect === true,
-        shortDescription: short,
-        ...(programs ? { programRunner: this.programExecutor } : {}),
-      },
-    ).map((tool) => bindRequiredSkillDescription(tool, requiredSkill.name));
-    return {
-      tools: insertBrowserTools(baseTools, browserTools),
-      requiredSkill,
-      controlAuthorized: true,
-    };
+    // Keep the live kill switch outside every action-specific adapter so a
+    // revoked Turn performs no workspace I/O before failing closed.
+    return createLiveBrowserUseAdapter(workspaceAdapter, assertLiveAvailability);
   }
 
   builtinSkillDescriptor(): BrowserUseBuiltinSkillDescriptor | undefined {
@@ -185,6 +199,16 @@ export class LocalBrowserUseService implements BrowserUseService {
   admitQuestionnaireRequest(
     input: Parameters<BrowserUseService['admitQuestionnaireRequest']>[0],
   ): ReturnType<BrowserUseService['admitQuestionnaireRequest']> {
+    if (input.browserHandoff) {
+      if (!parseBunnyAssignmentPurpose(input.session?.purpose)) {
+        return {
+          status: 403,
+          code: 'BROWSER_HANDOFF_UNAVAILABLE',
+          message: 'This browser handoff is available only to a task dispatched by Bunny.',
+        };
+      }
+      return this.bindQuestionnaireHandoff(input.request, input.browserHandoff);
+    }
     if (
       this.options.activationMode !== 'desktop-plugin' ||
       input.request.mode !== 'feature-enable' ||
@@ -198,6 +222,41 @@ export class LocalBrowserUseService implements BrowserUseService {
       message:
         'Desktop Browser control is managed by the Browser Use Plugin; the legacy feature-enable card is not accepted.',
     };
+  }
+
+  private async bindQuestionnaireHandoff(
+    request: BrowserUseQuestionnaireAdmissionInput['request'],
+    handoff: NonNullable<BrowserUseQuestionnaireAdmissionInput['browserHandoff']>,
+  ): Promise<Awaited<ReturnType<BrowserUseService['admitQuestionnaireRequest']>>> {
+    const adapter = this.options.adapter;
+    const target = browserHandoffTarget(request);
+    const unavailable = {
+      status: 403,
+      code: 'BROWSER_HANDOFF_UNAVAILABLE',
+      message:
+        'Release the current Desktop Browser tab before asking the user to operate it. Use one step with single-choice done and cancel options.',
+    } as const;
+    if (
+      this.options.activationMode !== 'desktop-plugin' ||
+      adapter?.getCapabilities?.().provider !== 'electron-file-panel' ||
+      !target
+    ) {
+      return unavailable;
+    }
+    const { context, requestId } = target;
+    const args = { handoffId: handoff.id, requestId };
+    const execute = async (action: 'bind_handoff' | 'finish_handoff'): Promise<boolean> => {
+      try {
+        return (await adapter.execute(context, action, args)) === true;
+      } catch {
+        return false;
+      }
+    };
+    if (!(await execute('bind_handoff'))) return unavailable;
+    handoff.onBound(async () => {
+      await execute('finish_handoff');
+    });
+    return undefined;
   }
 
   notifyContextReset(sessionId: string): void {
@@ -292,22 +351,10 @@ export class LocalBrowserUseService implements BrowserUseService {
     return resolveDesktopRequiredSkill(capabilities, allowedExtensionSkillNames, surface);
   }
 
-  /**
-   * The Skill describes this turn's run_script, so it follows the provider
-   * check `buildLocalBrowserRuntimeTools` makes for the runner: the builtin
-   * Skill becomes its program variant, a Plugin-bound Skill (desktop) gets the
-   * program section, naming the Browser by its Plugin-bound name
-   * `mcp_browser`. `short` (`browser.compactInspect`) selects the short
-   * builtin Skill; a Plugin-bound Skill keeps the Plugin's text. Desktop
-   * exposure is compact, and the compact Browser loads on demand, so the
-   * Plugin-bound Skill always ends with the on-demand host note. When the
-   * program variant cannot be built, the turn runs without programs, so its
-   * run_script matches the Skill it got.
-   */
+  /** Select the skill variant that matches this turn's Browser tools. */
   private turnSkill(
     skill: BrowserUseBoundSkill | undefined,
     wantPrograms: boolean,
-    short: boolean,
   ): { skill: BrowserUseBoundSkill | undefined; programs: boolean } {
     if (!skill) return { skill, programs: wantPrograms };
     const programVariant =
@@ -315,22 +362,22 @@ export class LocalBrowserUseService implements BrowserUseService {
       this.toolExposure() !== 'full' &&
       this.options.adapter?.getCapabilities?.().programOps === true;
     if (this.options.activationMode === 'explicit-config') {
-      const programSkill = programVariant ? this.readBuiltinSkill(true, short) : undefined;
+      const programSkill = programVariant ? this.readBuiltinAsset(true) : undefined;
       if (programSkill) return { skill: programSkill, programs: true };
       return {
-        skill: this.readBuiltinSkill(false, short),
+        skill,
         programs: wantPrograms && !programVariant,
       };
     }
     if (skill.official) {
-      return this.officialPluginTurnSkill(skill, wantPrograms, programVariant, short);
+      return this.officialPluginTurnSkill(skill, wantPrograms, programVariant);
     }
     return { skill, programs: false };
   }
 
   /**
    * The OFFICIAL Browser Use Plugin resolves its Skill from the built-in asset
-   * variants (ordinary, short, program) with `mcp_browser` mapped in place of
+   * variants (single-step or program) with `mcp_browser` mapped in place of
    * `browser`. Missing built-in assets fail closed without falling back to the
    * plugin package's Skill file.
    */
@@ -338,10 +385,9 @@ export class LocalBrowserUseService implements BrowserUseService {
     skill: BrowserUseBoundSkill,
     wantPrograms: boolean,
     programVariant: boolean,
-    short: boolean,
   ): { skill: BrowserUseBoundSkill | undefined; programs: boolean } {
-    const programAsset = programVariant ? this.readBuiltinAsset(true, short) : undefined;
-    const selected = programAsset ?? this.readBuiltinAsset(false, short);
+    const programAsset = programVariant ? this.readBuiltinAsset(true) : undefined;
+    const selected = programAsset ?? this.readBuiltinAsset();
     if (!selected) return { skill: undefined, programs: false };
     return {
       skill: {
@@ -356,10 +402,7 @@ export class LocalBrowserUseService implements BrowserUseService {
   /**
    * The builtin Skill for explicit CLI/TUI mode.
    */
-  private readBuiltinSkill(
-    programs = false,
-    short = false,
-  ): BrowserUseBuiltinSkillDescriptor | undefined {
+  private readBuiltinSkill(): BrowserUseBuiltinSkillDescriptor | undefined {
     if (
       this.options.activationMode !== 'explicit-config' ||
       !this.isProviderAvailable() ||
@@ -367,62 +410,32 @@ export class LocalBrowserUseService implements BrowserUseService {
     ) {
       return undefined;
     }
-    return this.readBuiltinAsset(programs, short);
+    return this.readBuiltinAsset();
   }
 
-  /**
-   * Reads the built-in Browser Skill asset or one of its variants. A variant
-   * (program, short) whose assets do not fit falls back to the next plainer
-   * one; only a missing or invalid SKILL.md withdraws Browser.
-   */
-  private readBuiltinAsset(
-    programs = false,
-    short = false,
-  ): BrowserUseBuiltinSkillDescriptor | undefined {
-    if (this.builtinSkillFailed) return undefined;
-    if (programs) {
-      return this.skillVariant(`program${short ? '-short' : ''}`, () =>
-        readBrowserUseProgramSkillAsset(short),
-      );
-    }
-    if (short) {
-      return this.skillVariant('short', readBrowserUseShortSkillAsset) ?? this.readBuiltinAsset();
-    }
+  /** A broken program reference disables only programs until the Runtime restarts. */
+  private readBuiltinAsset(programs = false): BrowserUseBuiltinSkillDescriptor | undefined {
+    if (this.builtinSkillFailed || (programs && this.programSkillFailed)) return undefined;
+    const surface = { provider: this.options.adapter?.getCapabilities?.().provider };
     try {
-      return readBrowserUseBuiltinSkillAsset();
+      return programs
+        ? readBrowserUseProgramSkillAsset(surface)
+        : readBrowserUseBuiltinSkillAsset(surface);
     } catch (error) {
-      // Assets belong to the installation. Keep this capability unavailable until
-      // Runtime restarts, without repeating a broken read on every ordinary turn.
-      this.builtinSkillFailed = true;
-      this.requiredSkillByTurn.clear();
-      logger.warn({ err: error, programs, short }, 'browser.skill_asset_unavailable');
-      return undefined;
-    }
-  }
-
-  /**
-   * One Skill variant, or undefined when its assets do not fit (a reference
-   * reworded so a section is no longer found). Logged once and not retried
-   * until Runtime restarts; Browser itself stays available.
-   */
-  private skillVariant<T>(variant: string, build: () => T): T | undefined {
-    if (this.failedSkillVariants.has(variant)) return undefined;
-    try {
-      return build();
-    } catch (error) {
-      this.failedSkillVariants.add(variant);
-      logger.warn({ err: error, variant }, 'browser.skill_variant_unavailable');
+      if (programs) {
+        this.programSkillFailed = true;
+        logger.warn({ err: error, variant: 'program' }, 'browser.skill_variant_unavailable');
+      } else {
+        this.builtinSkillFailed = true;
+        this.requiredSkillByTurn.clear();
+        logger.warn({ err: error }, 'browser.skill_asset_unavailable');
+      }
       return undefined;
     }
   }
 
   private toolExposure(): BrowserUseServiceOptions['toolExposure'] {
     return this.options.activationMode === 'desktop-plugin' ? 'compact' : this.options.toolExposure;
-  }
-
-  /** `browser.compactInspect` this Turn: the short texts go with the compact tool only. */
-  private usesShortTexts(): boolean {
-    return this.options.readConfig().compactInspect === true && this.toolExposure() !== 'full';
   }
 
   private isAvailableForCapabilities(
@@ -723,9 +736,26 @@ function createEphemeralBrowserAdapter(delegate: LocalBrowserAdapter): LocalBrow
   };
 }
 
+function browserHandoffTarget(request: BrowserUseQuestionnaireAdmissionInput['request']) {
+  const { sessionId, runId: turnId, toolCallId } = request.requester ?? {};
+  if (!sessionId || !turnId || !toolCallId || !request.id || !isBrowserHandoffQuestion(request))
+    return undefined;
+  return { context: { sessionId, turnId, toolCallId }, requestId: request.id };
+}
+
+function isBrowserHandoffQuestion(
+  request: BrowserUseQuestionnaireAdmissionInput['request'],
+): boolean {
+  return (
+    (request.mode ?? 'questionnaire') === 'questionnaire' &&
+    hasBrowserHandoffConfirmation(request.steps)
+  );
+}
+
 function createLiveBrowserUseAdapter(
   delegate: LocalBrowserAdapter,
   isAvailable: () => boolean,
+  bunnyHandoff = false,
 ): LocalBrowserAdapter {
   const getCapabilities = delegate.getCapabilities?.bind(delegate);
   return {
@@ -738,7 +768,12 @@ function createLiveBrowserUseAdapter(
           'BROWSER_CONTROL_DISABLED: Browser control permission was disabled during this turn.',
         );
       }
-      return delegate.execute(ctx, action, input, signal);
+      return delegate.execute(
+        bunnyHandoff && action === 'release_tab' ? { ...ctx, bunnyBrowserHandoff: true } : ctx,
+        action,
+        input,
+        signal,
+      );
     },
   };
 }

@@ -8,5 +8,5 @@ export function resolveTuiReviewPromptDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   return typeof __IS_NPM_BUILD__ !== 'undefined' && __IS_NPM_BUILD__
     ? resolve(here, 'assets/prompts/code-review')
-    : resolve(here, '../../../local-runtime/assets/prompts/code-review');
+    : resolve(here, '../../../local-runtime-v2/assets/prompts/code-review');
 }

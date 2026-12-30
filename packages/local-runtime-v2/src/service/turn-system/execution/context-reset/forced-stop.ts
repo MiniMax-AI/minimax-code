@@ -17,7 +17,10 @@ export const CONTEXT_RESET_ABORT_REASON = 'bunny_context_reset';
  * can take the Session, while the Turn's later writes are dropped (3.2).
  */
 export async function stopRunningTurn(
-  options: Pick<ContextResetOptions, 'controller' | 'repository' | 'failures' | 'logger'>,
+  options: Pick<
+    ContextResetOptions,
+    'controller' | 'repository' | 'failures' | 'logger' | 'onBeginSettlement' | 'turnSettlement'
+  >,
   sessionId: string,
 ): Promise<{ readonly stopped: boolean; readonly forced: boolean }> {
   const { controller } = options;
@@ -27,12 +30,13 @@ export async function stopRunningTurn(
   if (result.status !== 'abort-timeout') return { stopped: true, forced: false };
   const turn = controller.forceRelease?.(sessionId, turnId);
   if (!turn) return { stopped: true, forced: false };
+  options.onBeginSettlement?.(turn.sessionId, turn.turnId);
   await settleForcedTurn(options, turn);
   return { stopped: true, forced: true };
 }
 
 async function settleForcedTurn(
-  options: Pick<ContextResetOptions, 'repository' | 'failures' | 'logger'>,
+  options: Pick<ContextResetOptions, 'repository' | 'failures' | 'logger' | 'turnSettlement'>,
   turn: AcceptedTurn,
 ): Promise<void> {
   try {
@@ -68,6 +72,13 @@ async function settleForcedTurn(
       );
     } catch {
       // Diagnostics never change the reset.
+    }
+  }
+  if (turn.busyReason === 'turn' && options.turnSettlement?.abandon) {
+    try {
+      await options.turnSettlement.abandon({ sessionId: turn.sessionId, turnId: turn.turnId });
+    } catch {
+      // Best-effort product cleanup: ExecutionCoordinator skips force-released Turns.
     }
   }
 }

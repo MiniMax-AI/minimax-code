@@ -171,7 +171,13 @@ export interface ConfiguredMcpConnectionTestResult {
   errorMessage?: string;
 }
 
-type LocalMcpPublicStatus = 'available' | 'configured' | 'disabled' | 'error' | 'unavailable';
+type LocalMcpPublicStatus =
+  | 'available'
+  | 'configured'
+  | 'pending_approval'
+  | 'disabled'
+  | 'error'
+  | 'unavailable';
 
 export interface LocalMcpPublicServerStatus {
   name: string;
@@ -188,6 +194,12 @@ export interface LocalMcpPublicServerCapability extends LocalMcpPublicServerStat
   sourceScope?: 'project' | 'session';
   managed: boolean;
   tools: Array<{ name: string; description?: string }>;
+  /** Command (stdio) or origin (remote) for project servers; never exposes args, env values, headers, or URL query. */
+  target?: string;
+  /** Canonical unexpanded entry digest for optimistic approval binding. */
+  entryDigest?: string;
+  /** Host environment variable names referenced via `${VAR}` by a project server. */
+  referencedEnvVars?: string[];
 }
 
 /** Public alias retained for local-runtime callers; MCP owns the wire shape. */
@@ -251,7 +263,9 @@ export interface LocalMcpServiceOptions {
   builtinMatrix?: LocalMcpBuiltinMatrixOptions;
   /** OAuth for user `mcp.json` and project `.mcp.json` remote servers. */
   oauth?: McpOAuthService;
-  publishGlobalEvent?: (event: GlobalEventInput<'mcp.auth_required'>) => void;
+  publishGlobalEvent?: (
+    event: GlobalEventInput<'mcp.auth_required' | 'mcp.project_updated'>,
+  ) => void;
   logger?: McpRuntimeLogger;
   resolveTokenOverrides?: (
     serverName: string,
@@ -282,16 +296,42 @@ export interface McpRuntimeCapability {
   }): Promise<McpToolEntry[]>;
 }
 
+export type ProjectMcpServerStatus =
+  | 'pending_approval'
+  | 'configured'
+  | 'available'
+  | 'disabled'
+  | 'error';
+
+export interface ProjectMcpServerPreview {
+  name: string;
+  transport: string;
+  target: string;
+  status: ProjectMcpServerStatus;
+  approved: boolean;
+  entryDigest?: string;
+  referencedEnvVars: string[];
+  error?: string;
+}
+
 /** Process-local project configuration inspection; never includes credentials. */
 export interface ProjectMcpPreview {
+  root?: string;
   path: string;
   digest: string;
   error?: string;
-  servers: Array<{
-    name: string;
-    transport: string;
-    target: string;
-    status: 'configured' | 'available' | 'disabled' | 'error';
-    error?: string;
-  }>;
+  servers: ProjectMcpServerPreview[];
+}
+
+export interface ProjectMcpApprovalInput {
+  workspaceRoot: string;
+  serverName: string;
+  sessionId?: string;
+  /** When provided, approval fails if the current `.mcp.json` entry digest differs from the previewed one. */
+  expectedEntryDigest?: string;
+}
+
+export interface ProjectMcpRevokeResult {
+  revoked: boolean;
+  server?: ProjectMcpServerPreview;
 }

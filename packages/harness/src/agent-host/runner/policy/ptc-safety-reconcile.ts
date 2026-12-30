@@ -174,7 +174,11 @@ function describeRetainedFact(fact: PtcRetainedFact): readonly string[] {
         `- ${fact.child_tool_call_id}: child error ${fact.code}${fact.cancelled ? ' (cancelled)' : ''}.`,
       ];
     case 'background_task':
-      return [`- ${fact.child_tool_call_id}: background task ${fact.task_id} was started.`];
+      return [
+        fact.auto_promoted
+          ? `- ${fact.child_tool_call_id}: foreground bash yielded unfinished at its wait window as background task ${fact.task_id}.`
+          : `- ${fact.child_tool_call_id}: background task ${fact.task_id} was started.`,
+      ];
     case 'bash_exit':
       return [`- ${fact.child_tool_call_id}: bash exit code ${String(fact.exit_code)}.`];
     case 'approval':

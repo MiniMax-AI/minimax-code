@@ -47,19 +47,17 @@ function assertCheckpointReplacement(replacement: readonly CanonicalHistoryRecor
   if (
     replacement[0]?.message.role !== 'compactionSummary' ||
     (replacement.length !== 1 &&
-      !(replacement.length === 2 && isSideChatModeMessage(replacement[1]?.message)))
+      !(replacement.length === 2 && isSideChatCheckpointReminder(replacement[1]?.message)))
   ) {
     throw new TypeError('Canonical checkpoint compaction must contain one native summary.');
   }
 }
 
-function isSideChatModeMessage(message: unknown): boolean {
+function isSideChatCheckpointReminder(message: unknown): boolean {
+  // Local checkpoints keep the mode, cloud checkpoints keep the authorization boundary.
+  if (!isHiddenTypedCustom(message)) return false;
   return (
-    typeof message === 'object' &&
-    message !== null &&
-    Reflect.get(message, 'role') === 'custom' &&
-    Reflect.get(message, 'customType') === 'sidechat_mode' &&
-    Reflect.get(message, 'display') === false
+    message.customType === 'sidechat_mode' || message.customType === 'sidechat_context_boundary'
   );
 }
 

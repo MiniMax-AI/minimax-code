@@ -1,6 +1,7 @@
 import { DEFAULT_BROWSER_VIEWPORT } from './browser-constants.js';
-import { modifierBit } from './browser-action-helpers.js';
-import { browserKeyDescriptor } from './browser-keyboard.js';
+import { modifierBit, platformModifier, splitKeyCombo } from './browser-action-helpers.js';
+import { formatBrowserErrorTriple } from './browser-errors.js';
+import { browserKeyPressEvents } from './browser-keyboard.js';
 import {
   BrowserQuerySupport,
   invalidSelectorHint,
@@ -400,34 +401,34 @@ export abstract class BrowserActionTargetSupport extends BrowserQuerySupport {
     );
   }
 
+  /**
+   * Press `key` under `modifiers`. The key may name its own modifiers like a
+   * program's press ("Control+a"): a single-step press_key sent it whole, so
+   * the page got a key named "Control+a" and nothing happened (eval 355.413).
+   */
   protected async dispatchKey(
     session: SessionState,
     key: string,
     modifiers: string[],
   ): Promise<void> {
-    const modifierMask = modifiers.reduce((mask, modifier) => mask | modifierBit(modifier), 0);
-    const descriptor = browserKeyDescriptor(key);
-    await cdp(session, 'Input.dispatchKeyEvent', {
-      type: 'keyDown',
-      key: descriptor.key,
-      code: descriptor.code,
-      modifiers: modifierMask,
-      ...(descriptor.windowsVirtualKeyCode === undefined
-        ? {}
-        : { windowsVirtualKeyCode: descriptor.windowsVirtualKeyCode }),
-      ...(descriptor.text === undefined || modifierMask !== 0
-        ? {}
-        : { text: descriptor.text, unmodifiedText: descriptor.text }),
-    });
-    await cdp(session, 'Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key: descriptor.key,
-      code: descriptor.code,
-      modifiers: modifierMask,
-      ...(descriptor.windowsVirtualKeyCode === undefined
-        ? {}
-        : { windowsVirtualKeyCode: descriptor.windowsVirtualKeyCode }),
-    });
+    const parts = splitKeyCombo(key);
+    let modifierMask = 0;
+    for (const name of [...modifiers, ...parts.slice(0, -1)]) {
+      const bit = modifierBit(platformModifier(name));
+      if (bit === 0) {
+        throw new Error(
+          formatBrowserErrorTriple({
+            code: 'INVALID_KEY',
+            reason: `"${name}" in "${key}" is not a modifier.`,
+            next: 'Put Alt, Control, Meta, Shift or ControlOrMeta before the key, for example "Control+a"; to enter text use type or fill.',
+          }),
+        );
+      }
+      modifierMask |= bit;
+    }
+    const events = browserKeyPressEvents(parts[parts.length - 1] ?? key, modifierMask);
+    await cdp(session, 'Input.dispatchKeyEvent', events.keyDown);
+    await cdp(session, 'Input.dispatchKeyEvent', events.keyUp);
   }
 
   protected async readBox(session: SessionState, backendNodeId: number): Promise<Rect> {

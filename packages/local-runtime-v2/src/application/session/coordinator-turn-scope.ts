@@ -34,15 +34,23 @@ export function scopeCoordinatorTurnExtensions(
     readonly executionReminder: AgentExtension;
     readonly roundBudget: AgentExtension;
     readonly firstLookupDispatchCheck?: AgentExtension;
+    readonly proactiveBrief?: AgentExtension;
+    readonly isExternalAssignedTask?: (sessionId: string) => boolean;
   },
 ): AgentExtension[] {
   return [
-    scopeAgentExtension(extensions.executionReminder, (turn) =>
-      ownership.isAssignedTask(turn.sessionId),
+    scopeAgentExtension(
+      extensions.executionReminder,
+      (turn) =>
+        ownership.isAssignedTask(turn.sessionId) ||
+        extensions.isExternalAssignedTask?.(turn.sessionId) === true,
     ),
     scopeToCoordinatorSessions(extensions.roundBudget, ownership),
     ...(extensions.firstLookupDispatchCheck
       ? [scopeToCoordinatorSessions(extensions.firstLookupDispatchCheck, ownership)]
+      : []),
+    ...(extensions.proactiveBrief
+      ? [scopeToCoordinatorSessions(extensions.proactiveBrief, ownership)]
       : []),
   ];
 }
@@ -123,6 +131,10 @@ export type CoordinatorSessionJudge = (sessionId: string, agentName?: string) =>
 /** A coordinator's Turn timing: Host checkpoints, user steering and reply events. */
 export interface CoordinatorTurnTiming
   extends AgentEventBestEffortObserver, AgentHostTurnTimingPort {
+  retryChanged?(
+    turn: { sessionId: string; turnId: string; callId: string },
+    waiting: boolean,
+  ): void;
   /** User steering joined the running Turn. */
   steeringAdmitted?(input: SteeringTurnMessage): void;
   /** The running Turn took a steering message into its next model request. */
@@ -167,6 +179,9 @@ export function scopeCoordinatorTurnTiming(
     },
     steeringPreemption: (turn, result) => {
       if (mayCoordinate(turn.sessionId)) timing.steeringPreemption?.(turn, result);
+    },
+    retryChanged: (turn, waiting) => {
+      if (mayCoordinate(turn.sessionId)) timing.retryChanged?.(turn, waiting);
     },
     steeringAdmitted: (input) => {
       if (mayCoordinate(input.sessionId)) timing.steeringAdmitted?.(input);

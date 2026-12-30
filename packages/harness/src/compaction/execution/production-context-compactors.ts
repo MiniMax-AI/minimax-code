@@ -14,13 +14,12 @@ export function createContextCompactors(input: {
   /** The main request's request-only projection, repeated by the shared-prefix request. */
   readonly mainRequestMessages?: MainRequestProjection['project'];
   readonly checkpointReminder?: NonNullable<
-    ConstructorParameters<typeof LocalContextCompactor>[3]
+    ConstructorParameters<typeof LocalContextCompactor>[2]
   >['reminder'];
   readonly contextUsageAnchor: ContextUsageAnchorState;
   readonly checkpointState?: SubagentCheckpointStateSource;
   readonly logger: Pick<PiTurnRunnerLogger, 'error' | 'warn' | 'debug'> | undefined;
   readonly imageFileWriter: CheckpointImageFileWriter;
-  readonly promptSnapshots: ConstructorParameters<typeof LocalContextCompactor>[2];
   readonly resolveEarlierFiles: EarlierFilesResolver;
   readonly getCompactionTriggerAt: () => number | undefined;
 }) {
@@ -34,12 +33,11 @@ export function createContextCompactors(input: {
         mainRequestMessages: input.mainRequestMessages,
         checkpointReminder: input.checkpointReminder,
         imageFileWriter: input.imageFileWriter,
-        promptSnapshots: input.promptSnapshots,
         resolveEarlierFiles: input.resolveEarlierFiles,
         getCompactionTriggerAt: input.getCompactionTriggerAt,
       },
     ),
-    manual: new LocalContextCompactor(input.checkpointState, input.logger, input.promptSnapshots, {
+    manual: new LocalContextCompactor(input.checkpointState, input.logger, {
       imageFileWriter: input.imageFileWriter,
       resolveEarlierFiles: input.resolveEarlierFiles,
       reminder: input.checkpointReminder,

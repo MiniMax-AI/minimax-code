@@ -4,6 +4,7 @@ import {
   getRuntimePresetKey,
   resolveModelAvailability,
   resolveModelReplacement,
+  type ModelReplacementCause,
 } from '@mavis/config';
 import {
   LocalModelProviderError,
@@ -25,6 +26,7 @@ import {
   type AdvisorModelSelectionInput,
   type ModelProviderModelEntry,
 } from '../../service/model-system/index.js';
+import { AgentServiceError } from '../../service/agent/index.js';
 
 import {
   advisorWriteNeedsValidation,
@@ -37,8 +39,11 @@ import {
 } from './model-provider-advisor.js';
 import type {
   AdvisorSelectionView,
+  ChannelModelSelectionSource,
+  ChannelSessionModelSelection,
   ModelProviderApplicationDeps,
   ModelProviderSessionView,
+  ReplacedModelReference,
   SelectAdvisorInput,
   SelectRuntimeModelInput,
 } from './model-provider-contracts.js';
@@ -51,19 +56,25 @@ export class ModelProviderApplication {
     return (await this.readCatalog(input)).models;
   }
 
+  /** The catalog plus its advisor: the Session's with `sessionId`, else the new-conversation default. */
   async listWithAdvisor(input: { readonly sessionId?: string } = {}): Promise<{
     readonly models: ModelProviderModelEntry[];
     readonly advisor: AdvisorSelectionView;
   }> {
     const { models, session, config } = await this.readCatalog(input);
     const advisor = input.sessionId
-      ? toAdvisorSelectionView(config, session?.advisor)
-      : toDefaultAdvisorSelectionView(config, config.defaultAdvisor);
+      ? toAdvisorSelectionView(this.catalogConfig(), session?.advisor)
+      : toDefaultAdvisorSelectionView(this.catalogConfig(), config.defaultAdvisor);
     return { models, advisor };
   }
 
+  /**
+   * One scope's advisor without the catalog: the Session's with `sessionId`, else the
+   * new-conversation default. The view needs only the config, so nothing is refreshed and no
+   * catalog is built; a client creating a Session reads this before its first message.
+   */
   async readAdvisor(input: { readonly sessionId?: string } = {}): Promise<AdvisorSelectionView> {
-    const config = this.deps.config();
+    const config = this.catalogConfig();
     if (!input.sessionId) return toDefaultAdvisorSelectionView(config, config.defaultAdvisor);
     const session = await this.deps.sessions.get(input.sessionId);
     return toAdvisorSelectionView(config, session?.advisor);
@@ -73,31 +84,42 @@ export class ModelProviderApplication {
     await this.refresh();
     const session = input.sessionId ? await this.deps.sessions.get(input.sessionId) : undefined;
     const config = this.deps.config();
-    const selected = this.resolveStaleSelection(config, modelSelectionFromSession(session));
-    const models = listLocalRuntimeModels(config, selected, {
-      cache: this.deps.providers.loadCacheData(),
-      ...(this.deps.implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
-    });
-    const catalog = models.filter((model) => !isLegacyMinimaxProvider(config, model.providerId));
-    const stored = input.sessionId
-      ? session
-      : {
-          effectiveModelContextWindow: config.defaultModelContextWindow,
-          effectiveModelThinking: config.defaultModelThinking,
-        };
-    const projected = bypassStoredParameters(input.sessionId, session, config, selected)
-      ? catalog
-      : projectStoredParameters(config, catalog, stored, !input.sessionId);
-    return { models: projected, session, config };
+    const state = await this.resolveListState(input.sessionId, session, config);
+    const models = listLocalRuntimeModels(
+      this.deps.providers.modelCatalogConfig?.() ?? config,
+      state.catalogSelection,
+      {
+        cache: this.deps.providers.loadCacheData(),
+        ...(this.deps.implicitCustomProviderThinking
+          ? { implicitCustomProviderThinking: true }
+          : {}),
+      },
+    );
+    // Stale extension catalogs (account changed/signed out) must not offer the old subject's models.
+    const unavailable =
+      this.deps.providers.unavailableModelAccessProviderIds?.() ?? new Set<string>();
+    const catalog = models.filter(
+      (model) =>
+        !isLegacyMinimaxProvider(config, model.providerId) && !unavailable.has(model.providerId),
+    );
+    const catalogConfig = this.deps.providers.modelCatalogConfig?.() ?? config;
+    const sanitizeStored = !input.sessionId;
+    return {
+      models: state.bypassStoredProjection
+        ? catalog
+        : projectStoredParameters(catalogConfig, catalog, state.stored, sanitizeStored),
+      session,
+      config,
+    };
   }
 
+  /**
+   * Writes the advisor of one Session, or the new-conversation default without `sessionId`.
+   * The runtime never copies the default into Sessions it creates; clients do that for new
+   * conversations. IM channel Sessions have no advisor entry and are rejected.
+   */
   async selectAdvisor(input: SelectAdvisorInput): Promise<AdvisorSelectionView> {
-    const session = input.sessionId
-      ? await this.deps.sessions.get(input.sessionId)
-      : undefined;
-    if (input.sessionId && !session) {
-      throw new LocalModelProviderError(404, 'Session not found', 'SESSION_NOT_FOUND');
-    }
+    const session = input.sessionId ? await this.requireModelSession(input.sessionId) : undefined;
     if (session?.sessionKind === 'channel') {
       throw new LocalModelProviderError(
         409,
@@ -112,26 +134,23 @@ export class ModelProviderApplication {
     );
     if (input.sessionId) {
       await this.deps.sessions.updateAdvisor(input.sessionId, selection);
-      return toAdvisorSelectionView(this.deps.config(), selection);
+      return toAdvisorSelectionView(this.catalogConfig(), selection);
     }
-    try {
-      await this.deps.setDefaultAdvisor(toDefaultAdvisorConfig(selection));
-    } catch (error) {
-      throw new LocalModelProviderError(
-        400,
-        error instanceof Error ? error.message : String(error),
-        'CONFIG_WRITE_FAILED',
-      );
-    }
-    this.publishDefaultModelChanged();
-    return toDefaultAdvisorSelectionView(this.deps.config(), selection);
+    await this.selectDefaultAdvisor(selection);
+    return toDefaultAdvisorSelectionView(this.catalogConfig(), selection);
   }
 
+  /**
+   * The selection a write of `input` over `stored` stores, checked the way SelectAdvisorModel
+   * checks it; nothing is written. A new side chat's draft is a whole selection: no `stored`.
+   * With `beta.advisor: false` every write is refused, including one that turns it off. The global
+   * switch does not: a write while it is off is stored and used once it is on again.
+   */
   resolveAdvisorWrite(
     stored: AdvisorModelSelectionInput | null | undefined,
     input: Omit<SelectAdvisorInput, 'sessionId'>,
   ): AdvisorModelSelectionInput {
-    const config = this.deps.config();
+    const config = this.catalogConfig();
     if (!isAdvisorReleased(config)) {
       throw new LocalModelProviderError(
         403,
@@ -161,7 +180,7 @@ export class ModelProviderApplication {
     const { providerId, modelId } = parsed;
     this.assertModelAvailable(providerId, modelId);
     this.deps.providers.assertModelSelectable(providerId, modelId);
-    const config = this.deps.config();
+    const config = this.catalogConfig();
     if (contextLimit !== undefined) {
       const catalogEntry = listLocalRuntimeModels(config, undefined, {
         cache: this.deps.providers.loadCacheData(),
@@ -179,6 +198,78 @@ export class ModelProviderApplication {
     }
   }
 
+  private async selectDefaultAdvisor(selection: AdvisorModelSelectionInput): Promise<void> {
+    try {
+      await this.deps.setDefaultAdvisor(toDefaultAdvisorConfig(selection));
+    } catch (error) {
+      throw new LocalModelProviderError(
+        400,
+        error instanceof Error ? error.message : String(error),
+        'CONFIG_WRITE_FAILED',
+      );
+    }
+    // Same signal as a default model write: clients refetch ListModels, which carries the advisor.
+    this.publishDefaultModelChanged();
+  }
+
+  /**
+   * The source-qualified model the Session's next Turn would run. Frozen Task models retain
+   * their pin except for managed legacy aliases; ordinary stale selections use their replacement.
+   * Nothing is written or refreshed.
+   * Undefined for a missing Session, or when neither the Session nor the runtime names a model.
+   */
+  async sessionModel(sessionId: string): Promise<string | undefined> {
+    const session = await this.deps.sessions.get(sessionId);
+    if (!session) return undefined;
+    const config = this.deps.config();
+    const frozen = this.frozenTaskModel(session, config);
+    if (frozen) return frozen;
+    const { selected } = await this.resolveListState(sessionId, session, config);
+    const model =
+      selected ??
+      (session.sessionKind === 'channel'
+        ? undefined
+        : parseSourceQualifiedModelKey(config.defaultModel));
+    if (!model?.providerId || !model.modelId) return undefined;
+    return formatModelKey(model.providerId, model.modelId);
+  }
+
+  private frozenTaskModel(
+    session: ModelProviderSessionView,
+    config: ReturnType<ModelProviderApplicationDeps['config']>,
+  ) {
+    if (session.sessionKind !== 'task' || !session.frozenModel) return undefined;
+    const frozen = session.frozenModel;
+    const selected = isLegacyMinimaxProvider(config, frozen.providerId)
+      ? this.resolveStaleSelection(config, frozen)
+      : frozen;
+    return selected?.providerId && selected.modelId
+      ? formatModelKey(selected.providerId, selected.modelId)
+      : undefined;
+  }
+
+  private async resolveListState(
+    sessionId: string | undefined,
+    session: ModelProviderSessionView | undefined,
+    config: ReturnType<ModelProviderApplicationDeps['config']>,
+  ): Promise<ModelListState> {
+    const channelSelection = await this.resolveChannelSelection(sessionId, session);
+    if (session?.sessionKind === 'channel') return channelModelListState(channelSelection);
+    const selected = this.resolveStaleSelection(config, modelSelectionFromSession(session));
+    return {
+      selected,
+      catalogSelection: selected,
+      stored: sessionId ? session : defaultModelStoredParameters(config),
+      bypassStoredProjection: bypassStoredParameters(sessionId, session, config, selected),
+    };
+  }
+
+  /**
+   * Projects a stale stored selection onto the model a Turn would actually run,
+   * without writing it: a legacy alias resolves to its official model and a
+   * retired official model to its replacement (the Turn preparation rule). The
+   * Session is rewritten by its next Turn.
+   */
   private resolveStaleSelection(
     config: ReturnType<ModelProviderApplicationDeps['config']>,
     selected: ReturnType<typeof modelSelectionFromSession>,
@@ -201,16 +292,40 @@ export class ModelProviderApplication {
   }
 
   async refresh(): Promise<void> {
+    const before = this.deps.config().defaultModel;
     try {
       await this.deps.refreshOfficialModels?.();
     } catch {
       // Official refresh is fail-open; the catalog keeps its last-known-good config.
+      return;
     }
+    // The snapshot sync rewrites a retired saved default in the same locked
+    // write; tell the UI once. Stateless: derived from the before/after config.
+    const replacedFrom = this.retiredDefaultReplacedFrom(before);
+    if (replacedFrom) this.publishDefaultModelChanged(replacedFrom);
+  }
+
+  private retiredDefaultReplacedFrom(
+    before: string | undefined,
+  ): ReplacedModelReference | undefined {
+    const config = this.deps.config();
+    const previous = parseSourceQualifiedModelKey(before);
+    if (!previous || before === config.defaultModel) return undefined;
+    const outcome = resolveModelReplacement({
+      config,
+      providerId: previous.providerId,
+      modelId: previous.modelId,
+      preset: getRuntimePresetKey(),
+    });
+    return outcome.kind === 'replaced'
+      ? { providerId: previous.providerId, modelId: previous.modelId }
+      : undefined;
   }
 
   async select(input: SelectRuntimeModelInput): Promise<boolean> {
-    const { replacement, selection: replaced } = this.replaceStaleSelection(input);
-    let selection: SelectRuntimeModelInput = replaced;
+    const session = input.sessionId ? await this.requireModelSession(input.sessionId) : undefined;
+    const { replacement, replacedFrom, selection: replaced } = this.replaceStaleSelection(input);
+    let selection = replaced;
     const providerId = selection.providerId.trim();
     const modelId = selection.modelId.trim();
     if (!providerId || !modelId) {
@@ -222,57 +337,125 @@ export class ModelProviderApplication {
     }
     this.assertModelAvailable(providerId, modelId);
     this.deps.providers.assertModelSelectable(providerId, modelId);
-    const catalogEntry = listLocalRuntimeModels(this.deps.config(), undefined, {
+    const catalogEntry = listLocalRuntimeModels(this.catalogConfig(), undefined, {
       cache: this.deps.providers.loadCacheData(),
     }).find((entry) => entry.providerId === providerId && entry.modelId === modelId);
     selection = normalizeRequestedParameters(
-      this.deps.config(),
+      this.catalogConfig(),
       { ...selection, providerId, modelId },
       catalogEntry,
     );
     const modelKey = formatModelKey(providerId, modelId);
     if (selection.sessionId) {
+      if (session?.sessionKind === 'channel') {
+        await this.selectInChannel({
+          sessionId: selection.sessionId,
+          session,
+          selection,
+          modelKey,
+          catalogEntry,
+          replacedFrom,
+        });
+        return true;
+      }
       await this.selectForSession({
         sessionId: selection.sessionId,
         modelKey,
         input: selection,
         catalogEntry,
         ...(replacement ? { staleModel: formatModelKey(input.providerId, input.modelId) } : {}),
+        ...(replacedFrom ? { replacedFrom } : {}),
+        ...(session ? { session } : {}),
       });
       return true;
     }
     await this.selectDefaultModel(modelKey, selection);
-    this.publishDefaultModelChanged();
+    this.publishDefaultModelChanged(replacedFrom);
     return true;
   }
 
+  /**
+   * A legacy alias or a retired official model (a stale picker can still offer
+   * one) is replaced instead of failing the switch; only a retirement carries
+   * `replacedFrom` so the UI can explain it.
+   */
   private replaceStaleSelection(input: SelectRuntimeModelInput): {
     readonly replacement?: { readonly providerId: string; readonly modelId: string };
+    readonly replacedFrom?: ReplacedModelReference;
     readonly selection: SelectRuntimeModelInput;
   } {
-    const config = this.deps.config();
-    const replacement = resolveLegacyMinimaxModel(config, input);
-    const providerId = input.providerId.trim();
-    const modelId = input.modelId.trim();
-    const retired =
-      !replacement && providerId && modelId
-        ? resolveModelReplacement({
-            config,
-            providerId,
-            modelId,
-            preset: getRuntimePresetKey(),
-            fallbacks: [parseSourceQualifiedModelKey(config.defaultModel)],
-          })
-        : undefined;
-    const model = replacement ?? (retired?.kind === 'replaced' ? retired.model : undefined);
+    const replacement = resolveLegacyMinimaxModel(this.deps.config(), input);
+    const retired = replacement ? undefined : this.retiredModelReplacement(input);
+    const model = replacement ?? retired?.model;
     if (!model) return { selection: input };
     return {
       ...(replacement ? { replacement } : {}),
+      ...(retired
+        ? {
+            replacedFrom: {
+              providerId: input.providerId.trim(),
+              modelId: input.modelId.trim(),
+              ...(retired.cause === 'unavailable' ? { reason: 'unavailable' as const } : {}),
+            },
+          }
+        : {}),
       selection: { ...model, sessionId: input.sessionId, thinking: null },
     };
   }
 
-  private publishDefaultModelChanged(): void {
+  private retiredModelReplacement(input: SelectRuntimeModelInput):
+    | {
+        readonly model: { readonly providerId: string; readonly modelId: string };
+        readonly cause: ModelReplacementCause;
+      }
+    | undefined {
+    const config = this.deps.config();
+    const providerId = input.providerId.trim();
+    const modelId = input.modelId.trim();
+    if (!providerId || !modelId) return undefined;
+    const outcome = resolveModelReplacement({
+      config,
+      providerId,
+      modelId,
+      preset: getRuntimePresetKey(),
+      fallbacks: [parseSourceQualifiedModelKey(config.defaultModel)],
+    });
+    return outcome.kind === 'replaced' ? { model: outcome.model, cause: outcome.cause } : undefined;
+  }
+
+  /**
+   * Rewrites a saved default model whose agent model access provider is withdrawn (this
+   * build does not ship model access, or the server turned it off), like a retired official
+   * default: written back once and announced with `reason: 'unavailable'`. Best effort; the
+   * Turn gate replaces it on use either way.
+   */
+  async replaceUnavailableDefaultModel(): Promise<void> {
+    const config = this.deps.config();
+    const saved = parseSourceQualifiedModelKey(config.defaultModel);
+    if (!saved) return;
+    const outcome = resolveModelReplacement({
+      config,
+      providerId: saved.providerId,
+      modelId: saved.modelId,
+      preset: getRuntimePresetKey(),
+    });
+    if (outcome.kind !== 'replaced' || outcome.cause !== 'unavailable') return;
+    try {
+      // No variant/effort/context: they belonged to the withdrawn model.
+      await this.deps.setDefaultModel(
+        formatModelKey(outcome.model.providerId, outcome.model.modelId),
+      );
+    } catch {
+      return;
+    }
+    this.publishDefaultModelChanged({ ...saved, reason: 'unavailable' });
+  }
+
+  private catalogConfig(): ReturnType<ModelProviderApplicationDeps['config']> {
+    return this.deps.providers.modelCatalogConfig?.() ?? this.deps.config();
+  }
+
+  private publishDefaultModelChanged(replacedFrom?: ReplacedModelReference): void {
     const saved = this.deps.config();
     const savedModel = parseSourceQualifiedModelKey(saved.defaultModel);
     if (this.deps.publish && savedModel) {
@@ -284,6 +467,7 @@ export class ModelProviderApplication {
           variant: saved.defaultModelVariant ?? null,
           thinking: saved.defaultModelThinking ?? null,
           contextLimit: saved.defaultModelContextWindow ?? null,
+          ...(replacedFrom ? { replacedFrom } : {}),
         },
       });
     }
@@ -325,29 +509,126 @@ export class ModelProviderApplication {
     readonly input: SelectRuntimeModelInput;
     readonly catalogEntry: ModelProviderModelEntry | undefined;
     readonly staleModel?: string;
+    readonly replacedFrom?: ReplacedModelReference;
+    readonly session?: ModelProviderSessionView;
   }): Promise<void> {
-    const { sessionId, modelKey, input, catalogEntry, staleModel } = scope;
-    const session = await this.deps.sessions.get(sessionId);
+    const { sessionId, modelKey, input, catalogEntry, staleModel, replacedFrom } = scope;
+    const session = scope.session ?? (await this.deps.sessions.get(sessionId));
     if (!session) {
       throw new LocalModelProviderError(404, 'Session not found', 'SESSION_NOT_FOUND');
     }
     if (staleModel && session.effectiveModel && session.effectiveModel !== staleModel) return;
-    await this.deps.sessions.update(sessionId, {
-      effectiveModel: modelKey,
-      effectiveModelVariant: input.variant ?? null,
-      ...thinkingSelectionUpdate(session, modelKey, input),
-      ...sessionLimitUpdate(this.deps.config(), session, {
-        modelKey,
-        input,
-        catalog: catalogEntry,
-      }),
-      ...managedReplacementParameters(this.deps.config(), input, session),
-    });
+    await this.deps.sessions.update(
+      sessionId,
+      {
+        effectiveModel: modelKey,
+        effectiveModelVariant: input.variant ?? null,
+        ...thinkingSelectionUpdate(session, modelKey, input),
+        ...sessionLimitUpdate(this.deps.config(), session, {
+          modelKey,
+          input,
+          catalog: catalogEntry,
+        }),
+        ...managedReplacementParameters(this.deps.config(), input, session),
+      },
+      ...(replacedFrom ? [{ replacedFrom }] : []),
+    );
+  }
+
+  /**
+   * The bound Agent stays authoritative for an IM channel Session: its document, or the
+   * runtime default for an AUTO Agent, takes the choice first. The Session model is then
+   * written the way a Session selection writes it, so the automatic Turns run on the new
+   * model before the next IM message arrives.
+   */
+  private async selectInChannel(scope: {
+    readonly sessionId: string;
+    readonly session: ModelProviderSessionView;
+    readonly selection: SelectRuntimeModelInput;
+    readonly modelKey: string;
+    readonly catalogEntry: ModelProviderModelEntry | undefined;
+    readonly replacedFrom: ReplacedModelReference | undefined;
+  }): Promise<void> {
+    const { sessionId, session, selection, modelKey, catalogEntry } = scope;
+    const source = await this.selectForChannel({ sessionId, session, selection });
+    if (source === 'runtime-default') {
+      await this.selectDefaultModel(modelKey, selection);
+      this.publishDefaultModelChanged(scope.replacedFrom);
+    }
+    try {
+      await this.selectForSession({ sessionId, modelKey, input: selection, catalogEntry, session });
+    } catch (error) {
+      // The Agent already holds the choice, and its next IM message writes the Session back.
+      this.deps.logger?.warn(
+        {
+          session_id: sessionId,
+          model: modelKey,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        'channel_session_model_write_failed',
+      );
+    }
+  }
+
+  private async requireModelSession(sessionId: string): Promise<ModelProviderSessionView> {
+    const session = await this.deps.sessions.get(sessionId);
+    if (!session) {
+      throw new LocalModelProviderError(404, 'Session not found', 'SESSION_NOT_FOUND');
+    }
+    return session;
+  }
+
+  private async selectForChannel(input: {
+    readonly sessionId: string;
+    readonly session: ModelProviderSessionView;
+    readonly selection: SelectRuntimeModelInput;
+  }): Promise<ChannelModelSelectionSource> {
+    const agentName = input.session.agentName?.trim();
+    if (!agentName) {
+      throw new LocalModelProviderError(
+        409,
+        'Channel Session is missing its bound Agent.',
+        'CHANNEL_AGENT_UNAVAILABLE',
+      );
+    }
+    const selectChannelModel = this.deps.selectChannelModel;
+    if (!selectChannelModel) {
+      throw new LocalModelProviderError(
+        503,
+        'Channel model selection is unavailable while the runtime is starting.',
+        'CHANNEL_MODEL_SELECTION_UNAVAILABLE',
+      );
+    }
+    try {
+      return await selectChannelModel({
+        sessionId: input.sessionId,
+        agentName,
+        selection: input.selection,
+      });
+    } catch (error) {
+      if (error instanceof LocalModelProviderError) throw error;
+      if (error instanceof AgentServiceError) {
+        throw new LocalModelProviderError(error.status, error.message, error.code);
+      }
+      throw new LocalModelProviderError(
+        400,
+        error instanceof Error ? error.message : String(error),
+        'CONFIG_WRITE_FAILED',
+      );
+    }
+  }
+
+  private async resolveChannelSelection(
+    sessionId: string | undefined,
+    session: ModelProviderSessionView | undefined,
+  ): Promise<ChannelSessionModelSelection | undefined> {
+    if (session?.sessionKind !== 'channel' || !sessionId || !session.agentName) return undefined;
+    return await this.deps.resolveChannelSelection?.({ sessionId, agentName: session.agentName });
   }
 
   private assertModelAvailable(providerId: string, modelId: string): void {
     const availability = resolveModelAvailability({
-      config: this.deps.config(),
+      config: this.catalogConfig(),
       providerId,
       modelId,
       preset: getRuntimePresetKey(),
@@ -536,21 +817,6 @@ function sessionLimitUpdate(
   };
 }
 
-function bypassStoredParameters(
-  sessionId: string | undefined,
-  session: ModelProviderSessionView | undefined,
-  config: ReturnType<ModelProviderApplicationDeps['config']>,
-  selected: ReturnType<typeof modelSelectionFromSession>,
-): boolean {
-  if (!selected) return false;
-  const selectedKey = `${selected.providerId}/${selected.modelId}`;
-  if (!sessionId) {
-    const configured = parseSourceQualifiedModelKey(config.defaultModel);
-    return !configured || `${configured.providerId}/${configured.modelId}` !== selectedKey;
-  }
-  return session?.effectiveModel !== selectedKey;
-}
-
 function projectStoredParameters(
   config: ReturnType<ModelProviderApplicationDeps['config']>,
   catalog: ModelProviderModelEntry[],
@@ -654,6 +920,78 @@ function modelSelectionFromSession(session: ModelProviderSessionView | undefined
     ...(session?.effectiveModelVariant !== undefined
       ? { variant: session.effectiveModelVariant }
       : {}),
+  };
+}
+
+function modelSelectionFromChannel(selection: ChannelSessionModelSelection) {
+  return { providerId: selection.providerId, modelId: selection.modelId };
+}
+
+const EMPTY_CHANNEL_MODEL_SELECTION = Object.freeze({ providerId: '', modelId: '' });
+
+interface ModelListState {
+  readonly selected: ReturnType<typeof modelSelectionFromSession>;
+  readonly catalogSelection: Parameters<typeof listLocalRuntimeModels>[1];
+  readonly stored: Parameters<typeof projectStoredParameters>[2];
+  readonly bypassStoredProjection: boolean;
+}
+
+function channelModelListState(
+  channelSelection: ChannelSessionModelSelection | undefined,
+): ModelListState {
+  if (!channelSelection) {
+    // `listLocalRuntimeModels(config, undefined)` selects the runtime default.
+    // A stale/missing channel Agent selection must render no selected row.
+    return {
+      selected: undefined,
+      catalogSelection: EMPTY_CHANNEL_MODEL_SELECTION,
+      stored: undefined,
+      bypassStoredProjection: false,
+    };
+  }
+  const selected = modelSelectionFromChannel(channelSelection);
+  return {
+    selected,
+    catalogSelection: selected,
+    stored: storedChannelSelection(channelSelection),
+    bypassStoredProjection: false,
+  };
+}
+
+function defaultModelStoredParameters(
+  config: ReturnType<ModelProviderApplicationDeps['config']>,
+): Pick<ModelProviderSessionView, 'effectiveModelContextWindow' | 'effectiveModelThinking'> {
+  return {
+    effectiveModelContextWindow: config.defaultModelContextWindow,
+    effectiveModelThinking: config.defaultModelThinking,
+  };
+}
+
+function bypassStoredParameters(
+  sessionId: string | undefined,
+  session: ModelProviderSessionView | undefined,
+  config: ReturnType<ModelProviderApplicationDeps['config']>,
+  selected: ReturnType<typeof modelSelectionFromSession>,
+): boolean {
+  if (!selected || session?.sessionKind === 'channel') return false;
+  const selectedKey = `${selected.providerId}/${selected.modelId}`;
+  if (!sessionId) {
+    const configured = parseSourceQualifiedModelKey(config.defaultModel);
+    return !configured || `${configured.providerId}/${configured.modelId}` !== selectedKey;
+  }
+  return session?.effectiveModel !== selectedKey;
+}
+
+function storedChannelSelection(
+  selection: ChannelSessionModelSelection,
+): Pick<ModelProviderSessionView, 'effectiveModelContextWindow' | 'effectiveModelThinking'> {
+  return {
+    ...(selection.contextLimit === undefined
+      ? {}
+      : { effectiveModelContextWindow: selection.contextLimit }),
+    ...(selection.effort === undefined
+      ? {}
+      : { effectiveModelThinking: { effort: selection.effort } }),
   };
 }
 

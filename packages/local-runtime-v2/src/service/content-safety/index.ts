@@ -1,6 +1,9 @@
 export * from './contracts.js';
 export * from './content-safety.service.js';
-export { initializeManagedContentSafetyService } from './initialize.js';
+export {
+  initializeManagedContentSafetyService,
+  type ManagedContentSafetyAccountHoldOptions,
+} from './initialize.js';
 export { configReviewBlocks } from './config-fields.js';
 export { createContentSafetyChecker } from './transport/checker.js';
 export { validatePrivateUploadInstruction } from './transport/private-upload.js';

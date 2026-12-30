@@ -85,6 +85,7 @@ async function routePlanReview(
       sessionId: record.sessionId,
       markdown: planReview.markdown,
       planPath: planReview.path,
+      ...(action.reply.remoteControl === true ? { remoteControl: true } : {}),
     });
     return { kind: 'handled' };
   }

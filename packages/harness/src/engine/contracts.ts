@@ -109,6 +109,8 @@ export interface HarnessDependencies<
   readonly observability?: HarnessObservability;
   /** Product retry policy; the kernel fails closed when omitted. */
   readonly isRuntimeErrorRetryable?: AgentHostDependencies<TAgent>['isRuntimeErrorRetryable'];
+  /** Host-owned product error code for a terminal failure; absent writes no `payload.error`. */
+  readonly terminalProtocolError?: AgentHostDependencies<TAgent>['terminalProtocolError'];
   readonly promptSuggestion?: AgentHostDependencies<TAgent>['promptSuggestion'];
   /** Detached Host work for a completed, non-waiting Turn with a durable visible reply. */
   readonly onReplyCommitted?: ExecutorOptions<TAgent>['onReplyCommitted'];
@@ -351,8 +353,6 @@ export interface AgentExecutionBinding<
   /** Prepares a Turn and a manual compaction from the same Agent facts. */
   readonly preparation: LocalTurnPreparationSource<TAgent> &
     ContextCompactionPreparationSource<TAgent>;
-  readonly promptSnapshots?: AgentHostDependencies<TAgent>['promptSnapshots'];
-  readonly internalTurnPromptReads?: AgentHostDependencies<TAgent>['internalTurnPromptReads'];
   readonly turnRuntimeFacts?: AgentHostDependencies<TAgent>['turnRuntimeFacts'];
 }
 
@@ -534,7 +534,11 @@ type GatewaySafetyGate<TAgent extends AgentExecutionSnapshot = AgentExecutionSna
 export type HostTurnProjection<TAgent extends AgentExecutionSnapshot = AgentExecutionSnapshot> =
   Pick<
     ExecutorOptions<TAgent>,
-    'attemptRecall' | 'onSteeringConsumed' | 'reportFailure' | 'projectRuntimeEvent'
+    | 'attemptRecall'
+    | 'onSteeringConsumed'
+    | 'reconcileSteering'
+    | 'reportFailure'
+    | 'projectRuntimeEvent'
   > &
     Pick<LocalAgentTurnRunnerOptions, 'contextUsage'>;
 
@@ -577,8 +581,8 @@ export interface HarnessTurnControl {
   readonly setComputerUseAvailable?: (available: boolean) => void;
   /** Snapshot before draining; aborts when new ordinary steering is admitted. */
   readonly steeringSignal?: () => AbortSignal | undefined;
-  /** Whether a person has queued input that can interrupt the current model request. */
-  readonly hasPreemptingUserSteering?: () => boolean;
+  /** Read synchronously on a steering wake, before claiming any pending messages. */
+  readonly peekLatestSteering?: () => AgentHostSteeringMessage | undefined;
   /** Drains ordinary steering accepted before the close fence. */
   readonly drainSteering: () => Promise<readonly AgentHostSteeringMessage[]>;
   /** Releases a claim only after the required consumption projection succeeded. */

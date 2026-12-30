@@ -38,6 +38,8 @@ export {
 export { createContextUsageRuntime, type ContextUsageRuntime } from './runtime.js';
 export {
   HttpRemoteTokenCounter,
+  isAuxiliaryTokenCountFetchActive,
+  runInAuxiliaryTokenCountFetchScope,
   type HttpRemoteTokenCounterOptions,
   type RemoteTokenCountContext,
   type RemoteTokenCountResult,

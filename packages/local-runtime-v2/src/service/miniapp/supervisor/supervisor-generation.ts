@@ -10,13 +10,8 @@ import { MiniAppError } from '../errors.js';
 export interface MiniAppGeneration {
   readonly candidate: MiniAppCandidate;
   view: MiniAppPublishedView;
-  readonly leases: Set<string>;
   accepting: boolean;
   runtime?: MiniAppNodeRuntime;
-  startPromise?: Promise<MiniAppNodeRuntime>;
-  startController?: AbortController;
-  idleTimer?: { cancel(): void };
-  idleStopPromise?: Promise<void>;
   retirementPromise?: Promise<void>;
   retirementPendingFinalization?: boolean;
 }
@@ -26,8 +21,18 @@ export function activeStatusPhase(
   hasFailure: boolean,
 ): MiniAppStatus['phase'] {
   if (active.runtime) return 'active';
-  if (hasFailure) return 'failed';
-  return active.startPromise ? 'starting' : 'cold';
+  return hasFailure ? 'failed' : 'cold';
+}
+
+export function requireActiveGeneration(
+  active: ReadonlyMap<string, MiniAppGeneration>,
+  pluginId: string,
+): MiniAppGeneration {
+  const generation = active.get(pluginId);
+  if (!generation) {
+    throw new MiniAppError('NO_ACTIVE_GENERATION', 'Mini App has no active generation');
+  }
+  return generation;
 }
 
 export function publishedView(
@@ -42,10 +47,18 @@ export function publishedView(
     packageDigest: candidate.packageDigest,
     clientDigest: candidate.clientDigest,
     surfacePath: candidate.surfacePath,
+    ...(candidate.surfaceWindow ? { surfaceWindow: candidate.surfaceWindow } : {}),
     nodeDigest: candidate.nodeDigest,
     lifecycle: candidate.lifecycle,
     ...(runtime ? { processGeneration: runtime.processGeneration, origin: runtime.origin } : {}),
   };
+}
+
+/** Keeps the loopback credential beside, never inside, the published view. */
+export function runtimeLoopbackToken(runtime: MiniAppNodeRuntime | undefined): {
+  readonly loopbackToken?: string;
+} {
+  return runtime ? { loopbackToken: runtime.loopbackToken } : {};
 }
 
 export function persistedState(
@@ -74,9 +87,9 @@ export function isReusableGeneration(
   readonly candidate: MiniAppCandidate;
   runtime: MiniAppNodeRuntime;
 } {
-  if (!generation.runtime || hasRuntimeTransition(generation)) return false;
+  if (!generation.runtime) return false;
   return (
-    sameProcessContract(generation.candidate, candidate) &&
+    sameMiniAppProcessContract(generation.candidate, candidate) &&
     generation.runtime.nodeDigest === candidate.nodeDigest
   );
 }
@@ -122,28 +135,52 @@ export function assertGenerationRunCurrent(input: {
   );
 }
 
-export function scheduleTimeout(delayMs: number, callback: () => void): { cancel(): void } {
-  const timer = setTimeout(callback, Math.max(0, delayMs));
-  timer.unref();
-  return { cancel: () => clearTimeout(timer) };
-}
+export type MiniAppCandidateChange = 'none' | 'reuse' | 'restart';
 
-function sameProcessContract(current: MiniAppCandidate, candidate: MiniAppCandidate): boolean {
+/** Node process contract: the parts of a candidate a running root cannot change under. */
+function sameMiniAppProcessContract(
+  current: MiniAppCandidate,
+  candidate: MiniAppCandidate,
+): boolean {
   return (
     current.nodeDigest === candidate.nodeDigest &&
     current.nodeEntry === candidate.nodeEntry &&
     canonicalMcpEndpoints(current) === canonicalMcpEndpoints(candidate) &&
-    canonicalHostConnectorPolicy(current) === canonicalHostConnectorPolicy(candidate)
+    sameMiniAppAccessPolicy(current, candidate)
   );
 }
 
-function hasRuntimeTransition(generation: MiniAppGeneration): boolean {
-  return Boolean(
-    generation.startPromise ||
-    generation.startController ||
-    generation.idleTimer ||
-    generation.idleStopPromise,
+/**
+ * The manifest-level grants a process was started with: Host Connector, Agent and tool access.
+ * Every role that reuses a process compares through this one place.
+ */
+function sameMiniAppAccessPolicy(left: MiniAppCandidate, right: MiniAppCandidate): boolean {
+  return (
+    canonicalHostConnectorPolicy(left) === canonicalHostConnectorPolicy(right) &&
+    canonicalAgentPolicy(left) === canonicalAgentPolicy(right) &&
+    canonicalToolPolicy(left) === canonicalToolPolicy(right)
   );
+}
+
+/**
+ * `reuse`: only ordinary package content moved (root/digest); a running root keeps serving.
+ * `restart`: the process contract, client assets or surface changed; a running root must be
+ * replaced, which a marketplace sync never does on its own.
+ */
+export function classifyMiniAppCandidateChange(
+  current: MiniAppCandidate,
+  next: MiniAppCandidate,
+): MiniAppCandidateChange {
+  if (JSON.stringify(current) === JSON.stringify(next)) return 'none';
+  if (
+    sameMiniAppProcessContract(current, next) &&
+    current.clientDigest === next.clientDigest &&
+    current.surfacePath === next.surfacePath &&
+    JSON.stringify(current.surfaceWindow ?? null) === JSON.stringify(next.surfaceWindow ?? null)
+  ) {
+    return 'reuse';
+  }
+  return 'restart';
 }
 
 function canonicalMcpEndpoints(candidate: MiniAppCandidate): string {
@@ -159,4 +196,18 @@ function canonicalHostConnectorPolicy(candidate: MiniAppCandidate): string {
   return policy.kind === 'deny-all'
     ? policy.kind
     : JSON.stringify([policy.kind, [...policy.providers].sort()]);
+}
+
+function canonicalAgentPolicy(candidate: MiniAppCandidate): string {
+  const policy = candidate.agentPolicy ?? { kind: 'deny-all' };
+  return policy.kind === 'deny-all'
+    ? policy.kind
+    : JSON.stringify([policy.kind, [...policy.capabilities].sort(), policy.maxConcurrent]);
+}
+
+function canonicalToolPolicy(candidate: MiniAppCandidate): string {
+  const policy = candidate.toolPolicy ?? { kind: 'deny-all' };
+  return policy.kind === 'deny-all'
+    ? policy.kind
+    : JSON.stringify([policy.kind, [...policy.capabilities].sort()]);
 }

@@ -25,6 +25,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { isSensitivePath } from '@mavis/shared/sensitive-paths';
 import { PPTX_PREVIEW_LIMITS_V1 } from '@mavis/shared/pptx-rendering';
 import type {
   DiagnosticArtifact,
@@ -67,6 +68,8 @@ export interface LocalRuntimeAssetRecord {
   relativePath: string;
   createdAtMs: number;
   privacy: 'raw-user-asset';
+  /** 清理文件名或复制链接后，仍保留来源的敏感标记，不额外记录原路径。 */
+  sensitiveSource?: boolean;
   diagnosticUploadDefault: 'never';
   sessionId?: string;
   turnId?: string;
@@ -144,6 +147,7 @@ export interface RegisterLocalAssetInput {
   sourceKind?: LocalAssetSourceKind;
   sourcePath?: string;
   sourceUrl?: string;
+  sensitiveSource?: true;
   dataUrl?: string;
   remoteAssetTransport?: RemoteAssetTransport;
   sessionId?: string;
@@ -204,10 +208,8 @@ export function resolveRegisteredV2AssetSource(input: {
   if (!expanded || !isV2AssetPath(input.dataDir, expanded)) return undefined;
   try {
     const assetPath = realpathSync(expanded);
-    const [record] = readAssetSidecar(`${assetPath}.asset.json`);
-    if (!record || !isRegisteredV2AssetPath(input.dataDir, assetPath, record.assetId)) {
-      return undefined;
-    }
+    const record = readRegisteredAsset(input.dataDir, assetPath);
+    if (!record) return undefined;
     return {
       filePath: (record.sourcePath && canonicalExistingPath(record.sourcePath)) || assetPath,
       fileName: record.fileName,
@@ -242,6 +244,21 @@ export async function resolveSessionLocalAsset(
   );
 }
 
+/** Resolve the requested IDs in a single catalog scan, keeping the same Session ownership rule. */
+export async function resolveSessionLocalAssets(
+  input: Omit<ResolveSessionLocalAssetInput, 'assetId'> & {readonly assetIds:readonly string[]},
+):Promise<ReadonlyMap<string,LocalRuntimeAssetRecord>> {
+  const sessionId=input.sessionId.trim();
+  const wanted=new Set(input.assetIds.map(id=>id.trim()).filter(Boolean));
+  const result=new Map<string,LocalRuntimeAssetRecord>();
+  if(!sessionId || !wanted.size) return result;
+  for(const asset of listRegisteredV2Assets(input.dataDir)) {
+    if(asset.sessionId===sessionId && wanted.delete(asset.assetId)) result.set(asset.assetId,asset);
+    if(!wanted.size) break;
+  }
+  return result;
+}
+
 /** Resolves either an immutable asset path or its original local source path within one Session. */
 export function resolveSessionLocalAssetSource(
   input: ResolveSessionLocalAssetSourceInput,
@@ -263,14 +280,12 @@ export function resolveSessionLocalAssetSource(
   };
 }
 
-/**
- * Adopt a Session-owned file into the shared v2 asset store. Assets with the
- * same immutable bytes are reused inside one Session; an overwritten source
- * path receives a new assetId because its sha256 changes.
- */
-export async function registerSessionLocalAsset(
-  input: RegisterSessionLocalAssetInput,
-): Promise<LocalRuntimeAssetRecord> {
+/** Compare the original source and bytes without registering an asset or creating a projection. */
+export async function findSessionLocalAsset(input: RegisterSessionLocalAssetInput) {
+  return (await inspectSessionLocalAsset(input)).reusable;
+}
+
+async function inspectSessionLocalAsset(input: RegisterSessionLocalAssetInput) {
   const sessionId = input.sessionId.trim();
   if (!sessionId) throw new Error('asset_session_required');
   const canonicalSource = await realpath(expandHomePath(input.sourcePath));
@@ -287,6 +302,19 @@ export async function registerSessionLocalAsset(
       record.bytes === sourceBytes.byteLength &&
       isSameAssetSource(record, canonicalSource),
   );
+  return { sessionId, canonicalSource, sourceBytes, maxBytes, reusable };
+}
+
+/**
+ * Adopt a Session-owned file into the shared v2 asset store. Assets with the
+ * same immutable bytes are reused inside one Session; an overwritten source
+ * path receives a new assetId because its sha256 changes.
+ */
+export async function registerSessionLocalAsset(
+  input: RegisterSessionLocalAssetInput,
+): Promise<LocalRuntimeAssetRecord> {
+  const { sessionId, canonicalSource, sourceBytes, maxBytes, reusable } =
+    await inspectSessionLocalAsset(input);
   if (reusable) return reusable;
 
   return materializeLocalAsset(
@@ -315,6 +343,17 @@ function sessionAssetMetadata(
     ...(input.generatedBy ? { generatedBy: input.generatedBy } : {}),
     ...(input.nowMs ? { nowMs: input.nowMs } : {}),
   };
+}
+
+/** 列表只取展示名，不逐个读元数据。转交的附件可能经过多次复制。 */
+export function attachmentDisplayName(filePath: string): string {
+  const normalized = filePath.replaceAll('\\', '/');
+  const name = path.posix.basename(normalized);
+  if (!/\/v2\/assets\/\d{4}\/\d{2}\/\d{2}\/[^/]+$/u.test(normalized)) return name;
+  return name.replace(
+    /^(?:\d{2}-\d{2}-\d{2}-\d{3}-asset_\d{8}-\d{6}-\d{3}_[a-f0-9]{12}_[a-f0-9]{8}-)+(?=.)/iu,
+    '',
+  );
 }
 
 export async function registerLocalAsset(
@@ -393,6 +432,26 @@ export function registerLocalAssetSync(input: RegisterLocalAssetInput): LocalRun
   return record;
 }
 
+function hasSensitiveSource(
+  input: Pick<LocalRuntimeAssetRecord, 'sensitiveSource' | 'fileName' | 'sourcePath'>,
+): boolean {
+  if (input.sensitiveSource || isSensitivePath(input.fileName)) return true;
+  const { sourcePath } = input;
+  if (!sourcePath) return false;
+  return isSensitivePath(sourcePath) || isSensitivePath(canonicalExistingPath(sourcePath) ?? '');
+}
+
+function assetSourceMetadata(
+  input: RegisterLocalAssetInput,
+): Pick<LocalRuntimeAssetRecord, 'sourceKind' | 'sourcePath' | 'sensitiveSource'> {
+  const sensitiveSource = hasSensitiveSource(input);
+  return {
+    sourceKind: input.sourceKind ?? 'unknown',
+    ...(input.sourcePath ? { sourcePath: input.sourcePath } : {}),
+    ...(sensitiveSource || !input.sourcePath ? { sensitiveSource } : {}),
+  };
+}
+
 function createAssetRecord(context: {
   input: RegisterLocalAssetInput;
   source: { bytes: number; sha256: string; mimeType: string };
@@ -407,7 +466,7 @@ function createAssetRecord(context: {
     schemaVersion: 1,
     assetId,
     kind: input.kind ?? inferAssetKind(input.mimeType ?? source.mimeType, fileName),
-    sourceKind: input.sourceKind ?? 'unknown',
+    ...assetSourceMetadata(input),
     fileName,
     mimeType: input.mimeType || source.mimeType || 'application/octet-stream',
     bytes: source.bytes,
@@ -419,7 +478,6 @@ function createAssetRecord(context: {
     diagnosticUploadDefault: 'never',
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
-    ...(input.sourcePath ? { sourcePath: input.sourcePath } : {}),
     ...(input.generatedBy ? { generatedBy: input.generatedBy } : {}),
   };
 }
@@ -507,8 +565,13 @@ function attachmentRegistrationOptions(
   input: RegisterMessageAttachmentsInput,
   attachment: RegisteredMessageAttachment,
   source: ReturnType<typeof attachmentSource>,
-): Pick<RegisterLocalAssetInput, 'maxBytes' | 'remoteAssetTransport'> {
+): Pick<RegisterLocalAssetInput, 'maxBytes' | 'remoteAssetTransport' | 'sensitiveSource'> {
   return {
+    ...(source.desktopPath &&
+    source.desktopPath !== source.sourcePath &&
+    isSensitivePath(source.desktopPath)
+      ? { sensitiveSource: true }
+      : {}),
     ...(source.sourcePath &&
     !source.inlineDataUrl &&
     !source.remoteSourceUrl &&
@@ -695,29 +758,71 @@ function isV2AssetPath(dataDir: DataDirInput, filePath: string): boolean {
   }
 }
 
-function isRegisteredV2AssetPath(
+function readRegisteredAsset(
   dataDir: DataDirInput,
   filePath: string,
-  assetId: string,
-): boolean {
-  if (!isV2AssetPath(dataDir, filePath)) return false;
+  assetId?: string,
+): LocalRuntimeAssetRecord | undefined {
+  if (!isV2AssetPath(dataDir, filePath)) return undefined;
   const sidecarPath = `${filePath}.asset.json`;
   try {
     const sidecarInfo = lstatSync(sidecarPath);
-    if (sidecarInfo.isSymbolicLink() || !sidecarInfo.isFile()) return false;
+    if (!sidecarInfo.isFile()) return undefined;
     const [record] = readAssetSidecar(sidecarPath);
-    if (!record || record.assetId !== assetId) return false;
+    if (!record || (assetId !== undefined && record.assetId !== assetId)) return undefined;
     const root = resolveV2DirectoryContract(dataDir).root;
     const recordedPath = path.join(root, record.relativePath);
     const fileInfo = statSync(filePath);
-    return (
-      fileInfo.isFile() &&
-      fileInfo.size === record.bytes &&
-      realpathSync(recordedPath) === realpathSync(filePath)
-    );
+    if (!fileInfo.isFile() || fileInfo.size !== record.bytes) return undefined;
+    return realpathSync(recordedPath) === realpathSync(filePath) ? record : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function isRegisteredV2AssetPath(dataDir: DataDirInput, filePath: string, assetId: string) {
+  return !!readRegisteredAsset(dataDir, filePath, assetId);
+}
+
+interface AttachmentOrigin {
+  sessionId: string;
+  sourcePath: string;
+}
+
+function canShareRecord(record: LocalRuntimeAssetRecord, expected?: AttachmentOrigin): boolean {
+  if (
+    expected &&
+    (record.sessionId !== expected.sessionId || record.sourcePath !== expected.sourcePath)
+  )
+    return false;
+  if (hasSensitiveSource(record)) return false;
+  // 旧资料库的下载附件只有去掉前导点的文件名，无法区分 .env 和 env。
+  if (!record.sourcePath && record.sensitiveSource === undefined)
+    return !isSensitivePath(`.${record.fileName}`);
+  return true;
+}
+
+/** 仅核对来源。旧附件可能只有 sourcePath，跨会话派发还会产生多层副本。 */
+export function canShareAssetSource(
+  dataDir: DataDirInput,
+  filePath: string,
+  expected?: AttachmentOrigin,
+): boolean {
+  const root = resolveV2DirectoryContract(dataDir).assets;
+  const assets = canonicalExistingPath(root) ?? root;
+  const seen = new Set<string>();
+  let current: string | undefined = filePath;
+  while (current) {
+    const actual = canonicalExistingPath(current) ?? current;
+    if (!isPathInside(assets, actual)) return !expected || seen.size > 0;
+    // 资产目录中的副本只接受可验证的注册记录，不把丢失元数据的副本当普通文件。
+    if (seen.has(actual)) return false;
+    seen.add(actual);
+    const record = readRegisteredAsset(dataDir, actual);
+    if (!record || !canShareRecord(record, seen.size === 1 ? expected : undefined)) return false;
+    current = record.sourcePath;
+  }
+  return true;
 }
 
 function listRegisteredV2Assets(dataDir: DataDirInput): LocalRuntimeAssetRecord[] {

@@ -32,7 +32,7 @@ export interface SkillCatalogWindowPlanInput {
   /** The live, already filtered Skills the catalog would show. */
   readonly entries: readonly LocalSkillsCatalogEntry[];
   readonly contextWindowTokens?: number;
-  /** Hash of the system-prompt text before the catalog; constant for coordinator Sessions. */
+  /** Hash of the system-prompt text before the catalog; constant for coordinator (Bunny) Sessions. */
   readonly upstreamFingerprint: string;
   /** Called only when a window starts or resyncs (or a read-only call finds none). */
   readonly readUsage: (

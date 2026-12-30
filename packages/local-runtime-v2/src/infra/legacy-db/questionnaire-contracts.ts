@@ -109,6 +109,7 @@ export interface QuestionnaireRequestStore {
   get(requestId: string): Promise<QuestionnaireRequestRecord | null>;
   delete(requestId: string): Promise<boolean>;
   getAll(): Promise<QuestionnaireRequestRecord[]>;
+  findAllPending?(createdAtCutoff: number): Promise<QuestionnaireRequestRecord[]>;
   deleteBySession(sessionId: string): Promise<number>;
   markAnswered(
     requestId: string,
@@ -211,6 +212,10 @@ export interface QuestionnaireRequestStore {
    * legacy questionnaire and never carry Goal ownership.
    */
   findLatestBySession(sessionId: string): Promise<QuestionnaireRequestRecord | null>;
-  /** Every row of one mode in the session, oldest first, regardless of status. */
-  listByMode(sessionId: string, mode: string): Promise<QuestionnaireRequestRecord[]>;
+  /** With a turn ID, only synchronous requests issued in that turn. */
+  listByMode(
+    sessionId: string,
+    mode: string,
+    syncTurnId?: string,
+  ): Promise<QuestionnaireRequestRecord[]>;
 }

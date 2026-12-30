@@ -4,6 +4,7 @@ import {
   type BashToolDetails,
 } from '@earendil-works/pi-coding-agent/tools';
 import type { AgentToolResult } from '@earendil-works/pi-agent-core';
+import { copyTrustedHostReminders } from '@mavis/agent-core/tools';
 
 import type { LocalBackgroundBashExecutorResult } from './types.js';
 
@@ -57,7 +58,11 @@ export function localBashResultFromError(
           ? signal.reason
           : undefined;
   }
-  return { text, details: { ...details, execution }, isError: true };
+  return copyTrustedHostReminders(error, {
+    text,
+    details: { ...details, execution },
+    isError: true,
+  });
 }
 
 export function readBashExecutionOutcome(details: unknown): LocalBashExecutionOutcome | undefined {

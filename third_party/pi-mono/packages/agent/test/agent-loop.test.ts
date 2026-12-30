@@ -1698,4 +1698,53 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(messages.length).toBe(1);
 		expect(messages[0].role).toBe("assistant");
 	});
+
+	it("does not retain the pre-loop context.messages snapshot across mid-loop in-place compaction", async () => {
+		let replacedInTransform = false;
+		let collectedMidLoop: boolean | undefined;
+		const startLoop = () => {
+			const oldMessage: AgentMessage = createUserMessage("pre-compaction-payload");
+			const weakOld = new WeakRef(oldMessage);
+			const config: AgentLoopConfig = {
+				model: createModel(),
+				convertToLlm: identityConverter,
+				transformContext: async (messages) => {
+					replacedInTransform = true;
+					messages.splice(0, messages.length, createUserMessage("compacted-summary"));
+					return messages;
+				},
+			};
+			const stream = agentLoop(
+				[createUserMessage("hi")],
+				{ systemPrompt: "", messages: [oldMessage], tools: [] },
+				config,
+				undefined,
+				async () => {
+					const mock = new MockAssistantStream();
+					if (typeof global.gc === "function") {
+						await new Promise<void>((resolve) => setTimeout(resolve, 0));
+						global.gc();
+						await new Promise<void>((resolve) => setTimeout(resolve, 0));
+						global.gc();
+						collectedMidLoop = weakOld.deref() === undefined;
+					}
+					const msg = createAssistantMessage([{ type: "text", text: "ok" }]);
+					queueMicrotask(() => {
+						mock.push({ type: "done", reason: "stop", message: msg });
+					});
+					return mock;
+				},
+			);
+			return { stream };
+		};
+
+		const { stream } = startLoop();
+		for await (const _event of stream) {
+			// consume
+		}
+		expect(replacedInTransform).toBe(true);
+		if (typeof global.gc === "function") {
+			expect(collectedMidLoop).toBe(true);
+		}
+	});
 });

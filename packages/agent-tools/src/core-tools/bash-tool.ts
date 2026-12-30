@@ -7,6 +7,7 @@
  */
 
 import {
+  copyTrustedHostReminders,
   type PtcChildDeadline,
   type PtcChildTimeoutDecision,
   type ToolExecutionContext,
@@ -21,7 +22,12 @@ import { resolveBashDescription } from '../desktop/local-bash-input.js';
 import {
   bashTimeoutMs,
   DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS,
+  DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS,
+  formatInvalidBashTimeoutError,
+  hasValidBashTimeout,
   MAX_BASH_TIMEOUT_SECONDS,
+  MAX_MANAGED_BASH_TIMEOUT_SECONDS,
+  PTC_HARD_KILL_SHORT_TIMEOUT_SECONDS,
   resolveLocalBashTiming,
   validateBashCommand,
   withLocalBashTiming,
@@ -51,6 +57,7 @@ import {
 } from '../desktop/output-limit.js';
 import { readFile, stat } from '../shared/physical-fs.js';
 import { LocalBashToolDef, type LocalBashToolArgs, type LocalBashToolInput } from './defs.js';
+import { stripManagedBashLogTrailers } from './managed-bash-log-trailers.js';
 import { runPiBash } from './pi-bash.js';
 
 /** Context fields the bash tool consumes; both are frozen by the host from the Turn catalog. */
@@ -178,13 +185,15 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
     try {
       description = resolveBashDescription(input.description, input.command);
       validateBashCommand(input.command);
+      if (ctx.ptcDeadline && input.timeout !== undefined && !hasExplicitBashTimeout(input)) {
+        throw new Error(formatInvalidBashTimeoutError());
+      }
+      const canAutoPromote = this.canAutoPromoteForeground(ctx, input);
       timing = resolveLocalBashTiming(
         input.timeout,
         input.run_in_background
           ? 'explicit_background'
-          : ctx.canConsumeBackgroundBashOutput === true &&
-              ctx.allowBashAutoPromotion !== false &&
-              this.backgroundAdapter?.runManagedForeground
+          : canAutoPromote
             ? 'managed_foreground'
             : 'direct_foreground',
         this.options.maxManagedTimeoutSeconds,
@@ -213,10 +222,11 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
         timing,
         signal,
       );
-      return withDesktopCompletenessReport(LocalBashToolDef.name, {
+      const finalResult = withDesktopCompletenessReport(LocalBashToolDef.name, {
         ...result,
         details: { ...result.details, description },
       });
+      return copyTrustedHostReminders(result, finalResult);
     } catch (error) {
       if (error instanceof Error) {
         const details = (error as Error & { details?: Record<string, unknown> }).details;
@@ -287,13 +297,14 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
       if (started.status !== 'started' || !started.taskId) {
         const errorMessage = started.errorMessage ?? 'Local background bash failed to start';
         const text = `<bash_error>${errorMessage}</bash_error>`;
-        return {
+        const failedResult: ToolResult = {
           tool_name: LocalBashToolDef.name,
           text,
           content: [{ type: 'text', text }],
-          details: { status: started.status },
+          details: { ...(started.details ?? {}), status: started.status },
           isError: true,
         };
+        return copyTrustedHostReminders(started, failedResult);
       }
       return backgroundBashToolResult(
         started.taskId,
@@ -317,25 +328,37 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
       : timing;
     let foregroundInput = withTimeout(foregroundTiming.commandTimeoutSeconds);
     if (ptcTimeout) ctx.ptcDeadline?.reportTimeout?.(ptcTimeout);
-    if (
-      ctx.canConsumeBackgroundBashOutput === true &&
-      ctx.allowBashAutoPromotion !== false &&
-      this.backgroundAdapter?.runManagedForeground
-    ) {
+    const canAutoPromote = this.canAutoPromoteForeground(ctx, input);
+    if (canAutoPromote && this.backgroundAdapter?.runManagedForeground) {
+      const managedTiming = ptcTimeout
+        ? resolvePtcManagedTiming(input.timeout, timing, this.options.maxManagedTimeoutSeconds)
+        : foregroundTiming;
+      const managedInput = ptcTimeout
+        ? withTimeout(managedTiming.commandTimeoutSeconds)
+        : foregroundInput;
+      const softYieldMs = ptcTimeout
+        ? resolvePtcSoftYieldMs(ptcTimeout, managedTiming.commandTimeoutSeconds)
+        : DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS;
       const managed = await this.backgroundAdapter.runManagedForeground(
         ctx,
-        foregroundInput,
-        DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS,
+        managedInput,
+        softYieldMs,
         signal,
       );
       if (managed.status !== 'unavailable') {
-        return this.managedForegroundResult(ctx, input, managed, foregroundTiming);
+        const effectiveManagedTiming =
+          ptcTimeout && managed.status === 'completed'
+            ? omitPromotedTimeoutExpansion(managedTiming, input.timeout)
+            : managedTiming;
+        return this.managedForegroundResult(ctx, input, managed, effectiveManagedTiming);
       }
-      foregroundTiming = directForegroundTiming(
-        input.timeout,
-        this.options.maxForegroundTimeoutSeconds,
-      );
-      foregroundInput = withTimeout(foregroundTiming.commandTimeoutSeconds);
+      if (!ptcTimeout) {
+        foregroundTiming = directForegroundTiming(
+          input.timeout,
+          this.options.maxForegroundTimeoutSeconds,
+        );
+        foregroundInput = withTimeout(foregroundTiming.commandTimeoutSeconds);
+      }
     }
     const { createOperations } = this.options;
     const completed = await runPiBash(
@@ -368,9 +391,6 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
     if (ptcTimeout?.hostLimitSeconds !== undefined) {
       result = withHostTimeoutLimit(result, ptcTimeout.hostLimitSeconds, input.timeout);
     }
-    // A PTC child never reaches the managed path above: Agent Core gives it
-    // allowBashAutoPromotion: false, so only this path and host trash read
-    // the whole output back for it.
     const childOutput = isPtcChildCall(ctx) ? await this.childFullOutput(ctx, result) : undefined;
     if (childOutput) {
       result = childOutput;
@@ -386,7 +406,7 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
       ...(result.details ?? {}),
       ...(this.lastEnvRemoved.length > 0 ? { envSanitized: this.lastEnvRemoved } : {}),
     });
-    return result;
+    return copyTrustedHostReminders(completed, result);
   }
 
   private async managedForegroundResult(
@@ -413,7 +433,7 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
         tool_name: LocalBashToolDef.name,
         text,
         content: [{ type: 'text', text }],
-        details: { status: managed.status },
+        details: { ...(managed.details ?? {}), status: managed.status },
         isError: true,
       };
     }
@@ -437,7 +457,9 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
       }),
       foregroundTiming,
     );
-    const childOutput = isPtcChildCall(ctx) ? await this.childFullOutput(ctx, result) : undefined;
+    const childOutput = isPtcChildCall(ctx)
+      ? await this.childFullOutput(ctx, result, true)
+      : undefined;
     if (childOutput) return childOutput;
     return applyDesktopTextLimit(
       result,
@@ -450,15 +472,19 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
    * one, otherwise Pi's own output file. Both rebuild the same way and both
    * give up over PTC_CHILD_FULL_OUTPUT_MAX_BYTES.
    */
-  private async childFullOutput(ctx: Ctx, result: ToolResult): Promise<ToolResult | undefined> {
+  private async childFullOutput(
+    ctx: Ctx,
+    result: ToolResult,
+    managed = false,
+  ): Promise<ToolResult | undefined> {
     const inMemory = await this.options.readFullOutput?.(ctx, result);
     if (inMemory === undefined) {
-      const fromFile = await fullPtcBashOutput(result);
+      const fromFile = await fullPtcBashOutput(result, managed);
       this.options.onChildFullOutput?.(fromFile ? 'restored' : 'unavailable');
       return fromFile;
     }
     const overLimit = Buffer.byteLength(inMemory, 'utf8') > PTC_CHILD_FULL_OUTPUT_MAX_BYTES;
-    const rebuilt = overLimit ? undefined : rebuiltPtcBashOutput(result, inMemory);
+    const rebuilt = overLimit ? undefined : rebuiltPtcBashOutput(result, inMemory, managed);
     this.options.onChildFullOutput?.(
       rebuilt ? 'restored' : overLimit ? 'over_limit' : 'unavailable',
     );
@@ -471,15 +497,31 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
     deadline: PtcChildDeadline,
   ): PtcForegroundTimeout {
     const max = this.options.maxForegroundTimeoutSeconds;
-    const decision = resolvePtcForegroundTimeout(
-      input,
-      ptcBashDeadline(input, deadline, max),
-      Date.now(),
-    );
-    if (max === undefined || decision.timeoutSeconds <= max) return decision;
+    const now = Date.now();
+    const beforeRemainingSeconds = Math.max(1, Math.ceil(Math.max(0, deadline.atMs - now) / 1000));
+    const decision = resolvePtcForegroundTimeout(input, ptcBashDeadline(input, deadline, max), now);
+    const hasExplicitTimeout = hasExplicitBashTimeout(input);
+    const implicitTargetSeconds =
+      max === undefined
+        ? DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS
+        : Math.min(DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS, max);
+    // Keep Agent Core's 5s batch-clock margin outside the command's own timeout
+    // when an omitted timeout implicitly extended the batch clock, so neither
+    // direct foreground timeout nor host-limit clamping eats that margin.
+    const boundedDecision = hasExplicitTimeout
+      ? decision
+      : {
+          ...decision,
+          timeoutSeconds: Math.min(
+            decision.timeoutSeconds,
+            Math.max(beforeRemainingSeconds, implicitTargetSeconds),
+          ),
+        };
+    if (max === undefined || boundedDecision.timeoutSeconds <= max) return boundedDecision;
     return {
-      ...decision,
-      source: decision.source === 'program_remaining' ? 'program_remaining' : 'requested_capped',
+      ...boundedDecision,
+      source:
+        boundedDecision.source === 'program_remaining' ? 'program_remaining' : 'requested_capped',
       timeoutSeconds: max,
       hostLimitSeconds: max,
     };
@@ -498,6 +540,16 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
     this.envHintShown = true;
     return { ...rest, envSanitized: removed };
   }
+
+  private canAutoPromoteForeground(ctx: Ctx, input: LocalBashToolInput): boolean {
+    return (
+      !input.run_in_background &&
+      ctx.canConsumeBackgroundBashOutput === true &&
+      ctx.allowBashAutoPromotion !== false &&
+      !isExplicitShortPtcTimeout(ctx, input) &&
+      Boolean(this.backgroundAdapter?.runManagedForeground)
+    );
+  }
 }
 
 /**
@@ -511,7 +563,10 @@ export class CoreBashTool<Ctx extends CoreBashContext = CoreBashContext> impleme
  * read from the physical fs even when the commands run elsewhere (a host
  * that passes `persistOutput: false` has no such file and keeps the preview).
  */
-async function fullPtcBashOutput(result: ToolResult): Promise<ToolResult | undefined> {
+async function fullPtcBashOutput(
+  result: ToolResult,
+  managed = false,
+): Promise<ToolResult | undefined> {
   const details = result.details ?? {};
   const cut = details.truncation as { truncated?: unknown; content?: unknown } | undefined;
   if (cut?.truncated !== true) {
@@ -540,7 +595,10 @@ async function fullPtcBashOutput(result: ToolResult): Promise<ToolResult | undef
   } catch {
     return undefined;
   }
-  const text = `${full}${result.text.slice(preview.length)}`;
+  const text = rebuildPtcFullBashText(full, result.text.slice(preview.length), {
+    managed,
+    failed: result.isError === true,
+  });
   const rest = Object.fromEntries(Object.entries(details).filter(([key]) => key !== 'truncation'));
   return withProgrammaticResult(
     { ...result, text, content: [{ type: 'text', text }], details: rest },
@@ -556,7 +614,11 @@ async function fullPtcBashOutput(result: ToolResult): Promise<ToolResult | undef
  * PTC_CHILD_FULL_OUTPUT_MAX_BYTES, and when Pi's preview cannot be located in
  * the text, so the capped result stands rather than losing those lines.
  */
-function rebuiltPtcBashOutput(result: ToolResult, full: string): ToolResult | undefined {
+function rebuiltPtcBashOutput(
+  result: ToolResult,
+  full: string,
+  managed = false,
+): ToolResult | undefined {
   const details = result.details ?? {};
   const cut = details.truncation as { truncated?: unknown; content?: unknown } | undefined;
   if (cut?.truncated !== true) {
@@ -570,12 +632,32 @@ function rebuiltPtcBashOutput(result: ToolResult, full: string): ToolResult | un
   const preview = cut.content;
   if (typeof preview !== 'string' || !result.text.startsWith(preview)) return undefined;
   if (Buffer.byteLength(full, 'utf8') > PTC_CHILD_FULL_OUTPUT_MAX_BYTES) return undefined;
-  const text = `${full}${result.text.slice(preview.length)}`;
+  const text = rebuildPtcFullBashText(full, result.text.slice(preview.length), {
+    managed,
+    failed: result.isError === true,
+  });
   const rest = Object.fromEntries(Object.entries(details).filter(([key]) => key !== 'truncation'));
   return withProgrammaticResult(
     { ...result, text, content: [{ type: 'text', text }], details: rest },
     { uncappedOutput: true },
   );
+}
+
+/**
+ * Managed foreground Bash streams output into a background-task log file (which
+ * appends a runner `<bash_status>Background bash ...</bash_status>` or
+ * unstreamed `\n\nBackground bash ...` trailer on failure) and adds a
+ * `[Full output: task_output ...]` receipt whenever Pi cut its 24 KiB preview.
+ * Direct foreground Bash never writes either trailer, so leave direct outputs
+ * untouched byte-for-byte.
+ */
+function rebuildPtcFullBashText(
+  full: string,
+  suffix: string,
+  options: { readonly managed: boolean; readonly failed: boolean },
+): string {
+  if (!options.managed) return `${full}${suffix}`;
+  return stripManagedBashLogTrailers(full, suffix, { failed: options.failed });
 }
 
 function limitDesktopBashOutput(
@@ -649,13 +731,15 @@ export function resolveForegroundTimeout(input: { timeout?: number }): number {
  * Ordinary foreground timing of a command whose timeout was accepted for the
  * managed path, which ignores an invalid value and has no upper bound.
  */
-function directForegroundTiming(
-  timeout: number | undefined,
-  maxSeconds: number | undefined,
-): LocalBashTiming {
-  const valid = timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
+function hasExplicitBashTimeout(
+  input: LocalBashToolInput,
+): input is LocalBashToolInput & { readonly timeout: number } {
+  return hasValidBashTimeout(input.timeout);
+}
+
+function directForegroundTiming(timeout: number | undefined, maxSeconds?: number): LocalBashTiming {
   return resolveLocalBashTiming(
-    valid ? Math.min(timeout, MAX_BASH_TIMEOUT_SECONDS) : undefined,
+    hasValidBashTimeout(timeout) ? Math.min(timeout, MAX_BASH_TIMEOUT_SECONDS) : undefined,
     'direct_foreground',
     undefined,
     maxSeconds,
@@ -663,31 +747,109 @@ function directForegroundTiming(
 }
 
 /**
- * Program deadline a PTC Bash child runs against. A foreground call whose own
- * timeout (`timeout_ms`, here in seconds) is longer than the program has left asks Agent Core to
- * extend the program, which owns that rule, its margin and the one-hour cap:
- * a model that gave tools.bash a long timeout but no run_code timeout_ms
- * expects the command to get that long, not to be cut at the program's 120s.
- * Background Bash is not bounded by the program, so it never extends it. A
- * host maximum (`maxSeconds`) bounds the extension, since the command cannot
- * run longer than that anyway.
+ * Program deadline a PTC Bash child runs against. When `tools.bash` carries an
+ * explicit `timeout_ms` longer than the program has left, or when neither
+ * `run_code` nor `tools.bash` set `timeout_ms` (so the 10-minute implicit
+ * foreground window applies), ask Agent Core to extend the program clock, which
+ * owns the 5s margin and the one-hour cap. An explicit `run_code` `timeout_ms`
+ * is never overridden by an omitted `tools.bash` `timeout_ms`. Background Bash
+ * is not bounded by the program, so it never extends it. A host maximum
+ * (`maxSeconds`) bounds the extension.
  */
 function ptcBashDeadline(
   input: LocalBashToolInput,
   deadline: PtcChildDeadline,
   maxSeconds?: number,
 ): number {
-  const requested = input.timeout;
-  if (
-    input.run_in_background === true ||
-    requested === undefined ||
-    !Number.isFinite(requested) ||
-    requested <= 0
-  ) {
+  if (input.run_in_background === true) return deadline.atMs;
+  const hasExplicitTimeout = hasExplicitBashTimeout(input);
+  if (!hasExplicitTimeout && deadline.explicitProgramTimeoutMs !== undefined) {
     return deadline.atMs;
   }
+  const requested = hasExplicitTimeout
+    ? input.timeout
+    : DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS;
   const extendTo = maxSeconds === undefined ? requested : Math.min(requested, maxSeconds);
   return deadline.extendForTimeout?.(extendTo) ?? deadline.atMs;
+}
+
+/** Margin kept before BatchClock / maxRunMs so a soft yield returns before wall_clock_exceeded. */
+const PTC_SOFT_YIELD_DEADLINE_MARGIN_MS = 5_000;
+
+function isExplicitShortPtcTimeout(ctx: CoreBashContext, input: LocalBashToolInput): boolean {
+  if (!ctx.ptcDeadline) return false;
+  if (hasExplicitBashTimeout(input)) {
+    return input.timeout <= PTC_HARD_KILL_SHORT_TIMEOUT_SECONDS;
+  }
+  return (
+    ctx.ptcDeadline.explicitProgramTimeoutMs !== undefined &&
+    ctx.ptcDeadline.explicitProgramTimeoutMs <= PTC_HARD_KILL_SHORT_TIMEOUT_SECONDS * 1_000
+  );
+}
+
+/**
+ * Decouples the managed background process lifetime from the PTC foreground
+ * soft-yield window: an omitted timeout or an explicit long timeout (>120s and
+ * <maxManagedSeconds) runs under the full managed ceiling so yielding at the
+ * end of the foreground window does not coincide with the subprocess kill timer.
+ */
+function resolvePtcManagedTiming(
+  requestedTimeoutSeconds: number | undefined,
+  timing: LocalBashTiming,
+  maxManagedTimeoutSeconds: number | undefined,
+): LocalBashTiming {
+  const maxManagedSeconds = maxManagedTimeoutSeconds ?? MAX_MANAGED_BASH_TIMEOUT_SECONDS;
+  if (
+    hasValidBashTimeout(requestedTimeoutSeconds) &&
+    requestedTimeoutSeconds < maxManagedSeconds
+  ) {
+    return {
+      commandTimeoutSeconds: maxManagedSeconds,
+      requestedTimeoutSeconds,
+    };
+  }
+  return timing;
+}
+
+/**
+ * When a PTC managed command finishes within its requested foreground window,
+ * omit `requestedTimeoutSeconds` so `withLocalBashTiming` does not append a
+ * synthetic clamping notice, while preserving the real `commandTimeoutSeconds`
+ * the managed process actually ran under.
+ */
+function omitPromotedTimeoutExpansion(
+  managedTiming: LocalBashTiming,
+  requestedTimeoutSeconds: number | undefined,
+): LocalBashTiming {
+  if (
+    requestedTimeoutSeconds !== undefined &&
+    managedTiming.commandTimeoutSeconds !== undefined &&
+    requestedTimeoutSeconds < managedTiming.commandTimeoutSeconds
+  ) {
+    const { requestedTimeoutSeconds: _omitted, ...rest } = managedTiming;
+    return rest;
+  }
+  return managedTiming;
+}
+
+function resolvePtcSoftYieldMs(
+  ptcTimeout: PtcChildTimeoutDecision,
+  managedCommandTimeoutSeconds?: number,
+): number {
+  const safeDeadlineBudgetMs =
+    ptcTimeout.remainingMs > PTC_SOFT_YIELD_DEADLINE_MARGIN_MS
+      ? ptcTimeout.remainingMs - PTC_SOFT_YIELD_DEADLINE_MARGIN_MS
+      : Math.max(1, Math.floor(ptcTimeout.remainingMs / 2));
+  let yieldMs = Math.min(ptcTimeout.timeoutSeconds * 1_000, safeDeadlineBudgetMs);
+  if (managedCommandTimeoutSeconds !== undefined && managedCommandTimeoutSeconds > 0) {
+    const managedMaxMs = managedCommandTimeoutSeconds * 1_000;
+    const safeManagedBudgetMs =
+      managedMaxMs > PTC_SOFT_YIELD_DEADLINE_MARGIN_MS
+        ? managedMaxMs - PTC_SOFT_YIELD_DEADLINE_MARGIN_MS
+        : Math.max(1, Math.floor(managedMaxMs / 2));
+    yieldMs = Math.min(yieldMs, safeManagedBudgetMs);
+  }
+  return Math.max(1, yieldMs);
 }
 
 /**

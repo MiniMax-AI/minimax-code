@@ -21,8 +21,8 @@ import type {
 import { WorkspaceGitSnapshotChangedError } from '../contracts.js';
 import type { WorkspaceGitSnapshotManager } from '../snapshot/snapshot-manager.js';
 import { getWorkspaceFileDiff } from './diffs.js';
-import { git, gitStream } from './git-process.js';
-import { readWorkspaceFile, resolveWorkspacePath } from './workspace-path.js';
+import { git, gitStream, isValidUtf8Bytes, splitGitDiffBuffers } from './git-process.js';
+import { readWorkspaceFile, resolveWorkspacePath } from './filesystem/workspace-path.js';
 import {
   normalizeReviewSearchQuery,
   searchResolvedWorkspaceReviewDiffs,
@@ -497,25 +497,40 @@ async function enrichWorkspaceScopePatchMetrics(
     if (first) first.changedBytes = REVIEW_TOTAL_CHANGED_BYTES_LIMIT + 1;
     return;
   }
-  applyWorkspacePatchMetrics(candidates, names.stdout, numstat.stdout, patch.stdout);
+  applyWorkspacePatchMetrics(candidates, names.stdout, numstat.stdout, patch);
 }
 
 function applyWorkspacePatchMetrics(
   candidates: WorkspaceReviewFile[],
   names: string,
   numstat: string,
-  patch: string,
+  patch: { stdout: string; stdoutBytes?: Buffer },
 ): void {
   const entries = parseNameStatus(names);
   const metrics = parseNumstat(numstat);
-  const blocks = patch.split(/(?=^diff --git )/mu).filter(Boolean);
+  const blocks = patch.stdout.split(/(?=^diff --git )/mu).filter(Boolean);
+  const byteBlocks = patch.stdoutBytes ? splitGitDiffBuffers(patch.stdoutBytes) : undefined;
   const byPath = new Map(candidates.map((file) => [file.path, file]));
   for (let index = 0; index < Math.min(entries.length, blocks.length); index += 1) {
     const file = byPath.get(entries[index]?.path ?? '');
     const block = blocks[index];
     if (!file || block === undefined) continue;
+    if (isPatchBlockLossyUtf8(index, blocks.length, byteBlocks, patch.stdoutBytes)) {
+      file.type = 'binary';
+    }
     applyPatchMetric(file, block, metrics.get(file.path));
   }
+}
+
+function isPatchBlockLossyUtf8(
+  index: number,
+  blockCount: number,
+  byteBlocks: Buffer[] | undefined,
+  patchBytes: Buffer | undefined,
+): boolean {
+  return byteBlocks && byteBlocks.length === blockCount
+    ? !isValidUtf8Bytes(byteBlocks[index])
+    : !isValidUtf8Bytes(patchBytes);
 }
 
 function applyPatchMetric(file: WorkspaceReviewFile, block: string, metric?: DiffMetric): void {
@@ -625,6 +640,31 @@ function isReviewFileTooLarge(file: WorkspaceReviewFile): boolean {
   );
 }
 
+function isBinaryRangeDiff(
+  file: WorkspaceReviewFile,
+  result: { stdout: string; stdoutBytes?: Buffer },
+): boolean {
+  return (
+    file.type === 'binary' ||
+    !isValidUtf8Bytes(result.stdoutBytes) ||
+    /^Binary files /mu.test(result.stdout) ||
+    /\nGIT binary patch\n/u.test(result.stdout)
+  );
+}
+
+function buildBinaryRangeDiff(file: WorkspaceReviewFile) {
+  return {
+    type: 'binary' as const,
+    content: '',
+    file: file.path,
+    ...(file.originalPath ? { originalPath: file.originalPath } : {}),
+    additions: file.additions,
+    deletions: file.deletions,
+    status: file.status,
+    previewState: 'binary' as const,
+  };
+}
+
 function buildTooLargeDiff(file: WorkspaceReviewFile) {
   return {
     type: file.type ?? 'text',
@@ -669,6 +709,7 @@ async function buildRangeReviewFileDiff(
     maxChangedLineBytes: maxChangedLineBytes(result.stdout),
   };
   if (isReviewFileTooLarge(patchMetrics)) return buildTooLargeDiff(patchMetrics);
+  if (isBinaryRangeDiff(file, result)) return buildBinaryRangeDiff(file);
   return {
     type: file.type ?? 'text',
     content: '',
@@ -689,6 +730,7 @@ async function readReviewSide(
   file: WorkspaceReviewFile,
   side: 'old' | 'new',
 ) {
+  if (file.type === 'binary') return { type: 'binary' as const, content: '' };
   if (file.untracked) return readUntrackedReviewSide(workspace, file.path, side);
   if (isAbsentReviewSide(file, side)) return emptyReviewContent();
   if (resolved.summary.source.type === 'workspace') {
@@ -752,7 +794,11 @@ async function readGitObject(
 ) {
   const result = await git(['show', object], workspace);
   if (result.code !== 0) return { type: 'text' as const, content: '' };
-  if (fileType === 'binary' || result.stdout.includes('\0')) {
+  if (
+    fileType === 'binary' ||
+    !isValidUtf8Bytes(result.stdoutBytes) ||
+    result.stdout.includes('\0')
+  ) {
     return { type: 'binary' as const, content: '' };
   }
   return { type: 'text' as const, content: result.stdout };

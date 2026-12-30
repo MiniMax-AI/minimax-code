@@ -324,3 +324,372 @@ describe('connectivity check request identity', () => {
     }
   });
 });
+
+const ALLOWED_MINIMAX_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+function openPlatformMessagesFetch(
+  options: {
+    rejectedModels?: ReadonlySet<string>;
+    rejectedEfforts?: ReadonlySet<string>;
+    rejectOmittedEffortOn?: ReadonlySet<string>;
+    statusOverride?: number;
+  } = {},
+) {
+  const requests: Array<{ model: string; body: Record<string, unknown> }> = [];
+  const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    const model = String(body.model ?? '');
+    requests.push({ model, body });
+    if (options.statusOverride === 401) {
+      return new Response(JSON.stringify({ error: { message: 'invalid api key' } }), {
+        status: 401,
+      });
+    }
+    if (options.rejectedModels?.has(model)) {
+      return new Response(
+        JSON.stringify({ error: { message: `unknown model: ${model} (2013)` } }),
+        { status: 400 },
+      );
+    }
+    const effort = (body.output_config as { effort?: string } | undefined)?.effort;
+    if (effort !== undefined) {
+      if (
+        !(ALLOWED_MINIMAX_EFFORTS as readonly string[]).includes(effort) ||
+        options.rejectedEfforts?.has(effort)
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              message: `invalid params, invalid reasoning_effort: "${effort}" (allowed: low, medium, high, xhigh, max) (2013)`,
+            },
+          }),
+          { status: 400 },
+        );
+      }
+    } else if (options.rejectOmittedEffortOn?.has(model)) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            type: 'invalid_request_error',
+            message: 'default effort temporarily rejected',
+          },
+        }),
+        { status: 400 },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'pong' }],
+      }),
+      { status: 200 },
+    );
+  });
+  return { fetchImpl, requests };
+}
+
+function syncedOfficialCatalog() {
+  return {
+    minimax: {
+      name: 'MiniMax',
+      model_order: ['MiniMax-M4', 'DeepSeek-Flash', 'MiniMax-M3.1-Flash', 'MiniMax-M3'],
+      models: {
+        'DeepSeek-Flash': {
+          name: 'DeepSeek-Flash-1214',
+          limit: { context: 400_000, output: 128_000 },
+          thinking_config: { mode: 'forced_on' as const },
+          thinking: {
+            effortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+            defaultEffort: 'default',
+          },
+        },
+        'MiniMax-M3': {
+          name: 'M3',
+          limit: { context: 512_000, output: 128_000 },
+          thinking_config: { mode: 'switchable' as const, default_value: 'true' as const },
+        },
+        'MiniMax-M3.1-Flash': {
+          name: 'M3.1-Flash',
+          limit: { context: 512_000, output: 128_000 },
+          thinking_config: { mode: 'forced_on' as const },
+          thinking: {
+            effortOptions: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+            defaultEffort: 'default',
+          },
+        },
+        'MiniMax-M4': {
+          name: 'M4',
+          limit: { context: 400_000, output: 128_000 },
+          thinking_config: { mode: 'forced_on' as const },
+          thinking: {
+            effortOptions: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+            defaultEffort: 'default',
+          },
+        },
+      },
+    },
+  };
+}
+
+describe('MiniMax API connectivity probe with stripped default effort and model/effort fallback', () => {
+  it('probes the delivered default model once with its resolved concrete effort and never probes "default" on per-model checks', async () => {
+    const { fetchImpl, requests } = openPlatformMessagesFetch();
+    const harness = createHarness(
+      {
+        minimax_api: { apiKey: MINIMAX_KEY },
+        provider: syncedOfficialCatalog(),
+      },
+      { tester: new ModelConnectionTester({ fetchImpl }) },
+    );
+
+    const outcome = await harness.service.testProvider('minimax_api', {
+      apiKeyOverride: MINIMAX_KEY,
+    });
+
+    expect(outcome).toMatchObject({ ok: true, status: { state: 'available' } });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      model: 'MiniMax-M4',
+      body: {
+        model: 'MiniMax-M4',
+        max_tokens: 128_000,
+        stream: false,
+        messages: [{ role: 'user', content: 'ping' }],
+        thinking: { type: 'adaptive' },
+        output_config: { effort: 'high' },
+      },
+    });
+
+    requests.length = 0;
+    const strictOutcome = await harness.service.testModel('minimax_api', 'MiniMax-M4');
+    expect(strictOutcome).toMatchObject({ ok: true, status: { state: 'available' } });
+    expect(
+      requests.map((r) => (r.body.output_config as { effort?: string } | undefined)?.effort),
+    ).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+  });
+
+  it('passes when the first catalog model or first effort is rejected and another model or effort succeeds', async () => {
+    const { fetchImpl, requests } = openPlatformMessagesFetch({
+      rejectedModels: new Set(['MiniMax-M4', 'DeepSeek-Flash']),
+      rejectedEfforts: new Set(['high']),
+    });
+    const harness = createHarness(
+      {
+        minimax_api: { apiKey: MINIMAX_KEY },
+        provider: syncedOfficialCatalog(),
+      },
+      { tester: new ModelConnectionTester({ fetchImpl }) },
+    );
+
+    const outcome = await harness.service.testProvider('minimax_api');
+
+    expect(outcome).toMatchObject({ ok: true, status: { state: 'available' } });
+    // Pass 1 tried M4, DeepSeek-Flash, M3.1-Flash (`high` rejected), then M3 (`on` passed)
+    expect(requests.map((r) => r.model)).toEqual([
+      'MiniMax-M4',
+      'DeepSeek-Flash',
+      'MiniMax-M3.1-Flash',
+      'MiniMax-M3',
+    ]);
+    expect(harness.service.getMinimaxApiKeyStatus().cachedStatus).toMatchObject({
+      state: 'available',
+    });
+  });
+
+  it('falls back to another concrete effort of the same model when every model rejects the primary effort', async () => {
+    const { fetchImpl, requests } = openPlatformMessagesFetch({
+      rejectedEfforts: new Set(['high']),
+    });
+    const harness = createHarness(
+      {
+        minimax_api: { apiKey: MINIMAX_KEY },
+        provider: {
+          minimax: {
+            model_order: ['MiniMax-M4'],
+            models: {
+              'MiniMax-M4': syncedOfficialCatalog().minimax.models['MiniMax-M4'],
+            },
+          },
+        },
+      },
+      { tester: new ModelConnectionTester({ fetchImpl }) },
+    );
+
+    const outcome = await harness.service.testProvider('minimax_api');
+
+    expect(outcome).toMatchObject({ ok: true, status: { state: 'available' } });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]?.body.output_config).toEqual({ effort: 'high' });
+    expect(requests[1]?.body.output_config).toEqual({ effort: 'low' });
+  });
+
+  it('fails immediately on HTTP 401 without hammering remaining models or efforts', async () => {
+    const { fetchImpl, requests } = openPlatformMessagesFetch({ statusOverride: 401 });
+    const harness = createHarness(
+      { provider: syncedOfficialCatalog() },
+      { tester: new ModelConnectionTester({ fetchImpl }) },
+    );
+
+    const outcome = await harness.service.testProvider('minimax_api', {
+      apiKeyOverride: MINIMAX_KEY,
+    });
+
+    expect(outcome).toMatchObject({
+      ok: false,
+      status: { state: 'failed', lastErrorCode: 'unauthorized' },
+    });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('omits effort on the wire when a custom BYOK model configures the "default" Think Effort option', async () => {
+    const { fetchImpl, requests } = openPlatformMessagesFetch();
+    const harness = createHarness({}, { tester: new ModelConnectionTester({ fetchImpl }) });
+
+    const outcome = await harness.service.testUserModelCandidate(
+      {
+        name: 'MiniMax Custom',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: CUSTOM_KEY,
+        apiFormat: 'anthropic-messages',
+        models: [
+          {
+            modelId: 'MiniMax-M3.1-Flash',
+            effortOptions: ['default', 'low', 'high'],
+          },
+        ],
+      },
+      'MiniMax-M3.1-Flash',
+    );
+
+    expect(outcome).toMatchObject({ ok: true, status: { state: 'available' } });
+    expect(
+      requests.map((r) => (r.body.output_config as { effort?: string } | undefined)?.effort),
+    ).toEqual([undefined, 'low', 'high']);
+  });
+});
+
+describe('MiniMax API connectivity probe error precedence and cache isolation', () => {
+  it.each([
+    [
+      'HTTP 401',
+      async () => new Response(JSON.stringify({ error: { message: 'bad key' } }), { status: 401 }),
+      'unauthorized',
+    ],
+    [
+      'network error',
+      async () => {
+        throw new TypeError('socket hang up');
+      },
+      'network',
+    ],
+  ] as const)(
+    'returns the endpoint-wide %s instead of an earlier model HTTP 400 during fallback',
+    async (_label, secondResponse, expectedCode) => {
+      let calls = 0;
+      const fetchImpl = vi.fn<typeof fetch>(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { message: 'unknown model: MiniMax-M4' } }), {
+            status: 400,
+          });
+        }
+        return secondResponse();
+      });
+      const harness = createHarness(
+        { provider: syncedOfficialCatalog() },
+        { tester: new ModelConnectionTester({ fetchImpl }) },
+      );
+
+      const outcome = await harness.service.testProvider('minimax_api', {
+        apiKeyOverride: MINIMAX_KEY,
+      });
+
+      expect(calls).toBe(2);
+      expect(outcome).toMatchObject({
+        ok: false,
+        status: { state: 'failed', lastErrorCode: expectedCode },
+      });
+    },
+  );
+
+  it('does not let a failed strict single-model cache entry shadow a passing provider check, and invalidates when a fallback model disappears', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        model?: string;
+        thinking?: { type?: string };
+      };
+      if (body.model === 'MiniMax-M3' && body.thinking?.type === 'disabled') {
+        return new Response(JSON.stringify({ error: { message: 'off rejected' } }), {
+          status: 400,
+        });
+      }
+      if (body.model === 'MiniMax-M4') {
+        return new Response(JSON.stringify({ error: { message: 'M4 unavailable' } }), {
+          status: 400,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'pong' }],
+        }),
+        { status: 200 },
+      );
+    });
+    const harness = createHarness(
+      {
+        minimax_api: { apiKey: MINIMAX_KEY },
+        provider: {
+          minimax: {
+            model_order: ['MiniMax-M3'],
+            models: {
+              'MiniMax-M3': {
+                name: 'M3',
+                limit: { context: 512_000, output: 128_000 },
+                thinking_config: { mode: 'switchable', default_value: 'true' },
+              },
+            },
+          },
+        },
+      },
+      { tester: new ModelConnectionTester({ fetchImpl }) },
+    );
+
+    // Strict per-model test fails because `off` fails, writing model_status['minimax_api/MiniMax-M3']=failed
+    await expect(harness.service.testModel('minimax_api', 'MiniMax-M3')).resolves.toMatchObject({
+      ok: false,
+    });
+    // Provider-level check passes on `on`, and getMinimaxApiKeyStatus must read provider_status=available
+    await expect(harness.service.testProvider('minimax_api')).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(harness.service.getMinimaxApiKeyStatus().cachedStatus).toMatchObject({
+      state: 'available',
+    });
+
+    // Now test fallback-model removal invalidating the provider fingerprint
+    harness.config.provider.minimax = {
+      model_order: ['MiniMax-M4', 'MiniMax-M3'],
+      models: {
+        'MiniMax-M4': { name: 'M4', limit: { context: 400_000, output: 128_000 } },
+        'MiniMax-M3': {
+          name: 'M3',
+          limit: { context: 512_000, output: 128_000 },
+          thinking_config: { mode: 'switchable', default_value: 'true' },
+        },
+      },
+    };
+    await expect(harness.service.testProvider('minimax_api')).resolves.toMatchObject({
+      ok: true,
+    });
+    expect(harness.service.getMinimaxApiKeyStatus().cachedStatus).toMatchObject({
+      state: 'available',
+    });
+
+    delete harness.config.provider.minimax.models?.['MiniMax-M3'];
+    expect(harness.service.getMinimaxApiKeyStatus().cachedStatus).toBeUndefined();
+  });
+});

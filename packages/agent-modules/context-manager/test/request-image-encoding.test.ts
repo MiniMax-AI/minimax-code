@@ -1,9 +1,14 @@
 import { crc32, deflateSync } from 'node:zlib';
 
 import { readImageEncodedContent } from '@mavis/agent-core/tools';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { encodeRequestImage, encodeRequestImageBlocks } from '../src/index.js';
+import {
+  configureImageDecoding,
+  encodeRequestImage,
+  encodeRequestImageBlocks,
+  imageDecodeStats,
+} from '../src/index.js';
 
 function chunk(type: string, data: Buffer): Buffer {
   const length = Buffer.alloc(4);
@@ -179,5 +184,87 @@ describe('encodeRequestImageBlocks', () => {
     expect(readImageEncodedContent([...output], sourceJson)).toBeUndefined();
     output.push({ type: 'text', text: 'added by a later hook' });
     expect(readImageEncodedContent(output, sourceJson)).toBeUndefined();
+  });
+});
+
+describe('image decode limits', () => {
+  afterEach(() => {
+    configureImageDecoding({});
+  });
+
+  it('returns the deferral instead of decoding an image over the decode limits', async () => {
+    configureImageDecoding({ maxPixels: 1_000_000 });
+
+    await expect(encodeRequestImage(png(1_500, 900), 'image/png')).resolves.toEqual({
+      deferred: 'image_too_large_to_decode',
+      width: 1_500,
+      height: 900,
+    });
+  });
+
+  it('replaces an image too large to decode with a note asking for a scaled-down copy', async () => {
+    configureImageDecoding({ maxPixels: 1_000_000 });
+    const big = { type: 'image', data: png(1_500, 900).toString('base64'), mimeType: 'image/png' };
+    const source = [big];
+
+    const output = await encodeRequestImageBlocks(source);
+
+    expect(output).toEqual([
+      {
+        type: 'text',
+        text: '[Image omitted: the image/png image (1500x900 px) is too large for the server to decode. To view it, save a copy scaled down to at most 2000x2000 px inside the workspace and read that copy.]',
+      },
+    ]);
+    // No image state to report for an image that was not decoded.
+    expect(readImageEncodedContent(output, JSON.stringify(source))).toBeUndefined();
+  });
+
+  it('asks to read the image again later when decoding is deferred for load', async () => {
+    configureImageDecoding({ underMemoryPressure: () => true });
+    const photo = { type: 'image', data: png(2_100, 2_000).toString('base64'), mimeType: 'image/png' };
+
+    await expect(encodeRequestImageBlocks([photo])).resolves.toEqual([
+      {
+        type: 'text',
+        text: '[Image omitted: the server is too busy to decode this image/png image right now. Read it again later, or save a copy scaled down to at most 2000x2000 px inside the workspace and read that copy.]',
+      },
+    ]);
+  });
+
+  it('holds a decode slot only while encoding', async () => {
+    configureImageDecoding({ maxConcurrent: 1 });
+    const wide = { type: 'image', data: png(2_400, 8).toString('base64'), mimeType: 'image/png' };
+
+    const output = await encodeRequestImageBlocks([wide, wide]);
+
+    expect(output?.filter((block) => block.type === 'image')).toHaveLength(2);
+    expect(imageDecodeStats()).toMatchObject({ active: 0, queued: 0 });
+  });
+
+  it('releases the decode slot cleanly when re-encoding a WebP with non-RIFF trailer bytes', async () => {
+    configureImageDecoding({ maxConcurrent: 2 });
+    // 44-byte minimal VP8 WebP + 10-byte JUNK chunk => 54 bytes (8 * 6 + 6),
+    // matching the exact (8k + 6) RIFF-end alignment that triggered the prod infinite cycle.
+    const minimalWebp = Buffer.from(
+      'UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAQAcJaQAA3AA/v3AgAA=',
+      'base64',
+    );
+    const junkChunk = Buffer.from([0x4a, 0x55, 0x4e, 0x4b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const alignedWebp = Buffer.concat([minimalWebp, junkChunk]);
+    alignedWebp.writeUInt32LE(alignedWebp.byteLength - 8, 4);
+    expect(alignedWebp.byteLength % 8).toBe(6);
+
+    const trailer = Buffer.alloc(64);
+    trailer.set([0x00, 0x21, 0x7e, 0x04], 0);
+    trailer.writeUInt32LE(0xde543812, 4);
+    const webpWithTrailer = Buffer.concat([alignedWebp, trailer]);
+
+    // Force Photon resize/re-encode path via small maxBase64Bytes budget
+    await encodeRequestImage(webpWithTrailer, 'image/webp', {
+      maxWidth: 100,
+      maxHeight: 100,
+      maxBase64Bytes: 64,
+    });
+    expect(imageDecodeStats()).toMatchObject({ active: 0, queued: 0 });
   });
 });

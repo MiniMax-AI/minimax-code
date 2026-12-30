@@ -8,6 +8,7 @@ import { KeyedOperationLane } from '@mavis/shared/keyed-operation-lane';
 
 import type { AgentHostHistoryFailure, CommittedHistoryChange } from '../history/contracts.js';
 import type { AgentHostTurnOutcome } from '../runner/contracts.js';
+import type { TurnSafetyWithdrawal } from '../runner/gateway/safety-withdrawal.js';
 import {
   AgentHostDependencyUnavailableError,
   assertAgentHostCapabilityAvailable,
@@ -19,8 +20,27 @@ import type {
   AgentEventContext,
   AgentEventDelivery,
   AgentEventResult,
+  AgentRuntimeEventAttachment,
   AgentTurnObservedContent,
 } from './contracts.js';
+
+function unpackRuntimeEventAttachment(attachment: AgentRuntimeEventAttachment | undefined): {
+  readonly content?: AgentTurnObservedContent;
+  readonly safetyWithdrawal?: TurnSafetyWithdrawal;
+} {
+  if (!attachment) return {};
+  if ('userInput' in attachment && typeof attachment.userInput === 'function') {
+    return { content: attachment };
+  }
+  const bag = attachment as {
+    readonly content?: AgentTurnObservedContent;
+    readonly safetyWithdrawal?: TurnSafetyWithdrawal;
+  };
+  return {
+    ...(bag.content ? { content: bag.content } : {}),
+    ...(bag.safetyWithdrawal ? { safetyWithdrawal: bag.safetyWithdrawal } : {}),
+  };
+}
 
 const DEFAULT_MAX_TRACKED_IDENTITIES = 4_096;
 type ObservationStage = 'runtime-event' | 'history-committed' | 'history-failure';
@@ -30,6 +50,8 @@ interface RuntimeProjectionInput {
   readonly event: RuntimeEvent;
   /** Process-local control; excluded from semantic snapshots and replay identities. */
   readonly signal?: AbortSignal;
+  /** Durable safety withdrawal metadata attached to a synthetic completed terminal. */
+  readonly safetyWithdrawal?: TurnSafetyWithdrawal;
 }
 
 interface RuntimeObservationInput {
@@ -179,10 +201,15 @@ export class RequiredAgentEventDelivery implements AgentEventDelivery, AgentHost
     context: AgentEventContext,
     event: RuntimeEvent,
     signal?: AbortSignal,
-    content?: AgentTurnObservedContent,
+    attachment?: AgentRuntimeEventAttachment,
   ): Promise<AgentEventResult> {
     try {
-      const snapshot = captureSemanticSnapshot({ context, event });
+      const { content, safetyWithdrawal } = unpackRuntimeEventAttachment(attachment);
+      const snapshot = captureSemanticSnapshot({
+        context,
+        event,
+        ...(safetyWithdrawal ? { safetyWithdrawal } : {}),
+      });
       validateRuntimeInput(snapshot.value.context, snapshot.value.event);
       const identity = runtimeIdentity(snapshot.value.context, snapshot.value.event.event_id);
       return this.runtimeReplays.run({
@@ -191,7 +218,15 @@ export class RequiredAgentEventDelivery implements AgentEventDelivery, AgentHost
         conflict: () => new AgentEventIdentityConflictError('runtime-event', identity),
         execute: () =>
           this.lane.run(snapshot.value.context.sessionId, () =>
-            this.projectRuntime(snapshot.value.context, snapshot.value.event, signal, content),
+            this.projectRuntime({
+              context: snapshot.value.context,
+              event: snapshot.value.event,
+              ...(signal ? { signal } : {}),
+              ...(content ? { content } : {}),
+              ...(snapshot.value.safetyWithdrawal
+                ? { safetyWithdrawal: snapshot.value.safetyWithdrawal }
+                : {}),
+            }),
           ),
       });
     } catch (error) {
@@ -209,7 +244,7 @@ export class RequiredAgentEventDelivery implements AgentEventDelivery, AgentHost
       const identity = historyIdentity(snapshot.value.context, snapshot.value.change);
       return this.historyReplays.run({
         identity,
-        fingerprint: snapshot.replayFingerprint,
+        fingerprint: snapshot.fingerprint,
         conflict: () => new AgentEventIdentityConflictError('history-committed', identity),
         execute: () =>
           this.lane.run(snapshot.value.context.sessionId, () =>
@@ -244,12 +279,14 @@ export class RequiredAgentEventDelivery implements AgentEventDelivery, AgentHost
     }
   }
 
-  private async projectRuntime(
-    context: AgentEventContext,
-    event: RuntimeEvent,
-    signal?: AbortSignal,
-    content?: AgentTurnObservedContent,
-  ): Promise<AgentEventResult> {
+  private async projectRuntime(input: {
+    readonly context: AgentEventContext;
+    readonly event: RuntimeEvent;
+    readonly signal?: AbortSignal;
+    readonly content?: AgentTurnObservedContent;
+    readonly safetyWithdrawal?: TurnSafetyWithdrawal;
+  }): Promise<AgentEventResult> {
+    const { context, event, signal, content, safetyWithdrawal } = input;
     const runtimeSequence = this.validateSequence(context, event);
     // The Session owner reads why an aborted Turn stopped from its signal.
     const authoritative = await this.options.projectors.session.projectRuntimeEvent({
@@ -267,7 +304,11 @@ export class RequiredAgentEventDelivery implements AgentEventDelivery, AgentHost
       ...(signal ? { signal } : {}),
     });
     await this.options.projectors.stream.projectRuntimeEvent({ context, event });
-    await this.options.projectors.turnFacts.projectRuntimeEvent({ context, event });
+    await this.options.projectors.turnFacts.projectRuntimeEvent({
+      context,
+      event,
+      ...(safetyWithdrawal ? { safetyWithdrawal } : {}),
+    });
     this.commitSequence(context, runtimeSequence);
     this.observe('runtime-event', context, () =>
       this.options.observer?.observeRuntimeEvent?.({

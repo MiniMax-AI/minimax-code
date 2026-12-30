@@ -1,11 +1,16 @@
+import { createHash } from 'node:crypto';
+import { isSelfReminderId } from '@mavis/shared/cron-purpose';
 import type { AppDb } from '../../../infra/db/client.js';
+import type { SchedulerClient } from '../../../infra/scheduler/index.js';
 import type {
   CronDefinitionRecord,
   CronExecutionInput,
   CronDefinitionRepository,
   CronDeliveryResult,
   CronExecutionMetricResult,
+  CronHandedOffDelivery,
   CronMetrics,
+  CronMainConversationAgents,
   CronMetricTask,
   CronRun,
   CronRunRepository,
@@ -13,24 +18,45 @@ import type {
   CronSessionDeliveryPort,
   CronTriggerMetricOutcome,
   CronTriggerMetricSource,
+  SelfReminderFailureEvent,
 } from '../contracts.js';
 import type { CronDataLifecycle } from './lifecycle.js';
+import {
+  notifyRecoveredSelfReminderRestart,
+  notifySelfReminderRunFailed,
+  retireFinishedSelfRemindersWithNotification,
+} from './self-reminder.js';
+import {
+  SESSION_DELIVERY_ERROR,
+  sanitizeBoundaryError,
+  sanitizeErrorCode,
+} from './boundary-error.js';
+import {
+  CRON_DEFINITION_DELETED,
+  CRON_DEFINITION_DELETED_ERROR,
+  CRON_DEFINITION_PAUSED,
+  CRON_DEFINITION_PAUSED_ERROR,
+  CRON_DELIVERY_RETRY_EXHAUSTED,
+  CRON_DELIVERY_RETRY_EXHAUSTED_ERROR,
+  CRON_RUN_EXPIRED,
+  CRON_RUN_EXPIRED_ERROR,
+} from '../errors.js';
 
 const SESSION_CREATE_FAILED = 'SESSION_CREATE_FAILED';
 const SESSION_DELIVERY_FAILED = 'SESSION_DELIVERY_FAILED';
-const CRON_DEFINITION_DELETED = 'CRON_DEFINITION_DELETED';
 const PROCESS_RESTARTED = 'PROCESS_RESTARTED';
 const SESSION_CREATE_ERROR = 'Cron session creation failed';
-const SESSION_DELIVERY_ERROR = 'Cron session delivery failed';
-const CRON_DEFINITION_DELETED_ERROR = 'Cron definition was deleted before execution';
 const PROCESS_RESTARTED_ERROR = 'Cron run abandoned by a previous process';
-const MAX_BOUNDARY_ERROR_LENGTH = 256;
-const MIN_REQUEST_TEXT_FRAGMENT_LENGTH = 24;
+/** Scheduled runs older than 30m are expired instead of delivered late. */
+const SCHEDULED_RUN_MAX_AGE_MS = 30 * 60 * 1_000;
+const MAX_DELIVERY_RETRY_ATTEMPTS = 8;
+const MAX_HANDED_OFF_STARTS = 256;
 
 const TARGET_SESSION_FAILURE_MESSAGES = {
   CRON_SESSION_TARGET_NOT_FOUND: 'Cron target session was not found',
   CRON_SESSION_TARGET_ARCHIVED: 'Cron target session is archived',
   CRON_SESSION_TARGET_AGENT_MISMATCH: 'Cron target session belongs to a different agent',
+  CRON_SESSION_TARGET_PROJECT_MISMATCH: 'Cron target session belongs to a different project',
 } as const;
 
 export interface CronExecutionLogContext {
@@ -50,12 +76,18 @@ export interface CronExecutorDependencies {
   readonly db: AppDb;
   readonly definitions: CronDefinitionRepository;
   readonly runs: CronRunRepository;
-  readonly lifecycle: Pick<CronDataLifecycle, 'createManualRun'>;
+  /** Lets beforeDelivery fence a delivery whose schedule was cancelled after admission. */
+  readonly scheduler: Pick<SchedulerClient, 'get' | 'inspect'>;
+  readonly lifecycle: Pick<CronDataLifecycle, 'createManualRun' | 'retireFinishedSelfReminders'>;
   readonly sessionCreation: CronSessionCreationPort;
   readonly delivery: CronSessionDeliveryPort;
   readonly nowMs: () => number;
   readonly logger: CronExecutionLogger;
   readonly metrics: CronMetrics;
+  /** Defaults to none: every Agent keeps its requested session target. */
+  readonly mainConversationAgents?: CronMainConversationAgents;
+  /** Optional observer notified when a self_reminder run settles as failed/expired. */
+  readonly onSelfReminderFailed?: (event: SelfReminderFailureEvent) => void;
 }
 
 export interface ManualCronRunRequest {
@@ -91,6 +123,8 @@ interface QueuedCronExecution {
 export interface ScheduledCronTrigger {
   readonly schedulerId: string;
   readonly triggerId: string;
+  /** The moment this firing was planned for, not the moment it actually ran. */
+  readonly scheduledForMs: number;
   readonly triggerMetric?: CronTriggerMetricContext;
 }
 
@@ -98,11 +132,14 @@ export type ScheduledCronTriggerResult =
   | { readonly accepted: true }
   | {
       readonly accepted: false;
-      readonly errorCode: 'CRON_NOT_FOUND' | 'CRON_PERSIST_FAILED';
+      readonly errorCode: 'CRON_NOT_FOUND' | 'CRON_PERSIST_FAILED' | 'CRON_EXECUTOR_CLOSED';
     };
 
 type CronExecutionErrorCode =
+  | 'CRON_EXECUTOR_CLOSED'
   | 'CRON_DEFINITION_NOT_FOUND'
+  | 'CRON_DEFINITION_DELETED'
+  | 'CRON_DEFINITION_PAUSED'
   | 'CRON_RUN_ID_CONFLICT'
   | 'CRON_RUN_FACT_MISSING';
 
@@ -118,12 +155,11 @@ class CronExecutionError extends Error {
 }
 
 /**
- * Single Cron execution loop shared by scheduled callbacks and manual triggers.
+ * 调度回调与手动触发共享的唯一 Cron 执行循环。
  *
- * Scheduler callbacks only persist a pending run and return promptly; the loop asynchronously
- * resolves sessions and delivers turns. All terminal transitions use compare-and-swap (CAS) in the
- * CronRun repository so duplicate triggers, process restarts, and concurrent queue draining
- * converge on one authoritative fact.
+ * Scheduler 回调只持久化一条 pending 运行并快速返回；执行循环异步解析会话并投递轮次。
+ * 所有终态迁移都经过 CronRun 仓储的比较并交换（CAS），使重复触发、进程重启和
+ * 并发清空队列最终收敛到同一权威事实。
  */
 export class CronExecutor {
   private readonly inFlight = new Map<string, ActiveCronExecution>();
@@ -131,44 +167,70 @@ export class CronExecutor {
   private pumpTail: Promise<void> = Promise.resolve();
   private pumpScheduled = false;
   private closed = false;
-  /**
-   * Tail of the manual execution queue detached from the request path. Storing the chained Promise
-   * in a field satisfies `no-floating-promises` without inline suppression. Final results are
-   * always recorded in the persisted CronRun terminal state.
-   */
-  private manualPumpTail: Promise<void> = Promise.resolve();
+  private readonly retryTimers = new Map<
+    string,
+    { readonly timer: ReturnType<typeof setTimeout>; readonly sessionId?: string }
+  >();
+  private readonly earlyWakeRunIds = new Set<string>();
+  private readonly handedOffStarts = new Map<
+    string,
+    { readonly startedAtMs: number; readonly triggerMetric?: CronTriggerMetricContext }
+  >();
 
   constructor(private readonly deps: CronExecutorDependencies) {}
 
+  private targetsMainConversation(agentName: string): boolean {
+    return this.deps.mainConversationAgents?.(agentName) === true;
+  }
+
   /**
-   * Detached manual-trigger entry point called by the domain facade. Persists and asynchronously
-   * executes manual runs without throwing to callers: per task §5.3, controllers immediately return
-   * a pending run, while persisted terminal state remains authoritative. Errors are contained here
-   * rather than exposed on the request path.
+   * 兼容调用方的脱离请求链路手动触发入口。同步检查 requestId 所有权，冲突会
+   * 向调用方抛错；接纳后的后台执行结果记录在持久化 CronRun 终态中。
+   * 当前 HTTP 控制器使用 prepareManual，先取得持久化的 pending 运行再返回。
    */
   kickManual(request: ManualCronRunRequest): void {
+    this.assertOpen();
     const existing = this.existingManualRun(request);
     if (existing) {
       this.enqueue(existing.runId, request.triggerMetric);
       return;
     }
-    this.manualPumpTail = this.chainManual(request);
-  }
-
-  private async chainManual(request: ManualCronRunRequest): Promise<void> {
-    await this.manualPumpTail;
     try {
-      await this.runManual(request);
-    } catch {
-      // Intentionally contain errors here; CronRun terminal state records the execution result.
+      // All triggers commit admission synchronously and use the same pump.
+      // A second detached manual tail could admit new work after close drained.
+      const pending = this.resolveManualRun(request);
+      this.enqueue(pending.runId, request.triggerMetric);
+    } catch (error) {
+      if (error instanceof CronExecutionError && error.code === 'CRON_RUN_ID_CONFLICT') {
+        throw error;
+      }
+      // Preserve the compatibility entry's best-effort creation contract.
+      // Product callers use prepareManual and observe creation failures.
     }
   }
 
   /**
-   * Scheduler callback entry point. Persist a pending scheduled run in a Cron transaction, or
-   * converge on an existing record, then enqueue it without waiting for session work.
+   * 固定会话已归档时，触发在写入运行记录之前就被拦下：归档的对话收不到投递，
+   * 留下一条必然失败的记录只会堆积在历史里。查询失败按未归档处理，交给执行时的会话校验。
+   */
+  async isTargetArchived(definition: CronDefinitionRecord): Promise<boolean> {
+    if (this.targetsMainConversation(definition.agentName) && !isSelfReminderId(definition.cronId))
+      return false;
+    const target = definition.sessionTarget;
+    if (target.mode !== 'sessionId' || !target.sessionId) return false;
+    try {
+      return (await this.deps.sessionCreation.isTargetArchived?.(target.sessionId)) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Scheduler 回调入口。在 Cron 事务中持久化 pending 调度运行，已有记录时则收敛到
+   * 同一记录，随后加入队列；该入口不等待会话工作。
    */
   acceptScheduledTrigger(envelope: ScheduledCronTrigger): ScheduledCronTriggerResult {
+    if (this.closed) return { accepted: false, errorCode: 'CRON_EXECUTOR_CLOSED' };
     try {
       const run = this.deps.db.transaction(
         () => {
@@ -178,6 +240,7 @@ export class CronExecutor {
             definition.cronId,
             envelope.triggerId,
             this.deps.nowMs(),
+            envelope.scheduledForMs,
           );
         },
         { behavior: 'immediate' },
@@ -191,24 +254,25 @@ export class CronExecutor {
   }
 
   /**
-   * Product entry point for manual triggers: create a pending run and wait for session association,
-   * then continue delivery in the background. The returned run has a navigable sessionId; the same
-   * execution loop still persists its terminal state.
+   * 手动触发的产品入口：创建 pending 运行并等待会话关联，随后让投递继续在后台执行。
+   * 调用方拿到的运行已具备可导航的 sessionId，运行终态仍由同一执行循环持久化。
    */
   async prepareManual(request: ManualCronRunRequest): Promise<CronRun> {
+    this.assertOpen();
     const pending = this.resolveManualRun(request);
     return pending.status === 'pending'
       ? this.prepareSingleflight(pending, request.triggerMetric)
       : pending;
   }
 
-  /** Full manual-trigger entry point: wait until the run reaches terminal state. */
+  /** 执行一次手动投递；暂时拒绝时返回 pending，后续由持久化重试推进。 */
   async runManual(request: ManualCronRunRequest): Promise<CronRun> {
+    this.assertOpen();
     const pending = this.resolveManualRun(request);
     return this.executeSingleflight(pending, request.triggerMetric);
   }
 
-  /** Execute at most one queued run; return undefined if the queue is empty. */
+  /** 最多执行一条已入队运行；队列为空时返回 undefined。 */
   async drainOnce(): Promise<CronRun | undefined> {
     const queued = this.queue.shift();
     if (queued === undefined) return undefined;
@@ -227,7 +291,7 @@ export class CronExecutor {
     return this.executeSingleflight(current, queued.triggerMetric);
   }
 
-  /** Process until the queue is empty and return all terminal runs in processing order. */
+  /** 持续处理直至队列清空，并按处理顺序返回所有终态运行。 */
   async drainAll(): Promise<CronRun[]> {
     const outcomes: CronRun[] = [];
     for (;;) {
@@ -238,29 +302,63 @@ export class CronExecutor {
     return outcomes;
   }
 
-  /** Wait for the detached queue and all claimed executions to finish. */
+  /** 等待脱离请求链路的队列和所有已领取执行完成。 */
   async waitForIdle(): Promise<void> {
-    await this.pumpTail;
-    await Promise.all([...this.inFlight.values()].map((execution) => execution.completion));
+    for (;;) {
+      const pumpTail = this.pumpTail;
+      const inFlight = [...this.inFlight.values()].map((execution) => execution.completion);
+      const outcomes = await Promise.allSettled([pumpTail, ...inFlight]);
+      const failed = outcomes.find((outcome) => outcome.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+      if (this.pumpTail === pumpTail && this.inFlight.size === 0 && this.queue.length === 0) {
+        return;
+      }
+    }
   }
 
-  /** Stop accepting queued work and wait for currently claimed runs to persist terminal state. */
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new CronExecutionError('CRON_EXECUTOR_CLOSED', 'Cron executor is closed');
+    }
+  }
+
+  /** 目标会话释放后，立即唤醒该会话上因忙退避等待中的 Run，无需干等下一轮 30s 定时器。 */
+  notifySessionIdle(sessionId: string): void {
+    if (this.closed) return;
+    for (const [runId, entry] of this.retryTimers) {
+      if (entry.sessionId !== sessionId) continue;
+      clearTimeout(entry.timer);
+      this.retryTimers.delete(runId);
+      this.earlyWakeRunIds.add(runId);
+      this.enqueue(runId);
+    }
+  }
+
+  /** 停止接收队列工作，并等待当前已领取运行写入数据库终态。 */
   async close(): Promise<void> {
     this.closed = true;
     this.queue.splice(0);
+    for (const { timer } of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    this.earlyWakeRunIds.clear();
     await this.waitForIdle();
   }
 
   /**
-   * Recover runs left by the previous process at startup:
-   * - Requeue unclaimed pending runs.
-   * - Mark claimed pending runs failed(PROCESS_RESTARTED), without redelivery.
+   * 启动时恢复上一进程遗留的运行：
+   * - 尚未领取的 pending 运行重新进入执行队列；
+   * - 已持久化投递快照的运行复用 session/run 身份恢复，由 Turn 回执去重；
+   * - 旧版本没有快照的已领取运行仍收敛为 failed(PROCESS_RESTARTED)。
    */
   async recoverPendingRuns(): Promise<CronRun[]> {
+    this.assertOpen();
     const pending = this.listPendingRuns();
     const outcomes: CronRun[] = [];
     for (const run of pending) {
-      if (run.executionClaimedAtMs === undefined) {
+      // Startup recovery runs after the runtime is ready; a run this process
+      // is executing is not one a previous process abandoned.
+      if (this.inFlight.has(run.runId)) continue;
+      if (run.executionClaimedAtMs === undefined || (run.deliveryInput && run.sessionId)) {
         this.enqueue(run.runId);
         continue;
       }
@@ -274,10 +372,10 @@ export class CronExecutor {
       if (!marked) {
         this.warn(run, 'recovery-failed', 'failed');
       }
-      const resolved = this.deps.runs.get(run.runId);
-      if (resolved) outcomes.push(resolved);
+      notifyRecoveredSelfReminderRestart(this.deps, { outcomes, pending: run, errorCode: PROCESS_RESTARTED, error: PROCESS_RESTARTED_ERROR });
     }
     const drained = await this.drainAll();
+    retireBestEffort(() => retireFinishedSelfRemindersWithNotification(this.deps));
     return [...outcomes, ...drained];
   }
 
@@ -299,7 +397,7 @@ export class CronExecutor {
     try {
       await previous;
     } catch {
-      // Return prior errors only to their corresponding waiters; subsequent queued work can continue.
+      // 前一轮错误只返回给对应等待者，后续队列仍可继续处理。
     }
     try {
       while (!this.closed) {
@@ -385,7 +483,14 @@ export class CronExecutor {
   }
 
   private findManualRun(request: ManualCronRunRequest): CronRun | undefined {
-    if (request.requestId) return this.deps.runs.getByManualRequestId(request.requestId);
+    if (request.requestId) {
+      return (
+        this.deps.runs.getByManualRequestId(request.requestId) ??
+        this.deps.runs.get(
+          `manual-request:${createHash('sha256').update(request.requestId).digest('hex')}`,
+        )
+      );
+    }
     if (!request.runId) return undefined;
     return this.deps.runs.get(request.runId) ?? this.deps.runs.getByManualRequestId(request.runId);
   }
@@ -421,8 +526,8 @@ export class CronExecutor {
     const execution: ActiveCronExecution = {
       ready,
       completion,
-      // The manual product entry point waits only for ready. Observe background execution rejection early;
-      // runManual, the queue pump, and waitForIdle still read the full result through completion.
+      // 手动产品入口只等待 ready；预先观察后台执行的拒绝，完整结果仍由
+      // runManual、队列泵和 waitForIdle 读取 completion。
       observedCompletion: observeCompletion(completion),
     };
     this.inFlight.set(pending.runId, execution);
@@ -436,12 +541,17 @@ export class CronExecutor {
   ): Promise<CronRun> {
     await Promise.resolve();
     try {
-      return await this.executePending(pending, settleReady, triggerMetric);
+      const outcome = await this.executePending(pending, settleReady, triggerMetric);
+      this.retireAfterSelfReminderRun(outcome);
+      return outcome;
     } catch (error) {
       settleReady({ kind: 'error', error });
       throw error;
     } finally {
       this.inFlight.delete(pending.runId);
+      if (!this.closed && this.earlyWakeRunIds.has(pending.runId)) {
+        this.enqueue(pending.runId);
+      }
     }
   }
 
@@ -450,20 +560,70 @@ export class CronExecutor {
     settleReady: SettleCronPreparation,
     triggerMetric?: CronTriggerMetricContext,
   ): Promise<CronRun> {
-    if (pending.status !== 'pending') return settlePrepared(settleReady, pending);
-    const claimed = this.deps.runs.claimExecution(pending.runId, this.deps.nowMs());
+    const preClaim = this.resolveBeforeClaim(pending);
+    if (preClaim) return settlePrepared(settleReady, preClaim);
+    const claimed =
+      pending.deliveryInput && pending.sessionId
+        ? pending
+        : this.deps.runs.claimExecution(pending.runId, this.deps.nowMs());
     if (!claimed) {
       if (triggerMetric) {
         this.deps.metrics.taskTriggered(triggerMetric.task, triggerMetric.source, 'skipped');
       }
       return settlePrepared(settleReady, this.requireRun(pending.runId));
     }
+    return this.executeClaimed(claimed, settleReady, triggerMetric);
+  }
+
+  private resolveBeforeClaim(pending: CronRun): CronRun | undefined {
+    if (pending.status !== 'pending') return pending;
+    const nowMs = this.deps.nowMs();
+    if (isManualRetryBudgetExhausted(pending)) {
+      // The manual retry budget is spent: settle instead of deferring again, so the failure is
+      // visible in the run history rather than retried every 30s forever.
+      return this.finishFailed(
+        pending,
+        CRON_DELIVERY_RETRY_EXHAUSTED,
+        CRON_DELIVERY_RETRY_EXHAUSTED_ERROR,
+        '',
+      );
+    }
+    const earlyWake = this.earlyWakeRunIds.delete(pending.runId);
+    if (!earlyWake && pending.retryAtMs !== undefined && pending.retryAtMs > nowMs) {
+      this.scheduleRetry(pending);
+      return pending;
+    }
+    return undefined;
+  }
+
+  private async executeClaimed(
+    claimed: CronRun,
+    settleReady: SettleCronPreparation,
+    triggerMetric?: CronTriggerMetricContext,
+  ): Promise<CronRun> {
     const startedAtMs = Date.now();
     let agentName = 'unknown';
     let outcome: CronRun | undefined;
+    let handedOff = false;
 
     try {
-      const executionInput = currentExecutionInput(this.deps.definitions.get(pending.cronId));
+      // A missed moment is not replayed: a scheduled Run whose planned time is long gone
+      // is settled here, before a session is created or a turn is admitted. Manual Runs
+      // are user-initiated and keep their existing behaviour.
+      if (isExpiredScheduledRun(claimed, this.deps.nowMs())) {
+        outcome = settlePrepared(
+          settleReady,
+          this.finishFailed(claimed, CRON_RUN_EXPIRED, CRON_RUN_EXPIRED_ERROR, ''),
+        );
+        return outcome;
+      }
+      // A retry reuses its frozen snapshot rather than the current definition, but a
+      // definition deleted or cancelled since then withdraws the delivery: settle the
+      // Run here, before the session would admit a turn only to have it rejected.
+      const definition = this.deps.definitions.get(claimed.cronId);
+      const executionInput = definition
+        ? (claimed.deliveryInput ?? currentExecutionInput(definition))
+        : undefined;
       if (!executionInput) {
         outcome = settlePrepared(
           settleReady,
@@ -473,48 +633,177 @@ export class CronExecutor {
       }
       agentName = executionInput.agentName;
 
-      let sessionId: string;
-      try {
-        sessionId = await this.createExecutionSession(claimed, executionInput);
-      } catch (error) {
-        const failure = targetSessionFailure(error);
-        outcome = settlePrepared(
-          settleReady,
-          this.finishFailed(claimed, failure.code, failure.message, ''),
-        );
-        return outcome;
-      }
-
-      if (!this.deps.runs.attachSession(claimed.runId, sessionId)) {
-        outcome = settlePrepared(
-          settleReady,
-          this.resolveConflict(claimed, 'session-attach-conflict', 'pending'),
-        );
+      const target = await this.attachRunSession(claimed, executionInput);
+      if ('settled' in target) {
+        outcome = settlePrepared(settleReady, target.settled);
         return outcome;
       }
 
       settleReady({ kind: 'ready', run: this.requireRun(claimed.runId) });
 
-      const delivery = await this.deliver(executionInput, claimed, sessionId);
-      if (!delivery.delivered) {
-        outcome = this.finishFailed(
-          claimed,
-          delivery.errorCode,
-          delivery.error,
-          executionInput.prompt,
-        );
-        return outcome;
-      }
-
-      if (!this.deps.runs.markDelivered(claimed.runId, this.deps.nowMs())) {
-        outcome = this.resolveConflict(claimed, 'terminal-conflict', 'delivered');
-        return outcome;
-      }
-      outcome = this.requireRun(claimed.runId);
+      // A run handed off reports when its taker delivers it, once per attempt as a retry here does.
+      this.rememberHandedOffStart(claimed.runId, startedAtMs, triggerMetric);
+      outcome = await this.deliverClaimed(executionInput, claimed, target.sessionId, () => {
+        handedOff = true;
+      });
       return outcome;
     } finally {
-      this.reportExecutionMetrics(agentName, outcome, startedAtMs, triggerMetric);
+      if (!handedOff) {
+        this.handedOffStarts.delete(claimed.runId);
+        this.reportExecutionMetrics(agentName, outcome, startedAtMs, triggerMetric);
+      }
     }
+  }
+
+  /**
+   * The Session a run goes to on this attempt, attached to the run. A main-conversation schedule
+   * (not a self reminder) resolves the Agent's current Root on every attempt, so a Root replaced
+   * since the run was claimed takes it; any other run keeps the Session it has.
+   */
+  private async attachRunSession(
+    run: CronRun,
+    input: CronExecutionInput,
+  ): Promise<{ readonly sessionId: string } | { readonly settled: CronRun }> {
+    const mainConversation = this.targetsMainConversation(input.agentName);
+    let sessionId: string;
+    try {
+      sessionId =
+        mainConversation && !isSelfReminderId(run.cronId)
+          ? await this.createExecutionSession(run, input)
+          : (run.sessionId ?? (await this.createExecutionSession(run, input)));
+    } catch (error) {
+      const failure = targetSessionFailure(error);
+      return { settled: this.finishFailed(run, failure.code, failure.message, '') };
+    }
+    if (
+      !this.deps.runs.attachSession(run.runId, sessionId, input, {
+        replaceSession: mainConversation,
+      })
+    ) {
+      return { settled: this.resolveConflict(run, 'session-attach-conflict', 'pending') };
+    }
+    return { sessionId };
+  }
+
+  /** Where a run handed off this attempt started, for the taker's first delivery to report. */
+  private rememberHandedOffStart(
+    runId: string,
+    startedAtMs: number,
+    triggerMetric: CronTriggerMetricContext | undefined,
+  ): void {
+    this.handedOffStarts.set(runId, { startedAtMs, ...(triggerMetric ? { triggerMetric } : {}) });
+    if (this.handedOffStarts.size > MAX_HANDED_OFF_STARTS) {
+      const oldest = this.handedOffStarts.keys().next().value;
+      if (oldest !== undefined) this.handedOffStarts.delete(oldest);
+    }
+  }
+
+  /**
+   * Delivers a handed-off run once for its taker: active-turn/compaction rejections return
+   * `awaiting_idle` without consuming retry attempts; non-idle transient gates defer as `later`.
+   */
+  async deliverHandedOff(runId: string): Promise<CronHandedOffDelivery> {
+    const run = this.deps.runs.get(runId);
+    const input = run?.deliveryInput;
+    if (!run || run.status !== 'pending' || !run.sessionId || !input) return { result: 'settled' };
+    // The first attempt reports from the moment the run was claimed, with its trigger.
+    const first = this.handedOffStarts.get(runId);
+    this.handedOffStarts.delete(runId);
+    const startedAtMs = first?.startedAtMs ?? Date.now();
+    const settled = await this.settleHandedOff(run, input);
+    const outcome = settled.run ?? this.deps.runs.get(runId);
+    this.reportExecutionMetrics(input.agentName, outcome, startedAtMs, first?.triggerMetric);
+    if (settled.run) this.retireAfterSelfReminderRun(settled.run);
+    return settled.result;
+  }
+
+  private async settleHandedOff(
+    run: CronRun,
+    input: CronExecutionInput,
+  ): Promise<{ readonly result: CronHandedOffDelivery; readonly run?: CronRun }> {
+    const ended = handedOffEnd(run, this.deps.nowMs());
+    if (ended) {
+      const failed = this.finishFailed(run, ended.code, ended.error, '');
+      return {
+        run: failed,
+        result: { result: failed.status === 'failed' ? ended.result : 'settled' },
+      };
+    }
+    const target = await this.attachRunSession(run, input);
+    if ('settled' in target) {
+      const settled = target.settled;
+      return {
+        run: settled,
+        result: { result: settled.status === 'failed' ? 'failed' : 'settled' },
+      };
+    }
+    const delivery = await this.deliver(input, run, target.sessionId, true);
+    return this.settleHandedOffDelivery(run, input, delivery);
+  }
+
+  /** How one delivery a taker asked for settles the run. */
+  private settleHandedOffDelivery(
+    run: CronRun,
+    input: CronExecutionInput,
+    delivery: CronDeliveryResult,
+  ): { readonly result: CronHandedOffDelivery; readonly run?: CronRun } {
+    if (delivery.delivered) {
+      const delivered = this.deps.runs.markDelivered(run.runId, this.deps.nowMs())
+        ? this.requireRun(run.runId)
+        : this.resolveConflict(run, 'terminal-conflict', 'delivered');
+      return {
+        run: delivered,
+        result: { result: delivered.status === 'delivered' ? 'delivered' : 'settled' },
+      };
+    }
+    if (delivery.awaitIdle) return awaitingIdleResult(run);
+    if (delivery.retryable) return deferredHandedOffResult(this.deferDelivery(run, false));
+    const failed = this.finishFailed(run, delivery.errorCode, delivery.error, input.prompt);
+    return {
+      run: failed,
+      result: { result: isWithdrawal(delivery.errorCode) ? 'withdrawn' : 'failed' },
+    };
+  }
+
+  private async deliverClaimed(
+    input: CronExecutionInput,
+    run: CronRun,
+    sessionId: string,
+    onHandedOff: () => void,
+  ): Promise<CronRun> {
+    const delivery = await this.deliver(input, run, sessionId);
+    if (!delivery.delivered) {
+      // Its taker delivers it later; no retry is scheduled meanwhile.
+      if (delivery.handedOff) {
+        onHandedOff();
+        return this.requireRun(run.runId);
+      }
+      if (delivery.retryable) return this.deferDelivery(run);
+      return this.finishFailed(run, delivery.errorCode, delivery.error, input.prompt);
+    }
+    if (!this.deps.runs.markDelivered(run.runId, this.deps.nowMs())) {
+      return this.resolveConflict(run, 'terminal-conflict', 'delivered');
+    }
+    return this.requireRun(run.runId);
+  }
+
+  /** The next retry of a run the Session could not take; scheduled here unless a taker holds it. */
+  private deferDelivery(run: CronRun, scheduleRetry = true): CronRun {
+    if (isManualRetryBudgetExhausted(run)) {
+      return this.finishFailed(
+        run,
+        CRON_DELIVERY_RETRY_EXHAUSTED,
+        CRON_DELIVERY_RETRY_EXHAUSTED_ERROR,
+        '',
+      );
+    }
+    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(run.retryAttempt ?? 0, 5));
+    if (!this.deps.runs.deferDelivery(run.runId, this.deps.nowMs() + delay)) {
+      return this.resolveConflict(run, 'terminal-conflict', 'pending');
+    }
+    const deferred = this.requireRun(run.runId);
+    if (scheduleRetry) this.scheduleRetry(deferred);
+    return deferred;
   }
 
   private async createExecutionSession(
@@ -534,7 +823,9 @@ export class CronExecutor {
     const sessionId = requireSessionId(created.sessionId);
     const pendingFixedTarget =
       executionInput.sessionTarget.mode === 'sessionId' && !executionInput.sessionTarget.sessionId;
-    if (!pendingFixedTarget) return sessionId;
+    if (this.targetsMainConversation(executionInput.agentName) || !pendingFixedTarget) {
+      return sessionId;
+    }
     return this.bindPendingFixedSession(claimed.cronId, sessionId);
   }
 
@@ -579,11 +870,64 @@ export class CronExecutor {
     );
   }
 
+  private scheduleRetry(run: CronRun): void {
+    if (this.closed || this.retryTimers.has(run.runId)) return;
+    // Re-enqueue even at the retry limit so executePending can settle the run.
+    const delay = Math.max(1, (run.retryAtMs ?? this.deps.nowMs()) - this.deps.nowMs());
+    const timer = setTimeout(
+      () => {
+        this.retryTimers.delete(run.runId);
+        this.enqueue(run.runId);
+      },
+      Math.min(delay, 30_000),
+    );
+    timer.unref();
+    this.retryTimers.set(run.runId, {
+      timer,
+      ...(run.sessionId ? { sessionId: run.sessionId } : {}),
+    });
+  }
+
+  /** 自提醒运行落终态后，软删同会话已结束的提醒。 */
+  private retireAfterSelfReminderRun(run: CronRun): void {
+    if (!isSelfReminderId(run.cronId) || run.status === 'pending') return;
+    retireBestEffort(() => {
+      const target = this.deps.definitions.get(run.cronId)?.sessionTarget;
+      if (target?.mode !== 'sessionId' || !target.sessionId) return;
+      this.deps.lifecycle.retireFinishedSelfReminders(this.deps.nowMs(), target.sessionId);
+    });
+  }
+
+  /**
+   * Whether this run lands in a conversation that already exists instead of one the run creates.
+   *
+   * Mirrors the reuse branch in `session-creation.adapter.ts`: a bound fixed target resolves an
+   * existing Session, while an unbound one still creates its first conversation and binds it
+   * afterwards. A main-conversation schedule resolves the Agent's Root conversation, which also
+   * already exists. Self reminders stay on the fixed-target path so their own conversation wins.
+   */
+  private deliversIntoExistingConversation(
+    executionInput: CronExecutionInput,
+    cronId: string,
+  ): boolean {
+    if (this.targetsMainConversation(executionInput.agentName) && !isSelfReminderId(cronId)) {
+      return true;
+    }
+    const target = executionInput.sessionTarget;
+    return target.mode === 'sessionId' && (target.sessionId?.trim() ?? '') !== '';
+  }
+
   private async deliver(
     executionInput: CronExecutionInput,
     pending: CronRun,
     sessionId: string,
+    handedOff = false,
   ): Promise<CronDeliveryResult> {
+    // A conversation the user already owns keeps its own model: the definition neither overrides
+    // this run nor leaves a different one behind. Only a conversation the run creates takes it.
+    const model = this.deliversIntoExistingConversation(executionInput, pending.cronId)
+      ? undefined
+      : executionInput.model;
     try {
       return await this.deps.delivery.deliver({
         cronId: pending.cronId,
@@ -592,8 +936,37 @@ export class CronExecutor {
         agentName: executionInput.agentName,
         cronName: executionInput.cronName,
         text: executionInput.prompt,
+        ...(model === undefined ? {} : { model }),
+        ...(handedOff ? { handedOff: true as const } : {}),
+        ...(pending.scheduledForMs === undefined ? {} : { scheduledForMs: pending.scheduledForMs }),
+        beforeDelivery: async () => {
+          const current = this.deps.definitions.get(pending.cronId);
+          // A soft-deleted definition withdraws every Run, manual included.
+          if (!current) {
+            throw new CronExecutionError(CRON_DEFINITION_DELETED, CRON_DEFINITION_DELETED_ERROR);
+          }
+          // A manual Run is the user pressing "run now": pausing the schedule must not
+          // take that away. Only the missing-definition check above applies to it.
+          if (pending.triggerSource !== 'scheduled') return;
+          const job = this.deps.scheduler.get(current.schedulerId);
+          if (!job) {
+            throw new CronExecutionError(CRON_DEFINITION_DELETED, CRON_DEFINITION_DELETED_ERROR);
+          }
+          // Pausing must also stop a first delivery already in flight: the definition is
+          // still there, but its schedule was cancelled after this Run was admitted.
+          // Only an explicit cancel fences the delivery. 'completed' and 'expired' are how
+          // a schedule ends its own life: Scheduler.trigger marks a once job, or a recurring
+          // job that reached maxRuns, 'completed' BEFORE it invokes the handler, so the Run
+          // that firing produced must still be delivered.
+          if (job.state === 'cancelled') {
+            throw new CronExecutionError(CRON_DEFINITION_PAUSED, CRON_DEFINITION_PAUSED_ERROR);
+          }
+        },
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof CronExecutionError) {
+        return { delivered: false, errorCode: error.code, error: error.message };
+      }
       return {
         delivered: false,
         errorCode: SESSION_DELIVERY_FAILED,
@@ -618,7 +991,14 @@ export class CronExecutor {
       ...(sanitizedError ? { error: sanitizedError } : {}),
     });
     if (!marked) return this.resolveConflict(pending, 'terminal-conflict', 'failed');
-    return this.requireRun(pending.runId);
+    const settled = this.requireRun(pending.runId);
+    notifySelfReminderRunFailed(this.deps, {
+      pending,
+      settled,
+      errorCode: sanitizedCode,
+      error: sanitizedError,
+    });
+    return settled;
   }
 
   private resolveConflict(
@@ -659,7 +1039,7 @@ export class CronExecutor {
         'Cron run conflict preserved the existing fact',
       );
     } catch {
-      // Observability must never change the authoritative Cron run result.
+      // 可观测性逻辑严禁改变 Cron 运行的权威结果。
     }
   }
 
@@ -682,6 +1062,14 @@ async function discardSessionBestEffort(
     await sessionCreation.discard?.(sessionId);
   } catch {
     // The durable fixed-session winner remains authoritative even if orphan cleanup fails.
+  }
+}
+
+function retireBestEffort(retire: () => void): void {
+  try {
+    retire();
+  } catch {
+    // 软删只影响列表展示；失败不改变 Run 终态，下一次运行或启动清扫会重试。
   }
 }
 
@@ -751,79 +1139,59 @@ function requireSessionId(value: unknown): string {
   return sessionId;
 }
 
-function executionMetricResult(run: CronRun | undefined): CronExecutionMetricResult {
-  if (run?.status === 'delivered') return 'success';
-  if (run?.status === 'pending') return 'skipped';
-  return 'failure';
+function scheduledRunExpiryMs(run: CronRun): number | undefined {
+  return run.triggerSource === 'scheduled'
+    ? (run.scheduledForMs ?? run.createdAtMs) + SCHEDULED_RUN_MAX_AGE_MS
+    : undefined;
+}
+const isExpiredScheduledRun = (run: CronRun, nowMs: number): boolean => {
+  const expiresAtMs = scheduledRunExpiryMs(run);
+  return expiresAtMs !== undefined && nowMs >= expiresAtMs;
+};
+const isManualRetryBudgetExhausted = (run: CronRun): boolean =>
+  run.triggerSource === 'manual' && (run.retryAttempt ?? 0) >= MAX_DELIVERY_RETRY_ATTEMPTS;
+
+function awaitingIdleResult(run: CronRun): { readonly result: CronHandedOffDelivery } {
+  const expiresAtMs = scheduledRunExpiryMs(run);
+  return {
+    result: { result: 'awaiting_idle', ...(expiresAtMs === undefined ? {} : { expiresAtMs }) },
+  };
+}
+function deferredHandedOffResult(deferred: CronRun): {
+  readonly result: CronHandedOffDelivery;
+  readonly run?: CronRun;
+} {
+  if (deferred.status === 'pending' && deferred.retryAtMs !== undefined)
+    return { result: { result: 'later', retryAtMs: deferred.retryAtMs } };
+  if (deferred.status === 'failed' && deferred.errorCode === CRON_DELIVERY_RETRY_EXHAUSTED)
+    return { run: deferred, result: { result: 'exhausted' } };
+  return { run: deferred, result: { result: 'settled' } };
+}
+function handedOffEnd(run: CronRun, nowMs: number) {
+  if (isExpiredScheduledRun(run, nowMs))
+    return { code: CRON_RUN_EXPIRED, error: CRON_RUN_EXPIRED_ERROR, result: 'expired' as const };
+  if (isManualRetryBudgetExhausted(run))
+    return {
+      code: CRON_DELIVERY_RETRY_EXHAUSTED,
+      error: CRON_DELIVERY_RETRY_EXHAUSTED_ERROR,
+      result: 'exhausted' as const,
+    };
+  return undefined;
 }
 
-function triggerMetricOutcome(run: CronRun | undefined): CronTriggerMetricOutcome {
-  if (run?.status === 'delivered') return 'executed';
-  if (run?.status === 'pending') return 'skipped';
-  return 'error';
-}
+const isWithdrawal = (code: string | undefined): boolean =>
+  code === CRON_DEFINITION_DELETED || code === CRON_DEFINITION_PAUSED;
 
-function sanitizeErrorCode(value: unknown, requestText: string): string | undefined {
-  if (typeof value !== 'string' || !/^[A-Z][A-Z0-9_]{0,63}$/.test(value)) return undefined;
-  if (
-    containsRequestText(value, requestText) ||
-    containsRequestText(value.replaceAll('_', ' '), requestText)
-  ) {
-    return undefined;
-  }
-  return value;
-}
+const EXECUTION_METRIC: Record<string, CronExecutionMetricResult> = {
+  delivered: 'success',
+  pending: 'skipped',
+};
+const executionMetricResult = (run: CronRun | undefined): CronExecutionMetricResult =>
+  EXECUTION_METRIC[run?.status ?? ''] ?? 'failure';
 
-function sanitizeBoundaryError(value: unknown, requestText: string): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const compact = compactBoundaryText(value);
-  if (compact.length === 0) return undefined;
-  if (containsSensitiveErrorData(compact) || containsRequestText(compact, requestText)) {
-    return SESSION_DELIVERY_ERROR;
-  }
-  return compact.slice(0, MAX_BOUNDARY_ERROR_LENGTH);
-}
-
-function compactBoundaryText(value: string): string {
-  return value
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function containsRequestText(error: string, requestText: string): boolean {
-  const request = compactBoundaryText(requestText);
-  if (request.length === 0) return false;
-
-  const normalizedError = error.toLowerCase();
-  const normalizedRequest = request.toLowerCase();
-  if (normalizedError.includes(normalizedRequest)) return true;
-  if (
-    normalizedError.length < MIN_REQUEST_TEXT_FRAGMENT_LENGTH ||
-    normalizedRequest.length < MIN_REQUEST_TEXT_FRAGMENT_LENGTH
-  ) {
-    return false;
-  }
-  for (
-    let start = 0;
-    start <= normalizedError.length - MIN_REQUEST_TEXT_FRAGMENT_LENGTH;
-    start += 1
-  ) {
-    const fragment = normalizedError.slice(start, start + MIN_REQUEST_TEXT_FRAGMENT_LENGTH);
-    if (normalizedRequest.includes(fragment)) return true;
-  }
-  return false;
-}
-
-function containsSensitiveErrorData(value: string): boolean {
-  return (
-    /\b(?:authorization|bearer|credential|password|prompt|secret|token|api[_-]?key)\b\s*[:=]/i.test(
-      value,
-    ) ||
-    /\bBearer\s+[A-Za-z0-9._~+/=-]+/i.test(value) ||
-    /\bsk-[A-Za-z0-9_-]{8,}\b/.test(value) ||
-    /\bfile:\/\/\S+/i.test(value) ||
-    /(?:^|\s|\()(?:\/(?:Users|home|private|tmp|var|etc)\/|[A-Za-z]:\\)/.test(value) ||
-    /\s+at\s+[^\s]+\s+\([^)]*:\d+:\d+\)/.test(value)
-  );
-}
+const TRIGGER_METRIC: Record<string, CronTriggerMetricOutcome> = {
+  delivered: 'executed',
+  pending: 'skipped',
+};
+const triggerMetricOutcome = (run: CronRun | undefined): CronTriggerMetricOutcome =>
+  TRIGGER_METRIC[run?.status ?? ''] ?? 'error';

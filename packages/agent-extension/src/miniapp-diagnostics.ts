@@ -158,14 +158,14 @@ const MINIAPP_FAILURE_CATALOG = {
     stage: 'workspace',
     recovery: 'edit_workspace',
     message: 'The Mini App Agent access declaration is invalid.',
-    hint: 'Declare the older field as ["session.run", "session.read"] only. The current spelling is permissions: { "agent": ["run"], "session": ["read"] } — run drives the Mini App\'s own Agent turns, read lists and reads the user\'s conversations. Do not mix the two fields.',
+    hint: 'Declare the older field as ["session.run", "session.read"] only; there "session.run" means agent:run (the Mini App\'s own Agent turns) and "session.read" means session:read. The current spelling is permissions: { "agent": ["run"], "session": ["read", "run"] } — agent run drives the Mini App\'s own Agent turns, session read lists and reads the user\'s conversations, session run continues one of them with a new turn. Only permissions.session can grant session run. Do not mix the two fields.',
   },
   MINIAPP_PERMISSIONS_INVALID: {
     lifecycleCode: 'PREPARATION_FAILED',
     stage: 'workspace',
     recovery: 'edit_workspace',
     message: 'The Mini App permissions declaration is invalid.',
-    hint: 'Declare permissions as one object: { "agent": ["run"], "session": ["read"], "tool": ["call"], "device": ["microphone"], "host": ["navigation.read"], "connector": ["notion"] }. Every key is optional and takes a plain array. Each group names the namespace it opens. Do not combine permissions with the older agentAccess / toolAccess / deviceAccess / hostAccess / hostConnectorAccess fields.',
+    hint: 'Declare permissions as one object: { "agent": ["run"], "session": ["read", "run"], "tool": ["call"], "device": ["microphone"], "host": ["navigation.read"], "connector": ["notion"] }. Every key is optional and takes a plain array. Each group names the namespace it opens. Do not combine permissions with the older agentAccess / toolAccess / deviceAccess / hostAccess / hostConnectorAccess fields.',
   },
   MINIAPP_AGENT_CONCURRENCY_INVALID: {
     lifecycleCode: 'PREPARATION_FAILED',

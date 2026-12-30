@@ -49,6 +49,36 @@ export const SAFETY_SCENE = {
 
 export type SafetyScene = (typeof SAFETY_SCENE)[keyof typeof SAFETY_SCENE];
 
+/**
+ * `scene` label values of `account_hold_content_review_total`. A closed set: the
+ * metric registry enumerates them, so an unlisted value fails to compile.
+ */
+export const ACCOUNT_HOLD_REVIEW_SCENES = [
+  'user_input',
+  'config_text',
+  'agent_name',
+  'agent_avatar',
+  'cron_title',
+  'project_name',
+  'settings_text',
+  'image',
+  'other',
+] as const;
+
+export type AccountHoldReviewScene = (typeof ACCOUNT_HOLD_REVIEW_SCENES)[number];
+
+/** `result` label values of `account_hold_content_review_total`. */
+export const ACCOUNT_HOLD_REVIEW_RESULTS = ['pass', 'block', 'unavailable', 'skipped'] as const;
+
+export type AccountHoldReviewResult = (typeof ACCOUNT_HOLD_REVIEW_RESULTS)[number];
+
+/** Whether a caller-supplied value names a scene the metric accepts. */
+export function isAccountHoldReviewScene(value: unknown): value is AccountHoldReviewScene {
+  return (
+    typeof value === 'string' && (ACCOUNT_HOLD_REVIEW_SCENES as readonly string[]).includes(value)
+  );
+}
+
 /** Review capability shared by v2 business owners. */
 export type ContentSafetyReviewPort = (
   content: string,
@@ -101,7 +131,15 @@ export type SafetyV2Result =
 /** Legacy delivery borrows this capability; only V2 owns HTTP clients. */
 export interface RuntimeContentSafetyCapability {
   review: ContentSafetyReviewPort;
-  reviewText(input: SafetyTextRequest): Promise<SafetyCheckResult>;
+  /**
+   * `sceneHint` labels the review for `account_hold_content_review_total` where
+   * the wire scene cannot: the legacy `/content` route sends every caller as
+   * `UserInput`. It never changes what is sent or how a verdict is applied.
+   */
+  reviewText(
+    input: SafetyTextRequest,
+    sceneHint?: AccountHoldReviewScene,
+  ): Promise<SafetyCheckResult>;
   reviewV2(input: SafetyV2Request): Promise<SafetyV2Result>;
 }
 export function createDeferredContentSafetyCapability(): {
@@ -119,8 +157,14 @@ export function createDeferredContentSafetyCapability(): {
         if (!current) return { pass: false, errorKind: 'local_error' };
         return current.review(...args);
       },
-      reviewText: async (input) =>
-        current ? current.reviewText(input) : { pass: false, errorKind: 'local_error' },
+      reviewText: async (input, sceneHint) =>
+        current
+          ? // Forward the hint only when there is one: a caller that passes none must
+            // see the owner's arity unchanged.
+            sceneHint === undefined
+            ? current.reviewText(input)
+            : current.reviewText(input, sceneHint)
+          : { pass: false, errorKind: 'local_error' },
       reviewV2: async (input) => requireOwner().reviewV2(input),
     },
     bind: (owner) => {

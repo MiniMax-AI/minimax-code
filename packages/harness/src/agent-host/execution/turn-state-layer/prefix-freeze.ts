@@ -9,7 +9,7 @@
 export const MESSAGES_PROTOCOL_PROMPT_CACHE_TTL_MS = 5 * 60_000;
 
 /** A request that asked for `cacheRetention: long` keeps its prompt cached for an hour. */
-const LONG_PROMPT_CACHE_TTL_MS = 60 * 60_000;
+export const LONG_PROMPT_CACHE_TTL_MS = 60 * 60_000;
 
 /**
  * The prompt-cache lifetime of a route, or undefined while it is not known.
@@ -55,10 +55,54 @@ export interface FrozenPrefixInput<TTool> {
   readonly toolName: (tool: TTool) => string;
   readonly freezeTool: (current: TTool, frozen: TTool) => TTool;
   /**
+   * Builds an inert placeholder keeping `frozen`'s definition in place when the
+   * tool is absent from this Turn's live `tools`, preventing `/tools` prefix drift
+   * while dropping stale closure references from prior Turns.
+   */
+  readonly unavailableTool?: (frozen: TTool) => TTool;
+  /**
    * The live system prompt left out memory that could not be read this Turn,
    * and an unreadable item is skipped on its own (emergency rebuild spec 7.1).
    */
   readonly memoryUnreadable?: boolean;
+}
+
+const unavailableFrozenTools = new WeakSet<object>();
+
+export function markUnavailableFrozenTool<T>(tool: T): T {
+  if (typeof tool === 'object' && tool !== null) {
+    unavailableFrozenTools.add(tool);
+  }
+  return tool;
+}
+
+export function isUnavailableFrozenTool(tool: unknown): boolean {
+  return typeof tool === 'object' && tool !== null && unavailableFrozenTools.has(tool);
+}
+
+export function unavailableFrozenToolMessage(toolName: string): string {
+  return `Tool "${toolName}" is unavailable in this turn. Do not retry it in this turn; continue with the currently available tools.`;
+}
+
+function createDefaultUnavailableImpl(name: string, message: string) {
+  return {
+    execute: async () => ({
+      tool_name: name,
+      text: message,
+      content: [{ type: 'text' as const, text: message }],
+      isError: true,
+      details: { is_error: true, unavailableInCurrentTurn: true },
+    }),
+  };
+}
+
+function defaultUnavailableFrozenTool<TTool>(frozen: TTool, name: string): TTool {
+  if (typeof frozen !== 'object' || frozen === null) return frozen;
+  if (!('impl' in frozen)) return markUnavailableFrozenTool({ ...frozen });
+  return markUnavailableFrozenTool({
+    ...frozen,
+    impl: createDefaultUnavailableImpl(name, unavailableFrozenToolMessage(name)),
+  });
 }
 
 export interface FrozenPrefixResult<TTool> {
@@ -83,7 +127,8 @@ interface FrozenPrompt {
 }
 
 interface FrozenTools {
-  readonly tools: readonly unknown[];
+  /** Inert baseline keeping exact first-turn order and definitions without live `impl` closures. */
+  readonly baseline: readonly unknown[];
   readonly toolSettingsEpoch: number;
 }
 
@@ -148,7 +193,7 @@ export class FrozenTurnPrefixes {
       ...(prompt.frozen.contextUsagePromptRanges
         ? { contextUsagePromptRanges: prompt.frozen.contextUsagePromptRanges }
         : {}),
-      tools: tools.frozen.tools as readonly TTool[],
+      tools: tools.resolved,
       refreshed: {
         ...(prompt.reason ? { systemPrompt: prompt.reason } : {}),
         ...(tools.reason ? { tools: tools.reason } : {}),
@@ -193,21 +238,29 @@ export class FrozenTurnPrefixes {
     previous: FrozenPrefix | undefined,
     shared: PrefixRefreshReason | undefined,
     input: FrozenPrefixInput<TTool>,
-  ): { frozen: FrozenTools; reason?: PrefixRefreshReason } {
+  ): { frozen: FrozenTools; resolved: readonly TTool[]; reason?: PrefixRefreshReason } {
     const reason =
       shared ??
       (previous?.tools.toolSettingsEpoch !== this.toolSettingsEpoch
         ? 'tool-settings-changed'
         : undefined);
-    if (previous && !reason)
+    const makeStub = (tool: TTool): TTool =>
+      input.unavailableTool
+        ? markUnavailableFrozenTool(input.unavailableTool(tool))
+        : defaultUnavailableFrozenTool(tool, input.toolName(tool));
+    if (previous && !reason) {
+      const baseline = previous.tools.baseline as readonly TTool[];
       return {
-        frozen: {
-          ...previous.tools,
-          tools: freezeTools(input, previous.tools.tools as readonly TTool[]),
-        },
+        frozen: previous.tools,
+        resolved: freezeTools(input, baseline, makeStub),
       };
+    }
+    // Store an inert baseline stripped of live `impl` closures so prior Turn
+    // closures are never retained across Turns or accidentally reused on drop.
+    const baseline = input.tools.map((tool) => makeStub(tool));
     return {
-      frozen: { tools: input.tools, toolSettingsEpoch: this.toolSettingsEpoch },
+      frozen: { baseline, toolSettingsEpoch: this.toolSettingsEpoch },
+      resolved: input.tools,
       ...(reason ? { reason } : {}),
     };
   }
@@ -235,14 +288,19 @@ function sharedRefreshReason(
 }
 
 /**
- * The frozen tool set with this Turn's executable tools: same names, order and
- * definitions as when it froze. A frozen tool that is no longer available is
- * dropped; a tool that appeared since waits for the next refresh.
+ * The frozen tool set bound to this Turn's executable tools: identical names,
+ * order and definitions as when the segment froze. A frozen tool absent from
+ * this Turn's live set keeps its definition slot via an inert unavailable stub
+ * (never shrinking `/tools`), and rebinds automatically when it returns later.
  */
-function freezeTools<TTool>(input: FrozenPrefixInput<TTool>, frozen: readonly TTool[]): TTool[] {
+function freezeTools<TTool>(
+  input: FrozenPrefixInput<TTool>,
+  baseline: readonly TTool[],
+  makeUnavailableStub: (frozen: TTool) => TTool,
+): TTool[] {
   const current = new Map(input.tools.map((tool) => [input.toolName(tool), tool]));
-  return frozen.flatMap((tool) => {
+  return baseline.map((tool) => {
     const live = current.get(input.toolName(tool));
-    return live ? [input.freezeTool(live, tool)] : [];
+    return live ? input.freezeTool(live, tool) : makeUnavailableStub(tool);
   });
 }

@@ -48,6 +48,8 @@ export interface OAuthLoginCallbacks {
 	onManualCodeInput?: () => Promise<string>;
 	/** Show an interactive selector and return the selected option id, or undefined on cancel. */
 	onSelect: (prompt: OAuthSelectPrompt) => Promise<string | undefined>;
+	/** When true, reject immediately if the local callback server cannot bind instead of falling back to manual paste. */
+	requireLocalCallback?: boolean;
 	signal?: AbortSignal;
 	fetch?: typeof globalThis.fetch;
 }

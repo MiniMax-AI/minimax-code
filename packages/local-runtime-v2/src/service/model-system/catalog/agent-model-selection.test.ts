@@ -132,11 +132,11 @@ describe('resolveAgentModelSelection', () => {
   it('drops an Agent definition context window the current managed catalog no longer offers', () => {
     const runtimeConfig: LocalConversationRuntimeConfig = {
       ...config,
-      defaultModel: 'minimax/MiniMax-M4',
+      defaultModel: 'minimax/MiniMax-M3.1',
       provider: {
         minimax: {
           models: {
-            'MiniMax-M4': {
+            'MiniMax-M3.1': {
               limit: { context: 200_000, output: 128_000 },
               contextWindowOptions: [200_000],
               thinking_config: { mode: 'forced_on' },
@@ -153,7 +153,7 @@ describe('resolveAgentModelSelection', () => {
         sources: [
           {
             source: 'session-target-agent',
-            selection: { model: 'minimax/MiniMax-M4', contextWindow: 1_000_000 },
+            selection: { model: 'minimax/MiniMax-M3.1', contextWindow: 1_000_000 },
             requireCatalog: true,
             dropUnavailableContextWindow: true,
           },
@@ -178,7 +178,7 @@ describe('resolveAgentModelSelection', () => {
         sources: [
           {
             source: 'session-requested-model',
-            selection: { model: 'minimax/MiniMax-M4', contextWindow: 1_000_000 },
+            selection: { model: 'minimax/MiniMax-M3.1', contextWindow: 1_000_000 },
             requireCatalog: true,
           },
         ],
@@ -228,7 +228,7 @@ describe('resolveAgentModelSelection', () => {
 });
 
 describe('runtime default parameter sanitization', () => {
-  it('drops unsupported defaultModelContextWindow and effort, replaces retired defaults, and preserves BYOK off', () => {
+  it('drops unsupported defaultModelContextWindow and effort and replaces retired official defaults', () => {
     const staleM4Default: LocalConversationRuntimeConfig = {
       ...config,
       defaultModel: 'minimax/MiniMax-M4',
@@ -902,7 +902,7 @@ function registerCustomProviderPrefixFallbackTests(): void {
     const byokConfig: LocalConversationRuntimeConfig = {
       ...config,
       custom_provider: {
-        gateway: {
+        mafia: {
           models: {
             model: { limit: { context: 48_000, output: 6_000 } },
           },
@@ -922,24 +922,24 @@ function registerCustomProviderPrefixFallbackTests(): void {
         ],
       });
 
-    expect(selectFromAgentProfile('gateway/model')).toMatchObject({
-      providerId: 'custom_provider:gateway',
+    expect(selectFromAgentProfile('mafia/model')).toMatchObject({
+      providerId: 'custom_provider:mafia',
       modelId: 'model',
       contextWindow: 48_000,
       maxOutputTokens: 6_000,
     });
-    expect(() => selectFromAgentProfile('Gateway/model')).toThrow('Model Gateway/model');
-    expect(() => selectFromAgentProfile('gateway/MODEL')).toThrow('Model gateway/MODEL');
-    expect(() => selectFromAgentProfile('custom_provider:gateway/MISSING')).toThrow(
-      'Model custom_provider:gateway/MISSING',
+    expect(() => selectFromAgentProfile('Mafia/model')).toThrow('Model Mafia/model');
+    expect(() => selectFromAgentProfile('mafia/MODEL')).toThrow('Model mafia/MODEL');
+    expect(() => selectFromAgentProfile('custom_provider:mafia/MISSING')).toThrow(
+      'Model custom_provider:mafia/MISSING',
     );
 
     expect(() =>
-      selectFromAgentProfile('gateway/model', {
+      selectFromAgentProfile('mafia/model', {
         ...byokConfig,
-        provider: { ...byokConfig.provider, gateway: { models: {} } },
+        provider: { ...byokConfig.provider, mafia: { models: {} } },
       }),
-    ).toThrow('Model gateway/model');
+    ).toThrow('Model mafia/model');
     expect(() =>
       selectFromAgentProfile('minimax/model', {
         ...byokConfig,
@@ -956,18 +956,18 @@ function registerCustomProviderPrefixFallbackTests(): void {
         sources: [
           {
             source: 'explicit-selection',
-            selection: { model: 'gateway/model' },
+            selection: { model: 'mafia/model' },
             requireCatalog: true,
           },
         ],
       }),
-    ).toThrow('Model gateway/model');
+    ).toThrow('Model mafia/model');
     expect(
       resolveAgentModelSelection({
-        config: { ...byokConfig, defaultModel: 'gateway/model' },
+        config: { ...byokConfig, defaultModel: 'mafia/model' },
         sources: [],
       }),
-    ).toMatchObject({ providerId: 'gateway', modelId: 'model' });
+    ).toMatchObject({ providerId: 'mafia', modelId: 'model' });
   });
 
   it('resolves an Agent save whose catalog model id contains a slash', () => {
@@ -1101,7 +1101,7 @@ function registerMiniMaxM3SelectionTests(): void {
   it('uses Custom BYOK M3 effort options instead of its model name or reasoning flag', () => {
     const customM3 = (model: Record<string, unknown>): LocalConversationRuntimeConfig => ({
       ...config,
-      custom_provider: { gateway: { models: { 'MiniMax-M3': model } } },
+      custom_provider: { mafia: { models: { 'MiniMax-M3': model } } },
     });
     const select = (runtimeConfig: LocalConversationRuntimeConfig, effort: string) =>
       resolveAgentModelSelection({
@@ -1109,7 +1109,7 @@ function registerMiniMaxM3SelectionTests(): void {
         sources: [
           {
             source: 'agent-config',
-            selection: { model: 'custom_provider:gateway/MiniMax-M3', effort },
+            selection: { model: 'custom_provider:mafia/MiniMax-M3', effort },
             requireCatalog: true,
           },
         ],

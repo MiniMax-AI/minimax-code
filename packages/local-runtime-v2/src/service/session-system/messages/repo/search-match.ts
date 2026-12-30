@@ -30,7 +30,10 @@ export function sessionHasMessageMatch(sessionId: SQLWrapper, keyword: string): 
  * 再按主键读出它的 `msg_id` 和正文。
  */
 export function latestMessageMatch(sessionId: string, keyword: string): SQL {
-  const candidates = sql.join(matchingRowIds(sql.param(sessionId), keyword), sql` UNION ALL `);
+  const candidates = sql.join(
+    matchingRowIds(sql.param(sessionId), keyword).map((branch) => sql`SELECT id FROM (${branch})`),
+    sql` UNION ALL `,
+  );
   return sql`SELECT r.msg_id AS messageId, CAST(${text('r')} AS TEXT) AS text
     FROM ${messageRows} AS r
     WHERE r.id = (SELECT max(id) FROM (${candidates}))`;
@@ -114,78 +117,105 @@ function readableText(content: string): string {
   );
 }
 
-/** 正文命中关键词的候选行 id，分三类：用户输入、有 turn id 的最终回答、没有 turn id 的最终回答。 */
+/**
+ * 单次 `json_valid` 下同时校验非卡片 assistant 行的显示文本命中 `pattern`：
+ * 避免对数十 KB~MB 的 `data_json` 重复执行 3 次 `json_valid` + 3 次 `json_extract`。
+ */
+function matchingAnswerPredicate(row: string, pattern: string): SQL {
+  const rawJson = sql.raw(`${row}.data_json`);
+  const extractedText = sql.raw(
+    `coalesce(json_extract(${row}.data_json, '$.msg_content'), json_extract(${row}.data_json, '$.msgContent'))`,
+  );
+  const extractedKind = sql.raw(`json_extract(${row}.data_json, '$.kind')`);
+  return sql`json_valid(${rawJson})
+    AND ${extractedKind} IS NULL
+    AND ${extractedText} LIKE ${pattern} ESCAPE '!'
+    AND length(trim(${extractedText}, char(32, 9, 10, 13))) > 0`;
+}
+
+/**
+ * 正文命中关键词的最新候选行 id（每类沿 `(session_id, role, id)` 逆序扫描并取 `LIMIT 1`，
+ * 使 `EXISTS` 与 `max(id)` 均在命中最新一轮后立即短路，避免物化长会话的全部历史轮次）：
+ * 1. 用户输入；2. 有 turn id 的每轮最终回答；3. 无 turn id 的每轮最终回答。
+ */
 function matchingRowIds(sessionId: SQLWrapper, keyword: string): SQL[] {
   const pattern = `%${keyword.trim().replace(/[!%_]/gu, '!$&')}%`;
   return [
     typedInputIds(sessionId, pattern),
-    matchingAnswerIds(turnAnswerIds(sessionId), pattern),
-    matchingAnswerIds(turnlessAnswerIds(sessionId), pattern),
+    turnFinalAnswerMatchId(sessionId, pattern),
+    turnlessFinalAnswerMatchId(sessionId, pattern),
   ];
 }
 
 function typedInputIds(sessionId: SQLWrapper, pattern: string): SQL {
+  const rawJson = sql.raw('u.data_json');
+  const extractedText = sql.raw(
+    "coalesce(json_extract(u.data_json, '$.msg_content'), json_extract(u.data_json, '$.msgContent'))",
+  );
   const notSynthetic = SYNTHETIC_RESPONSE_MARKERS.map(
-    (marker) => sql`AND instr(${text('u')}, ${marker}) = 0`,
+    (marker) => sql`AND instr(${extractedText}, ${marker}) = 0`,
   );
   return sql`SELECT u.id FROM ${messageRows} AS u
       INDEXED BY idx_local_runtime_message_rows_session_role_id
     WHERE u.session_id = ${sessionId} AND u.role = 'user'
-      AND coalesce(u.source, ${field('u', '$.source')}, '') NOT IN ${INTERNAL_USER_SOURCES}
-      AND coalesce(${field('u', '$.kind')}, 'steered_user') = 'steered_user'
-      AND ${text('u')} LIKE ${pattern} ESCAPE '!'
-      ${sql.join(notSynthetic, sql` `)}`;
+      AND json_valid(${rawJson})
+      AND coalesce(u.source, json_extract(${rawJson}, '$.source'), '') NOT IN ${INTERNAL_USER_SOURCES}
+      AND coalesce(json_extract(${rawJson}, '$.kind'), 'steered_user') = 'steered_user'
+      AND ${extractedText} LIKE ${pattern} ESCAPE '!'
+      ${sql.join(notSynthetic, sql` `)}
+    ORDER BY u.id DESC LIMIT 1`;
 }
 
-/** 挑中的回答行按主键读取，只匹配它们的文本。 */
-function matchingAnswerIds(answerIds: SQL, pattern: string): SQL {
+/** 有 turn id 的 assistant 行：从最新行逆序找，命中文本且同轮后面没有更新的可见回答行即为该轮最终回答。 */
+function turnFinalAnswerMatchId(sessionId: SQLWrapper, pattern: string): SQL {
   return sql`SELECT m.id FROM ${messageRows} AS m
-    WHERE m.id IN (${answerIds}) AND ${text('m')} LIKE ${pattern} ESCAPE '!'`;
+      INDEXED BY idx_local_runtime_message_rows_session_role_id
+    WHERE m.session_id = ${sessionId} AND m.role = 'assistant' AND m.turn_id IS NOT NULL
+      AND ${matchingAnswerPredicate('m', pattern)}
+      AND NOT EXISTS (
+        SELECT 1 FROM ${messageRows} AS newer
+          INDEXED BY idx_local_runtime_message_rows_turn_source
+        WHERE newer.session_id = m.session_id
+          AND newer.turn_id = m.turn_id
+          AND newer.role = 'assistant'
+          AND newer.id > m.id
+          AND ${answerText('newer')}
+      )
+    ORDER BY m.id DESC LIMIT 1`;
 }
 
-/** 有 assistant 行的每一轮，取其中最后一条有文本的 assistant 行。 */
-function turnAnswerIds(sessionId: SQLWrapper): SQL {
-  return sql`SELECT (SELECT a.id FROM ${messageRows} AS a
-        INDEXED BY idx_local_runtime_message_rows_turn_source
-      WHERE a.session_id = ${sessionId} AND a.turn_id = t.turn_id AND a.role = 'assistant'
-        AND ${answerText('a')}
-      ORDER BY a.id DESC LIMIT 1)
-    FROM ${messageRows} AS t INDEXED BY idx_local_runtime_message_rows_turn_source
-    WHERE t.session_id = ${sessionId} AND t.turn_id IS NOT NULL AND t.role = 'assistant'
-    GROUP BY t.turn_id`;
-}
-
-/**
- * 没有 turn id 的行：任何来源的 user 行和 Session 末尾都会结束一轮，
- * 每轮取前一条 user 行之后最后一条有文本的 assistant 行。
- */
-function turnlessAnswerIds(sessionId: SQLWrapper): SQL {
-  return sql`SELECT (SELECT a.id FROM ${messageRows} AS a
-        INDEXED BY idx_local_runtime_message_rows_turn_source
-      WHERE a.session_id = ${sessionId} AND a.turn_id IS NULL AND a.role = 'assistant'
-        AND a.id < b.hi
-        AND a.id > coalesce((SELECT max(p.id) FROM ${messageRows} AS p
-            INDEXED BY idx_local_runtime_message_rows_session_role_id
-          WHERE p.session_id = ${sessionId} AND p.role = 'user' AND p.id < b.hi), 0)
-        AND ${answerText('a')}
-      ORDER BY a.id DESC LIMIT 1)
-    FROM (SELECT u.id AS hi FROM ${messageRows} AS u
-        INDEXED BY idx_local_runtime_message_rows_session_role_id
-      WHERE u.session_id = ${sessionId} AND u.role = 'user'
-      UNION ALL SELECT 9223372036854775807) AS b`;
+/** 无 turn id 的 assistant 行：同样逆序扫描，要求在下一条 user 行之前不存在更新的可见无 turn 回答行。 */
+function turnlessFinalAnswerMatchId(sessionId: SQLWrapper, pattern: string): SQL {
+  return sql`SELECT m.id FROM ${messageRows} AS m
+      INDEXED BY idx_local_runtime_message_rows_session_role_id
+    WHERE m.session_id = ${sessionId} AND m.role = 'assistant' AND m.turn_id IS NULL
+      AND ${matchingAnswerPredicate('m', pattern)}
+      AND NOT EXISTS (
+        SELECT 1 FROM ${messageRows} AS newer
+          INDEXED BY idx_local_runtime_message_rows_turn_source
+        WHERE newer.session_id = m.session_id
+          AND newer.turn_id IS NULL
+          AND newer.role = 'assistant'
+          AND newer.id > m.id
+          AND newer.id < coalesce((
+            SELECT min(u.id) FROM ${messageRows} AS u
+              INDEXED BY idx_local_runtime_message_rows_session_role_id
+            WHERE u.session_id = m.session_id AND u.role = 'user' AND u.id > m.id
+          ), 9223372036854775807)
+          AND ${answerText('newer')}
+      )
+    ORDER BY m.id DESC LIMIT 1`;
 }
 
 /** 会显示文本的 assistant 行：没有标记卡片的 `kind`，内容也不只是空格、制表符和换行。 */
 function answerText(row: string): SQL {
-  return sql`${field(row, '$.kind')} IS NULL
-    AND length(trim(${text(row)}, char(32, 9, 10, 13))) > 0`;
-}
-
-/** 取行别名上 `data_json` 的一个字段，JSON 格式不对时返回 NULL，不报错。 */
-function field(row: string, path: string): SQL {
-  return sql.raw(
-    `CASE WHEN json_valid(${row}.data_json) THEN json_extract(${row}.data_json, '${path}') END`,
+  const rawJson = sql.raw(`${row}.data_json`);
+  const extractedText = sql.raw(
+    `coalesce(json_extract(${row}.data_json, '$.msg_content'), json_extract(${row}.data_json, '$.msgContent'))`,
   );
+  return sql`json_valid(${rawJson})
+    AND json_extract(${rawJson}, '$.kind') IS NULL
+    AND length(trim(${extractedText}, char(32, 9, 10, 13))) > 0`;
 }
 
 /** 行别名的显示文本：取 `msg_content`，没有就取 `msgContent`。 */

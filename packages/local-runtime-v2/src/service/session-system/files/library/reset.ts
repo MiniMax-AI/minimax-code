@@ -3,9 +3,14 @@ import { eq, inArray } from 'drizzle-orm';
 import type { BunnyDb, BunnyTx } from '../../../../infra/db/bunny-store.js';
 import {
   bunnyArtifactLibrary,
+  bunnySpaceLedger,
   bunnySpaces,
   bunnySpaceSessions,
 } from '../../../../infra/db/schema/bunny-store.js';
+import {
+  deleteSpaceBriefDigestedSeq,
+  deleteSpaceContextActivityAt,
+} from './atomic-ops/space-ledger.js';
 
 /** Rows per insert statement, well below SQLite's bound-variable limit. */
 const CHUNK = 100;
@@ -56,6 +61,9 @@ export function createLibraryReset(bunny: BunnyDb): LibraryReset {
         .where(inArray(bunnyArtifactLibrary.spaceId, [...spaceIds]))
         .all(),
     clear: (tx, spaceIds) => {
+      deleteSpaceBriefDigestedSeq(tx);
+      deleteSpaceContextActivityAt(tx);
+      tx.delete(bunnySpaceLedger).run();
       tx.delete(bunnySpaceSessions).run();
       tx.delete(bunnySpaces).run();
       tx.delete(bunnyArtifactLibrary)
@@ -71,11 +79,17 @@ export function createLibraryReset(bunny: BunnyDb): LibraryReset {
     },
     detach: (tx, spaceId) => {
       if (spaceId === undefined) {
+        deleteSpaceBriefDigestedSeq(tx);
+        deleteSpaceContextActivityAt(tx);
+        tx.delete(bunnySpaceLedger).run();
         tx.delete(bunnySpaceSessions).run();
         tx.delete(bunnySpaces).run();
         tx.update(bunnyArtifactLibrary).set({ spaceId: null }).run();
         return;
       }
+      deleteSpaceBriefDigestedSeq(tx, spaceId);
+      deleteSpaceContextActivityAt(tx, spaceId);
+      tx.delete(bunnySpaceLedger).where(eq(bunnySpaceLedger.spaceId, spaceId)).run();
       tx.delete(bunnySpaceSessions).where(eq(bunnySpaceSessions.spaceId, spaceId)).run();
       tx.delete(bunnySpaces).where(eq(bunnySpaces.id, spaceId)).run();
       tx.update(bunnyArtifactLibrary)

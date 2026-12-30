@@ -66,6 +66,12 @@ export interface BrowserTransport extends BrowserPageLifecycle {
   /** Provider-owned directory used for completed browser downloads. */
   readonly downloadDirectory?: string;
   /**
+   * Reports downloads as `Page.downloadWillBegin`/`Page.downloadProgress` events without a
+   * provider-owned directory: the files land in the browser's own download folder, and the
+   * completed event carries the file's path.
+   */
+  readonly reportsDownloadEvents?: boolean;
+  /**
    * Open a sibling page within the same provider-owned browser/profile.
    * The returned page is started and ready for Browser Core actions.
    */

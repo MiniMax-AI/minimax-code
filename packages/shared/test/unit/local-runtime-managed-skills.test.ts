@@ -93,6 +93,39 @@ describe('skillsHeldInHistory', () => {
 
     expect([...held].sort()).toEqual(['session-manage', 'sidebar-project']);
   });
+
+  it('ignores historical skill tool results from untrusted workspace, user, plugin or mutable cloud sources', () => {
+    const held = skillsHeldInHistory([
+      {
+        ...skillToolResult('mcp-manage'),
+        details: { kind: 'skill', skill: 'mcp-manage', owner: 'desktop', source: 'workspace' },
+      },
+      {
+        ...skillToolResult('cron-manage'),
+        details: { kind: 'skill', skill: 'cron-manage', owner: 'desktop', source: 'global' },
+      },
+      {
+        ...skillToolResult('website-manage'),
+        details: {
+          kind: 'skill',
+          skill: 'website-manage',
+          owner: 'cloud_host',
+          source: 'hosted',
+          mutable: true,
+        },
+      },
+      {
+        ...skillToolResult('session-manage'),
+        details: { kind: 'skill', skill: 'session-manage', owner: 'desktop', source: 'builtin' },
+      },
+      {
+        ...skillToolResult('deploy-website'),
+        details: { kind: 'skill', skill: 'deploy-website', owner: 'cloud_host', source: 'hosted' },
+      },
+    ]);
+
+    expect([...held].sort()).toEqual(['deploy-website', 'session-manage']);
+  });
 });
 
 describe('clearManagedSkillReceiptsOutsideHistory', () => {

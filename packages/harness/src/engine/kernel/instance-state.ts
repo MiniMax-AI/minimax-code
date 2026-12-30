@@ -9,6 +9,7 @@ import {
 } from '../../agent-host/history/durable-canonical-history-store.js';
 import { LocalPluginHooks } from '../../agent-host/assembly/local-turn-plugin-hooks.js';
 import { disposePtcCompactionReminderSession } from '../../agent-host/execution/ptc/compaction-reminder.js';
+import { disposeStaticFirstUserMessageSession } from '../../agent-host/execution/model-hooks/static-first-user-message.js';
 import { PtcPrefixBaselines } from '../../agent-host/runner/observability/ptc-prefix-fingerprint.js';
 import { disposeToolSearchSession } from '../../agent-host/tools/tool-search.js';
 import { disposeSkillCatalogSession } from '../../agent-host/tools/skill-catalog-window.js';
@@ -101,6 +102,7 @@ export class HarnessInstanceState<TAgent extends AgentExecutionSnapshot = AgentE
     resetPromptSectionBaseline(sessionId);
     // Process-wide Session state of Tool Search, the skill catalog window and the PTC compaction reminder.
     disposeToolSearchSession(sessionId);
+    disposeStaticFirstUserMessageSession(sessionId);
     disposeSkillCatalogSession(sessionId);
     disposePtcCompactionReminderSession(sessionId);
     await Promise.all([

@@ -207,6 +207,7 @@ function safeEvidenceFact(fact: PtcRetainedFact): PtcRetainedFact {
         kind: fact.kind,
         child_tool_call_id: fact.child_tool_call_id,
         task_id: fact.task_id,
+        ...(fact.auto_promoted === undefined ? {} : { auto_promoted: fact.auto_promoted }),
       };
     case 'bash_exit':
       return {
@@ -370,9 +371,11 @@ const TRUNCATED: DesktopPtcTruncationVerdict = { state: 'truncated' };
 const COMPLETE: DesktopPtcTruncationVerdict = { state: 'complete' };
 
 /**
- * Namespaced desktop tools whose results come from `desktopToolOk`
- * (desktop/desktop-tool-result.ts). Keep in step with that helper's callers:
- * an unregistered name keeps `r.status` at `unverified` inside run_code.
+ * Desktop tools whose results carry their own completeness statement: the
+ * `desktopToolOk` callers (desktop/desktop-tool-result.ts), namespaced or not,
+ * plus the IM notify tools, which build the same statement by hand. Keep in
+ * step with those callers: an unregistered name keeps `r.status` at
+ * `unverified` inside run_code.
  */
 const NAMESPACED_DESKTOP_TOOLS = [
   'project_list',
@@ -405,6 +408,10 @@ const NAMESPACED_DESKTOP_TOOLS = [
   'mcp_server_create',
   'mcp_server_update',
   'mcp_server_delete',
+  'website_read',
+  'website_domain',
+  'website_traffic',
+  'website_lifecycle',
   'pinned_reorder',
   'session_mark_read',
   'sidebar_preferences_update',
@@ -416,8 +423,13 @@ const NAMESPACED_DESKTOP_TOOLS = [
   'plugin_list',
   'plugin_set_enabled',
   'plugin_uninstall',
+  'skill_list',
+  'skill_set_enabled',
   'panel_open_file',
   'panel_open_review',
+  'sendDesktopNotification',
+  'listIMBots',
+  'sendIMMsg',
 ] as const;
 
 /** Native Computer Use tools, registered by local-runtime-v2 service/computer-use/tools.ts. */
@@ -513,12 +525,16 @@ const VERIFIED_TOOL_MARKERS: ReadonlyMap<string, MarkerRule> = new Map<string, M
   // their text except by omitting a large application menu from
   // computer_app_state, which the tool reports itself as truncated.
   ...COMPUTER_USE_TOOLS.map((name) => [name, () => []] as const),
-  // Namespaced desktop tools (desktop/local-sidebar-tools.ts and the tools that
-  // follow it) build every result with desktopToolOk, which writes no
-  // tool-specific cut marker: a paged list reports the next page through
+  // Desktop tools that state their own completeness (desktop/local-sidebar-tools.ts
+  // and the tools that follow it, namespaced or not) write no tool-specific cut
+  // marker: a paged list reports the next page through
   // `programmatic.completeness.hasMore`, and any real cut comes from the shared
   // Desktop output limit, which writes the generic marker.
   ...NAMESPACED_DESKTOP_TOOLS.map((name) => [name, () => []] as const),
+  // Canvas page data is complete; additional pages are reported by desktopToolOk.hasMore,
+  // including canvas_read's image result. Shared output limits still apply.
+  ['canvas_read', () => []],
+  ['canvas_layers_at_point', () => []],
 ]);
 
 /**
@@ -632,8 +648,12 @@ export function projectDesktopPtcToolResult(
   const output = textContent(shape?.content);
   const failed = options.status !== undefined && options.status !== 'completed';
   const native = source === 'builtin';
+  const encodedCanvas =
+    options.rewritten && !failed && native && toolName === 'canvas_read'
+      ? encodedCanvasReadData(options.imageEncoding)
+      : undefined;
   const own = options.rewritten
-    ? encodedReadImage(toolName, native, options.imageEncoding)
+    ? (encodedReadImage(toolName, native, options.imageEncoding) ?? encodedCanvas)
     : programmaticData(options.programmatic, options.onDataRejected);
   const data =
     own ??
@@ -652,8 +672,22 @@ export function projectDesktopPtcToolResult(
     ...(output ? { output } : {}),
     ...(data ? { data } : {}),
     ...(refs.length > 0 ? { refs } : {}),
-    truncation: projectGuestTruncation(verdict, details, options.programmatic),
+    truncation: {
+      ...projectGuestTruncation(verdict, details, options.programmatic),
+      ...(encodedCanvas?.truncated === true ? { hasMore: true } : {}),
+    },
   };
+}
+
+/** Core's digest check proves only images changed; page data remains valid, not old image metadata. */
+function encodedCanvasReadData(
+  encoding: DesktopPtcGuestProjectionOptions['imageEncoding'],
+): Readonly<Record<string, unknown>> | undefined {
+  if (!encoding?.data) return undefined;
+  const data = { ...encoding.data };
+  delete data.image;
+  delete data.previews;
+  return programmaticData({ data }, undefined);
 }
 
 /**
@@ -1211,7 +1245,14 @@ function backgroundTaskFacts(
 ): readonly PtcRetainedFact[] {
   if (!details || (details.status !== 'started' && details.status !== 'auto_promoted')) return [];
   return typeof details.task_id === 'string' && details.task_id
-    ? [{ kind: 'background_task', child_tool_call_id: childToolCallId, task_id: details.task_id }]
+    ? [
+        {
+          kind: 'background_task',
+          child_tool_call_id: childToolCallId,
+          task_id: details.task_id,
+          ...(details.status === 'auto_promoted' ? { auto_promoted: true } : {}),
+        },
+      ]
     : [];
 }
 

@@ -40,6 +40,7 @@ import {
   type SessionHistoryLocationResolver,
 } from './session-history-location.js';
 import {
+  CanonicalHistoryTargetMissingError,
   ensureCanonicalHistoryMaterialized,
   type CanonicalHistoryLegacyMigration,
 } from './canonical-history-materializer.js';
@@ -162,6 +163,7 @@ export interface SessionCanonicalHistoryCommit {
   readonly identityVector: readonly string[];
 }
 
+export { CanonicalHistoryTargetMissingError };
 export {
   CanonicalHistoryRepairError,
   type CanonicalHistoryRecalledUserMessage,
@@ -272,13 +274,13 @@ export function createSessionSystemCanonicalHistoryProvider(
   options: SessionSystemCanonicalHistoryProviderOptions,
 ): SessionSystemCanonicalHistoryProvider {
   const files = options.files ?? createCanonicalHistoryFileAdapter({ reuseDecodedRecords: true });
-  const inspectionFiles = options.files ?? createCanonicalHistoryFileAdapter();
   const nowMs = options.nowMs ?? Date.now;
   const retryDelay = options.retryDelay ?? ((delayMs: number) => delay(delayMs));
   const ioLane = options.ioLane ?? createSessionHistoryIoLane();
   const locations =
     options.locations ??
     createSessionHistoryLocationResolver({ dataDir: options.dataDir, sessions: options.sessions });
+  const syncCheckpoint = createCheckpointSyncer(options.legacyHistory?.checkpoints, nowMs);
   const verifiedRecovery = new WeakMap<readonly CanonicalHistoryEnvelope[], number>();
   let beforeSettledRead: ((sessionId: string) => Promise<void>) | undefined;
 
@@ -363,9 +365,10 @@ export function createSessionSystemCanonicalHistoryProvider(
         repairCorruptedCanonicalHistory(
           {
             files,
-            paths: () => ensureInitialized(sessionId),
+            paths: () => resolvePathsWithoutMaterialization(sessionId),
             read: () => readSnapshot(sessionId, false),
             notify: () => options.activity?.notify(sessionId),
+            onRepaired: (records) => syncCheckpoint(sessionId, records),
           },
           repairOptions,
         ),
@@ -438,20 +441,26 @@ export function createSessionSystemCanonicalHistoryProvider(
   ): Promise<SessionCanonicalHistorySnapshot> {
     const located = await locations.inspectSession(sessionId);
     if (!located) throw new Error(`Session not found: ${sessionId}`);
-    const records = (await inspectionFiles.readTargetStrict(located.paths.messages)) ?? [];
+    const records = (await files.readTargetStrict(located.paths.messages)) ?? [];
     return historySnapshot(records, true);
+  }
+
+  async function resolvePathsWithoutMaterialization(
+    sessionId: string,
+    locationMode: 'allocate' | 'resolve' = 'resolve',
+  ): Promise<SessionHistoryPaths> {
+    const session = await options.sessions.get(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    return locationMode === 'allocate'
+      ? await locations.allocate(session)
+      : await locations.ensure(session);
   }
 
   async function ensureInitialized(
     sessionId: string,
     locationMode: 'allocate' | 'resolve' = 'resolve',
   ): Promise<SessionHistoryPaths> {
-    const session = await options.sessions.get(sessionId);
-    if (!session) throw new Error(`Session not found: ${sessionId}`);
-    const paths =
-      locationMode === 'allocate'
-        ? await locations.allocate(session)
-        : await locations.ensure(session);
+    const paths = await resolvePathsWithoutMaterialization(sessionId, locationMode);
     await ensureCanonicalHistoryMaterialized({
       sessionId,
       paths,
@@ -467,9 +476,38 @@ export function createSessionSystemCanonicalHistoryProvider(
   }
 
   function resetDependencies(sessionId: string) {
-    const notify = () => options.activity?.notify(sessionId);
-    return { files, paths: () => ensureInitialized(sessionId), notify };
+    return {
+      files,
+      paths: () => resolvePathsWithoutMaterialization(sessionId),
+      notify: () => options.activity?.notify(sessionId),
+      onCommitted: (committed: readonly CanonicalHistoryEnvelope[]) =>
+        syncCheckpoint(sessionId, committed, true),
+    };
   }
+}
+
+function createCheckpointSyncer(
+  checkpoints:
+    | NonNullable<SessionSystemCanonicalHistoryProviderOptions['legacyHistory']>['checkpoints']
+    | undefined,
+  nowMs: () => number,
+): (
+  sessionId: string,
+  records: readonly CanonicalHistoryEnvelope[],
+  createIfMissing?: boolean,
+) => Promise<void> {
+  return async (sessionId, records, createIfMissing) => {
+    if (!checkpoints) return;
+    const existing = await checkpoints.getCheckpoint(sessionId);
+    if (!existing && !createIfMissing) return;
+    await checkpoints.upsertCheckpoint({
+      sessionId,
+      migratedAtMs: nowMs(),
+      source: existing?.source ?? 'empty',
+      messageCount: records.length,
+      targetRevision: canonicalActiveHistoryRevision(records),
+    });
+  };
 }
 
 async function readSettledSnapshot(input: {

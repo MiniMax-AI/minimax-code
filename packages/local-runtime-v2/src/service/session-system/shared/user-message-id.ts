@@ -19,6 +19,15 @@ export function createUserMessageId(input: {
   return `${USER_MESSAGE_ID_PREFIX}${digest}` as UserMessageId;
 }
 
+export function queueUserMessageId(
+  sessionId: string,
+  item: { itemId: string; userMessageId?: UserMessageId },
+) {
+  return (
+    item.userMessageId ?? createUserMessageId({ sessionId, messageKey: `queue:${item.itemId}` })
+  );
+}
+
 export function parseUserMessageId(value: unknown): UserMessageId | undefined {
   return typeof value === 'string' && USER_MESSAGE_ID_RE.test(value)
     ? (value as UserMessageId)
@@ -27,4 +36,46 @@ export function parseUserMessageId(value: unknown): UserMessageId | undefined {
 
 export function isUserMessageId(value: unknown): value is UserMessageId {
   return parseUserMessageId(value) !== undefined;
+}
+
+export function isSpecialDisplayMessageRow(message: {
+  readonly kind?: unknown;
+  readonly displayKind?: unknown;
+  readonly delivered_as?: unknown;
+}): boolean {
+  return (
+    (typeof message.kind === 'string' && message.kind.length > 0) ||
+    (typeof message.displayKind === 'string' && message.displayKind.length > 0) ||
+    message.delivered_as !== undefined
+  );
+}
+
+export function isSettledCompactionDisplayRow(message: {
+  readonly kind?: unknown;
+  readonly delivered_as?: unknown;
+  readonly source?: unknown;
+}): boolean {
+  return (
+    message.kind === 'compaction' &&
+    message.delivered_as === undefined &&
+    message.source !== 'optimistic' &&
+    message.source !== 'streaming' &&
+    message.source !== 'error'
+  );
+}
+
+export function isInvalidForkAssistantDisplayRow(message: {
+  readonly source?: unknown;
+  readonly finish_reason?: unknown;
+  readonly finishReason?: unknown;
+  readonly preparation_error?: unknown;
+}): boolean {
+  return (
+    message.source === 'optimistic' ||
+    message.source === 'error' ||
+    message.source === 'turn-preparation' ||
+    message.finish_reason === 'error' ||
+    message.finishReason === 'error' ||
+    (typeof message.preparation_error === 'object' && message.preparation_error !== null)
+  );
 }

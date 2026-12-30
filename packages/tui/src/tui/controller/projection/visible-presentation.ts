@@ -52,6 +52,8 @@ export interface ResolveTuiVisiblePresentationInput {
   readonly selectedEffort?: string;
   /** The current Session's advisor, or the new-conversation default on welcome. */
   readonly selectedAdvisor?: TuiAdvisor;
+  /** Effective per-consultation timeout in ms (`advisor.timeoutMs`). */
+  readonly advisorTimeoutMs?: number;
   readonly permissionMode?: TuiPermissionModeSnapshot;
   readonly planMode?: TuiPlanModeSnapshot;
   /** Present while a paired BTW side conversation exists; identifies the visible half. */
@@ -211,7 +213,7 @@ function resolveAdvisorWait(
   if (stepStartedAtMs === undefined) return {};
   const action = consulting === undefined ? 'Advisor reviewing' : 'Consulting advisor';
   const modelId = input.selectedAdvisor?.modelId?.trim();
-  const limit = `max ${String(Math.round(ADVISOR_CALL_TIMEOUT_MS / 60_000))}min`;
+  const limit = formatAdvisorLimit(input.advisorTimeoutMs ?? ADVISOR_CALL_TIMEOUT_MS);
   return {
     label: modelId ? `${action} · ${modelId}` : action,
     stepStartedAtMs,
@@ -221,6 +223,14 @@ function resolveAdvisorWait(
       afterMs: ADVISOR_LIMIT_HINT_MS,
     },
   };
+}
+
+function formatAdvisorLimit(timeoutMs: number): string {
+  const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : ADVISOR_CALL_TIMEOUT_MS;
+  if (safeMs >= 60_000 && safeMs % 60_000 === 0) {
+    return `max ${String(safeMs / 60_000)}min`;
+  }
+  return `max ${String(Math.max(1, Math.ceil(safeMs / 1_000)))}s`;
 }
 
 function formatRetryDelay(delayMs: number): string {

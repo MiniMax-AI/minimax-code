@@ -12,9 +12,54 @@ export interface PlanTurnPolicySnapshot {
   readonly canonicalPath: string;
 }
 
+export type PlanResolvedShellFamily = 'posix' | 'powershell' | 'unavailable';
+
+export interface PlanDelegationPolicySources {
+  readonly sessions?: {
+    get(sessionId: string): Promise<
+      | {
+          readonly interactionMode?: string;
+          readonly sessionKind?: string;
+          readonly parentSessionId?: string | null;
+          readonly agentName: string;
+        }
+      | undefined
+    >;
+    getSessionAgentDefinition?(sessionId: string): Promise<
+      | {
+          readonly definition?: object;
+        }
+      | undefined
+    >;
+  };
+  readonly agents?: {
+    resolveAgentReadScope(requestedName: string): Promise<{
+      readonly canonicalName: string;
+      readonly exactOwnerName?: string;
+      readonly trustedBuiltin?: boolean;
+    }>;
+    resolveAgentDispatchable?(exactOwnerName: string): Promise<boolean | undefined>;
+  };
+  readonly tasks?: {
+    get(taskId: string): Promise<
+      | {
+          readonly kind: string;
+          readonly ownerSessionId: string;
+          readonly metadata?: Readonly<Record<string, unknown>>;
+        }
+      | undefined
+    >;
+  };
+  readonly resolveShellFamily?: (
+    sessionId: string,
+  ) => Promise<PlanResolvedShellFamily | undefined> | PlanResolvedShellFamily | undefined;
+}
+
 export interface PlanPolicyGuard {
   beforeToolCall(input: {
     readonly plan?: PlanTurnPolicySnapshot;
+    readonly planReadOnlyChild?: boolean;
+    readonly turn?: { readonly sessionId: string; readonly turnId: string };
     readonly toolContext: BeforeToolCallContext;
     readonly signal?: AbortSignal;
   }): ReturnType<PiBeforeToolCallHook>;
@@ -95,6 +140,7 @@ export interface PlanApplication {
     readonly sessionId: string;
     readonly markdown: string;
     readonly planPath: string;
+    readonly remoteControl?: boolean;
   }): Promise<void>;
 }
 

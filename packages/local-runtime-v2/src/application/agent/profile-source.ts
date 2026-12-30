@@ -19,9 +19,11 @@ import type {
   LocalAgentExecutionProfile,
   LocalAgentProfileSource,
 } from '../../service/turn-system/index.js';
-import { resolveAgentPromptSurface } from '../../service/turn-system/index.js';
 import {
-  isPeekSession,
+  resolveAgentPromptSurface,
+  supportsInlineActions,
+} from '../../service/turn-system/index.js';
+import {
   isTaskSession,
   isCurrentSessionAgentDefinition,
   type SessionRecord,
@@ -40,14 +42,7 @@ export function createV2AgentProfileSource(
   );
   const onlyOfficialPlugins = configGetter().plugins?.onlyOfficial === true;
   return {
-    render: async ({
-      session,
-      agent,
-      agentBinding,
-      promptRead,
-      ptcRequested,
-      ptcStoreRequested,
-    }) => {
+    render: async ({ session, agent, agentBinding, ptcRequested, ptcStoreRequested }) => {
       const definition = requireCurrentDefinition(
         session,
         agentBinding,
@@ -72,14 +67,17 @@ export function createV2AgentProfileSource(
         promptProfile: runtimeOwnerKind === 'tui' ? 'tui' : 'desktop',
         appMode: session.appMode ?? 'coding',
         capabilities,
-        memoryEnabled:
-          !isCommandLineRuntimeOwner(runtimeOwnerKind) &&
-          isLegacyMemoryRecallEnabled(config.memory, agent.agentName),
+        memoryEnabled: isLegacyPromptMemoryEnabled(
+          config,
+          session,
+          agent.agentName,
+          runtimeOwnerKind,
+        ),
         cronEnabled: !isCommandLineRuntimeOwner(runtimeOwnerKind),
         ...bunnyPromptSwitches(config),
         ...(supportsInlineActions(session, runtimeOwnerKind) ? { inlineActions: true } : {}),
         dataDirToken: config.dataDir,
-        ...turnScopedRequest(promptRead, ptcRequested, ptcStoreRequested),
+        ...turnScopedRequest(ptcRequested, ptcStoreRequested),
       } as const;
       const profile = await renderProfile(agentService, request, definition);
       return toLocalAgentExecutionProfile(applySourcePromptPolicy(profile, runtimeOwnerKind));
@@ -98,26 +96,23 @@ function bunnyPromptSwitches(config: LocalConversationRuntimeConfig): {
   readonly bunnyHelperAgents?: true;
   readonly bunnyMemory?: true;
   readonly bunnyVerdictGate?: true;
+  readonly bunnyNonZhLocale?: true;
 } {
   const switches = bunnyPromptSwitchesInConfig(config as any);
   return {
     ...(switches.bunnyHelperAgents ? { bunnyHelperAgents: true } : {}),
     ...(switches.bunnyMemory ? { bunnyMemory: true } : {}),
     ...(switches.bunnyVerdictGate ? { bunnyVerdictGate: true } : {}),
+    ...(switches.bunnyNonZhLocale ? { bunnyNonZhLocale: true } : {}),
   };
 }
 
 /** Facts that belong to this one Turn, never to the Agent definition. */
 function turnScopedRequest(
-  promptRead: Parameters<LocalAgentProfileSource['render']>[0]['promptRead'],
   ptcRequested: boolean | undefined,
   ptcStoreRequested: boolean | undefined,
-): Pick<
-  Parameters<LocalAgentService['renderProfile']>[0],
-  'promptReadContext' | 'ptcRequested' | 'ptcStoreRequested'
-> {
+): Pick<Parameters<LocalAgentService['renderProfile']>[0], 'ptcRequested' | 'ptcStoreRequested'> {
   return {
-    ...(promptRead ? { promptReadContext: promptRead } : {}),
     ...(ptcRequested ? { ptcRequested: true } : {}),
     ...(ptcStoreRequested ? { ptcStoreRequested: true } : {}),
   };
@@ -179,29 +174,20 @@ function readMetadataRequestRef(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-const NO_INLINE_ACTION_SESSION_KINDS: ReadonlySet<string | undefined> = new Set([
-  'channel',
-  'cron',
-]);
-
-/**
- * Inline terminal and model actions run on the Electron host that renders the conversation.
- * SSH remotes (app-server), CLI/TUI and IM channel sessions have no such host. Cron runs and
- * hidden side questions (peek) have no user in the turn who could click Run. The UI's
- * `supportsLocalInlineActions` (packages/ui services/inlineActions.ts) excludes the same kinds.
- */
-function supportsInlineActions(
-  session: Pick<
-    SessionRecord,
-    'sessionKind' | 'sessionType' | 'parentSessionId' | 'visibility' | 'purpose'
-  >,
+function isLegacyPromptMemoryEnabled(
+  config: LocalConversationRuntimeConfig,
+  session: Parameters<LocalAgentProfileSource['render']>[0]['session'],
+  agentName: string,
   runtimeOwnerKind: string | undefined,
 ): boolean {
-  return (
-    runtimeOwnerKind === 'electron' &&
-    !NO_INLINE_ACTION_SESSION_KINDS.has(session.sessionKind) &&
-    !isPeekSession(session)
-  );
+  if (isCommandLineRuntimeOwner(runtimeOwnerKind) || isTaskSession(session)) return false;
+  if (
+    session.memoryPolicy?.recallEnabled === false &&
+    session.memoryPolicy?.writeEnabled === false
+  ) {
+    return false;
+  }
+  return isLegacyMemoryRecallEnabled(config.memory, agentName);
 }
 
 export function isCommandLineRuntimeOwner(runtimeOwnerKind: string | undefined): boolean {

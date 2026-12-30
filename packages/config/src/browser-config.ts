@@ -16,8 +16,8 @@ export interface BrowserConfig {
   };
   /**
    * The model reads `inspect` and semantic `query` pages as one line per
-   * element (`ref role name [state]`), and gets the short Browser description
-   * and the short builtin Skill. Omitted: on. Resolved by
+   * element (`ref role name [state]`), and gets the short Browser tool description.
+   * Omitted: on. Resolved by
    * `resolveBrowserCompactInspect`, where `ARCHON_BROWSER_COMPACT_INSPECT`
    * overrides this value.
    */
@@ -51,7 +51,7 @@ export function parseBrowserConfig(raw: unknown): BrowserConfig {
 
 /**
  * `browser.compactInspect`: compact `inspect`/semantic `query` text for the
- * model plus the short Browser description and builtin Skill. On unless
+ * model plus the short Browser tool description. On unless
  * config.yaml says `browser.compactInspect: false`; a set
  * `ARCHON_BROWSER_COMPACT_INSPECT` wins over config.yaml (`1`/`true`/`on`
  * enables, `0`/`false`/`off` disables; any other value keeps config.yaml).

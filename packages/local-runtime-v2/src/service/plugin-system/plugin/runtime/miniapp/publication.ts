@@ -1,9 +1,16 @@
-import { miniAppBusyReason, miniAppFailureReasonCode } from '../../../../miniapp/index.js';
+import {
+  MINIAPP_LOOPBACK_TOKEN_HEADER,
+  MINIAPP_STOP_TARGET_REPLACED,
+  miniAppBusyReason,
+  miniAppFailureReasonCode,
+  type MiniAppSupervisor,
+} from '../../../../miniapp/index.js';
 
 import type { PluginSnapshotBuildInputs, PluginSnapshotBuildOptions } from '../../../contracts.js';
 import { PluginSystemError } from '../../../errors.js';
 import { runAllFinally } from '../../../plugin-system-helpers.js';
 import {
+  isEffectiveLocalPlugin,
   withPluginMcpRuntime,
   type PluginSnapshot,
   type PluginSnapshotMcpServer,
@@ -13,75 +20,55 @@ import {
   listEnabledMiniAppDefinitions,
   miniAppCandidateFromPackage,
   sameMiniAppCandidate,
+  sameRunningGeneration,
   type MiniAppDefinition,
   type PluginMiniAppCandidate,
+  type PluginMiniAppPublishedView,
 } from './candidate.js';
 import {
+  acceptedFromTransition,
   buildSelectiveMiniAppInputs,
+  changesOfficialMiniApp,
+  divergentRosterOverrides,
+  heldEntriesStillRunning,
+  heldOfficialBuildContext,
   miniAppManagedServerNames,
   ordinaryPackageContribution,
+  releaseOfficialRoots,
+  releaseRetainedOfficialRoots,
+  retainAcceptedOfficialRoots,
   retainRuntimeMiniAppContribution,
   withEnabledPluginRoster,
   type MiniAppSnapshotBuildContext,
   type PackageInput,
+  type RetainOfficialPackage,
+  type RetainedOfficialRoots,
 } from './projection.js';
 
-interface PluginMiniAppPublishedView {
-  readonly pluginId: string;
-  readonly miniAppGeneration: string;
-  readonly packageRoot: string;
-  readonly packageDigest: string;
-  readonly clientDigest: string;
-  readonly surfacePath: string;
-  readonly nodeDigest: string;
-  readonly processGeneration?: string;
-  readonly lifecycle: 'on-demand';
-  readonly origin?: string;
-}
-
-interface PluginMiniAppGenerationLease {
-  release(): Promise<boolean>;
-}
-
-interface PreparedPluginMiniAppTransition {
-  readonly candidate: PluginMiniAppCandidate;
-  readonly target: PluginMiniAppPublishedView;
-  commit(): Promise<PluginMiniAppPublishedView>;
-  rollback(): Promise<void>;
-  finalize(): Promise<void>;
-}
-
-interface PreparedPluginMiniAppDisableTransition {
-  readonly pluginId: string;
-  commit(): Promise<void>;
-  rollback(): Promise<void>;
-  finalize(): Promise<void>;
-}
-
-interface PreparedPluginMiniAppStopTransition {
-  readonly pluginId: string;
-  readonly target: PluginMiniAppPublishedView;
-  commit(): Promise<PluginMiniAppPublishedView>;
-  rollback(): Promise<void>;
-  finalize(): Promise<void>;
-}
+export type PreparedPluginMiniAppTransition = Omit<
+  Awaited<ReturnType<MiniAppSupervisor['prepare']>>,
+  'willPublishCold'
+>;
+type PreparedPluginMiniAppDisableTransition = Awaited<
+  ReturnType<MiniAppSupervisor['prepareDisable']>
+>;
+type PreparedPluginMiniAppStopTransition = Awaited<ReturnType<MiniAppSupervisor['prepareStop']>>;
 
 /** Minimal Host-owned adapter consumed by PluginSystem publication. */
 export interface MiniAppPublicationSupervisor {
   prepare(
     candidate: PluginMiniAppCandidate,
-    options?: { readonly forceStart?: boolean },
+    options?: {
+      readonly forceStart?: boolean;
+      readonly startIfCold?: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<PreparedPluginMiniAppTransition>;
   prepareDisable(pluginId: string): Promise<PreparedPluginMiniAppDisableTransition>;
   prepareStop(
     pluginId: string,
     options?: { readonly signal?: AbortSignal; readonly deadlineMs?: number },
   ): Promise<PreparedPluginMiniAppStopTransition>;
-  acquire(input: {
-    readonly pluginId: string;
-    readonly expectedMiniAppGeneration?: string;
-    readonly expectedProcessGeneration?: string;
-  }): Promise<PluginMiniAppGenerationLease>;
   inspect(pluginId?: string): readonly {
     readonly pluginId: string;
     readonly phase: string;
@@ -91,6 +78,8 @@ export interface MiniAppPublicationSupervisor {
 
 export interface MiniAppPublicationAttachment {
   readonly supervisor: MiniAppPublicationSupervisor;
+  /** Subscribes to unexpected runtime exits; returns the unsubscribe. */
+  readonly onRuntimeExit?: (listener: (event: { readonly pluginId: string }) => void) => () => void;
 }
 
 interface MiniAppPublicationInput {
@@ -104,6 +93,7 @@ interface MiniAppPublicationInput {
   readonly signal: AbortSignal;
   readonly requiredPluginId?: string;
   readonly forceRuntimePublicationPluginId?: string;
+  readonly preparedMiniAppStart?: PreparedPluginMiniAppTransition;
   readonly rosterSource?: PluginSnapshot;
 }
 
@@ -117,9 +107,10 @@ export interface PreparedMiniAppPluginPublication {
 
 interface PreparedAcceptedMiniApp extends MiniAppDefinition {
   readonly target: PluginMiniAppPublishedView;
+  /** Host-private credential for `target.origin`; used only for the managed MCP transport. */
+  readonly loopbackToken?: string;
   readonly transition?: PreparedPluginMiniAppTransition;
   readonly stopTransition?: PreparedPluginMiniAppStopTransition;
-  readonly mcpLease?: PluginMiniAppGenerationLease;
   readonly runtimeStopped?: true;
 }
 
@@ -133,19 +124,41 @@ interface PreparedPublicationState {
 
 interface PrepareStateOptions {
   readonly forcedPluginId: string | undefined;
+  readonly preparedStart?: PreparedPluginMiniAppTransition;
   readonly disablePluginIds: ReadonlySet<string>;
 }
 
 type LocalPluginProjection = PluginSnapshot['localPlugins'][number];
+
+/** A stop of one Mini App; `expectedProcessGeneration` pins the root it was chosen for. */
+export interface MiniAppStopRequest {
+  readonly pluginId: string;
+  readonly signal?: AbortSignal;
+  readonly expectedProcessGeneration?: string;
+}
 
 /** Adapts accepted MiniApp contributions to the ordinary Plugin publication transaction. */
 export class SupervisedMiniAppPublicationParticipant {
   private active = new Map<string, PreparedAcceptedMiniApp>();
   private readonly buildContexts = new WeakMap<PluginSnapshot, MiniAppSnapshotBuildContext>();
   private closed = false;
-  private stopRequest: { readonly pluginId: string; readonly signal?: AbortSignal } | undefined;
+  private stopRequest: MiniAppStopRequest | undefined;
+  private readonly retainedRoots: RetainedOfficialRoots = new Map();
 
-  constructor(private readonly options: { readonly supervisor: MiniAppPublicationSupervisor }) {}
+  constructor(
+    private readonly options: {
+      readonly supervisor: MiniAppPublicationSupervisor;
+      readonly retainOfficialPackage?: RetainOfficialPackage;
+    },
+  ) {}
+
+  prepareStart(
+    candidate: PluginMiniAppCandidate,
+    signal?: AbortSignal,
+  ): Promise<PreparedPluginMiniAppTransition> {
+    if (this.closed) throw publicationError('MINIAPP_PUBLICATION_PARTICIPANT_CLOSED');
+    return this.options.supervisor.prepare(candidate, { startIfCold: true, signal });
+  }
 
   static recover(
     error: unknown,
@@ -160,37 +173,45 @@ export class SupervisedMiniAppPublicationParticipant {
       : current;
   }
 
-  async prepare(input: MiniAppPublicationInput): Promise<PreparedMiniAppPluginPublication> {
+  async prepare(rawInput: MiniAppPublicationInput): Promise<PreparedMiniAppPluginPublication> {
     if (this.closed) throw publicationError('MINIAPP_PUBLICATION_PARTICIPANT_CLOSED');
-    throwIfAborted(input.signal);
-    if (input.buildContext) this.recordBuildContext(input.snapshot, input.buildContext);
+    throwIfAborted(rawInput.signal);
     const previous = this.active;
+    const held = heldOfficialBuildContext(rawInput, previous, this.options.supervisor);
+    const input = held
+      ? {
+          ...rawInput,
+          snapshot: this.buildRuntimeSnapshot(rawInput, held.context),
+          buildContext: held.context,
+        }
+      : rawInput;
+    if (input.buildContext) this.recordBuildContext(input.snapshot, input.buildContext);
     const stopRequest = this.stopRequest;
     if (stopRequest) {
       this.stopRequest = undefined;
       return this.prepareStoppedPublication(input, previous, stopRequest);
     }
     const disablePluginIds = this.persistedDisableTargets(input);
-    const failClosed =
-      input.requiredPluginId !== undefined ||
-      targetsMiniAppMutation(input.buildContext) ||
-      changesOfficialMiniApp(input.currentSnapshot, input.snapshot, disablePluginIds);
+    const failClosed = requiresFailClosedPublication(input, disablePluginIds);
     let state: PreparedPublicationState | undefined;
     try {
-      const forcedPluginId = input.forceRuntimePublicationPluginId;
+      const forcedPluginId =
+        input.forceRuntimePublicationPluginId ?? input.preparedMiniAppStart?.candidate.pluginId;
       const publicationSnapshot = this.runtimePublicationSnapshot(input, previous, forcedPluginId);
       const accepted = listAcceptedMiniApps(publicationSnapshot);
-      assertAcceptedTargets(accepted, input.requiredPluginId, forcedPluginId);
+      assertAcceptedTargets(accepted, input);
       state = await this.prepareState(previous, accepted, input.signal, {
         forcedPluginId,
+        preparedStart: input.preparedMiniAppStart,
         disablePluginIds,
       });
       const rewritten = this.rewriteAcceptedSnapshot(
         publicationSnapshot,
         state.next,
         input.rosterSource ?? input.snapshot,
+        divergentRosterOverrides(input, state.next),
       );
-      return this.preparedPublication(state, rewritten, { failClosed });
+      return this.preparedPublication(state, rewritten, { failClosed, held });
     } catch (error) {
       if (state) await ignoreFailure(rollbackState(state));
       if (failClosed) {
@@ -203,15 +224,15 @@ export class SupervisedMiniAppPublicationParticipant {
     }
   }
 
-  async withStopRequest<T>(
-    input: { readonly pluginId: string; readonly signal?: AbortSignal },
-    operation: () => Promise<T>,
-  ): Promise<T> {
+  async withStopRequest<T>(input: MiniAppStopRequest, operation: () => Promise<T>): Promise<T> {
     if (this.closed) throw publicationError('MINIAPP_PUBLICATION_PARTICIPANT_CLOSED');
     if (this.stopRequest) throw publicationError('MINIAPP_STOP_ALREADY_PENDING');
-    const request = {
+    const request: MiniAppStopRequest = {
       pluginId: input.pluginId,
       ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.expectedProcessGeneration !== undefined
+        ? { expectedProcessGeneration: input.expectedProcessGeneration }
+        : {}),
     };
     this.stopRequest = request;
     try {
@@ -235,7 +256,6 @@ export class SupervisedMiniAppPublicationParticipant {
     if (this.closed) throw publicationError('MINIAPP_PUBLICATION_PARTICIPANT_CLOSED');
     const previous = this.active;
     const next = new Map(previous);
-    const leases: PluginMiniAppGenerationLease[] = [];
     const stopped: PreparedAcceptedMiniApp[] = [];
     let changed = false;
     for (const [pluginId, item] of previous) {
@@ -245,14 +265,12 @@ export class SupervisedMiniAppPublicationParticipant {
       if (acceptedRuntimeStillCurrent(status, item)) continue;
       if (stoppedRecoveryAlreadyProjected(snapshot, status, item)) continue;
       changed = true;
-      if (item.mcpLease) leases.push(item.mcpLease);
       stopped.push(item);
       next.set(pluginId, stoppedAcceptedMiniApp(item, status?.active));
     }
     if (!changed) return undefined;
     if (this.active !== previous) throw publicationError('PUBLICATION_SUPERSEDED');
     this.active = next;
-    await releaseRecoveryLeases(leases);
     return failureRecoveryPlan(
       snapshot,
       this.rewriteAcceptedSnapshot(snapshot, next, snapshot),
@@ -263,10 +281,17 @@ export class SupervisedMiniAppPublicationParticipant {
   private async prepareStoppedPublication(
     input: MiniAppPublicationInput,
     previous: Map<string, PreparedAcceptedMiniApp>,
-    request: { readonly pluginId: string; readonly signal?: AbortSignal },
+    request: MiniAppStopRequest,
   ): Promise<PreparedMiniAppPluginPublication> {
     const accepted = previous.get(request.pluginId);
     if (!accepted) throw publicationError('MINIAPP_NOT_ACCEPTED');
+    // Chosen for an older root: a restart or update replaced it while this stop queued.
+    if (
+      request.expectedProcessGeneration !== undefined &&
+      accepted.target.processGeneration !== request.expectedProcessGeneration
+    ) {
+      throw miniAppStopTargetReplacedError();
+    }
     const authored = listAcceptedMiniApps(input.snapshot).find(
       ({ candidate }) => candidate.pluginId === request.pluginId,
     );
@@ -286,7 +311,6 @@ export class SupervisedMiniAppPublicationParticipant {
         ...accepted,
         target: stop.target,
         stopTransition: stop,
-        mcpLease: undefined,
         runtimeStopped: true,
       });
       const state: PreparedPublicationState = {
@@ -390,7 +414,7 @@ export class SupervisedMiniAppPublicationParticipant {
         ),
       },
     };
-    // Keep this.active intact: the queued scope publication still owns root and lease retirement.
+    // Keep this.active intact: the queued scope publication still owns root retirement.
     return this.rewriteAcceptedSnapshot(snapshot, visibleAccepted, localRoster);
   }
 
@@ -405,14 +429,43 @@ export class SupervisedMiniAppPublicationParticipant {
     return status?.phase === 'active' && sameRunningGeneration(status.active, accepted.target);
   }
 
+  /** A cold generation is reported only after Supervisor has proven process cleanup. */
+  isAcceptedCandidateStopped(candidate: PluginMiniAppCandidate): boolean {
+    if (this.closed) return false;
+    const accepted = this.active.get(candidate.pluginId);
+    if (!accepted || !sameMiniAppCandidate(accepted.candidate, candidate)) return false;
+    const status = this.options.supervisor
+      .inspect(candidate.pluginId)
+      .find(({ pluginId }) => pluginId === candidate.pluginId);
+    return (
+      status?.phase === 'cold' &&
+      Boolean(
+        status.active &&
+        status.active.miniAppGeneration === accepted.target.miniAppGeneration &&
+        isStoppedTarget(accepted, status.active),
+      )
+    );
+  }
+
+  isAcceptedMcpEndpointCurrent(
+    pluginId: string,
+    identity: NonNullable<PluginSnapshotMcpServer['managedIdentity']>,
+  ): boolean {
+    const accepted = this.active.get(pluginId);
+    return Boolean(
+      accepted &&
+      accepted.candidate.mcpEndpoints.some(({ id }) => id === identity.endpointId) &&
+      accepted.target.miniAppGeneration === identity.miniAppGeneration &&
+      accepted.target.processGeneration === identity.processGeneration &&
+      this.isAcceptedCandidateRunning(accepted.candidate),
+    );
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    const active = this.active;
     this.active = new Map();
-    await releaseLeases(
-      [...active.values()].flatMap(({ mcpLease }) => (mcpLease ? [mcpLease] : [])),
-    );
+    await releaseRetainedOfficialRoots(this.retainedRoots);
   }
 
   private fallback(
@@ -472,9 +525,10 @@ export class SupervisedMiniAppPublicationParticipant {
     snapshot: PluginSnapshot,
     accepted: ReadonlyMap<string, PreparedAcceptedMiniApp>,
     rosterSource: PluginSnapshot = snapshot,
+    rosterOverrides?: ReadonlyMap<string, PluginSnapshot>,
   ): PluginSnapshot {
     const rewritten = rewriteManagedMcpServers(snapshot, accepted);
-    const rosteredSnapshot = withEnabledPluginRoster(rewritten, rosterSource);
+    const rosteredSnapshot = withEnabledPluginRoster(rewritten, rosterSource, rosterOverrides);
     const context = this.buildContexts.get(snapshot);
     if (context) this.recordBuildContext(rosteredSnapshot, context);
     return rosteredSnapshot;
@@ -497,18 +551,15 @@ export class SupervisedMiniAppPublicationParticipant {
           next.set(item.candidate.pluginId, reusable);
           continue;
         }
-        const transition = await this.options.supervisor.prepare(
-          item.candidate,
-          supervisorPreparationOptions(item, options),
-        );
+        const preparationOptions =
+          item.candidate.pluginId === options.forcedPluginId ? { forceStart: true } : undefined;
+        const transition =
+          options.preparedStart?.candidate.pluginId === item.candidate.pluginId
+            ? options.preparedStart
+            : await this.options.supervisor.prepare(item.candidate, preparationOptions);
         transitions.push(transition);
         throwIfAborted(signal);
-        next.set(item.candidate.pluginId, {
-          ...item,
-          candidate: transition.candidate,
-          target: transition.target,
-          transition,
-        });
+        next.set(item.candidate.pluginId, acceptedFromTransition(item, transition));
       }
       const acceptedIds = new Set(accepted.map(({ candidate }) => candidate.pluginId));
       for (const pluginId of new Set([...previous.keys(), ...options.disablePluginIds])) {
@@ -537,12 +588,15 @@ export class SupervisedMiniAppPublicationParticipant {
   private preparedPublication(
     state: PreparedPublicationState,
     snapshot: PluginSnapshot,
-    options: { readonly failClosed: boolean },
+    options: {
+      readonly failClosed: boolean;
+      readonly held?: ReturnType<typeof heldOfficialBuildContext>;
+    },
   ): PreparedMiniAppPluginPublication {
     const previous = state.previous;
     let committed = false;
     let rolledBack = false;
-    let retired: PreparedAcceptedMiniApp[] = [];
+    let releasedRoots: readonly (() => Promise<void>)[] = [];
     return {
       snapshot,
       ...(options.failClosed ? { failClosed: true as const } : {}),
@@ -550,19 +604,17 @@ export class SupervisedMiniAppPublicationParticipant {
         if (rolledBack) throw publicationError('MINIAPP_PUBLICATION_ROLLED_BACK');
         if (committed) return;
         if (this.active !== previous) throw publicationError('PUBLICATION_SUPERSEDED');
-        const acquired: PluginMiniAppGenerationLease[] = [];
         try {
           for (const transition of state.transitions) await transition.commit();
           for (const disable of state.disables) await disable.commit();
           for (const stop of state.stops) await stop.commit();
-          await acquireManagedMcpLeases(state.next, this.options.supervisor, acquired);
-          retired = [...previous].flatMap(([pluginId, item]) =>
-            state.next.get(pluginId) === item ? [] : [item],
-          );
+          if (!heldEntriesStillRunning(options.held, this.options.supervisor)) {
+            throw publicationError('PUBLICATION_SUPERSEDED');
+          }
+          releasedRoots = retainAcceptedOfficialRoots(this.retainedRoots, state.next, this.options);
           this.active = state.next;
           committed = true;
         } catch (error) {
-          await ignoreFailure(releaseLeases([...acquired].reverse()));
           await ignoreFailure(rollbackState(state));
           throw error;
         }
@@ -570,21 +622,8 @@ export class SupervisedMiniAppPublicationParticipant {
       rollback: async () => {
         if (rolledBack) return;
         rolledBack = true;
-        const nextLeases = [...state.next.values()].flatMap(({ mcpLease }) =>
-          mcpLease && !previousHasLease(previous, mcpLease) ? [mcpLease] : [],
-        );
-        const stoppedLeases = committed
-          ? state.stops.flatMap(({ pluginId }) => {
-              const lease = previous.get(pluginId)?.mcpLease;
-              return lease ? [lease] : [];
-            })
-          : [];
         try {
-          await runAllFinally([
-            () => releaseLeases(nextLeases),
-            () => rollbackState(state),
-            () => releaseLeases(stoppedLeases),
-          ]);
+          await rollbackState(state);
         } finally {
           if (committed) this.active = state.stops.length > 0 ? state.next : previous;
         }
@@ -595,25 +634,18 @@ export class SupervisedMiniAppPublicationParticipant {
           ...state.transitions.map((transition) => () => transition.finalize()),
           ...state.disables.map((disable) => () => disable.finalize()),
           ...state.stops.map((stop) => () => stop.finalize()),
-          () => releaseLeases(retired.flatMap(({ mcpLease }) => (mcpLease ? [mcpLease] : []))),
+          () => releaseOfficialRoots(releasedRoots),
         ]);
       },
     };
   }
 }
 
-function supervisorPreparationOptions(
-  item: MiniAppDefinition,
-  options: PrepareStateOptions,
-): { readonly forceStart: true } | undefined {
-  const forceStart = item.candidate.pluginId === options.forcedPluginId;
-  return forceStart ? { forceStart: true } : undefined;
-}
-
 export function attachSupervisedMiniAppPublication(input: {
   readonly current: SupervisedMiniAppPublicationParticipant | undefined;
   readonly initializeStarted: boolean;
   readonly supervisor: MiniAppPublicationSupervisor;
+  readonly retainOfficialPackage?: RetainOfficialPackage;
 }): SupervisedMiniAppPublicationParticipant {
   if (input.initializeStarted) {
     throw new PluginSystemError(
@@ -627,33 +659,8 @@ export function attachSupervisedMiniAppPublication(input: {
       'Plugin publication participant is already attached',
     );
   }
-  return new SupervisedMiniAppPublicationParticipant({ supervisor: input.supervisor });
-}
-
-async function acquireManagedMcpLeases(
-  next: Map<string, PreparedAcceptedMiniApp>,
-  supervisor: MiniAppPublicationSupervisor,
-  acquired: PluginMiniAppGenerationLease[],
-): Promise<void> {
-  for (const [pluginId, item] of next) {
-    if (
-      !item.transition ||
-      item.runtimeStopped ||
-      item.mcpLease ||
-      item.candidate.mcpEndpoints.length === 0
-    ) {
-      continue;
-    }
-    const lease = await supervisor.acquire({
-      pluginId,
-      expectedMiniAppGeneration: item.target.miniAppGeneration,
-      ...(item.target.processGeneration
-        ? { expectedProcessGeneration: item.target.processGeneration }
-        : {}),
-    });
-    acquired.push(lease);
-    next.set(pluginId, { ...item, mcpLease: lease });
-  }
+  const { supervisor, retainOfficialPackage } = input;
+  return new SupervisedMiniAppPublicationParticipant({ supervisor, retainOfficialPackage });
 }
 
 /**
@@ -704,6 +711,8 @@ function retainAcceptedPackageIdentity(
       rootPath: current.plugin.rootPath,
       manifestPath: current.plugin.manifestPath,
     },
+    id: current.id,
+    ownership: current.ownership,
   };
 }
 
@@ -714,7 +723,7 @@ function currentAcceptedMiniAppProjections(
   const projections = new Map<string, LocalPluginProjection>();
   for (const projection of snapshot.localPlugins) {
     const expected = accepted.get(projection.name);
-    if (!expected || !projection.enabled || !projection.plugin.miniapp) continue;
+    if (!expected || !isEffectiveLocalPlugin(projection) || !projection.plugin.miniapp) continue;
     const candidate = miniAppCandidateFromPackage({
       plugin: projection.plugin,
     });
@@ -750,9 +759,12 @@ function mergeOrdinaryWithAcceptedMiniApp(
 
 function acceptedMiniAppContribution(current: LocalPluginProjection): PackageInput {
   const miniapp = current.plugin.miniapp;
-  if (!miniapp) return { plugin: current.plugin, contentDigest: current.contentDigest };
+  const identity = { id: current.id, ownership: current.ownership };
+  if (!miniapp)
+    return { plugin: current.plugin, contentDigest: current.contentDigest, ...identity };
   const managedServers = miniAppManagedServerNames(miniapp);
   return {
+    ...identity,
     contentDigest: current.contentDigest,
     plugin: {
       ...current.plugin,
@@ -765,16 +777,36 @@ function acceptedMiniAppContribution(current: LocalPluginProjection): PackageInp
 
 function assertAcceptedTargets(
   accepted: readonly MiniAppDefinition[],
-  requiredPluginId: string | undefined,
-  forcedPluginId: string | undefined,
+  input: MiniAppPublicationInput,
 ): void {
   const acceptedIds = new Set(accepted.map(({ candidate }) => candidate.pluginId));
-  if (requiredPluginId && !acceptedIds.has(requiredPluginId)) {
+  if (input.requiredPluginId && !acceptedIds.has(input.requiredPluginId)) {
     throw publicationError('MINIAPP_REQUIRED_TARGET_NOT_ACCEPTED');
   }
+  const forcedPluginId =
+    input.forceRuntimePublicationPluginId ?? input.preparedMiniAppStart?.candidate.pluginId;
   if (forcedPluginId && !acceptedIds.has(forcedPluginId)) {
     throw publicationError('MINIAPP_FORCE_TARGET_NOT_ACCEPTED');
   }
+  const prepared = input.preparedMiniAppStart?.candidate;
+  if (
+    prepared &&
+    (prepared.pluginId !== input.requiredPluginId ||
+      !accepted.some(({ candidate }) => sameMiniAppCandidate(candidate, prepared)))
+  ) {
+    throw publicationError('MINIAPP_REQUIRED_TARGET_NOT_ACCEPTED');
+  }
+}
+
+function requiresFailClosedPublication(
+  input: MiniAppPublicationInput,
+  disablePluginIds: ReadonlySet<string>,
+): boolean {
+  return (
+    input.requiredPluginId !== undefined ||
+    targetsMiniAppMutation(input.buildContext) ||
+    changesOfficialMiniApp(input.currentSnapshot, input.snapshot, disablePluginIds)
+  );
 }
 
 function targetsMiniAppMutation(context: MiniAppSnapshotBuildContext | undefined): boolean {
@@ -786,36 +818,6 @@ function targetsMiniAppMutation(context: MiniAppSnapshotBuildContext | undefined
           context.options.excludedLocalRoots?.has(plugin.rootPath) === true),
     ) === true
   );
-}
-
-function changesOfficialMiniApp(
-  current: PluginSnapshot,
-  next: PluginSnapshot,
-  disablePluginIds: ReadonlySet<string>,
-): boolean {
-  const previousPackages = new Map(current.officialPackages.map((entry) => [entry.name, entry]));
-  const nextPackages = new Map(next.officialPackages.map((entry) => [entry.name, entry]));
-  return [...previousPackages.keys(), ...nextPackages.keys()].some((name) => {
-    const previous = previousPackages.get(name);
-    const candidate = nextPackages.get(name);
-    if (!previous?.plugin?.miniapp && !candidate?.plugin?.miniapp && !disablePluginIds.has(name)) {
-      return false;
-    }
-    return (
-      !previous ||
-      !candidate ||
-      previous.rootPath !== candidate.rootPath ||
-      previous.contentDigest !== candidate.contentDigest ||
-      Boolean(
-        previous.plugin?.miniapp &&
-        candidate.plugin?.miniapp &&
-        !sameMiniAppCandidate(
-          miniAppCandidateFromPackage({ plugin: previous.plugin }),
-          miniAppCandidateFromPackage({ plugin: candidate.plugin }),
-        ),
-      )
-    );
-  });
 }
 
 function inactivePublication(
@@ -842,13 +844,15 @@ function rewriteManagedMcpServers(
     const replacement = replacements.get(key);
     if (!replacement) {
       if (!expected.has(key)) return [entry];
-      used.add(key);
       return [];
     }
     used.add(key);
+    const url = new URL(replacement.path, replacement.origin).toString();
     const transport = {
       type: 'http' as const,
-      url: new URL(replacement.path, replacement.origin).toString(),
+      url,
+      headers: { [MINIAPP_LOOPBACK_TOKEN_HEADER]: replacement.loopbackToken },
+      protectHeadersOnRedirect: true,
     };
     const rewritten: PluginSnapshotMcpServer = {
       ...entry,
@@ -860,13 +864,19 @@ function rewriteManagedMcpServers(
       },
       server: {
         ...entry.server,
+        // `transport.headers` carries the loopback token; `resolvedServer` (this whole object) is
+        // JSON.stringify'd into `lifecycleKey` (mcp/runtime.ts) and `mcpDiscoveryKey`
+        // (plugin-system/publication.ts) as an in-memory Map key — never log or project either key.
         resolvedServer: { ...entry.server.resolvedServer, transport },
-        configJson: JSON.stringify(transport),
+        // The per-generation credential lives only on the live transport, never in declared config.
+        configJson: JSON.stringify({ type: 'http', url }),
       },
     };
     return [rewritten];
   });
-  if (used.size !== expected.size) throw publicationError('MINIAPP_MCP_SERVER_MISSING');
+  // Stopped definitions still own their authored MCP names, but their endpoints may
+  // already be absent from a published snapshot. Only live replacements are required.
+  if (used.size !== replacements.size) throw publicationError('MINIAPP_MCP_SERVER_MISSING');
   return Object.freeze({ ...snapshot, mcpServers: Object.freeze(mcpServers) });
 }
 
@@ -874,6 +884,7 @@ interface ManagedReplacement {
   readonly endpointId: string;
   readonly path: string;
   readonly origin: string;
+  readonly loopbackToken: string;
   readonly miniAppGeneration: string;
   readonly processGeneration: string;
 }
@@ -886,7 +897,8 @@ function managedReplacements(
     if (item.candidate.mcpEndpoints.length === 0) continue;
     const origin = item.target.origin;
     const processGeneration = item.target.processGeneration;
-    if (!origin || !processGeneration) {
+    const loopbackToken = item.loopbackToken;
+    if (!origin || !processGeneration || !loopbackToken) {
       if (item.runtimeStopped) continue;
       throw publicationError('MINIAPP_MCP_RUNTIME_NOT_READY');
     }
@@ -895,6 +907,7 @@ function managedReplacements(
         endpointId: declaration.id,
         path: declaration.path,
         origin,
+        loopbackToken,
         miniAppGeneration: item.target.miniAppGeneration,
         processGeneration,
       });
@@ -999,26 +1012,6 @@ function stoppedRecoveryAlreadyProjected(
   );
 }
 
-function sameRunningGeneration(
-  current: PluginMiniAppPublishedView | undefined,
-  accepted: PluginMiniAppPublishedView,
-): boolean {
-  return Boolean(
-    current?.processGeneration &&
-    accepted.processGeneration &&
-    current.pluginId === accepted.pluginId &&
-    current.miniAppGeneration === accepted.miniAppGeneration &&
-    current.processGeneration === accepted.processGeneration,
-  );
-}
-
-function previousHasLease(
-  previous: ReadonlyMap<string, PreparedAcceptedMiniApp>,
-  lease: PluginMiniAppGenerationLease,
-): boolean {
-  return [...previous.values()].some((item) => item.mcpLease === lease);
-}
-
 async function rollbackState(state: PreparedPublicationState): Promise<void> {
   await rollbackResources([...state.transitions, ...state.disables, ...state.stops]);
 }
@@ -1033,11 +1026,11 @@ async function rollbackResources(
   await runAllFinally([...resources].reverse().map((resource) => () => resource.rollback()));
 }
 
-function assertStoppedTarget(
+function isStoppedTarget(
   accepted: PreparedAcceptedMiniApp,
   target: PluginMiniAppPublishedView,
-): void {
-  if (
+): boolean {
+  return (
     target.pluginId === accepted.candidate.pluginId &&
     target.packageRoot === accepted.candidate.packageRoot &&
     target.packageDigest === accepted.candidate.packageDigest &&
@@ -1047,20 +1040,14 @@ function assertStoppedTarget(
     target.lifecycle === accepted.candidate.lifecycle &&
     !target.processGeneration &&
     !target.origin
-  ) {
-    return;
-  }
-  throw publicationError('MINIAPP_STOP_TARGET_INVALID');
+  );
 }
 
-async function releaseLeases(leases: readonly PluginMiniAppGenerationLease[]): Promise<void> {
-  await runAllFinally(leases.map((lease) => () => lease.release()));
-}
-
-async function releaseRecoveryLeases(
-  leases: readonly PluginMiniAppGenerationLease[],
-): Promise<void> {
-  for (const lease of leases) await ignoreFailure(lease.release());
+function assertStoppedTarget(
+  accepted: PreparedAcceptedMiniApp,
+  target: PluginMiniAppPublishedView,
+): void {
+  if (!isStoppedTarget(accepted, target)) throw publicationError('MINIAPP_STOP_TARGET_INVALID');
 }
 
 function stoppedAcceptedMiniApp(
@@ -1102,6 +1089,10 @@ function throwIfAborted(signal: AbortSignal): void {
 
 function publicationError(code: string): PluginSystemError {
   return new PluginSystemError(code, 'Mini App publication preparation failed');
+}
+
+export function miniAppStopTargetReplacedError(): PluginSystemError {
+  return publicationError(MINIAPP_STOP_TARGET_REPLACED);
 }
 
 function supervisedPreparationReasonCode(error: unknown): string | undefined {

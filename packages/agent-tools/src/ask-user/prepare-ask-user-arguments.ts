@@ -20,6 +20,7 @@ export interface PreparedAskUserStep {
 
 export type PreparedAskUserArguments = {
   mode?: 'questionnaire';
+  browserHandoffId?: string;
   async?: boolean;
   title?: string;
   steps: PreparedAskUserStep[];
@@ -40,6 +41,12 @@ const TOP_LEVEL_STEP_KEYS = [
  * Normalize legacy provider wrappers immediately before schema validation.
  * Some provider adapters wrap repeated payloads as `steps.item` /
  * `options.item`. Invalid wrappers remain untouched so validation fails closed.
+ *
+ * Option labels are never edited here. Whether an option ends up with a
+ * `recommended` badge — and may therefore drop a hand-written marker at the end
+ * of its label — is decided by the normalizer that knows the host's actual
+ * recommendation policy; a host that keeps no `recommended` field renders no
+ * badge, so the text is the only recommendation cue the user has.
  */
 export function prepareAskUserArguments(args: unknown): PreparedAskUserArguments {
   if (!isRecord(args)) return args as PreparedAskUserArguments;
@@ -66,7 +73,7 @@ export function prepareAskUserArguments(args: unknown): PreparedAskUserArguments
         ? [prepared.steps]
         : undefined);
   if (steps) {
-    const normalizedSteps = steps.map(normalizeLegacyAskUserStep);
+    const normalizedSteps = steps.map((step) => normalizeLegacyAskUserStep(step));
     const changed =
       legacySteps !== undefined ||
       !Array.isArray(prepared.steps) ||

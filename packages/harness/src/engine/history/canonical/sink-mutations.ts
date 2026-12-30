@@ -231,11 +231,13 @@ function lineageSource<TEntry extends HistoryArchiveEntry>(
   sessionId: string,
   active: readonly CanonicalHistoryRecord[],
 ): HistoryLineageSource<TEntry> {
+  const scan = sink.scanArchive;
   return {
     active,
     codec: sink.codec,
     listArchives: () => sink.listArchives(sessionId),
     readArchive: (entry) => sink.readArchive(sessionId, entry),
+    ...(scan ? { scanArchive: (entry: TEntry) => scan.call(sink, sessionId, entry) } : {}),
   };
 }
 

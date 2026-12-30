@@ -1,7 +1,74 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { ConversationModelSelection } from '@mavis/conversation-contract';
 import { formatBunnyLink } from '@mavis/shared/bunny-links';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { WriteReviewBlockedError, type WriteReviewGate } from '../../write-review/index.js';
-import type { AssignmentCreateInput, AssignmentWriteReviews } from '../contracts.js';
+import type {
+  AssignmentCreateInput,
+  AssignmentDispatchModelContext,
+  AssignmentWriteReviews,
+} from '../contracts.js';
 import { validateCreateInput } from '../task-input.js';
+
+export interface AssignmentDispatchDecision {
+  readonly model?: ConversationModelSelection;
+  readonly modelResolved: boolean;
+  readonly byok: boolean;
+}
+
+interface DispatchScopeState {
+  readonly input: AssignmentCreateInput;
+  targetSessionId?: string;
+  decision?: Promise<AssignmentDispatchDecision>;
+  settled?: AssignmentDispatchDecision;
+}
+
+const dispatchScopeStorage = new AsyncLocalStorage<DispatchScopeState>();
+
+/**
+ * Runs one `create(input)` lifecycle inside a bounded async scope that vanishes on return, so its
+ * memoized BYOK decision can never leak onto subsequent `assignment_send` calls on the same turn.
+ */
+function runCreateDispatchScope<T>(
+  input: AssignmentCreateInput,
+  run: () => Promise<T>,
+): Promise<T> {
+  return dispatchScopeStorage.run({ input }, run);
+}
+
+/** Binds the freshly allocated `sessionId` of this `create(input)` to its bounded dispatch scope. */
+export function bindDispatchScopeSession(input: AssignmentCreateInput, sessionId: string): void {
+  const scope = dispatchScopeStorage.getStore();
+  if (scope && scope.input === input) {
+    scope.targetSessionId = sessionId;
+  }
+}
+
+/** Memoizes an async outbound dispatch resolution inside the active `create` scope, if any. */
+export async function resolveInDispatchScope(
+  compute: () => Promise<AssignmentDispatchDecision>,
+): Promise<AssignmentDispatchDecision> {
+  const scope = dispatchScopeStorage.getStore();
+  if (!scope) return compute();
+  scope.decision ??= (async () => {
+    const value = await compute();
+    scope.settled = value;
+    return value;
+  })();
+  return scope.decision;
+}
+
+/** Reads the settled outbound dispatch decision when `match` identifies this exact `create`. */
+export function currentDispatchDecision(match: {
+  readonly input?: AssignmentCreateInput;
+  readonly sessionId?: string;
+}): AssignmentDispatchDecision | undefined {
+  const scope = dispatchScopeStorage.getStore();
+  if (!scope) return undefined;
+  if (match.input !== undefined && scope.input !== match.input) return undefined;
+  if (match.sessionId !== undefined && scope.targetSessionId !== match.sessionId) return undefined;
+  return scope.settled;
+}
 
 /** One stored text and how the caller names it when it is refused. */
 export interface ReviewedField {
@@ -17,22 +84,19 @@ type Refusal = Extract<ReviewOutcome, { readonly kind: 'block' }>;
 
 /**
  * The refusals of several texts, by index: the one rule every joined review in this file follows.
- * The texts are judged together first, only to save requests: the joined text is never narrowed,
- * since a span out of it could straddle two texts. Only a refused whole is reviewed text by text,
- * and then those results decide: texts that each pass go through even though the whole was
- * refused (user decision 2026-11-30). A single text refused as the whole is that text refused.
- *
- * @param locate whether the one-by-one reviews locate the refused span.
+ * The texts are judged together first, only to save requests; only a refused whole is reviewed
+ * text by text, and then those results decide: texts that each pass go through even though the
+ * whole was refused (user decision 2026-11-30). A single text refused as the whole is that text
+ * refused.
  */
 async function refusalsOneByOne(
   gate: WriteReviewGate,
   texts: readonly string[],
-  locate: boolean,
 ): Promise<ReadonlyMap<number, Refusal>> {
-  const whole = await gate.check(texts.join(FIELD_SEPARATOR), { locate: false });
+  const whole = await gate.check(texts.join(FIELD_SEPARATOR));
   if (whole.kind !== 'block') return new Map();
   if (texts.length === 1) return new Map([[0, whole]]);
-  const alone = await gate.checkAll(texts, locate ? undefined : { locate: false });
+  const alone = await gate.checkAll(texts);
   return new Map(
     alone.flatMap((outcome, index) =>
       outcome.kind === 'block' ? [[index, outcome] as const] : [],
@@ -42,10 +106,10 @@ async function refusalsOneByOne(
 
 /**
  * Reviews several fields in one call, before any of them is written. A refusal names the field
- * it sits in, with the position counted inside that field, so the caller knows what to reword;
- * like every refusal it never repeats the refused characters. The fields are reviewed as
- * {@link refusalsOneByOne} does, so the repository layer, which reviews them grouped
- * differently, reaches the same answer; the first refused field is named.
+ * it sits in, so the caller knows what to reword; like every refusal it never repeats the refused
+ * characters. The fields are reviewed as {@link refusalsOneByOne} does, so the repository layer,
+ * which reviews them grouped differently, reaches the same answer; the first refused field is
+ * named.
  */
 export async function assertFieldsWritable(
   gate: WriteReviewGate | undefined,
@@ -58,7 +122,6 @@ export async function assertFieldsWritable(
   const refusals = await refusalsOneByOne(
     gate,
     parts.map((field) => field.text),
-    true,
   );
   const [first] = [...refusals].sort(([a], [b]) => a - b);
   const field = first && parts[first[0]];
@@ -68,51 +131,120 @@ export async function assertFieldsWritable(
 /** The gates of a dispatch's fields; fields under one scene share one gate instance. */
 export type DispatchWriteReviews = Pick<
   AssignmentWriteReviews,
-  'taskTitle' | 'taskGoal' | 'doneWhen' | 'userWords'
+  'taskTitle' | 'taskGoal' | 'doneWhen' | 'userWords' | 'isByokSession' | 'isByokDispatch'
 >;
+
+function dispatchTitleLabel(en: boolean): string {
+  return en ? 'dispatch title (task title)' : '派任务的 title（任务标题）';
+}
+
+function buildDispatchFields(
+  gates: DispatchWriteReviews,
+  input: Pick<
+    AssignmentCreateInput,
+    'title' | 'content' | 'doneWhen' | 'userWords' | 'externalPrompt'
+  >,
+  en: boolean,
+): readonly (readonly [WriteReviewGate, ReviewedField])[] {
+  return [
+    [gates.taskTitle, { label: dispatchTitleLabel(en), text: input.title }],
+    [
+      gates.taskGoal,
+      {
+        label: en ? 'dispatch content (task goal)' : '派任务的 content（任务目标）',
+        text: input.content,
+      },
+    ],
+    ...(input.externalPrompt
+      ? [
+          [
+            gates.taskGoal,
+            { label: en ? 'External request' : '外发指令', text: input.externalPrompt },
+          ] as const,
+        ]
+      : []),
+    ...(input.doneWhen ?? []).map(
+      (text, index) =>
+        [
+          gates.doneWhen,
+          {
+            label: en
+              ? `dispatch done_when item ${index + 1} (completion criterion)`
+              : `派任务的 done_when 第 ${index + 1} 条（完成标准）`,
+            text,
+          },
+        ] as const,
+    ),
+    [
+      gates.userWords,
+      {
+        label: en ? "dispatch user_words (user's words)" : '派任务的 user_words（用户原话）',
+        text: input.userWords,
+      },
+    ],
+  ];
+}
 
 /**
  * A dispatch's own words, as Bunny wrote them (title, goal, done-when criteria, the user's words
- * it quoted), reviewed before the task, its directory or its first message exists. Fields that
- * share a gate (one scene) go for review together as one request, and one by one only when that
- * request is refused; fields under gates of their own are reviewed apart, all at once. When several are refused, the first in parameter order is
- * named. The labels name the `assignment_create` parameters, so a refused dispatch says what to
- * reword.
+ * it quoted), reviewed before the task, its directory or its first message exists. When both the
+ * dispatching Session and the target task model run on unmanaged BYOK models, only the short
+ * panel-visible `title` is reviewed once; the long dispatch body fields are skipped. Otherwise
+ * fields that share a gate go for review together as one request, and one by one only when that
+ * request is refused.
  *
  * @internal production callers go through `assertCreateInputWritable`.
  */
 export async function assertDispatchWritable(
   gates: DispatchWriteReviews | undefined,
-  input: Pick<AssignmentCreateInput, 'title' | 'content' | 'doneWhen' | 'userWords'>,
+  input: Pick<
+    AssignmentCreateInput,
+    'title' | 'content' | 'doneWhen' | 'userWords' | 'externalPrompt' | 'executor'
+  > &
+    AssignmentDispatchModelContext,
 ): Promise<void> {
   if (!gates) return;
-  const fields: readonly (readonly [WriteReviewGate, ReviewedField])[] = [
-    [gates.taskTitle, { label: '派任务的 title（任务标题）', text: input.title }],
-    [gates.taskGoal, { label: '派任务的 content（任务目标）', text: input.content }],
-    ...(input.doneWhen ?? []).map(
-      (text, index) =>
-        [
-          gates.doneWhen,
-          { label: `派任务的 done_when 第 ${index + 1} 条（完成标准）`, text },
-        ] as const,
-    ),
-    [gates.userWords, { label: '派任务的 user_words（用户原话）', text: input.userWords }],
-  ];
+  const en = isBunnyEnglishLocale();
+  // 本机默认模型不能证明外部接收方也是非托管 BYOK。
+  if (!input.executor && !input.externalPrompt && (await gates.isByokDispatch?.(input)) === true) {
+    await assertFieldsWritable(gates.taskTitle, [
+      { label: dispatchTitleLabel(en), text: input.title },
+    ]);
+    return;
+  }
   const byGate = new Map<WriteReviewGate, ReviewedField[]>();
-  for (const [gate, field] of fields) byGate.set(gate, [...(byGate.get(gate) ?? []), field]);
+  for (const [gate, field] of buildDispatchFields(gates, input, en)) {
+    byGate.set(gate, [...(byGate.get(gate) ?? []), field]);
+  }
   const settled = await Promise.allSettled(
     [...byGate].map(([gate, group]) => assertFieldsWritable(gate, group)),
   );
   for (const outcome of settled) if (outcome.status === 'rejected') throw outcome.reason;
 }
 
-/** A dispatch as `assignment_create` sends it: refused when malformed, then reviewed. */
-export async function assertCreateInputWritable(
+/**
+ * A dispatch as `assignment_create` sends it: refused when malformed, then reviewed inside a
+ * bounded async dispatch scope that vanishes once `afterReview` settles.
+ */
+export function assertCreateInputWritable(
   gates: DispatchWriteReviews | undefined,
   input: AssignmentCreateInput,
-): Promise<void> {
-  validateCreateInput(input);
-  await assertDispatchWritable(gates, input);
+): Promise<void>;
+export function assertCreateInputWritable<T>(
+  gates: DispatchWriteReviews | undefined,
+  input: AssignmentCreateInput,
+  afterReview: () => Promise<T>,
+): Promise<T>;
+export async function assertCreateInputWritable<T>(
+  gates: DispatchWriteReviews | undefined,
+  input: AssignmentCreateInput,
+  afterReview?: () => Promise<T>,
+): Promise<T | void> {
+  return runCreateDispatchScope(input, async () => {
+    validateCreateInput(input);
+    await assertDispatchWritable(gates, input);
+    if (afterReview) return afterReview();
+  });
 }
 
 /**
@@ -124,6 +256,11 @@ export async function assertCreateInputWritable(
  */
 export const WITHHELD_CONCLUSION =
   '结案摘要没有记录：写入前内容审核未通过。任务已照常结案；需要告诉用户的结论，请换个说法在对话里说。';
+export const WITHHELD_CONCLUSION_EN =
+  'Closing summary not recorded: pre-write content review did not pass. The task was closed as usual; rephrase any conclusion you need to share with the user in the conversation.';
+function resolveWithheldConclusion(): string {
+  return isBunnyEnglishLocale() ? WITHHELD_CONCLUSION_EN : WITHHELD_CONCLUSION;
+}
 
 /**
  * What a cancellation records in place of a reason the review refused. The task is stopped all
@@ -132,6 +269,11 @@ export const WITHHELD_CONCLUSION =
  * @internal Exported for focused tests.
  */
 export const WITHHELD_CANCEL_REASON = '取消原因没有记录：写入前内容审核未通过。任务已照常取消。';
+export const WITHHELD_CANCEL_REASON_EN =
+  'Cancellation reason not recorded: pre-write content review did not pass. The task was cancelled as usual.';
+function resolveWithheldCancelReason(): string {
+  return isBunnyEnglishLocale() ? WITHHELD_CANCEL_REASON_EN : WITHHELD_CANCEL_REASON;
+}
 
 /** One conclusion of an `assignment_summary` batch, as far as its review needs it. */
 interface ConclusionEntry {
@@ -155,10 +297,11 @@ export async function withholdRefusedConclusions(
   refused.forEach((index) => {
     const entry = entries[index];
     if (!entry) return;
+    const notice = resolveWithheldConclusion();
     entries[index] = {
       ...entry,
-      result: { ...entry.result, summary: WITHHELD_CONCLUSION },
-      summaryItem: { ...entry.summaryItem, summary: WITHHELD_CONCLUSION },
+      result: { ...entry.result, summary: notice },
+      summaryItem: { ...entry.summaryItem, summary: notice },
     };
   });
 }
@@ -181,7 +324,10 @@ export async function withWritableReason<
   const cancelled = request.state === 'cancelled';
   const refused = await refusedFields(cancelled ? gates?.cancelReason : gates?.summary, [summary]);
   if (!refused.size) return request;
-  return { ...request, summary: cancelled ? WITHHELD_CANCEL_REASON : WITHHELD_CONCLUSION };
+  return {
+    ...request,
+    summary: cancelled ? resolveWithheldCancelReason() : resolveWithheldConclusion(),
+  };
 }
 
 /**
@@ -198,7 +344,6 @@ async function refusedFields(
   const refusals = await refusalsOneByOne(
     gate,
     sent.map((index) => texts[index] ?? ''),
-    false,
   );
   return new Set([...refusals.keys()].flatMap((at) => sent.slice(at, at + 1)));
 }
@@ -215,8 +360,9 @@ export async function reviewedReply(
   gate: WriteReviewGate | undefined,
   text: string,
   sessionId: string,
-): Promise<string> {
-  return (await replyRefused(gate, text)) ? withheldReply(sessionId) : text;
+): Promise<{ text: string; withheld?: true }> {
+  if (await replyRefused(gate, text)) return { text: withheldReply(sessionId), withheld: true };
+  return { text };
 }
 
 /** A stored message as read back: only the fields a round's final reply is found by. */
@@ -261,7 +407,7 @@ export async function replyRefused(
   text: string,
 ): Promise<boolean> {
   if (!gate || !text.trim()) return false;
-  return (await gate.check(text, { locate: false })).kind === 'block';
+  return (await gate.check(text)).kind === 'block';
 }
 
 /**
@@ -270,6 +416,11 @@ export async function replyRefused(
  * @internal Exported for focused tests.
  */
 export const WITHHELD_SUMMARY = '这一轮回复的首句没有记录：写入前内容审核未通过。';
+export const WITHHELD_SUMMARY_EN =
+  'Opening sentence of this round reply not recorded: pre-write content review did not pass.';
+function resolveWithheldSummary(): string {
+  return isBunnyEnglishLocale() ? WITHHELD_SUMMARY_EN : WITHHELD_SUMMARY;
+}
 
 /**
  * A summary the runtime derives from an already reviewed reply (its first sentence), as the task
@@ -282,16 +433,95 @@ export async function writableSummary(
   summary: string,
 ): Promise<string> {
   if (!gate || !summary.trim()) return summary;
-  return (await gate.check(summary, { locate: false })).kind === 'block'
-    ? WITHHELD_SUMMARY
-    : summary;
+  return (await gate.check(summary)).kind === 'block' ? resolveWithheldSummary() : summary;
 }
 
 /** @internal Exported for focused tests. */
 export function withheldReply(sessionId: string): string {
+  if (isBunnyEnglishLocale()) {
+    return (
+      'The final reply of this round was not forwarded: pre-write content review did not pass. ' +
+      `The original text remains in the task session; open the task to view it when needed: ${formatBunnyLink({ kind: 'task', id: sessionId })} (session ${sessionId}). ` +
+      'Decide whether the user should inspect it directly, and do not guess the original text.'
+    );
+  }
   return (
     '这一轮的最终回复没有转交：写入前内容审核未通过。' +
     `原文仍在任务会话里，需要时打开任务查看：${formatBunnyLink({ kind: 'task', id: sessionId })}（会话 ${sessionId}）。` +
     '请据此判断是否需要用户本人查看，不要猜测原文内容。'
   );
+}
+
+const checkedReviewSummaries = new WeakSet<object>();
+
+/** Marks a report `review` payload whose `summary` was already reviewed off-chain. */
+export function markReviewSummaryChecked<T extends object>(review: T): T {
+  checkedReviewSummaries.add(review);
+  return review;
+}
+
+/** Whether `review` was already reviewed off-chain before entering `tasks.recordReport`. */
+export function isReviewSummaryChecked(review: unknown): boolean {
+  return typeof review === 'object' && review !== null && checkedReviewSummaries.has(review);
+}
+
+export interface CoordinatorAssignmentTarget {
+  readonly assignerSessionId?: string;
+  readonly assignerAgentName?: string;
+  readonly assignerWasRoot?: boolean;
+}
+
+/**
+ * Resolves the coordinator Session that currently owns receiving inbound task reports/verdicts:
+ * for root-assigned tasks this is strictly the current active root Session (never a rotated-out
+ * historical `assignerSessionId`), failing closed to `undefined` if root lookup fails.
+ */
+async function resolveCoordinatorTargetSessionId(
+  assignment: CoordinatorAssignmentTarget | undefined,
+  currentRoot?: (agentName: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  if (!assignment) return undefined;
+  if (!assignment.assignerWasRoot) return assignment.assignerSessionId;
+  if (!currentRoot || !assignment.assignerAgentName) return undefined;
+  try {
+    return await currentRoot(assignment.assignerAgentName);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the coordinator target Session for `assignment` currently selects an unmanaged BYOK
+ * model. When `currentRoot` is omitted in isolated repository unit tests, `assignerWasRoot`
+ * falls back to `gates.isByokSession(undefined)`; in production `currentRoot` is always wired and
+ * errors fail closed (`false`).
+ */
+export async function isByokCoordinatorTarget(
+  gates: Pick<AssignmentWriteReviews, 'isByokSession'> | undefined,
+  assignment: CoordinatorAssignmentTarget | undefined,
+  currentRoot?: (agentName: string) => Promise<string | undefined>,
+): Promise<boolean> {
+  if (!gates?.isByokSession || !assignment) return false;
+  if (assignment.assignerWasRoot && !currentRoot) {
+    return (await gates.isByokSession(undefined)) === true;
+  }
+  const targetSessionId = await resolveCoordinatorTargetSessionId(assignment, currentRoot);
+  return Boolean(targetSessionId) && (await gates.isByokSession(targetSessionId)) === true;
+}
+
+/**
+ * Shared outbound dispatch BYOK check used by both the service pre-flight
+ * (`withAssignmentByokContext` -> `assertDispatchWritable` / `readReviewTarget`) and the
+ * repository backstop (`guarded-tasks.ts` `open` / `openInSpace` / `reassign`):
+ * both the dispatching coordinator Session (`assignerSessionId` / `callerSessionId`, never
+ * `currentRoot`) AND the target task endpoint must resolve to unmanaged BYOK models.
+ */
+export async function isByokOutboundPair(
+  gates: Pick<AssignmentWriteReviews, 'isByokSession'> | undefined,
+  assignerSessionId: string | undefined,
+  isTargetByok: () => Promise<boolean> | boolean,
+): Promise<boolean> {
+  if (!gates?.isByokSession || !assignerSessionId) return false;
+  if ((await gates.isByokSession(assignerSessionId)) !== true) return false;
+  return (await isTargetByok()) === true;
 }

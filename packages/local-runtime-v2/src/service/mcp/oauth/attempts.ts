@@ -26,6 +26,8 @@ export interface AuthorizationAttempt {
   readonly pending: Extract<McpAuthStartResult, { status: 'pending' }>;
   readonly lease: CallbackLease;
   readonly timer: NodeJS.Timeout;
+  /** Aborts in-flight token exchange requests when the attempt is cancelled or expires. */
+  readonly controller?: AbortController;
   /** Settles when the attempt commits, fails, is cancelled or times out. */
   readonly settled: Deferred<{ errorCode?: McpOAuthErrorCode }>;
   /** Set once the callback (loopback or manual) has been accepted; state is single-use. */
@@ -83,6 +85,7 @@ export class AttemptRegistry {
     if (this.byKey.get(attempt.credentialKey) === attempt) this.byKey.delete(attempt.credentialKey);
     if (this.byState.get(attempt.state) === attempt) this.byState.delete(attempt.state);
     clearTimeout(attempt.timer);
+    attempt.controller?.abort();
     attempt.lease.release();
     return true;
   }

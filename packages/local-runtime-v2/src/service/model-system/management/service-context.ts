@@ -1,4 +1,4 @@
-import { resolveProviderCredential } from '@mavis/config';
+import { deliveredDefaultModelId, resolveProviderCredential } from '@mavis/config';
 
 import {
   CUSTOM_PROVIDER_ID_PREFIX,
@@ -43,6 +43,7 @@ import {
 import {
   isMiniMaxM3ModelId,
   normalizeModelThinkingEffortOptions,
+  resolveDefaultThinkingEffort,
   type MiniMaxM3ThinkingMode,
 } from '../resolution/model-ref.js';
 import { byokEffectiveOutputLimit } from '../resolution/model-resolver-byok.js';
@@ -60,12 +61,20 @@ export interface ResolvedUserProviderCandidate {
   expectedRevision?: string;
 }
 
+interface ConnectionTestFallbackModel {
+  readonly target: ModelConnectionTestTarget;
+  readonly defaultEffort?: string;
+  readonly effortOptions?: readonly string[];
+  readonly minimaxM3ThinkingModes?: readonly MiniMaxM3ThinkingMode[];
+}
+
 export interface ResolvedConnectionTestTarget {
   cacheKey: string;
   fingerprint: string;
   target: ModelConnectionTestTarget;
   effortOptions?: string[];
   minimaxM3ThinkingModes?: MiniMaxM3ThinkingMode[];
+  anyPassModels?: readonly ConnectionTestFallbackModel[];
 }
 
 interface ResolveTestTargetOptions {
@@ -227,6 +236,93 @@ function connectionTestFailureMessage(result: ModelConnectionTestResult): string
   return result.errorMessage || result.errorCode || 'Connection test failed';
 }
 
+function isEndpointWideConnectionFailure(result: ModelConnectionTestResult): boolean {
+  if (result.errorCode === 'timeout' || result.errorCode === 'network') return true;
+  // HTTP 401 rejects the credential before model routing; HTTP 403 may be model-scoped ACL.
+  return result.errorCode === 'unauthorized' && Boolean(result.errorMessage?.includes('HTTP 401'));
+}
+
+function casesForFallbackModel(
+  model: ConnectionTestFallbackModel,
+  dedupKey: string,
+  sessionId: string,
+): ConnectionTestCase[] {
+  const target: ModelConnectionTestTarget = { ...model.target, sessionId };
+  const modelKey = `${dedupKey}@model=${encodeURIComponent(target.modelId)}`;
+  if (model.minimaxM3ThinkingModes?.length) {
+    return model.minimaxM3ThinkingModes.map((mode) => ({
+      dedupKey: `${modelKey}@minimax-m3-thinking=${mode}`,
+      label: `MiniMax M3 Thinking ${JSON.stringify(mode)}`,
+      target: { ...target, minimaxM3ThinkingMode: mode },
+    }));
+  }
+  if (model.effortOptions?.length) {
+    const primary = resolveDefaultThinkingEffort(model.effortOptions, model.defaultEffort);
+    const ordered = primary
+      ? [primary, ...model.effortOptions.filter((effort) => effort !== primary)]
+      : [...model.effortOptions];
+    return ordered.map((effort) => ({
+      dedupKey: `${modelKey}@effort=${encodeURIComponent(effort)}`,
+      label: `Think Effort ${JSON.stringify(effort)}`,
+      target: { ...target, effort },
+    }));
+  }
+  return [{ dedupKey: modelKey, label: '', target }];
+}
+
+async function runAnyPassConnectionTestCases(
+  tester: LocalModelProviderServiceDeps['tester'],
+  models: readonly ConnectionTestFallbackModel[],
+  dedupKey: string,
+  sessionId: string,
+): Promise<ModelConnectionTestResult> {
+  const perModelCases = models.map((model) => casesForFallbackModel(model, dedupKey, sessionId));
+  const orderedCases = [
+    ...perModelCases.flatMap((cases) => (cases[0] ? [cases[0]] : [])),
+    ...perModelCases.flatMap((cases) => cases.slice(1)),
+  ];
+  let firstFailure: { label: string; result: ModelConnectionTestResult } | undefined;
+  for (const testCase of orderedCases) {
+    const result = await tester.test(testCase.dedupKey, testCase.target);
+    if (result.ok) return { ok: true };
+    if (isEndpointWideConnectionFailure(result)) return result;
+    firstFailure ??= { label: testCase.label, result };
+  }
+  if (!firstFailure) return { ok: true };
+  if (!firstFailure.label) {
+    return firstFailure.result;
+  }
+  return {
+    ok: false,
+    ...(firstFailure.result.errorCode ? { errorCode: firstFailure.result.errorCode } : {}),
+    errorMessage:
+      `${firstFailure.label}: ${connectionTestFailureMessage(firstFailure.result)}`.slice(0, 500),
+  };
+}
+
+function orderedMinimaxModelIds(
+  config: LocalRuntimeConfig,
+  models: Record<string, LocalModelConfig>,
+  requestedModelId: string | undefined,
+): string[] {
+  if (requestedModelId !== undefined) {
+    if (Object.hasOwn(models, requestedModelId)) return [requestedModelId];
+    throw new LocalModelProviderError(404, 'Model not found', 'MODEL_NOT_FOUND');
+  }
+  const allIds = Object.keys(models);
+  if (allIds.length === 0) {
+    throw new LocalModelProviderError(404, 'Model not found', 'MODEL_NOT_FOUND');
+  }
+  const minimaxProvider = config.provider?.minimax;
+  const primary = deliveredDefaultModelId({ ...minimaxProvider, models });
+  const declaredOrder = Array.isArray(minimaxProvider?.model_order)
+    ? minimaxProvider.model_order.filter(
+        (id): id is string => typeof id === 'string' && Object.hasOwn(models, id),
+      )
+    : [];
+  return Array.from(new Set([...(primary ? [primary] : []), ...declaredOrder, ...allIds]));
+}
+
 function requireCustomProviderCredentials(
   provider: LocalCustomProviderConfig | undefined,
   apiKeyOverride: string | undefined,
@@ -264,15 +360,6 @@ function requireCustomProviderModelId(
     throw new LocalModelProviderError(404, 'Model not found', 'MODEL_NOT_FOUND');
   }
   throw new LocalModelProviderError(400, 'Provider has no configured models', 'NO_MODELS');
-}
-
-function requireMinimaxModelId(
-  models: Record<string, LocalModelConfig>,
-  requestedModelId: string | undefined,
-): string {
-  const modelId = requestedModelId ?? Object.keys(models)[0];
-  if (modelId && (!requestedModelId || Object.hasOwn(models, requestedModelId))) return modelId;
-  throw new LocalModelProviderError(404, 'Model not found', 'MODEL_NOT_FOUND');
 }
 
 function minimaxThinkingModes(modelId: string): MiniMaxM3ThinkingMode[] | undefined {
@@ -401,9 +488,18 @@ export class ModelProviderServiceContext {
     // One check is one conversation: every Think Effort case carries the same
     // id, as a turn does when its effort changes. Added after the fingerprint,
     // so the cached status still follows the configuration only.
+    const sessionId = crypto.randomUUID();
+    if (resolved.anyPassModels?.length) {
+      return runAnyPassConnectionTestCases(
+        this.deps.tester,
+        resolved.anyPassModels,
+        dedupKey,
+        sessionId,
+      );
+    }
     const check: ResolvedConnectionTestTarget = {
       ...resolved,
-      target: { ...resolved.target, sessionId: crypto.randomUUID() },
+      target: { ...resolved.target, sessionId },
     };
     if (check.minimaxM3ThinkingModes?.length) {
       return runConnectionTestCases(this.deps.tester, minimaxThinkingTestCases(check, dedupKey));
@@ -483,24 +579,51 @@ export class ModelProviderServiceContext {
       throw new LocalModelProviderError(400, 'MiniMax API key is not configured', 'NO_API_KEY');
     }
     const models = minimaxApiModels(config);
-    const chosenModelId = requireMinimaxModelId(models, modelId);
-    const model = options.modelOverride ?? models[chosenModelId];
-    const effortOptions = normalizeModelThinkingEffortOptions(model?.thinking?.effortOptions);
-    const minimaxM3ThinkingModes = minimaxThinkingModes(chosenModelId);
-    const outputLimit = byokEffectiveOutputLimit(model);
-    const target: ModelConnectionTestTarget = {
-      api: 'anthropic-messages',
-      baseUrl: normalizeProviderBaseUrl('anthropic-messages', minimaxApiBaseUrl(config)),
-      apiKey,
-      modelId: chosenModelId,
-      outputLimit,
-    };
+    const candidateIds = orderedMinimaxModelIds(config, models, modelId);
+    const baseUrl = normalizeProviderBaseUrl('anthropic-messages', minimaxApiBaseUrl(config));
+    const anyPassModels: ConnectionTestFallbackModel[] = candidateIds.map((candidateId) => {
+      const candidateModel =
+        (modelId !== undefined ? options.modelOverride : undefined) ?? models[candidateId];
+      const effortOptions = normalizeModelThinkingEffortOptions(
+        candidateModel?.thinking?.effortOptions,
+      );
+      const minimaxM3ThinkingModes = effortOptions ? undefined : minimaxThinkingModes(candidateId);
+      const defaultEffort = candidateModel?.thinking?.defaultEffort;
+      return {
+        target: {
+          api: 'anthropic-messages',
+          baseUrl,
+          apiKey,
+          modelId: candidateId,
+          outputLimit: byokEffectiveOutputLimit(candidateModel),
+        },
+        ...(defaultEffort ? { defaultEffort } : {}),
+        ...(effortOptions ? { effortOptions } : {}),
+        ...(minimaxM3ThinkingModes ? { minimaxM3ThinkingModes } : {}),
+      };
+    });
+    const primaryId = candidateIds[0]!;
+    const primaryModel = options.modelOverride ?? models[primaryId];
+    const primaryCandidate = anyPassModels[0]!;
+    const fingerprint =
+      modelId === undefined
+        ? modelConfigFingerprint(
+            anyPassModels.map((candidate) =>
+              modelConnectionTestFingerprint(candidate.target, models[candidate.target.modelId]),
+            ),
+          )
+        : modelConnectionTestFingerprint(primaryCandidate.target, primaryModel);
     return {
       cacheKey: providerTestCacheKey(MINIMAX_API_PROVIDER_ID, modelId),
-      fingerprint: modelConnectionTestFingerprint(target, model),
-      target,
-      ...(minimaxM3ThinkingModes ? { minimaxM3ThinkingModes } : {}),
-      ...(effortOptions ? { effortOptions } : {}),
+      fingerprint,
+      target: primaryCandidate.target,
+      ...(primaryCandidate.minimaxM3ThinkingModes
+        ? { minimaxM3ThinkingModes: [...primaryCandidate.minimaxM3ThinkingModes] }
+        : {}),
+      ...(primaryCandidate.effortOptions
+        ? { effortOptions: [...primaryCandidate.effortOptions] }
+        : {}),
+      ...(modelId === undefined ? { anyPassModels } : {}),
     };
   }
 

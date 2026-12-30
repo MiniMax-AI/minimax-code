@@ -10,6 +10,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { streamSimple } from '@earendil-works/pi-ai';
 import { hasThinkingPrefixBinding } from '@mavis/agent-core/pi-turn-runner';
 
+import { parseByokErrorAttribution } from '@mavis/shared/byok-error-attribution';
+import { ModelAccountOnHoldError } from '@mavis/shared/account-hold-error';
+
+import { MINIMAX_API_DEFAULT_BASE_URL, MINIMAX_API_FORMAT } from '../catalog/minimax-api.js';
 import { LocalModelResolver } from './local-model-resolver.js';
 import { lookupLocalModelLimits } from '../../../infra/config/model-catalog.js';
 import { OPENPLATFORM_THINKING_VARIANTS_CAPABILITY } from './openplatform-thinking.js';
@@ -17,9 +21,16 @@ import { capabilitiesFromModelConfig, modelRefForModel } from './model-ref.js';
 import type {
   LocalByokProviderConfig,
   LocalCustomProviderConfig,
+  LocalCustomProvidersConfig,
   LocalModelConfig,
   LocalModelsConfig,
+  LocalRuntimeConfig,
+  ModelAccessBindingFacts,
 } from '../contracts.js';
+import { failoverPlan } from '../failover/pool-config.js';
+import { poolCatalog } from '../failover/pool-catalog.js';
+import { ModelAccessRequestError } from '../../model-access-extension/index.js';
+import { isModelAccessProvider, readModelAccessMetadata } from '../model-access/projection.js';
 import type { LocalRuntimeAuthContext } from '../../../infra/config/auth-context.js';
 import { apiKeyId } from '../byok-keys/key-list.js';
 import { ByokKeyPool } from '../byok-keys/key-pool.js';
@@ -38,6 +49,43 @@ const AGENT_CONFIG: IAgentConfig = {
 };
 
 describe('LocalModelResolver', () => {
+  const messagesPath = new URL(MINIMAX_API_DEFAULT_BASE_URL).pathname;
+  it.each([
+    ['custom_provider:work', `https://api.minimax.cn${messagesPath}/v1/messages`, true],
+    ['minimax_api', `https://api.minimaxi.com${messagesPath}`, true],
+    ['minimax_api', `https://relay.example${messagesPath}`, false],
+  ] as const)(
+    'attributes the resolved API key endpoint for %s (%s)',
+    async (provider, baseURL, official) => {
+      const options = { baseURL, apiKey: 'test-key' };
+      const resolver = new LocalModelResolver({
+        byokConfigGetter: () => ({
+          minimax_api: options,
+          custom_provider: {
+            work: { api: MINIMAX_API_FORMAT, options, models: { 'MiniMax-M4': {} } },
+          },
+        }),
+        streamFn: () => {
+          throw new Error('402 insufficient balance (1008)');
+        },
+      });
+      const resolved = await resolver.resolveModel({
+        sessionId: 'byok',
+        turnId: 'balance',
+        agentConfig: { ...AGENT_CONFIG, model: { provider, model_id: 'MiniMax-M4' } },
+      });
+      const stream = resolved.streamFn;
+      if (!stream) throw new Error('Expected a BYOK stream');
+      const error = await Promise.resolve()
+        .then(() => stream(resolved.model, { messages: [] }, {}))
+        .catch((cause: unknown) => cause);
+      if (!(error instanceof Error)) throw new Error('Expected a BYOK failure');
+      const attribution = parseByokErrorAttribution(error.message);
+      expect(attribution?.errorProviderId).toBe(provider);
+      expect(Boolean(attribution?.viaMiniMaxApi)).toBe(official);
+    },
+  );
+
   it('uses the frozen M3 1M context in the resolved executor model', async () => {
     const resolver = new LocalModelResolver({
       providerConfig: {
@@ -250,7 +298,10 @@ describe('LocalModelResolver', () => {
       const resolved = await resolver.resolveModel({
         sessionId: 'session-memory',
         turnId: 'turn-memory',
-        agentConfig: { ...AGENT_CONFIG, model: { provider: 'minimax', model_id: 'MiniMax-M3-Pro' } },
+        agentConfig: {
+          ...AGENT_CONFIG,
+          model: { provider: 'minimax', model_id: 'MiniMax-M3-Pro' },
+        },
       });
       expect(resolved.model.contextWindow).toBe(context);
       expect(resolved.maxTokens).toBe(128_000);
@@ -774,7 +825,7 @@ describe('LocalModelResolver BYOK routing and fallback', () => {
     });
 
     expect(resolved.headers).toMatchObject({
-      'HTTP-Referer': 'https://agent.minimax.io/',
+      'HTTP-Referer': 'https://code.minimax.io/',
       'X-OpenRouter-Title': 'MiniMax Code',
       'X-OpenRouter-Categories': 'cli-agent',
       'X-Mavis-Session-Id': 'session-openrouter',
@@ -870,6 +921,10 @@ describe('LocalModelResolver BYOK references fail closed', () => {
     ['a deleted provider', {}],
     ['a disabled provider', { work: { ...workConnection, enabled: false, models: { model: {} } } }],
     ['a removed model', { work: { ...workConnection, enabled: true, models: {} } }],
+    [
+      'a disabled model',
+      { work: { ...workConnection, enabled: true, models: { model: { enabled: false } } } },
+    ],
   ])(
     'rejects a custom-provider reference to %s without logging a fallback',
     async (_label, custom) => {
@@ -913,6 +968,174 @@ describe('LocalModelResolver BYOK references fail closed', () => {
         },
       }),
     ).rejects.toThrow('BYOK model configuration "custom_provider:missing/missing"');
+  });
+});
+
+describe('LocalModelResolver extension routes fail closed', () => {
+  const begin = vi.fn();
+  const binding = (providerKey: string): ModelAccessBindingFacts => ({
+    kind: 'direct-owned',
+    identityRevision: 1,
+    installationId: 'i',
+    providerId: 'cursor',
+    identityHash: `hash-${providerKey}`,
+  });
+
+  function account(
+    access: Record<string, unknown> = {},
+    models: Record<string, LocalModelConfig> = { m: {} },
+  ): LocalCustomProviderConfig {
+    return {
+      kind: 'model-access',
+      name: 'Cursor',
+      options: {
+        modelAccess: {
+          installationId: 'i',
+          providerId: 'cursor',
+          bindingKind: 'direct-owned',
+          catalogIdentityRevision: 1,
+          ...access,
+        },
+      },
+      models,
+    };
+  }
+
+  /** The pool projection and plan `initializeModelSystem` wires into the resolver. */
+  function extensionResolver(customProvider: LocalCustomProvidersConfig) {
+    const config = {
+      provider: {},
+      custom_provider: customProvider,
+    } as unknown as LocalRuntimeConfig;
+    const deps = { config: () => config, binding, installationActive: () => true };
+    return new LocalModelResolver({
+      providerConfig: {},
+      // An extension route must never read the legacy BYOK config.
+      byokConfigGetter: () => {
+        throw new Error('legacy config must not run');
+      },
+      modelAccess: {
+        requests: {
+          owns: (providerKey: string) => Object.hasOwn(customProvider, providerKey),
+          begin,
+        },
+        dependenciesReady: () => true,
+        catalogModel: (providerKey: string, modelId: string) =>
+          poolCatalog(deps, providerKey)[modelId],
+        catalog: (providerKey: string) => poolCatalog(deps, providerKey),
+        providerEnabled: (key: string) => {
+          const tree = config.custom_provider;
+          const entry = tree?.[key];
+          if (!isModelAccessProvider(entry)) return true;
+          const rootKey = readModelAccessMetadata(entry)?.groupEntryKey;
+          return entry?.enabled !== false && (rootKey ? tree?.[rootKey]?.enabled !== false : true);
+        },
+        failover: {
+          plan: (providerKey: string) =>
+            failoverPlan(
+              deps,
+              readModelAccessMetadata(customProvider[providerKey])?.groupEntryKey ?? providerKey,
+            ),
+        },
+      } as never,
+    });
+  }
+
+  function resolveExtension(resolver: LocalModelResolver, modelId = 'm') {
+    return resolver.resolveModel({
+      sessionId: 'session-ext-closed',
+      turnId: 'turn-ext-closed',
+      agentConfig: {
+        ...AGENT_CONFIG,
+        model: { provider: 'custom_provider:ext', model_id: modelId },
+      },
+    });
+  }
+
+  const unavailable =
+    'LocalModelResolver: BYOK model configuration "custom_provider:ext/m" is unavailable or disabled.';
+
+  it.each([
+    ['a switched-off provider card', { ext: { ...account(), enabled: false } }],
+    ['a switched-off model', { ext: account({}, { m: { enabled: false } }) }],
+    ['a model the user deleted', { ext: account({}, {}) }],
+  ])(
+    'refuses a single-account extension reference to %s without opening a call',
+    async (_label, custom) => {
+      await expect(
+        resolveExtension(extensionResolver(custom as LocalCustomProvidersConfig)),
+      ).rejects.toThrow(unavailable);
+      expect(begin).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still resolves a single-account extension reference that stays enabled', async () => {
+    const resolved = await resolveExtension(extensionResolver({ ext: account() }));
+
+    expect(resolved.model.id).toBe('m');
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  const pool = (input: {
+    readonly rootModels: Record<string, LocalModelConfig>;
+    readonly mateModels: Record<string, LocalModelConfig>;
+    readonly rootEnabled?: boolean;
+    readonly modelEnabled?: Record<string, boolean>;
+  }): LocalCustomProvidersConfig => ({
+    ext: {
+      ...account(
+        {
+          groupEntryKey: 'ext',
+          failover: { enabled: true, backups: ['mate'], members: ['ext', 'mate'] },
+          ...(input.modelEnabled ? { modelEnabled: input.modelEnabled } : {}),
+        },
+        input.rootModels,
+      ),
+      ...(input.rootEnabled === false ? { enabled: false } : {}),
+    },
+    mate: account({ groupEntryKey: 'ext' }, input.mateModels),
+  });
+
+  it.each([
+    [
+      'a group-level switched-off model',
+      pool({
+        rootModels: { m: {} },
+        mateModels: { m: {} },
+        modelEnabled: { m: false },
+      }),
+    ],
+    [
+      'a switched-off group card',
+      pool({ rootModels: { m: {} }, mateModels: { m: {} }, rootEnabled: false }),
+    ],
+  ])('refuses a grouped pool reference to %s without opening a call', async (_label, custom) => {
+    await expect(resolveExtension(extensionResolver(custom))).rejects.toThrow(unavailable);
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('keeps a grouped pool usable while any member still serves the model', async () => {
+    const resolved = await resolveExtension(
+      extensionResolver(
+        pool({
+          rootModels: {},
+          mateModels: { m: { limit: { context: 1_000, output: 100 } } },
+        }),
+      ),
+    );
+
+    expect(resolved.model.id).toBe('m');
+    expect(resolved.model.contextWindow).toBe(1_000);
+  });
+
+  it('refuses a legacy pool whose primary model is switched off', async () => {
+    const custom: LocalCustomProvidersConfig = {
+      ext: account({ failover: { enabled: true, backups: ['mate'] } }, { m: { enabled: false } }),
+      mate: account({}, { m: {} }),
+    };
+
+    await expect(resolveExtension(extensionResolver(custom))).rejects.toThrow(unavailable);
+    expect(begin).not.toHaveBeenCalled();
   });
 });
 
@@ -1601,6 +1824,14 @@ describe('LocalModelResolver instruction roles', () => {
     'https://example-workspace.ap-northeast-1.maas.aliyuncs.com/compatible-mode/v1',
     'https://example-workspace.eu-central-1.maas.aliyuncs.com/compatible-mode/v1',
     'https://example-workspace.us-east-1.maas.aliyuncs.com/compatible-mode/v1',
+    'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1',
+    'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1',
+    'https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1',
+    'https://trial.cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1',
+    'https://coding.maas.qianwenaiapi.com/v1',
+    'https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+    'https://example-workspace.ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1',
+    'https://maas.qwencloudapi.com/compatible-mode/v1',
     'https://api.kimi.com/coding/v1',
     'https://api.kimi.ai/coding/v1',
   ])('keeps the system role for a thinking model at %s', async (baseURL) => {
@@ -1625,6 +1856,12 @@ describe('LocalModelResolver instruction roles', () => {
     ['https://gateway.example/token-plan.cn-beijing.maas.aliyuncs.com/v1', 'developer'],
     ['https://example-workspace.unknown-region.maas.aliyuncs.com/v1', 'developer'],
     ['https://example-workspace.cn-beijing.aliyuncs.com/v1', 'developer'],
+    ['https://token-plan.maas.qianwenaiapi.com.example/v1', 'developer'],
+    ['https://gateway.example/token-plan.maas.qianwenaiapi.com/v1', 'developer'],
+    ['https://token-plan.maas.qwencloudapi.com.example/v1', 'developer'],
+    ['https://gateway.example/token-plan.maas.qwencloudapi.com/v1', 'developer'],
+    ['https://fake-maas.qianwenaiapi.com/v1', 'developer'],
+    ['https://fake-maas.qwencloudapi.com/v1', 'developer'],
     ['https://api.kimi.com.example/v1', 'developer'],
     ['https://gateway.example/api.kimi.com/coding/v1', 'developer'],
   ])('preserves the system prompt role for %s', async (baseURL, role) => {
@@ -1644,6 +1881,8 @@ describe('LocalModelResolver instruction roles', () => {
     'https://coding.dashscope.aliyuncs.com/v1',
     'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
     'https://example-workspace.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1',
+    'https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1',
+    'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1',
   ])('honors an explicit developer-role override on %s', async (baseURL) => {
     expect(await systemPromptRoleFor({ supportsDeveloperRole: true }, baseURL)).toBe('developer');
   });
@@ -1835,26 +2074,26 @@ describe('LocalModelResolver request image ceiling (#425)', () => {
     ).toBe(12);
   });
 
-  it('allows 100 images when nothing valid is declared, and 20 for MiniMax M3 models', async () => {
-    expect(await resolveWith({ capabilities: { support_image: true } })).toBe(100);
+  it('allows 24 images uniformly across models when nothing valid is declared, with no model-id special cases', async () => {
+    expect(await resolveWith({ capabilities: { support_image: true } })).toBe(24);
     expect(
       await resolveWith({ capabilities: { support_image: true, max_images_per_request: 0 } }),
-    ).toBe(100);
+    ).toBe(24);
     expect(
       await resolveWith({ capabilities: { support_image: true } }, undefined, {
         modelId: 'MiniMax-M3',
       }),
-    ).toBe(20);
+    ).toBe(24);
     expect(
       await resolveWith({ capabilities: { support_image: true } }, undefined, {
         modelId: 'MiniMax-M3.1-Flash',
       }),
-    ).toBe(20);
+    ).toBe(24);
     expect(
       await resolveWith({ capabilities: { support_image: true } }, undefined, {
-        modelId: 'MiniMax-M30',
+        modelId: 'MiniMax-M4',
       }),
-    ).toBe(100);
+    ).toBe(24);
   });
 
   it('budgets the request body of known first-party hosts unless the model declares one', async () => {
@@ -1894,7 +2133,7 @@ describe('LocalModelResolver request image ceiling (#425)', () => {
         { capabilities: { support_image: true } },
         'https://gateway.example/api.mistral.ai/v1',
       ),
-    ).toBe(100);
+    ).toBe(24);
   });
 });
 
@@ -2000,5 +2239,486 @@ describe('LocalModelResolver call route', () => {
       expect(resolved).not.toHaveProperty('turnPhaseHeader');
       expect(Object.keys(resolved.headers ?? {})).not.toContain('X-Mavis-Turn-Phase');
     }
+  });
+});
+
+describe('LocalModelResolver account hold', () => {
+  const managedConfig: LocalModelsConfig = {
+    minimax: {
+      options: {
+        authMode: 'managed-login',
+        apiKey: 'sk-xxx',
+        baseURL: 'https://agent.minimax.io/mavis/api/v1/llm/v1',
+      },
+      models: { 'MiniMax-M78': { limit: { context: 400_000, output: 64_000 } } },
+    },
+  };
+  const END_AT = 1_700_000_600_000;
+
+  it('refuses a platform model before any request when the account is on hold', async () => {
+    const accountHold = vi.fn(async () => ({ endAt: END_AT }));
+    const resolver = new LocalModelResolver({
+      authContextGetter: () => ({ accessToken: 'managed-token', realUserID: 'user-managed' }),
+      providerConfig: managedConfig,
+      accountHold,
+    });
+
+    await expect(
+      resolver.resolveModel({
+        sessionId: 'session-hold',
+        turnId: 'turn-hold',
+        agentConfig: {
+          ...AGENT_CONFIG,
+          model: { provider: 'minimax', model_id: 'MiniMax-M78' },
+        },
+      }),
+    ).rejects.toBeInstanceOf(ModelAccountOnHoldError);
+    expect(accountHold).toHaveBeenCalledOnce();
+  });
+
+  it('resolves the same platform model unchanged without a hold marker', async () => {
+    const accountHold = vi.fn(async () => undefined);
+    const resolver = new LocalModelResolver({
+      authContextGetter: () => ({ accessToken: 'managed-token', realUserID: 'user-managed' }),
+      providerConfig: managedConfig,
+      accountHold,
+    });
+
+    const resolved = await resolver.resolveModel({
+      sessionId: 'session-normal',
+      turnId: 'turn-normal',
+      agentConfig: { ...AGENT_CONFIG, model: { provider: 'minimax', model_id: 'MiniMax-M78' } },
+    });
+
+    expect(resolved.managedProvider).toBe(true);
+    expect(resolved.model.contextWindow).toBe(400_000);
+  });
+
+  it('never consults the hold for a BYOK model', async () => {
+    const accountHold = vi.fn(async () => ({ endAt: END_AT }));
+    const resolver = new LocalModelResolver({
+      providerConfig: managedConfig,
+      byokConfigGetter: () => ({
+        minimax_api: { apiKey: 'test-key', baseURL: 'https://example.invalid' },
+      }),
+      accountHold,
+    });
+
+    const resolved = await resolver.resolveModel({
+      sessionId: 'session-byok',
+      turnId: 'turn-byok',
+      agentConfig: {
+        ...AGENT_CONFIG,
+        model: { provider: 'minimax_api', model_id: 'MiniMax-M3' },
+      },
+    });
+
+    expect(resolved.managedProvider).toBe(false);
+    expect(accountHold).not.toHaveBeenCalled();
+  });
+});
+
+describe('LocalModelResolver managed request gzip route isolation and byte admission', () => {
+  const managedProviderConfig: LocalModelsConfig = {
+    minimax: {
+      api: 'anthropic-messages',
+      options: {
+        baseURL: 'https://agent.minimax.io/mavis/api/v1/llm',
+      },
+      models: {
+        'MiniMax-M3': {
+          limit: { context: 400_000, output: 128_000 },
+          capabilities: { max_request_body_bytes: 64 * 1024 },
+        },
+      },
+    },
+    'configured-third-party': {
+      api: 'openai-completions',
+      options: {
+        apiKey: 'sk-configured',
+        baseURL: 'https://third-party.example.test/v1',
+      },
+      models: {
+        'third-party-m1': {
+          limit: { context: 128_000, output: 16_384 },
+        },
+      },
+    },
+  };
+
+  const largeBody = JSON.stringify({
+    model: 'MiniMax-M3',
+    messages: [{ role: 'user', content: 'compressible managed context '.repeat(2_000) }],
+  });
+
+  it('compresses >32 KiB bodies across turns only on managedProvider=true routes and never on BYOK/non-managed routes', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response('{"ok":true}', { status: 200 }));
+    const resolver = new LocalModelResolver({
+      providerConfig: managedProviderConfig,
+      authContextGetter: () => ({ accessToken: 'managed-token', loginEpoch: 'epoch-1' }),
+      byokConfigGetter: () => ({
+        minimax_api: { apiKey: 'sk-byok', baseURL: 'https://api.minimaxi.com/v1' },
+        custom_provider: {
+          custom1: {
+            api: 'openai-completions',
+            enabled: true,
+            options: { apiKey: 'sk-custom', baseURL: 'https://custom.example.test/v1' },
+            models: { 'm-custom': { limit: { context: 128_000, output: 8_192 } } },
+          },
+        },
+      }),
+      fetchImpl,
+    });
+
+    // Managed Turn 1: compresses >32 KiB bodies immediately from the first request
+    const managedTurn1 = await resolver.resolveModel({
+      sessionId: 's1',
+      turnId: 't1',
+      agentConfig: { ...AGENT_CONFIG, model: { provider: 'minimax', model_id: 'MiniMax-M3' } },
+    });
+    expect(managedTurn1.managedProvider).toBe(true);
+    await managedTurn1.fetch?.('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', {
+      method: 'POST',
+      body: largeBody,
+    });
+    expect(new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get('content-encoding')).toBe('gzip');
+
+    // Managed Turn 2 (separate resolveModel call): continues compressing and shares resolver-scoped 415 rejection state
+    const managedTurn2 = await resolver.resolveModel({
+      sessionId: 's1',
+      turnId: 't2',
+      agentConfig: { ...AGENT_CONFIG, model: { provider: 'minimax', model_id: 'MiniMax-M3' } },
+    });
+    await managedTurn2.fetch?.('https://agent.minimax.io/mavis/api/v1/llm/v1/messages', {
+      method: 'POST',
+      body: largeBody,
+    });
+    expect(new Headers(fetchImpl.mock.calls[1]?.[1]?.headers).get('content-encoding')).toBe('gzip');
+
+    // Non-managed routes (minimax_api BYOK, custom_provider, configured_provider): never wrap with gzip
+    for (const modelRef of [
+      { provider: 'minimax_api', model_id: 'MiniMax-M3' },
+      { provider: 'custom_provider:custom1', model_id: 'm-custom' },
+      { provider: 'configured-third-party', model_id: 'third-party-m1' },
+    ]) {
+      const nonManaged = await resolver.resolveModel({
+        sessionId: 's-byok',
+        turnId: 't-byok',
+        agentConfig: { ...AGENT_CONFIG, model: modelRef },
+      });
+      expect(nonManaged.managedProvider).toBe(false);
+      expect(nonManaged.fetch).toBe(fetchImpl);
+    }
+  });
+
+  it('enforces maxRequestBodyBytes against uncompressed UTF-8 bytes before gzip runs', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
+      throw new Error('oversized uncompressed request must not reach network fetch');
+    });
+    const resolver = new LocalModelResolver({
+      providerConfig: managedProviderConfig,
+      authContextGetter: () => ({ accessToken: 'managed-token', loginEpoch: 'epoch-1' }),
+      fetchImpl,
+    });
+
+    const resolved = await resolver.resolveModel({
+      sessionId: 's-cap',
+      turnId: 't-cap',
+      agentConfig: {
+        ...AGENT_CONFIG,
+        model: {
+          provider: 'minimax',
+          model_id: 'MiniMax-M3',
+          capabilities: { max_request_body_bytes: 40 * 1024 },
+        },
+      },
+    });
+    expect(resolved.maxRequestBodyBytes).toBe(40 * 1024);
+
+    // Highly compressible ~80 KiB plaintext (would gzip to <1 KiB, well under 40 KiB),
+    // yet must still be rejected by the 40 KiB uncompressed maxRequestBodyBytes gate!
+    expect(resolved.streamFn).toBeDefined();
+    if (!resolved.streamFn) return;
+    const stream = resolved.streamFn(
+      resolved.model,
+      {
+        messages: [
+          {
+            role: 'user',
+            timestamp: 1,
+            content: [{ type: 'text', text: 'A'.repeat(80 * 1024) }],
+          },
+        ],
+      },
+      {
+        apiKey: resolved.apiKey,
+        headers: resolved.headers,
+        fetch: resolved.fetch,
+        maxRetries: 0,
+      },
+    );
+    const final = await (await stream).result();
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(final.stopReason).toBe('error');
+    expect(final.errorMessage).toContain('Request body too large (request_too_large)');
+  });
+
+  it('modelAccessBindingState skips subscriptionAllowed for non-extension providers and isolates storage errors (F-ce7725)', () => {
+    const subscriptionAllowed = vi.fn(() => {
+      throw new Error('storage_failed');
+    });
+    const resolver = new LocalModelResolver({
+      modelAccess: {
+        requests: {
+          owns: (key: string) => key === 'ext-owned',
+        } as never,
+        dependenciesReady: () => true,
+        subscriptionAllowed,
+        failover: {
+          plan: () => ({ grouped: false }),
+          bindingStamp: () => 'stamp-1',
+        } as never,
+      },
+    });
+
+    // Ordinary non-extension provider must not touch subscriptionAllowed / state.json at all.
+    expect(resolver.modelAccessBindingState('minimax')).toEqual({
+      owned: false,
+      grouped: false,
+    });
+    expect(subscriptionAllowed).not.toHaveBeenCalled();
+
+    // Extension-owned provider throwing during state read must be isolated to undefined instead of crashing callers.
+    expect(resolver.modelAccessBindingState('ext-owned')).toBeUndefined();
+    expect(subscriptionAllowed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('LocalModelResolver refusal code', () => {
+  it('stamps a BYOK model refusal with a stable code whatever the model id is', async () => {
+    const resolver = new LocalModelResolver({
+      byokConfigGetter: () => ({
+        custom_provider: {
+          work: { options: { apiKey: 'work-key', baseURL: 'https://work.invalid/v1' }, models: {} },
+        },
+      }),
+    });
+
+    await expect(
+      resolver.resolveModel({
+        sessionId: 'session-refusal-code',
+        turnId: 'turn-refusal-code',
+        agentConfig: {
+          ...AGENT_CONFIG,
+          model: { provider: 'custom_provider:work', model_id: 'model"v2' },
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'BYOK_MODEL_UNAVAILABLE' });
+  });
+
+  it('stamps the same code on a model-access refusal the active projection dropped', async () => {
+    const resolver = new LocalModelResolver({
+      providerConfig: {},
+      modelAccess: {
+        requests: { owns: () => true, begin: vi.fn() },
+        dependenciesReady: () => true,
+        catalog: () => ({}),
+        providerEnabled: () => true,
+      } as never,
+    });
+
+    await expect(
+      resolver.resolveModel({
+        sessionId: 'session-refusal-code-ext',
+        turnId: 'turn-refusal-code-ext',
+        agentConfig: {
+          ...AGENT_CONFIG,
+          model: { provider: 'custom_provider:ext', model_id: 'model"v2' },
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'BYOK_MODEL_UNAVAILABLE' });
+  });
+});
+
+/** One model-access account card of the pool used by the projection and restart suites below. */
+function restartAccount(
+  access: Record<string, unknown>,
+  models: Record<string, LocalModelConfig>,
+): LocalCustomProviderConfig {
+  return {
+    kind: 'model-access',
+    name: 'Cursor',
+    options: {
+      modelAccess: {
+        installationId: 'i',
+        providerId: 'cursor',
+        bindingKind: 'direct-owned',
+        catalogIdentityRevision: 1,
+        ...access,
+      },
+    },
+    models,
+  };
+}
+
+function restartBinding(providerKey: string): ModelAccessBindingFacts {
+  return {
+    kind: 'direct-owned',
+    identityRevision: 1,
+    installationId: 'i',
+    providerId: 'cursor',
+    identityHash: `hash-${providerKey}`,
+  };
+}
+
+function restartPool(input: {
+  readonly rootModels?: Record<string, LocalModelConfig>;
+  readonly mateModels?: Record<string, LocalModelConfig>;
+  readonly modelEnabled?: Record<string, boolean>;
+  readonly removedModels?: readonly string[];
+}): LocalCustomProvidersConfig {
+  return {
+    ext: restartAccount(
+      {
+        groupEntryKey: 'ext',
+        failover: { enabled: true, backups: ['mate'], members: ['ext', 'mate'] },
+        ...(input.modelEnabled ? { modelEnabled: input.modelEnabled } : {}),
+        ...(input.removedModels ? { removedModels: [...input.removedModels] } : {}),
+      },
+      input.rootModels ?? { m: {} },
+    ),
+    mate: restartAccount({ groupEntryKey: 'ext' }, input.mateModels ?? { m: {} }),
+  };
+}
+
+/** The ports `initializeModelSystem` wires: an active projection and a persisted one. */
+function restartResolver(
+  custom: LocalCustomProvidersConfig,
+  isActive: () => boolean,
+  counters?: { projections: number; bindings: number },
+): LocalModelResolver {
+  const config = { provider: {}, custom_provider: custom } as unknown as LocalRuntimeConfig;
+  const binding = (providerKey: string) => {
+    if (counters) counters.bindings += 1;
+    return restartBinding(providerKey);
+  };
+  const active = { config: () => config, binding, installationActive: isActive };
+  const persisted = { config: () => config, binding };
+  return new LocalModelResolver({
+    providerConfig: {},
+    modelAccess: {
+      requests: { owns: (key: string) => Object.hasOwn(custom, key), begin: vi.fn() },
+      dependenciesReady: () => true,
+      catalog: (key: string) => {
+        if (counters) counters.projections += 1;
+        return poolCatalog(active, key);
+      },
+      configuredModel: (key: string, id: string) => {
+        const catalog = poolCatalog(persisted, key);
+        return Object.hasOwn(catalog, id) ? catalog[id] : undefined;
+      },
+      providerEnabled: (key: string) => {
+        const entry = custom[key];
+        if (!isModelAccessProvider(entry)) return true;
+        const rootKey = readModelAccessMetadata(entry)?.groupEntryKey;
+        return entry?.enabled !== false && (rootKey ? custom[rootKey]?.enabled !== false : true);
+      },
+      failover: {
+        plan: (key: string) =>
+          failoverPlan(active, readModelAccessMetadata(custom[key])?.groupEntryKey ?? key),
+      },
+    } as never,
+  });
+}
+
+function resolveRestartModel(resolver: LocalModelResolver) {
+  return resolver.resolveModel({
+    sessionId: 'session-restart',
+    turnId: 'turn-restart',
+    agentConfig: {
+      ...AGENT_CONFIG,
+      model: { provider: 'custom_provider:ext', model_id: 'm' },
+    },
+  });
+}
+
+describe('LocalModelResolver extension pool projection reads', () => {
+  it('reads the pool projection once per resolution and never caches it across resolutions', async () => {
+    const custom = restartPool({});
+    const config = { provider: {}, custom_provider: custom } as unknown as LocalRuntimeConfig;
+    const countingDeps = (counter: { bindings: number }) => ({
+      config: () => config,
+      binding: (providerKey: string) => {
+        counter.bindings += 1;
+        return restartBinding(providerKey);
+      },
+      installationActive: () => true,
+    });
+
+    // What one projection of this pool costs in binding reads, as the comparison baseline.
+    const baseline = { bindings: 0 };
+    poolCatalog(countingDeps(baseline), 'ext');
+
+    const counters = { projections: 0, bindings: 0 };
+    const resolver = restartResolver(custom, () => true, counters);
+    await expect(resolveRestartModel(resolver)).resolves.toMatchObject({ model: { id: 'm' } });
+    expect(counters.projections).toBe(1);
+    expect(counters.bindings).toBe(baseline.bindings);
+
+    // The next resolution reads the projection again: membership follows the bindings.
+    await expect(resolveRestartModel(resolver)).resolves.toMatchObject({ model: { id: 'm' } });
+    expect(counters.projections).toBe(2);
+  });
+
+  it('never asks the per-model port while the catalog port answers', async () => {
+    const custom = restartPool({});
+    const config = { provider: {}, custom_provider: custom } as unknown as LocalRuntimeConfig;
+    const resolver = new LocalModelResolver({
+      providerConfig: {},
+      modelAccess: {
+        requests: { owns: () => true, begin: vi.fn() },
+        dependenciesReady: () => true,
+        catalog: () => poolCatalog({ config: () => config, binding: restartBinding }, 'ext'),
+        catalogModel: () => {
+          throw new Error('catalogModel must not run while the catalog port answers');
+        },
+        providerEnabled: () => true,
+      } as never,
+    });
+
+    await expect(resolveRestartModel(resolver)).resolves.toMatchObject({ model: { id: 'm' } });
+  });
+});
+
+describe('LocalModelResolver grouped pool while the extension host restarts', () => {
+  it('refuses the request as a retryable host outage, then resolves once the host is back', async () => {
+    const custom = restartPool({});
+    let active = false;
+    const resolver = restartResolver(custom, () => active);
+
+    // Every member is dropped while the installation is inactive, yet the cards still offer it.
+    await expect(resolveRestartModel(resolver)).rejects.toBeInstanceOf(ModelAccessRequestError);
+    await expect(resolveRestartModel(resolver)).rejects.toMatchObject({
+      name: 'ModelAccessRequestError',
+      code: 'request_unavailable',
+    });
+
+    active = true;
+    await expect(resolveRestartModel(resolver)).resolves.toMatchObject({ model: { id: 'm' } });
+  });
+
+  it.each([
+    ['the group switched the model off', restartPool({ modelEnabled: { m: false } })],
+    ['the user deleted the model', restartPool({ removedModels: ['m'] })],
+    [
+      'every member switched the model off',
+      restartPool({ rootModels: { m: { enabled: false } }, mateModels: { m: { enabled: false } } }),
+    ],
+  ])('still refuses permanently while the host is inactive and %s', async (_label, custom) => {
+    const resolver = restartResolver(custom, () => false);
+
+    await expect(resolveRestartModel(resolver)).rejects.toThrow(
+      'LocalModelResolver: BYOK model configuration "custom_provider:ext/m" is unavailable or disabled.',
+    );
   });
 });

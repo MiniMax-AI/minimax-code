@@ -9,7 +9,7 @@ import {
   type SegmentRebuildShares,
 } from '@mavis/context-manager';
 
-import { HANDOFF_LEDGER_UNREAD } from '../../../coordinator-text/index.js';
+import { resolveHandoffLedgerUnread } from '../../../coordinator-text/index.js';
 import {
   rejectedAnswerOf,
   rejectedWith,
@@ -211,7 +211,9 @@ export async function resolveSegmentFacts(
  * stay on the written-not-in-header list and the next header lists them.
  */
 const LEDGER_UNREAD: SegmentLedgerHeaderSection = {
-  text: HANDOFF_LEDGER_UNREAD,
+  get text(): string {
+    return resolveHandoffLedgerUnread();
+  },
   entryIds: [],
   truncated: 0,
 };
@@ -373,6 +375,7 @@ export function segmentCommitResult(input: {
     messagesBefore: input.messagesBefore,
     messagesAfter: input.messages.length,
     tokensBefore: input.before.inputTokens,
+    tokensBeforeSource: 'local_estimate',
     tokensAfter: input.after.inputTokens,
     serializedBytesBefore: input.before.serializedBytes,
     serializedBytesAfter: input.after.serializedBytes,

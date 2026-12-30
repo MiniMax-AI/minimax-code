@@ -19,6 +19,19 @@ import {
   type PermissionDecisionSource,
 } from '../approval/permission-metrics.js';
 
+/**
+ * 没走云端判定的原因，只进日志。
+ *
+ * 封控和「没有可用凭据」在日志里要分得开：前者重新登录解决不了，后者会自己恢复。
+ */
+export function classifierSkipReason(input: {
+  readonly policySkip: boolean;
+  readonly accountOnHold: boolean;
+}): 'policy' | 'account_on_hold' | 'unavailable' {
+  if (input.policySkip) return 'policy';
+  return input.accountOnHold ? 'account_on_hold' : 'unavailable';
+}
+
 const REASON_CODES: Record<DecisionReason['type'], PermissionFastAllowKind> = {
   rule: 'persisted_rule',
   safetyCheck: 'safety_check',

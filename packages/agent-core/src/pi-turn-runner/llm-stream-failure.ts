@@ -94,3 +94,32 @@ export function readLLMStreamFailureKind(failure: {
   }
   return undefined;
 }
+
+/**
+ * The configured watchdog timeout (ms) carried by a stream-layer first-event or
+ * idle timeout failure, or `undefined` for non-timeout failures.
+ */
+export function readLLMStreamFailureTimeoutMs(failure: {
+  readonly final?: AssistantMessage;
+  readonly thrown?: unknown;
+}): number | undefined {
+  try {
+    const diagnostics = failure.final?.diagnostics;
+    if (!Array.isArray(diagnostics)) return undefined;
+    for (let index = diagnostics.length - 1; index >= 0; index -= 1) {
+      const diagnostic = diagnostics[index];
+      if (diagnostic?.type !== LLM_STREAM_FAILURE_DIAGNOSTIC_TYPE) continue;
+      const code = diagnostic.error?.code;
+      if (code !== 'llm_first_event_timeout' && code !== 'llm_stream_idle_timeout') {
+        return undefined;
+      }
+      const timeoutMs = (diagnostic.details as { timeoutMs?: unknown } | undefined)?.timeoutMs;
+      return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : undefined;
+    }
+  } catch {
+    // Untrusted diagnostic shapes fall back to no stream-timeout bound.
+  }
+  return undefined;
+}

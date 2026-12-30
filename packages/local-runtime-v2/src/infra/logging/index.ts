@@ -1,12 +1,15 @@
 export {
-  configureImLogger,
   configureLocalRuntimeLogging,
-  flushImLogger,
   flushLocalRuntimeLogging,
   logger,
-  shutdownImLogger,
   shutdownLocalRuntimeLogging,
-  type ConfigureImLoggerOptions,
   type ConfigureLocalRuntimeLoggingOptions,
   type LocalRuntimeLogger,
-} from '@mavis/shared/local-runtime-logging';
+} from './logger.js';
+
+export {
+  configureImLogger,
+  flushImLogger,
+  shutdownImLogger,
+  type ConfigureImLoggerOptions,
+} from './im-logger.js';

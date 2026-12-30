@@ -23,6 +23,9 @@ export interface CapturedPluginAgentSource {
   readonly scopedName: string;
   readonly packageDigest: string;
   readonly origin?: NonNullable<ConversationPluginAgentDefinition['origin']>;
+  readonly displayName?: string;
+  readonly iconUrl?: string;
+  readonly darkIconUrl?: string;
 }
 
 /**
@@ -57,6 +60,9 @@ export async function renderPluginAgentProfile(input: {
 export function pluginAgentSource(
   agent: ConversationPluginAgentDefinition,
 ): CapturedPluginAgentSource {
+  const displayName = agent.displayName?.trim();
+  const iconUrl = agent.pluginIconUrl?.trim();
+  const darkIconUrl = agent.pluginDarkIconUrl?.trim();
   return {
     kind: 'plugin',
     pluginName: agent.pluginName,
@@ -65,6 +71,9 @@ export function pluginAgentSource(
     scopedName: agent.scopedName,
     packageDigest: agent.packageDigest,
     ...(agent.origin ? { origin: agent.origin } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(iconUrl ? { iconUrl } : {}),
+    ...(darkIconUrl ? { darkIconUrl } : {}),
   };
 }
 
@@ -200,6 +209,7 @@ function pluginAgentModelSelection(
 ): NonNullable<AgentExecutionProfile['configSelection']> {
   return {
     ...(agent.model ? { model: agent.model } : {}),
+    ...(agent.modelMode ? { modelMode: agent.modelMode } : {}),
     ...(agent.effort ? { effort: agent.effort } : {}),
     ...(agent.contextWindow === undefined ? {} : { contextWindow: agent.contextWindow }),
     ...(agent.maxOutputTokens === undefined ? {} : { maxOutputTokens: agent.maxOutputTokens }),

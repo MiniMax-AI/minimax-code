@@ -1,9 +1,10 @@
 import { incrementMetric } from '@mavis/shared/local-runtime-logging/metric-registry';
 
 import {
-  HANDOFF_RESET_NO_SUMMARY,
   HANDOFF_RESET_UNREAD,
   handoffResetNote,
+  resolveHandoffResetNoSummary,
+  resolveHandoffResetNoText,
   type ResetUnrepliedMessage,
 } from '../../../../coordinator-text/index.js';
 import type {
@@ -122,8 +123,10 @@ export class SegmentContextReset {
     try {
       await port.writeSeparator(sessionId, { turnId, timestampMs: nowMs });
     } catch (error) {
-      // The history goes back to the bytes it had: no reset without its separator (5.4).
-      await settle(() => port.restoreHistory(sessionId, written.backupFile));
+      // The history goes back to the bytes it had when a pre-reset file existed (5.4).
+      if (written.backupFile) {
+        await settle(() => port.restoreHistory(sessionId, written.backupFile));
+      }
       this.emergencies.resetAbandoned(sessionId);
       return fail({
         result: 'failed',
@@ -199,7 +202,7 @@ export class SegmentContextReset {
       shares: budget.shares,
       counter,
       formatTime,
-      noSummaryNote: HANDOFF_RESET_NO_SUMMARY,
+      noSummaryNote: resolveHandoffResetNoSummary(),
       noteUnreadable: true,
       unreadText: HANDOFF_RESET_UNREAD,
       resetNote: handoffResetNote({
@@ -290,7 +293,10 @@ function resetIdOf(turnId: string): string {
 
 function unrepliedPreview(message: ContextResetUnrepliedMessage): ResetUnrepliedMessage {
   const preview = previewBody(message.text, UNREPLIED_PREVIEW_CHARS).replaceAll(/\s+/gu, ' ');
-  return { messageId: message.messageId, preview: preview || '（没有文字）' };
+  return {
+    messageId: message.messageId,
+    preview: preview || resolveHandoffResetNoText(),
+  };
 }
 
 /**

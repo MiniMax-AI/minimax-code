@@ -1,7 +1,15 @@
 import {
+  ADVISOR_CALL_TIMEOUT_MS,
+  ADVISOR_MAX_DURATION_MS,
   ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
+  ADVISOR_REVIEW_DEFAULT_INTERVAL_MS,
+  ADVISOR_REVIEW_DEFAULT_SCHEDULE,
   ADVISOR_REVIEW_MAX_EVERY_STEPS,
+  isAdvisorCallTimeoutMs,
   isAdvisorReviewEverySteps,
+  isAdvisorReviewIntervalMs,
+  isAdvisorReviewSchedule,
+  type AdvisorReviewSchedule,
 } from '@mavis/shared/advisor-call';
 
 import {
@@ -16,29 +24,46 @@ import type { PresetKey } from './config.js';
 import { isLegacyManagedMinimaxProvider } from './provider-auth-mode.js';
 
 /**
- * The user's own choice for the global advisor switch, which the settings page and
- * `/advisor on|off` write. Absent means the user never chose; `resolveAdvisorEnabled` turns that
- * into the effective value.
+ * The user's own choice for the global advisor switch, how the advisor joins the work, and its
+ * per-call timeout, which the settings page and `/advisor on|off` write. Absent means the user
+ * never chose; `resolveAdvisorEnabled` and `resolveAdvisorJoin` turn that into the effective value.
  */
 export interface AdvisorConfig {
   enabled?: boolean;
   /**
    * How the advisor joins the work. `tool` (the default) offers the main model the `advisor` tool and
-   * it decides when to consult. `proactive` offers no tool: every `reviewEverySteps` assistant steps the
-   * runtime hands the conversation to the advisor itself and puts the advice into the conversation.
+   * it decides when to consult. `proactive` offers no tool: on the chosen `reviewSchedule` (`steps`
+   * or `time`), the runtime hands the conversation to the advisor itself and puts the advice into the
+   * conversation.
    */
   mode?: AdvisorMode;
-  /** Assistant steps between two proactive reviews; read only in `proactive` mode. */
+  /** Proactive schedule dimension (`steps` by default, or `time`); read only in `proactive` mode. */
+  reviewSchedule?: AdvisorReviewSchedule;
+  /** Assistant steps between two proactive reviews when `reviewSchedule` is `steps`. */
   reviewEverySteps?: number;
+  /** Wall-clock milliseconds between two proactive reviews when `reviewSchedule` is `time`. */
+  reviewIntervalMs?: number;
+  /** Milliseconds allowed for one whole advisor consultation (tool or proactive). */
+  timeoutMs?: number;
 }
 
 export type AdvisorMode = 'tool' | 'proactive';
 
-// The interval rules live in `@mavis/shared/advisor-call`, which the settings page reads too.
+// The interval and timeout rules live in `@mavis/shared/advisor-call`, which the settings page reads too.
 export {
+  ADVISOR_CALL_TIMEOUT_MS,
+  ADVISOR_MAX_DURATION_MS,
   ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
+  ADVISOR_REVIEW_DEFAULT_INTERVAL_MS,
+  ADVISOR_REVIEW_DEFAULT_SCHEDULE,
   ADVISOR_REVIEW_MAX_EVERY_STEPS,
+  ADVISOR_SETTINGS_MAX_SECONDS,
+  isAdvisorCallTimeoutMs,
   isAdvisorReviewEverySteps,
+  isAdvisorReviewIntervalMs,
+  isAdvisorReviewSchedule,
+  isAdvisorSettingsSeconds,
+  type AdvisorReviewSchedule,
 } from '@mavis/shared/advisor-call';
 
 /** The `Config` fields this file owns, so `config.ts` does not grow for them. */
@@ -57,8 +82,8 @@ export function parseAdvisorConfigFields(raw: Record<string, unknown>): AdvisorC
 }
 
 /**
- * Lenient: each field is kept only when it is valid, so an unset switch stays unset and a bad mode or
- * interval falls back on its own without dropping the switch.
+ * Lenient: each field is kept only when it is valid, so an unset switch stays unset and a bad mode,
+ * schedule, interval or timeout falls back on its own without dropping the switch.
  */
 function parseAdvisorConfig(raw: unknown): AdvisorConfig {
   if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -66,9 +91,16 @@ function parseAdvisorConfig(raw: unknown): AdvisorConfig {
   return {
     ...(typeof record.enabled === 'boolean' ? { enabled: record.enabled } : {}),
     ...(isAdvisorMode(record.mode) ? { mode: record.mode } : {}),
+    ...(isAdvisorReviewSchedule(record.reviewSchedule)
+      ? { reviewSchedule: record.reviewSchedule }
+      : {}),
     ...(isAdvisorReviewEverySteps(record.reviewEverySteps)
       ? { reviewEverySteps: record.reviewEverySteps }
       : {}),
+    ...(isAdvisorReviewIntervalMs(record.reviewIntervalMs)
+      ? { reviewIntervalMs: record.reviewIntervalMs }
+      : {}),
+    ...(isAdvisorCallTimeoutMs(record.timeoutMs) ? { timeoutMs: record.timeoutMs } : {}),
   };
 }
 
@@ -77,23 +109,29 @@ export function isAdvisorMode(value: unknown): value is AdvisorMode {
 }
 
 /**
- * Remote default for how the advisor joins the work, sourced from Apollo `agent_config.advisor`.
- * It only fills a field the user never chose in config.yaml (`advisor.mode`,
- * `advisor.reviewEverySteps`), each field on its own, and is never written back. A host without
- * it (TUI, CLI, SSH) keeps the built-in default.
+ * Remote default for how the advisor joins the work and its timeout, sourced from Apollo
+ * `agent_config.advisor`. It only fills a field the user never chose in config.yaml, each field on
+ * its own, and is never written back. A host without it (TUI, CLI, SSH) keeps the built-in default.
  */
 export interface AdvisorRemotePolicy {
   /** Join mode for users who never chose one. */
   readonly defaultMode?: AdvisorMode;
-  /** Proactive review interval for users who never chose one. */
+  /** Proactive schedule dimension (`steps` or `time`) for users who never chose one. */
+  readonly defaultReviewSchedule?: AdvisorReviewSchedule;
+  /** Proactive step interval for users who never chose one. */
   readonly defaultReviewEverySteps?: number;
+  /** Proactive time interval (ms) for users who never chose one. */
+  readonly defaultReviewIntervalMs?: number;
+  /** Per-consultation timeout (ms) for users who never chose one. */
+  readonly defaultTimeoutMs?: number;
 }
 
 /**
- * Accepts the Apollo object (`default_mode`, `default_review_every_steps`, or their camelCase
- * spelling). Missing or invalid fields mean "no override", like the prompt-suggestion policy: a
- * malformed remote value never throws and never blocks the runtime from starting. `warn` hears of
- * each value it drops, so a misconfigured Apollo key can be told apart from an absent one.
+ * Accepts the Apollo object (`default_mode`, `default_review_schedule`,
+ * `default_review_every_steps`, `default_review_interval_ms`, `default_timeout_ms`, or their
+ * camelCase spelling). Missing or invalid fields mean "no override", like the prompt-suggestion
+ * policy: a malformed remote value never throws and never blocks the runtime from starting. `warn`
+ * hears of each value it drops, so a misconfigured Apollo key can be told apart from an absent one.
  */
 export function parseAdvisorRemotePolicy(
   raw: unknown,
@@ -106,10 +144,19 @@ export function parseAdvisorRemotePolicy(
   }
   const record = raw as Record<string, unknown>;
   const defaultMode = record.default_mode ?? record.defaultMode;
+  const defaultReviewSchedule = record.default_review_schedule ?? record.defaultReviewSchedule;
   const defaultReviewEverySteps =
     record.default_review_every_steps ?? record.defaultReviewEverySteps;
+  const defaultReviewIntervalMs =
+    record.default_review_interval_ms ?? record.defaultReviewIntervalMs;
+  const defaultTimeoutMs = record.default_timeout_ms ?? record.defaultTimeoutMs;
   if (defaultMode !== undefined && !isAdvisorMode(defaultMode)) {
     warn(`default_mode ${JSON.stringify(defaultMode)} is not "tool" or "proactive"; ignoring it`);
+  }
+  if (defaultReviewSchedule !== undefined && !isAdvisorReviewSchedule(defaultReviewSchedule)) {
+    warn(
+      `default_review_schedule ${JSON.stringify(defaultReviewSchedule)} is not "steps" or "time"; ignoring it`,
+    );
   }
   if (
     defaultReviewEverySteps !== undefined &&
@@ -119,53 +166,120 @@ export function parseAdvisorRemotePolicy(
       `default_review_every_steps ${JSON.stringify(defaultReviewEverySteps)} is not an integer from 1 to ${ADVISOR_REVIEW_MAX_EVERY_STEPS}; ignoring it`,
     );
   }
+  if (
+    defaultReviewIntervalMs !== undefined &&
+    !isAdvisorReviewIntervalMs(defaultReviewIntervalMs)
+  ) {
+    warn(
+      `default_review_interval_ms ${JSON.stringify(defaultReviewIntervalMs)} is not an integer from 1 to ${ADVISOR_MAX_DURATION_MS}; ignoring it`,
+    );
+  }
+  if (defaultTimeoutMs !== undefined && !isAdvisorCallTimeoutMs(defaultTimeoutMs)) {
+    warn(
+      `default_timeout_ms ${JSON.stringify(defaultTimeoutMs)} is not an integer from 1 to ${ADVISOR_MAX_DURATION_MS}; ignoring it`,
+    );
+  }
   return {
     ...(isAdvisorMode(defaultMode) ? { defaultMode } : {}),
+    ...(isAdvisorReviewSchedule(defaultReviewSchedule) ? { defaultReviewSchedule } : {}),
     ...(isAdvisorReviewEverySteps(defaultReviewEverySteps) ? { defaultReviewEverySteps } : {}),
+    ...(isAdvisorReviewIntervalMs(defaultReviewIntervalMs) ? { defaultReviewIntervalMs } : {}),
+    ...(isAdvisorCallTimeoutMs(defaultTimeoutMs) ? { defaultTimeoutMs } : {}),
   };
 }
 
-/** How the advisor joins the work in effect: the mode and the interval of proactive reviews. */
+/** How the advisor joins the work in effect: mode, proactive schedule/intervals, and call timeout. */
 export interface AdvisorJoin {
   readonly mode: AdvisorMode;
+  readonly reviewSchedule: AdvisorReviewSchedule;
   readonly reviewEverySteps: number;
+  readonly reviewIntervalMs: number;
+  readonly timeoutMs: number;
+}
+
+export interface RawAdvisorJoinView {
+  readonly mode?: unknown;
+  readonly reviewSchedule?: unknown;
+  readonly reviewEverySteps?: unknown;
+  readonly reviewIntervalMs?: unknown;
+  readonly timeoutMs?: unknown;
 }
 
 /**
  * Per field: the user's own valid choice in config.yaml, else the remote default, else the
- * built-in one (`tool`, every `ADVISOR_REVIEW_DEFAULT_EVERY_STEPS` steps). An explicit
- * `advisor.enabled` is not a choice of mode. Reads any shape, since a runtime config or a policy
- * may reach it unparsed.
+ * built-in one (`tool`, `steps`, every `ADVISOR_REVIEW_DEFAULT_EVERY_STEPS` steps,
+ * `ADVISOR_REVIEW_DEFAULT_INTERVAL_MS`, `ADVISOR_CALL_TIMEOUT_MS`). An explicit `advisor.enabled`
+ * is not a choice of mode. Reads any shape, since a runtime config or a policy may reach it unparsed.
  */
 export function resolveAdvisorJoin(
-  advisor: { readonly mode?: unknown; readonly reviewEverySteps?: unknown } | undefined,
+  advisor: RawAdvisorJoinView | undefined,
   remote: AdvisorRemotePolicy | undefined,
 ): AdvisorJoin {
   const mode = advisor?.mode;
+  const schedule = advisor?.reviewSchedule;
   const every = advisor?.reviewEverySteps;
+  const intervalMs = advisor?.reviewIntervalMs;
+  const timeoutMs = advisor?.timeoutMs;
   const remoteMode = remote?.defaultMode;
+  const remoteSchedule = remote?.defaultReviewSchedule;
   const remoteEvery = remote?.defaultReviewEverySteps;
+  const remoteIntervalMs = remote?.defaultReviewIntervalMs;
+  const remoteTimeoutMs = remote?.defaultTimeoutMs;
   return {
     mode: isAdvisorMode(mode) ? mode : isAdvisorMode(remoteMode) ? remoteMode : 'tool',
+    reviewSchedule: isAdvisorReviewSchedule(schedule)
+      ? schedule
+      : isAdvisorReviewSchedule(remoteSchedule)
+        ? remoteSchedule
+        : ADVISOR_REVIEW_DEFAULT_SCHEDULE,
     reviewEverySteps: isAdvisorReviewEverySteps(every)
       ? every
       : isAdvisorReviewEverySteps(remoteEvery)
         ? remoteEvery
         : ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
+    reviewIntervalMs: isAdvisorReviewIntervalMs(intervalMs)
+      ? intervalMs
+      : isAdvisorReviewIntervalMs(remoteIntervalMs)
+        ? remoteIntervalMs
+        : ADVISOR_REVIEW_DEFAULT_INTERVAL_MS,
+    timeoutMs: isAdvisorCallTimeoutMs(timeoutMs)
+      ? timeoutMs
+      : isAdvisorCallTimeoutMs(remoteTimeoutMs)
+        ? remoteTimeoutMs
+        : ADVISOR_CALL_TIMEOUT_MS,
   };
 }
 
 /**
- * The interval of proactive reviews, or undefined in tool mode. A config read through the host
- * boundary already carries the effective mode and interval (`withEffectiveAdvisor`); any other
- * config resolves with the built-in default. Reads any config shape, since a runtime config may
- * reach it unparsed.
+ * The step interval of proactive reviews, or undefined in tool mode or time-scheduled proactive
+ * mode. A config read through the host boundary already carries the effective fields
+ * (`withEffectiveAdvisor`); any other config resolves with the built-in default.
  */
 export function resolveAdvisorReviewEverySteps(config: {
-  readonly advisor?: { readonly mode?: unknown; readonly reviewEverySteps?: unknown };
+  readonly advisor?: RawAdvisorJoinView;
 }): number | undefined {
   const join = resolveAdvisorJoin(config.advisor, undefined);
-  return join.mode === 'proactive' ? join.reviewEverySteps : undefined;
+  return join.mode === 'proactive' && join.reviewSchedule === 'steps'
+    ? join.reviewEverySteps
+    : undefined;
+}
+
+/**
+ * The wall-clock interval (ms) of proactive reviews, or undefined in tool mode or step-scheduled
+ * proactive mode.
+ */
+export function resolveAdvisorReviewIntervalMs(config: {
+  readonly advisor?: RawAdvisorJoinView;
+}): number | undefined {
+  const join = resolveAdvisorJoin(config.advisor, undefined);
+  return join.mode === 'proactive' && join.reviewSchedule === 'time'
+    ? join.reviewIntervalMs
+    : undefined;
+}
+
+/** Effective per-consultation timeout in milliseconds (`ADVISOR_CALL_TIMEOUT_MS` by default). */
+export function resolveAdvisorTimeoutMs(config: { readonly advisor?: RawAdvisorJoinView }): number {
+  return resolveAdvisorJoin(config.advisor, undefined).timeoutMs;
 }
 
 /** The catalog facts the switch's default reads, plus the user's own choice. */

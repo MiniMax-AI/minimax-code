@@ -39,7 +39,6 @@ export async function settleDisableCleanup(input: {
   readonly preparation: Promise<unknown>;
   readonly restart?: Promise<unknown>;
   readonly delegation?: Promise<unknown>;
-  readonly startup?: Promise<unknown>;
   readonly cleanupGeneration?: () => Promise<unknown>;
   readonly timeoutMs: number;
 }): Promise<DisableCleanupSettlement> {
@@ -52,22 +51,13 @@ export async function settleDisableCleanup(input: {
     input.timeoutMs,
     'Mini App lifecycle cleanup did not settle before disable',
   );
-  const startup: CleanupSettlement = input.startup
-    ? await settleCleanupOperations(
-        [input.startup],
-        input.timeoutMs,
-        'Mini App startup cleanup did not settle before disable',
-      )
-    : { results: [] };
   const generationResults = input.cleanupGeneration
     ? await Promise.allSettled([input.cleanupGeneration()])
     : [];
   return {
-    proofResults: [...lifecycle.results, ...startup.results],
+    proofResults: lifecycle.results,
     generationResults,
-    timeouts: [lifecycle.timeout, startup.timeout].filter((error): error is MiniAppError =>
-      Boolean(error),
-    ),
+    timeouts: lifecycle.timeout ? [lifecycle.timeout] : [],
   };
 }
 
@@ -78,6 +68,22 @@ export async function captureOperation<T>(
     return { status: 'fulfilled', value: await operation() };
   } catch (reason) {
     return { status: 'rejected', reason };
+  }
+}
+
+/** Retains plugin custody while a detached startup or cleanup operation is still settling. */
+export async function withPendingRuntimeOperation<T>(
+  pendingByPlugin: Map<string, number>,
+  pluginId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  pendingByPlugin.set(pluginId, (pendingByPlugin.get(pluginId) ?? 0) + 1);
+  try {
+    return await operation();
+  } finally {
+    const remaining = (pendingByPlugin.get(pluginId) ?? 1) - 1;
+    if (remaining > 0) pendingByPlugin.set(pluginId, remaining);
+    else pendingByPlugin.delete(pluginId);
   }
 }
 
@@ -319,9 +325,7 @@ async function cleanupClosePreparation(
 
 async function cleanupCloseGeneration(generation: MiniAppGeneration): Promise<void> {
   const lifecycleResults = await Promise.allSettled(
-    [generation.startPromise, generation.retirementPromise, generation.idleStopPromise].filter(
-      (operation): operation is Promise<void> | Promise<MiniAppNodeRuntime> => Boolean(operation),
-    ),
+    generation.retirementPromise ? [generation.retirementPromise] : [],
   );
   const runtimeCleanup = await captureOperation(() => cleanupRuntime(generation.runtime));
   const results = [...lifecycleResults, runtimeCleanup];
@@ -355,15 +359,6 @@ export function throwPrioritizedCleanupFailure(
   throwFirstRejected(ordinaryResults);
   throwUnexpectedCleanupFailure(proofResults);
   throwFirstRejected(trailingResults);
-}
-
-export async function ignoreRejected(operation: Promise<unknown> | undefined): Promise<void> {
-  if (!operation) return;
-  try {
-    await operation;
-  } catch {
-    // The operation owner records its typed failure.
-  }
 }
 
 export async function clearAfterSettlement(

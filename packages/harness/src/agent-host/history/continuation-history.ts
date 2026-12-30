@@ -1,6 +1,7 @@
 import {
   isTurnStoppingToolResultDetails,
   isTurnTerminatingToolResultDetails,
+  isWaitingForUserToolResultDetails,
 } from '@mavis/agent-core/tools';
 
 import {
@@ -271,9 +272,7 @@ function decidingTail(
   return (
     batch.find(
       (message) =>
-        message.role === 'toolResult' &&
-        isRecord(message.details) &&
-        message.details.waiting_for_user === true,
+        message.role === 'toolResult' && isWaitingForUserToolResultDetails(message.details),
     ) ?? stop
   );
 }

@@ -9,7 +9,9 @@ import {
   SEGMENT_LEDGER_BLOCK,
   SEGMENT_MEDIA_BLOCK,
   SEGMENT_SUMMARY_HEADINGS,
+  SEGMENT_SUMMARY_HEADINGS_EN,
   SEGMENT_UNSEEN_MEDIA_PREFIX,
+  SEGMENT_UNSEEN_MEDIA_PREFIX_EN,
 } from '../../../../coordinator-text/index.js';
 
 /**
@@ -19,7 +21,12 @@ import {
  * @internal Exported for the rebuild pipeline, which traces the message, and for focused tests.
  */
 export class SegmentCheckpointFormatError extends Error {
-  override readonly name = 'SegmentCheckpointFormatError';
+  override readonly name: string = 'SegmentCheckpointFormatError';
+}
+
+/** Per-entry semantic/value error on a valid JSON ledger object: dropped individually (R10). */
+class SegmentLedgerEntryValueError extends SegmentCheckpointFormatError {
+  override readonly name = 'SegmentLedgerEntryValueError';
 }
 
 const LEDGER_KINDS = new Set<SegmentLedgerKind>([
@@ -32,11 +39,14 @@ const CLOSE_REASONS = new Set<SegmentLedgerCloseReason>(['done', 'answered', 'wi
 const MAX_TEXT_CHARS = 4_000;
 
 /**
- * Strict parser of a Bunny compaction response. Any deviation (missing,
- * reordered, duplicated or empty sections, stray text, malformed JSON lines,
- * unknown operations) throws; there is no lenient fallback beyond an unclosed
- * empty media block at the very end. Semantic checks against the ledger and
- * the message index happen later, per entry.
+ * Strict parser of a Bunny compaction response. Structural deviations (missing,
+ * reordered, duplicated or empty sections, stray text, malformed or non-object
+ * JSON lines, invalid media lines) throw {@link SegmentCheckpointFormatError}
+ * and discard the whole checkpoint; there is no lenient fallback beyond an
+ * unclosed empty media block at the very end. Within `<ledger_delta>`, per-entry
+ * operation, field or value errors on valid JSON objects are dropped
+ * individually into `droppedLedger` without voiding sibling entries (R10);
+ * ledger state and message-index checks happen later, per entry.
  */
 export function parseSegmentCheckpoint(text: string): ParsedSegmentCheckpoint {
   const normalized = text.replace(/\r\n?/gu, '\n').trim();
@@ -44,10 +54,12 @@ export function parseSegmentCheckpoint(text: string): ParsedSegmentCheckpoint {
   if (ledgerStart < 0) throw new SegmentCheckpointFormatError('ledger block is missing');
   const sections = parseSections(normalized.slice(0, ledgerStart));
   const blocks = parseBlocks(normalized.slice(ledgerStart));
+  const { ledger, droppedLedger } = parseLedgerLines(blocks.ledger);
   return {
     sections,
-    ledger: blocks.ledger.map(parseLedgerLine),
+    ledger,
     media: blocks.media.map(parseMediaLine),
+    ...(droppedLedger > 0 ? { droppedLedger } : {}),
   };
 }
 
@@ -70,8 +82,12 @@ function parseSections(head: string): ParsedSegmentCheckpoint['sections'] {
   if (sections.length !== SEGMENT_SUMMARY_HEADINGS.length) {
     throw new SegmentCheckpointFormatError('summary must have exactly five sections');
   }
+  const expectedHeadings =
+    sections[0]?.heading === SEGMENT_SUMMARY_HEADINGS_EN[0]
+      ? SEGMENT_SUMMARY_HEADINGS_EN
+      : SEGMENT_SUMMARY_HEADINGS;
   return sections.map((section, index) => {
-    if (section.heading !== SEGMENT_SUMMARY_HEADINGS[index]) {
+    if (section.heading !== expectedHeadings[index]) {
       throw new SegmentCheckpointFormatError(`section ${String(index + 1)} heading is wrong`);
     }
     const body = section.body.join('\n').trim();
@@ -129,11 +145,17 @@ const LEDGER_LINE_PARSERS = new Map<unknown, LedgerLineParser>([
   [
     'update',
     (value, label) => {
-      expectKeys(value, ['op', 'id', 'text', 'source'], label);
+      expectKeys(value, ['op', 'id', 'text', 'scope', 'source'], label);
+      if (value.scope !== undefined) {
+        if (typeof value.scope !== 'string' || !isValidScope(value.scope)) {
+          throw new SegmentLedgerEntryValueError(`${label} scope is invalid`);
+        }
+      }
       return {
         op: 'update',
         entryId: requireText(value.id, label),
         text: requireText(value.text, label),
+        ...(value.scope === undefined ? {} : { scope: value.scope }),
         source: requireSource(value.source, label),
       };
     },
@@ -144,7 +166,7 @@ const LEDGER_LINE_PARSERS = new Map<unknown, LedgerLineParser>([
       expectKeys(value, ['op', 'id', 'reason', 'note', 'source'], label);
       const reason = value.reason;
       if (typeof reason !== 'string' || !CLOSE_REASONS.has(reason as SegmentLedgerCloseReason)) {
-        throw new SegmentCheckpointFormatError(`${label} close reason is unknown`);
+        throw new SegmentLedgerEntryValueError(`${label} close reason is unknown`);
       }
       // A blank note is no note: it must not void the whole checkpoint.
       const note = value.note === '' ? undefined : value.note;
@@ -159,36 +181,68 @@ const LEDGER_LINE_PARSERS = new Map<unknown, LedgerLineParser>([
   ],
 ]);
 
-function parseLedgerLine(line: string, index: number): ParsedLedgerOperation {
-  const label = `ledger line ${String(index + 1)}`;
-  const value = parseObject(line, label);
-  const parse = LEDGER_LINE_PARSERS.get(value.op);
-  if (!parse) throw new SegmentCheckpointFormatError(`${label} op is unknown`);
-  return parse(value, label);
+function parseLedgerLines(lines: readonly string[]): {
+  readonly ledger: ParsedLedgerOperation[];
+  readonly droppedLedger: number;
+} {
+  const ledger: ParsedLedgerOperation[] = [];
+  let droppedLedger = 0;
+  lines.forEach((line, index) => {
+    const label = `ledger line ${String(index + 1)}`;
+    // Malformed / non-object JSON indicates a truncated or corrupt block and still throws.
+    const value = parseObject(line, label);
+    try {
+      const parse = LEDGER_LINE_PARSERS.get(value.op);
+      if (!parse) throw new SegmentLedgerEntryValueError(`${label} op is unknown`);
+      ledger.push(parse(value, label));
+    } catch (error) {
+      if (
+        error instanceof SegmentLedgerEntryValueError ||
+        error instanceof SegmentCheckpointFormatError
+      ) {
+        droppedLedger += 1;
+        return;
+      }
+      throw error;
+    }
+  });
+  return { ledger, droppedLedger };
+}
+
+function validateLedgerAddKindAndScope(
+  value: Readonly<Record<string, unknown>>,
+  label: string,
+): { readonly kind: SegmentLedgerKind; readonly scope: string } {
+  const kind = value.kind;
+  if (typeof kind !== 'string' || !LEDGER_KINDS.has(kind as SegmentLedgerKind)) {
+    throw new SegmentLedgerEntryValueError(`${label} kind is unknown`);
+  }
+  const typedKind = kind as SegmentLedgerKind;
+  const scope = value.scope === undefined ? 'global' : value.scope;
+  if (typeof scope !== 'string' || !isValidScope(scope)) {
+    throw new SegmentLedgerEntryValueError(`${label} scope is invalid`);
+  }
+  if (value.replaces !== undefined && typedKind !== 'correction') {
+    throw new SegmentLedgerEntryValueError(`${label} replaces is only for corrections`);
+  }
+  return { kind: typedKind, scope };
 }
 
 function parseLedgerAdd(
   value: Readonly<Record<string, unknown>>,
   label: string,
 ): ParsedLedgerOperation {
-  expectKeys(value, ['op', 'kind', 'scope', 'text', 'replaces', 'source'], label);
-  const kind = value.kind;
-  if (typeof kind !== 'string' || !LEDGER_KINDS.has(kind as SegmentLedgerKind)) {
-    throw new SegmentCheckpointFormatError(`${label} kind is unknown`);
-  }
-  const scope = value.scope === undefined ? 'global' : value.scope;
-  if (typeof scope !== 'string' || !isValidScope(kind as SegmentLedgerKind, scope)) {
-    throw new SegmentCheckpointFormatError(`${label} scope is invalid`);
-  }
-  if (value.replaces !== undefined && kind !== 'correction') {
-    throw new SegmentCheckpointFormatError(`${label} replaces is only for corrections`);
-  }
+  expectKeys(value, ['op', 'kind', 'scope', 'text', 'replaces', 'supersedes', 'source'], label);
+  const { kind, scope } = validateLedgerAddKindAndScope(value, label);
+  const supersedes =
+    value.supersedes === undefined ? undefined : requireText(value.supersedes, label);
   return {
     op: 'add',
-    kind: kind as SegmentLedgerKind,
+    kind,
     scope,
     text: requireText(value.text, label),
     ...(value.replaces === undefined ? {} : { replaces: requireText(value.replaces, label) }),
+    ...(supersedes === undefined ? {} : { supersedes }),
     source: requireSource(value.source, label),
   };
 }
@@ -201,7 +255,11 @@ function parseMediaLine(line: string, index: number): ParsedMediaDescription {
     throw new SegmentCheckpointFormatError(`${label} seen must be a boolean`);
   }
   const description = requireText(value.description, label);
-  if (!value.seen && !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX)) {
+  if (
+    !value.seen &&
+    !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX) &&
+    !description.startsWith(SEGMENT_UNSEEN_MEDIA_PREFIX_EN)
+  ) {
     throw new SegmentCheckpointFormatError(`${label} must say the content was not seen`);
   }
   return {
@@ -212,9 +270,8 @@ function parseMediaLine(line: string, index: number): ParsedMediaDescription {
   };
 }
 
-function isValidScope(kind: SegmentLedgerKind, scope: string): boolean {
-  if (kind === 'context_gap') return /^space:\S+$/u.test(scope);
-  return scope === 'global';
+function isValidScope(scope: string): boolean {
+  return scope === 'global' || /^space:\S+$/u.test(scope);
 }
 
 function expectKeys(

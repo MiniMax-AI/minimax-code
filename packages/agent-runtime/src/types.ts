@@ -34,7 +34,6 @@ import type {
 import type { RuntimeTool, ToolExecutionContext } from '@mavis/agent-core/tools';
 import type { AgentMessage as PiAgentMessage } from '@earendil-works/pi-agent-core';
 import type { TSchema } from '@sinclair/typebox';
-import type { PromptReadScope } from './prompt-read.js';
 
 /**
  * Pi runtime history projection used by both `TurnAssemblyCtx` and
@@ -102,7 +101,7 @@ export interface ModelContextAssemblyCtx {
   readonly turnIntent?: TurnIntent;
   readonly plan?: {
     readonly active: true;
-    readonly canonicalPath: string;
+    readonly canonicalPath?: string;
   };
   /**
    * Who created this session when it was not the user. Extensions use it to withhold
@@ -111,18 +110,16 @@ export interface ModelContextAssemblyCtx {
   readonly sessionOrigin?: {
     readonly miniApp?: { readonly pluginId: string };
   };
-  /**
-   * Optional host-captured template snapshot for this model call. Extensions
-   * use it only for their managed prompt keys; its absence preserves bundled
-   * prompt behavior for hosts that have not opted into dynamic templates.
-   */
-  readonly promptRead?: PromptReadScope;
   // Per-profile config lives on `ExtensionAPI.params`（文档 §4.4 line 281 + §5 line 749），
   // 不放进 TurnAssemblyCtx——保持 §6.2 只读投影最小集。
 }
 
 export interface TurnAssemblyCtx extends ModelContextAssemblyCtx {
   readonly userInput: UserMessageContribution;
+  readonly plan?: {
+    readonly active: true;
+    readonly canonicalPath: string;
+  };
   /**
    * Whether the host delivers this Turn's user message, and with it any
    * `userPromptPrefix` the assembly produced. A continuation resumes the

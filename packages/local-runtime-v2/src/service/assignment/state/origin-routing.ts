@@ -1,21 +1,35 @@
-import type { GlobalEvent } from '@mavis/shared/global-events';
 import {
   isAssignedByBunny,
   originChannelColumn,
-  stoppedByRestart,
   type AssignmentOriginChannel,
-  type AssignmentRound,
   type SessionAssignment,
   type SessionRecord,
 } from '../../session-system/index.js';
-import type { AssignmentReportItem, AssignmentReportState } from '../contracts.js';
+import type { AssignmentCreateInput, AssignmentReportItem } from '../contracts.js';
+import { isBlockingWrapUp } from './assignment-status-facts.js';
 import { isVerdictGated } from '../verdict/verdict-gate.js';
+
+/** Shared predicate: a report carrying a blocking wrap_up confirmation card cannot enter ordinary review/closure. */
+export function isBlockingWrapUpReport(report: {
+  readonly wrapUp?: AssignmentReportItem['wrapUp'];
+  readonly wrapUpBlocked?: true;
+  readonly wrapUpUnverified?: true;
+}): boolean {
+  return (
+    report.wrapUpBlocked === true ||
+    report.wrapUpUnverified === true ||
+    isBlockingWrapUp(report.wrapUp)
+  );
+}
 
 /** What routing a report Turn reads of each report it carries. */
 interface RoutedReport {
   readonly item: AssignmentReportItem;
   readonly assignment: SessionAssignment;
   readonly key: string;
+  readonly needsDecision?: true;
+  readonly wrapUpBlocked?: true;
+  readonly wrapUpUnverified?: true;
 }
 
 /** Bunny checks its own rounds of its own tasks; the user's round is not Bunny's to check. */
@@ -68,7 +82,15 @@ export function assignmentReportOrigin(items: readonly RoutedReport[], maxReview
  */
 function reviewRetriedOnFailure(pending: RoutedReport, maxReviewRetries: number): boolean {
   if (!checkedByBunny(pending) || isVerdictGated(pending.assignment)) return false;
-  if (pending.item.state !== 'completed') return false;
+  if (pending.needsDecision || pending.item.state !== 'completed') return false;
+  if (
+    isBlockingWrapUpReport({
+      wrapUp: pending.item.wrapUp,
+      wrapUpBlocked: pending.wrapUpBlocked,
+      wrapUpUnverified: pending.wrapUpUnverified,
+    })
+  )
+    return false;
   const retries = pending.assignment.reviewRetries;
   const spent = retries?.reportKey === pending.key ? retries.count : 0;
   return spent < maxReviewRetries;
@@ -80,6 +102,67 @@ function originKey(pending: RoutedReport): string {
   return channel
     ? JSON.stringify([channel.platform, channel.clientName, channel.chatId, channel.threadId ?? ''])
     : '';
+}
+
+/** The assigner facts of a new round; the caller is a checked Bunny conversation. */
+export function makeAssignment(
+  nowMs: () => number,
+  caller: SessionRecord,
+  input: { via: 'create' | 'send'; reportBack: boolean; requestId?: string },
+): SessionAssignment {
+  const { via, reportBack, requestId } = input;
+  return {
+    assignerSessionId: caller.sessionId,
+    assignerAgentName: caller.agentName,
+    assignerWasRoot: caller.sessionType === 'root',
+    reportBack,
+    assignedAt: nowMs(),
+    via,
+    depth: 1,
+    ...(requestId ? { requestId, requestAssignerSessionId: caller.sessionId } : {}),
+  };
+}
+
+export function createdAssignment(
+  nowMs: () => number,
+  input: AssignmentCreateInput,
+  queued: boolean,
+  start: {
+    readonly caller: SessionRecord;
+    readonly attachments: readonly string[];
+    readonly external?: SessionAssignment['external'];
+    readonly dispatchId?: string;
+    readonly instruction: string;
+    /** The task this one takes over; its successor answers in the same chat. */
+    readonly takenOver: SessionAssignment | undefined;
+  },
+): SessionAssignment {
+  const { attachments, instruction, takenOver } = start;
+  return {
+    ...makeAssignment(nowMs, start.caller, {
+      via: 'create',
+      reportBack: input.reportBack !== false,
+      requestId: input.requestId,
+    }),
+    ...(start.external ? { external: start.external } : {}),
+    goal: input.content,
+    doneWhen: input.doneWhen,
+    userWords: input.userWords,
+    // A takeover is dispatched from the original's report Turn, which has no chat of its
+    // own: like a desktop send, it keeps the chat the work answers in.
+    ...followUpOrigin(input.originChannel, takenOver),
+    ...(input.reviewOf ? { reviewOf: { ...input.reviewOf } } : {}),
+    ...(queued
+      ? {
+          pendingStart: {
+            ...(start.dispatchId ? { dispatchId: start.dispatchId } : {}),
+            content: instruction,
+            queuedAt: nowMs(),
+            ...(attachments.length ? { attachments: [...attachments] } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 /** The open task a new one takes over; its successor answers in the same chat. */
@@ -95,170 +178,4 @@ export function followUpOrigin(
 ): { originChannel?: AssignmentOriginChannel } {
   const channel = sent ?? current?.originChannel;
   return channel ? { originChannel: originChannelColumn(channel) } : {};
-}
-
-export type TerminalEvent = Extract<
-  GlobalEvent,
-  { type: 'session.finish' | 'session.error' | 'session.abort' }
->;
-
-export interface ReportableTask {
-  readonly session: SessionRecord;
-  readonly assignment: SessionAssignment;
-}
-
-export interface ReportSignal {
-  readonly sessionId: string;
-  readonly turnId: string;
-  readonly state: AssignmentReportState;
-  readonly key: string;
-  readonly detail?: string;
-  /** The app's restart cut this round off: it reports once for its Turn. */
-  readonly interrupted?: true;
-}
-
-interface ReportGate {
-  readonly key: string;
-  readonly reported: Pick<Set<string>, 'has'>;
-  readonly initiator: AssignmentReportItem['initiator'];
-  /** How the round ended; a stopped one reports where others would not. */
-  readonly state?: AssignmentReportState;
-  readonly alreadyPending?: boolean;
-}
-
-export interface RoundGate {
-  readonly task: ReportableTask;
-  readonly key: string;
-  readonly initiator: AssignmentReportItem['initiator'];
-}
-
-/**
- * The round a report carries in the task's own history. A stopped round has none: `recordRound`
- * already wrote it as `aborted`, so recording it again here would double the entry.
- */
-export function reportRound(pending: {
-  readonly turnId: string;
-  readonly item: Pick<AssignmentReportItem, 'state'>;
-}): { round?: AssignmentRound } {
-  const state = pending.item.state;
-  if (!pending.turnId || (state !== 'completed' && state !== 'failed')) return {};
-  return { round: { turnId: pending.turnId, state } };
-}
-
-export function sameAssignment(
-  current: SessionAssignment | undefined,
-  expected: SessionAssignment,
-): boolean {
-  return (
-    current?.assignedAt === expected.assignedAt &&
-    current.assignerSessionId === expected.assignerSessionId
-  );
-}
-
-/**
- * A completion is news on every turn. A failure is news once: the same error repeated by later
- * turns of the same assignment would only make the assigner say "nothing new". A new follow-up
- * (new assignedAt) makes the same error news again. A round the restart cut off is news once for
- * its Turn: another restart does not report it again, a later interrupted round does.
- */
-export function reportKey(
-  assignment: SessionAssignment | undefined,
-  signal: {
-    readonly sessionId: string;
-    readonly state: AssignmentReportState;
-    readonly key: string;
-    readonly detail?: string;
-    readonly interrupted?: true;
-  },
-): string {
-  const assignedAt = assignment?.assignedAt;
-  if (signal.state !== 'failed' || signal.interrupted || assignedAt === undefined)
-    return signal.key;
-  const error = ((signal.detail ?? '').split(/\r?\n/)[0] ?? '').trim().slice(0, 200);
-  return `${signal.sessionId}:${assignedAt}:failed:${error}`;
-}
-
-function allowsReportAfterCompletion(
-  completion: SessionAssignment['completion'],
-  gate: ReportGate,
-): boolean {
-  if (!completion) return true;
-  if (gate.initiator === 'user' && completion.reason === 'user_round') return true;
-  return (
-    gate.alreadyPending === true &&
-    gate.state === 'completed' &&
-    completion.state === 'completed' &&
-    completion.reason === 'user_marked'
-  );
-}
-
-/** An open task reports; so does the user's round that just closed it. */
-export function canReport(
-  task: ReportableTask | undefined,
-  gate: ReportGate,
-): task is ReportableTask {
-  return !!task && roundEnded(task.session, gate.state) && recordReports(task, gate);
-}
-
-/** What the task record says: a task that reports back, not archived, with this round unreported. */
-export function recordReports(task: ReportableTask, gate: ReportGate): boolean {
-  const assignment = task.assignment;
-  return (
-    !task.session.archived &&
-    assignment.reportBack === true &&
-    allowsReportAfterCompletion(assignment.completion, gate) &&
-    assignment.lastReportedKey !== gate.key &&
-    !gate.reported.has(gate.key)
-  );
-}
-
-/**
- * Whether the task's last round ended and reports. A completed or failed round ended by itself,
- * or by the app's restart when nobody stopped it. A stopped round ended the moment its abort
- * event arrived, so a state read that still sees the admitted Turn does not hold its report
- * back; the app's own restart is the one stop that stays out, since `recoverRound` reports that
- * round as a failed one at startup.
- */
-export function roundEnded(session: SessionRecord, state?: AssignmentReportState): boolean {
-  if (state === 'stopped') return !stoppedByRestart(session);
-  if (session.status === 'started') return false;
-  if (session.status === 'aborted' || session.status === 'interrupted')
-    return stoppedByRestart(session);
-  return true;
-}
-
-export function isTerminalEvent(event: GlobalEvent): event is TerminalEvent {
-  return (
-    event.type === 'session.finish' ||
-    event.type === 'session.error' ||
-    event.type === 'session.abort'
-  );
-}
-
-export function reportSignal(event: GlobalEvent): ReportSignal | undefined {
-  switch (event.type) {
-    case 'session.finish':
-      return terminalSignal(event.payload, 'completed');
-    case 'session.error':
-      return terminalSignal(event.payload, 'failed');
-    // A stopped round reports too: without this the assigner never learns the task
-    // stopped and its card waits for a conclusion that never comes.
-    case 'session.abort':
-      return terminalSignal(event.payload, 'stopped');
-    default:
-      return undefined;
-  }
-}
-
-function terminalSignal(
-  payload: { sessionId: string; turnId: string; error?: string },
-  state: AssignmentReportState,
-): ReportSignal {
-  return {
-    sessionId: payload.sessionId,
-    turnId: payload.turnId,
-    state,
-    key: `${payload.sessionId}:${payload.turnId}:${state}`,
-    ...(payload.error ? { detail: payload.error } : {}),
-  };
 }

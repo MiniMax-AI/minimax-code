@@ -176,6 +176,7 @@ export function patchThreadGoal(
     timeUsedSeconds: state.timeUsedSeconds,
     tokenBudget: nextTokenBudget,
     replyFingerprint: nextReplyFingerprint,
+    usageRecoveryAtMs: null,
     noProgressStreak: nextNoProgressStreak,
     noToolStreak: nextNoToolStreak,
     lastVerification: nextLastVerification,

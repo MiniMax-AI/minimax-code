@@ -28,6 +28,7 @@ import {
   type LocalConversationRuntimeConfig,
   type LocalRuntimeConfig,
 } from '../contracts.js';
+import { MIN_MODEL_CONTEXT_WINDOW } from '../connectivity/context-window-floor.js';
 import { parseProviderId, parseSourceQualifiedModelKey } from '../resolution/model-key.js';
 import { modelConfigForRef } from './list-models.js';
 
@@ -70,7 +71,7 @@ export function resolveLegacyMinimaxModel(
 }
 
 /**
- * A saved Agent-level model that its official
+ * A saved Agent-level model (for example Bunny's task model) that its official
  * route no longer lists falls back to the same provider's delivered default,
  * never to the Runtime default of another provider. `undefined` means the
  * saved model is used as stored.
@@ -265,7 +266,7 @@ function isPositiveContextWindow(value: number | undefined): value is number {
   return (
     value !== undefined &&
     Number.isSafeInteger(value) &&
-    value > 0 &&
+    value >= MIN_MODEL_CONTEXT_WINDOW &&
     value <= MAX_SAFE_CONTEXT_LIMIT
   );
 }
@@ -326,11 +327,7 @@ export function readRuntimeDefaultModelSelection(
     preset: getRuntimePresetKey(),
   });
   if (outcome.kind === 'replaced') {
-    return {
-      providerId: outcome.model.providerId,
-      modelId: outcome.model.modelId,
-      replaced: true,
-    };
+    return { providerId: outcome.model.providerId, modelId: outcome.model.modelId, replaced: true };
   }
   if (legacy) {
     return { providerId: legacy.providerId, modelId: legacy.modelId, replaced: true };

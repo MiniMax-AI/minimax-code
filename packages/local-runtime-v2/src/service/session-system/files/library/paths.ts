@@ -37,6 +37,26 @@ async function fileStatus(workspace: string, file: string): Promise<string> {
 export function artifactId(sessionId: string, assetKey: string): string {
   return Buffer.from(JSON.stringify([sessionId, assetKey])).toString('base64url');
 }
+
+export function parseArtifactId(id: string): readonly [string, string] | undefined {
+  let parts: unknown;
+  try {
+    parts = JSON.parse(Buffer.from(id, 'base64url').toString());
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parts) ||
+    parts.length !== 2 ||
+    typeof parts[0] !== 'string' ||
+    typeof parts[1] !== 'string' ||
+    artifactId(parts[0], parts[1]) !== id
+  ) {
+    return undefined;
+  }
+  return [parts[0], parts[1]];
+}
+
 /**
  * One catalog row as listed. `role` is set for Bunny's work only. A delivered link keeps its URL
  * as the path, under the `link` category, and is always reachable.

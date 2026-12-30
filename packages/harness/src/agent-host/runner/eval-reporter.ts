@@ -164,17 +164,25 @@ interface ReporterObservation {
 /** Keeps eval capture fail-open around the native V2 runner. */
 export async function runWithLocalEvalReporter<T extends EvalTurnResult>(
   factory: LocalEvalReporterFactoryPort | undefined,
-  input: LocalRuntimeTurnRunnerInput,
+  rawInput: LocalRuntimeTurnRunnerInput & { readonly historyHasComputerUse?: boolean },
   execute: (reportedInput: LocalRuntimeTurnRunnerInput) => Promise<T>,
   logger?: PiTurnRunnerLogger,
 ): Promise<T> {
+  const historyHasComputerUse = rawInput.historyHasComputerUse === true;
+  const input: LocalRuntimeTurnRunnerInput =
+    'historyHasComputerUse' in rawInput
+      ? (({ historyHasComputerUse: _omitted, ...rest }) => rest)(rawInput)
+      : rawInput;
   const localCapture = input.computerUseCapture;
   // CU evidence has separate storage consent; never send it to the ordinary network outbox.
   const reporter =
-    localCapture ?? (isComputerUseTurn(input) ? undefined : beginTurn(factory, input, logger));
+    localCapture ??
+    (isComputerUseTurn(input, historyHasComputerUse)
+      ? undefined
+      : beginTurn(factory, input, logger));
   const guardOnDemandCu = !localCapture && hasOnDemandComputerUseTools(input.tools);
   const attached = reporter ? withReporter(input, reporter, logger, guardOnDemandCu) : undefined;
-  let reportedInput = attached ? attached.input : input;
+  let reportedInput: LocalRuntimeTurnRunnerInput = attached ? attached.input : input;
   if (localCapture) {
     localCapture.beginTurn({
       turnId: input.turnId,
@@ -229,8 +237,12 @@ export function evalTurnOutcome<T extends EvalTurnOutcome>(
   };
 }
 
-function isComputerUseTurn(input: LocalRuntimeTurnRunnerInput): boolean {
+function isComputerUseTurn(
+  input: LocalRuntimeTurnRunnerInput,
+  historyHasComputerUse = false,
+): boolean {
   return (
+    historyHasComputerUse ||
     input.computerUseCapture !== undefined ||
     // Inline CU turns and sessions with prior CU history skip network eval up front;
     // on-demand turns report ordinary chats and cut off only if CU is invoked.

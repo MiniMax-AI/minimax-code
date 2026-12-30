@@ -348,7 +348,10 @@ type OAuthServerInfo = {
   waitForCode: () => Promise<{ code: string } | null>;
 };
 
-function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
+function startLocalOAuthServer(
+  state: string,
+  options?: { requireLocalCallback?: boolean },
+): Promise<OAuthServerInfo> {
   if (!_http) {
     throw new Error('OpenAI Codex OAuth is only available in Node.js environments');
   }
@@ -396,7 +399,7 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
     }
   });
 
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     server
       .listen(1455, getCallbackHost(), () => {
         resolve({
@@ -407,8 +410,17 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
           waitForCode: () => waitForCodePromise,
         });
       })
-      .on('error', (_err: NodeJS.ErrnoException) => {
+      .on('error', (err: NodeJS.ErrnoException) => {
         settleWait?.(null);
+        if (options?.requireLocalCallback) {
+          try {
+            server.close();
+          } catch {
+            // ignore
+          }
+          reject(err);
+          return;
+        }
         resolve({
           close: () => {
             try {
@@ -499,15 +511,32 @@ export async function loginOpenAICodex(options: {
   onProgress?: (message: string) => void;
   onManualCodeInput?: () => Promise<string>;
   originator?: string;
+  requireLocalCallback?: boolean;
+  signal?: AbortSignal;
   fetch?: typeof globalThis.fetch;
 }): Promise<OAuthCredentials> {
+  if (options.signal?.aborted) {
+    throw new Error('Login cancelled');
+  }
   const { verifier, state, url } = await createAuthorizationFlow(options.originator);
-  const server = await startLocalOAuthServer(state);
+  if (options.signal?.aborted) {
+    throw new Error('Login cancelled');
+  }
+  const server = await startLocalOAuthServer(state, {
+    requireLocalCallback: options.requireLocalCallback,
+  });
 
-  options.onAuth({ url, instructions: 'A browser window should open. Complete login to finish.' });
-
+  const onAbort = () => {
+    server.cancelWait();
+  };
   let code: string | undefined;
   try {
+    if (options.signal?.aborted) {
+      throw new Error('Login cancelled');
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    options.onAuth({ url, instructions: 'A browser window should open. Complete login to finish.' });
     if (options.onManualCodeInput) {
       // Race between browser callback and manual input
       let manualCode: string | undefined;
@@ -564,6 +593,10 @@ export async function loginOpenAICodex(options: {
       }
     }
 
+    if (options.signal?.aborted) {
+      throw new Error('Login cancelled');
+    }
+
     // Fallback to onPrompt if still no code
     if (!code) {
       const input = await options.onPrompt({
@@ -584,10 +617,11 @@ export async function loginOpenAICodex(options: {
       code,
       verifier,
       REDIRECT_URI,
-      undefined,
+      options.signal,
       options.fetch,
     );
   } finally {
+    options.signal?.removeEventListener('abort', onAbort);
     server.close();
   }
 }
@@ -636,6 +670,8 @@ export const openaiCodexOAuthProvider: OAuthProviderInterface = {
       onPrompt: callbacks.onPrompt,
       onProgress: callbacks.onProgress,
       onManualCodeInput: callbacks.onManualCodeInput,
+      requireLocalCallback: callbacks.requireLocalCallback,
+      signal: callbacks.signal,
       fetch: callbacks.fetch,
     });
   },

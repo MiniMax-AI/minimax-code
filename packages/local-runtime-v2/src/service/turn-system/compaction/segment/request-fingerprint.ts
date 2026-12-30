@@ -53,22 +53,29 @@ export function fingerprintRequest(payload: unknown): RequestFingerprint | undef
 function sectionDigests(payload: unknown): RequestFingerprint {
   const body = isRecord(payload) ? payload : {};
   const listed = messageList(body);
-  const separate = body.system ?? body.instructions;
+  const separate = body.system ?? body.instructions ?? body.systemInstruction;
   const leading = listed.findIndex((message) => !isSystemMessage(message));
   // Without a separate system prompt, the leading system messages are it.
   const systemCount = separate !== undefined || leading < 0 ? 0 : leading;
+  const nativeThinkingConfig = isRecord(body.generationConfig)
+    ? body.generationConfig.thinkingConfig
+    : undefined;
   return {
     systemPrompt: digest(separate ?? listed.slice(0, systemCount)),
     tools: digest(body.tools ?? []),
-    thinking: digest(Object.fromEntries(THINKING_KEYS.map((key) => [key, body[key] ?? null]))),
+    thinking: digest({
+      ...Object.fromEntries(THINKING_KEYS.map((key) => [key, body[key] ?? null])),
+      ...(nativeThinkingConfig !== undefined ? { thinkingConfig: nativeThinkingConfig } : {}),
+    }),
     messages: listed.slice(systemCount).map(digest),
   };
 }
 
-/** `messages` in chat-style and Messages protocol bodies, `input` in responses-style ones. */
+/** `messages` in chat/Messages bodies, `input` in responses bodies, `contents` in native contents bodies. */
 function messageList(body: Record<string, unknown>): readonly unknown[] {
   if (Array.isArray(body.messages)) return body.messages;
-  return Array.isArray(body.input) ? body.input : [];
+  if (Array.isArray(body.input)) return body.input;
+  return Array.isArray(body.contents) ? body.contents : [];
 }
 
 /** The first section of `compaction` that differs from `main`; messages are compared in order. */
@@ -100,7 +107,7 @@ function digest(value: unknown): string {
 
 /** JSON with sorted keys and without `cache_control`, so equal content digests equally. */
 function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (key, item: unknown) => {
+  return JSON.stringify(value, (_key, item: unknown) => {
     if (!isRecord(item)) return item;
     return Object.fromEntries(
       Object.keys(item)

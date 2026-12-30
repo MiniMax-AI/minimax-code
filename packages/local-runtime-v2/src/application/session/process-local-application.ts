@@ -83,6 +83,8 @@ export function createProcessLocalApplication(
     skills: {
       listSkills: (input) => options.skills.listSkills(input),
       listRuntimeSkills: (input) => options.skills.listRuntimeSkills(input),
+      getSkill: (input, getOptions) => options.skills.getSkill(input, getOptions),
+      setSkillEnabled: (input, enabled) => options.skills.setSkillEnabled(input, enabled),
     },
     plugins: options.plugins,
     ...(options.miniApps ? { miniApps: options.miniApps } : {}),

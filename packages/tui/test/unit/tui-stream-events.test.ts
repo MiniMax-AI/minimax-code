@@ -12,108 +12,123 @@ import { TuiUserProjection } from '../../src/tui/controller/projection/turn-user
 import { TranscriptStore } from '../../src/tui/transcript/store.js';
 import { TranscriptView } from '../../src/tui/transcript/view.js';
 
-describe("Minimax Code stream event projection", () => {
-  it("projects generated Session SSE frames without a Runtime-private event contract", () => {
+describe('Minimax Code stream event projection', () => {
+  it('projects generated Session SSE frames without a Runtime-private event contract', () => {
     expect(
       projectTuiSessionStreamFrame(
         {
-          cursor: "cursor-1",
+          cursor: 'cursor-1',
           dataJson: JSON.stringify({
             type: 6,
             agent_message_chunk: {
-              msg_id: "message-1",
-              role: "assistant",
-              msg_content: "hello",
+              msg_id: 'message-1',
+              role: 'assistant',
+              msg_content: 'hello',
               chunk_index: 0,
             },
           }),
         },
-        "turn-1",
+        'turn-1',
       ),
     ).toEqual({
-      type: "delta",
-      messageId: "message-1",
-      turnId: "turn-1",
-      role: "assistant",
-      content: "hello",
+      type: 'delta',
+      messageId: 'message-1',
+      turnId: 'turn-1',
+      role: 'assistant',
+      content: 'hello',
       chunkIndex: 0,
-      cursor: "cursor-1",
+      cursor: 'cursor-1',
     });
-    expect(
-      projectTuiSessionStreamFrame({ dataJson: "[DONE]" }, "turn-1"),
-    ).toEqual({
-      type: "done",
-      turnId: "turn-1",
+    expect(projectTuiSessionStreamFrame({ dataJson: '[DONE]' }, 'turn-1')).toEqual({
+      type: 'done',
+      turnId: 'turn-1',
     });
   });
 
-  it("projects Runtime terminal and overflow frames from the generated stream", () => {
+  it('projects Runtime terminal and overflow frames from the generated stream', () => {
     expect(
       projectTuiSessionStreamFrame(
         {
           dataJson: JSON.stringify({
-            type: "session_status",
-            session_status: { type: "finished" },
+            type: 'session_status',
+            session_status: { type: 'finished' },
           }),
         },
-        "turn-1",
+        'turn-1',
       ),
-    ).toEqual({ type: "session-status", status: "finished", turnId: "turn-1" });
+    ).toEqual({ type: 'session-status', status: 'finished', turnId: 'turn-1' });
+    expect(
+      projectTuiSessionStreamFrame({ dataJson: '{"type":"resume_overflow"}' }, 'turn-1'),
+    ).toEqual({ type: 'resync-required', turnId: 'turn-1' });
+  });
+
+  it.each([40321, '40321'])('keeps the platform error code %s from a failed Turn frame', (code) => {
     expect(
       projectTuiSessionStreamFrame(
-        { dataJson: '{"type":"resume_overflow"}' },
-        "turn-1",
+        {
+          dataJson: JSON.stringify({
+            type: 3,
+            payload: { status: 4, error: { code, message: 'platform rejected the request' } },
+          }),
+        },
+        'turn-1',
       ),
-    ).toEqual({ type: "resync-required", turnId: "turn-1" });
-  });
-
-  it("preserves Runtime-owned Review kind, source, and outcome metadata", () => {
-    expect(
-      normalizeTuiMessage({
-        msg_id: "review-1",
-        role: "assistant",
-        kind: "review_result",
-        source: "code_review",
-        origin: { reviewOutcome: "needs_changes" },
-        msg_content: "<annotation-result />",
-      }),
-    ).toMatchObject({
-      id: "review-1",
-      kind: "review_result",
-      source: "code_review",
-      origin: { reviewOutcome: "needs_changes" },
+    ).toEqual({
+      type: 'session-status',
+      status: 'error',
+      message: 'platform rejected the request',
+      errorCode: code,
+      turnId: 'turn-1',
     });
   });
 
-  it("parses durable Review originJson metadata", () => {
+  it('preserves Runtime-owned Review kind, source, and outcome metadata', () => {
     expect(
       normalizeTuiMessage({
-        msgId: "review-pass",
-        role: "assistant",
-        msgContent: "No reportable issues were found.",
-        originJson: JSON.stringify({ reviewOutcome: "pass" }),
+        msg_id: 'review-1',
+        role: 'assistant',
+        kind: 'review_result',
+        source: 'code_review',
+        origin: { reviewOutcome: 'needs_changes' },
+        msg_content: '<annotation-result />',
       }),
     ).toMatchObject({
-      id: "review-pass",
-      origin: { reviewOutcome: "pass" },
+      id: 'review-1',
+      kind: 'review_result',
+      source: 'code_review',
+      origin: { reviewOutcome: 'needs_changes' },
     });
   });
 
-  it("derives an applied structured preview while normalizing durable Edit Tool Calls", () => {
+  it('parses durable Review originJson metadata', () => {
+    expect(
+      normalizeTuiMessage({
+        msgId: 'review-pass',
+        role: 'assistant',
+        msgContent: 'No reportable issues were found.',
+        originJson: JSON.stringify({ reviewOutcome: 'pass' }),
+      }),
+    ).toMatchObject({
+      id: 'review-pass',
+      origin: { reviewOutcome: 'pass' },
+    });
+  });
+
+  it('derives an applied structured preview while normalizing durable Edit Tool Calls', () => {
     const message = normalizeTuiMessage({
-      msg_id: "message-edit",
-      role: "assistant",
+      msg_id: 'message-edit',
+      role: 'assistant',
       tool_calls: [
         {
-          tool_name: "edit",
-          tool_call_id: "tool-edit",
+          tool_name: 'edit',
+          tool_call_id: 'tool-edit',
           tool_call_status: 2,
           tool_call_args: JSON.stringify({
-            path: "src/greeting.ts",
-            edits: [{ oldText: "old", newText: "new" }],
+            path: 'src/greeting.ts',
+            edits: [{ oldText: 'old', newText: 'new' }],
           }),
           tool_call_result_data: JSON.stringify({
-            details: { diff: "- old\n+ new" },
+            details: { diff: '- old\n+ new' },
           }),
         },
       ],
@@ -121,11 +136,11 @@ describe("Minimax Code stream event projection", () => {
 
     expect(message.toolCalls?.[0]?.structuredPreview).toEqual({
       schemaVersion: 1,
-      state: "applied",
+      state: 'applied',
       blocks: [
         expect.objectContaining({
-          kind: "diff",
-          path: "src/greeting.ts",
+          kind: 'diff',
+          path: 'src/greeting.ts',
           addedLines: 1,
           removedLines: 1,
         }),
@@ -275,11 +290,21 @@ describe("Minimax Code stream event projection", () => {
     const transcript = new TranscriptStore();
     hydrateTuiHistory({
       messages: [
-        normalizeTuiMessage({ msgId: 'user-1', turnId: 'turn-1', role: 'user', msgContent: 'delegate' }),
+        normalizeTuiMessage({
+          msgId: 'user-1',
+          turnId: 'turn-1',
+          role: 'user',
+          msgContent: 'delegate',
+        }),
         fact('subagent.execution', 'started'),
         fact('subagent.execution', 'completed'),
         fact('subagent.execution.recovery', 'started'),
-        normalizeTuiMessage({ msgId: 'reply-1', turnId: 'turn-1', role: 'assistant', msgContent: 'done' }),
+        normalizeTuiMessage({
+          msgId: 'reply-1',
+          turnId: 'turn-1',
+          role: 'assistant',
+          msgContent: 'done',
+        }),
       ],
       transcript,
       toolProjection: new TuiToolProjection(transcript),
@@ -288,7 +313,9 @@ describe("Minimax Code stream event projection", () => {
       now: () => 100,
     });
 
-    const rendered = stripVTControlCharacters(new TranscriptView(transcript).render(100).join('\n'));
+    const rendered = stripVTControlCharacters(
+      new TranscriptView(transcript).render(100).join('\n'),
+    );
     expect(rendered).toContain('done');
     expect(rendered).not.toContain('subagent.execution');
     expect(rendered).not.toContain('child_session_id');
@@ -297,29 +324,29 @@ describe("Minimax Code stream event projection", () => {
   it('decodes generated Session Tool Call payloads while normalizing durable history', () => {
     expect(
       normalizeTuiMessage({
-        msgId: "message-task",
-        role: "assistant",
+        msgId: 'message-task',
+        role: 'assistant',
         toolCalls: [
           {
-            toolName: "task",
-            toolCallId: "tool-task",
+            toolName: 'task',
+            toolCallId: 'tool-task',
             toolCallStatus: 2,
             toolCallArgs: JSON.stringify({
-              description: "Inspect the Runtime boundary",
+              description: 'Inspect the Runtime boundary',
             }),
             toolCallResultData: JSON.stringify({
-              details: { subSessionId: "session-child" },
+              details: { subSessionId: 'session-child' },
             }),
           },
         ],
       }).toolCalls,
     ).toEqual([
       expect.objectContaining({
-        id: "tool-task",
-        name: "task",
+        id: 'tool-task',
+        name: 'task',
         status: 2,
-        input: { description: "Inspect the Runtime boundary" },
-        output: { details: { subSessionId: "session-child" } },
+        input: { description: 'Inspect the Runtime boundary' },
+        output: { details: { subSessionId: 'session-child' } },
       }),
     ]);
   });
@@ -355,120 +382,120 @@ describe("Minimax Code stream event projection", () => {
   it('preserves ordered message parts instead of rebuilding chronology from flat fields', () => {
     expect(
       normalizeTuiMessage({
-        msg_id: "message-1",
-        role: "assistant",
-        msg_content: "fallback",
+        msg_id: 'message-1',
+        role: 'assistant',
+        msg_content: 'fallback',
         parts: [
-          { id: "part-thinking", type: "thinking", content: "Inspect" },
-          { id: "part-text-1", type: "text", content: "I will read it." },
+          { id: 'part-thinking', type: 'thinking', content: 'Inspect' },
+          { id: 'part-text-1', type: 'text', content: 'I will read it.' },
           {
-            id: "part-tool",
-            type: "toolCall",
-            name: "read",
+            id: 'part-tool',
+            type: 'toolCall',
+            name: 'read',
             status: 2,
-            arguments: { path: "README.md" },
+            arguments: { path: 'README.md' },
           },
-          { id: "part-thinking-2", type: "thinking", thinking: "Interpret" },
-          { id: "part-text-2", type: "text", content: "Done." },
+          { id: 'part-thinking-2', type: 'thinking', thinking: 'Interpret' },
+          { id: 'part-text-2', type: 'text', content: 'Done.' },
         ],
       }),
     ).toMatchObject({
-      id: "message-1",
+      id: 'message-1',
       parts: [
-        { id: "part-thinking", type: "thinking", content: "Inspect" },
-        { id: "part-text-1", type: "text", content: "I will read it." },
+        { id: 'part-thinking', type: 'thinking', content: 'Inspect' },
+        { id: 'part-text-1', type: 'text', content: 'I will read it.' },
         {
-          id: "part-tool",
-          type: "tool",
-          toolCall: { id: "part-tool", name: "read", status: 2 },
+          id: 'part-tool',
+          type: 'tool',
+          toolCall: { id: 'part-tool', name: 'read', status: 2 },
         },
-        { id: "part-thinking-2", type: "thinking", content: "Interpret" },
-        { id: "part-text-2", type: "text", content: "Done." },
+        { id: 'part-thinking-2', type: 'thinking', content: 'Interpret' },
+        { id: 'part-text-2', type: 'text', content: 'Done.' },
       ],
     });
   });
 
-  it("normalizes Desktop attachment views for durable history rendering", () => {
+  it('normalizes Desktop attachment views for durable history rendering', () => {
     expect(
       normalizeTuiMessage({
-        msgId: "message-attachment",
-        role: "user",
-        msgContent: "Inspect this",
+        msgId: 'message-attachment',
+        role: 'user',
+        msgContent: 'Inspect this',
         attachments: [
           {
             meta: {
-              attachmentType: "image",
-              fileName: "diagram.png",
-              mimeType: "image/png",
-              sizeBytes: "2048",
+              attachmentType: 'image',
+              fileName: 'diagram.png',
+              mimeType: 'image/png',
+              sizeBytes: '2048',
             },
             local: {
-              assetId: "asset-1",
-              filePath: "/runtime/assets/diagram.png",
+              assetId: 'asset-1',
+              filePath: '/runtime/assets/diagram.png',
             },
           },
         ],
       }),
     ).toEqual({
-      id: "message-attachment",
-      role: "user",
-      content: "Inspect this",
+      id: 'message-attachment',
+      role: 'user',
+      content: 'Inspect this',
       attachments: [
         {
-          type: "image",
-          fileName: "diagram.png",
-          mimeType: "image/png",
+          type: 'image',
+          fileName: 'diagram.png',
+          mimeType: 'image/png',
           sizeBytes: 2048,
-          filePath: "/runtime/assets/diagram.png",
-          assetId: "asset-1",
+          filePath: '/runtime/assets/diagram.png',
+          assetId: 'asset-1',
         },
       ],
     });
   });
 
-  it("preserves Runtime-owned compaction lifecycle messages", () => {
+  it('preserves Runtime-owned compaction lifecycle messages', () => {
     expect(
       normalizeTuiMessage({
-        msg_id: "compaction-attempt-1",
-        turnId: "turn-compact",
-        role: "assistant",
-        kind: "compaction_failed",
-        error: "summary was larger than the original context",
+        msg_id: 'compaction-attempt-1',
+        turnId: 'turn-compact',
+        role: 'assistant',
+        kind: 'compaction_failed',
+        error: 'summary was larger than the original context',
         timestamp: 100,
       }),
     ).toEqual({
-      id: "compaction-attempt-1",
-      turnId: "turn-compact",
-      role: "assistant",
-      kind: "compaction_failed",
-      error: "summary was larger than the original context",
+      id: 'compaction-attempt-1',
+      turnId: 'turn-compact',
+      role: 'assistant',
+      kind: 'compaction_failed',
+      error: 'summary was larger than the original context',
       timestamp: 100,
     });
   });
 
-  it("preserves Runtime-owned compaction token counts", () => {
+  it('preserves Runtime-owned compaction token counts', () => {
     expect(
       normalizeTuiMessage({
-        msg_id: "compaction-attempt-1",
-        turnId: "turn-compact",
-        role: "assistant",
-        kind: "compaction",
+        msg_id: 'compaction-attempt-1',
+        turnId: 'turn-compact',
+        role: 'assistant',
+        kind: 'compaction',
         tokensBefore: 14_200,
         tokensAfter: 5_100,
         timestamp: 100,
       }),
     ).toMatchObject({
-      kind: "compaction",
+      kind: 'compaction',
       tokensBefore: 14_200,
       tokensAfter: 5_100,
     });
   });
 
-  it("preserves provider-reported output token usage for live throughput", () => {
+  it('preserves provider-reported output token usage for live throughput', () => {
     expect(
       normalizeTuiMessage({
-        msg_id: "message-usage",
-        role: "assistant",
+        msg_id: 'message-usage',
+        role: 'assistant',
         usage: {
           total_tokens: 1_600,
           input_tokens: 1_400,

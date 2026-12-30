@@ -19,6 +19,7 @@ export interface MessageQueryInput {
   readonly limit?: number;
   readonly before?: string;
   readonly systemEventsOnly?: boolean;
+  readonly toolResultInlineBytes?: number;
 }
 
 export interface MessageQueryPage {
@@ -114,6 +115,9 @@ export class MessageQueryService {
         ...(input.before ? { before: input.before } : {}),
         ...(input.systemEventsOnly ? { systemEventsOnly: true } : {}),
         ...(afterMessageId ? { afterMessageId } : {}),
+        ...(input.toolResultInlineBytes !== undefined
+          ? { toolResultInlineBytes: input.toolResultInlineBytes }
+          : {}),
       });
       return messageQueryPage(page);
     } catch (error) {

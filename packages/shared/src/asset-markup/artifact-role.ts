@@ -8,7 +8,7 @@
  * is evidence, or process when it is code, a log or configuration.
  */
 import { type DeliverAssetRole, isHttpUrl } from './deliver-assets.js';
-import { normalizeAssetPathKey } from './message-assets.js';
+import { normalizeAssetPathKey, workspaceAssetPathKey } from './message-assets.js';
 
 export type ArtifactRole = DeliverAssetRole | 'process';
 export type ArtifactRoleSource = 'user' | 'bunny' | 'task' | 'system';
@@ -27,7 +27,7 @@ const PROCESS_EXTENSIONS = new Set(
     'c cc cpp cxx cs go h hh hpp java js jsx kt kts mjs cjs php py ipynb rb rs scala groovy swift ts tsx vue svelte',
     'm mm pl lua r dart ex exs erl hs clj sh bash zsh fish ps1 bat cmd sql',
     'css scss sass less map gradle cmake proto thrift graphql gql',
-    'log out err trace diff patch',
+    'diff patch',
     'cfg conf env ini lock properties toml yaml yml',
   ].flatMap((group) => group.split(' ')),
 );
@@ -39,11 +39,16 @@ const PROCESS_EXTENSIONS = new Set(
 const PROCESS_FILE_NAME =
   /^(?:generation[-_](?:request|receipt)|tool[-_](?:trace|calls)|runtime[-_](?:events|trace))(?=[-_.]|$)/i;
 
+/** 代码本身可以是开发任务的产出，只有运行记录不能证明交付。传入文件名。 */
+export function isExecutionRecord(name: string): boolean {
+  return PROCESS_FILE_NAME.test(name) || /^.+\.(?:log|out|err|trace)$/iu.test(name);
+}
+
 /** The role an artifact gets when nobody declared one: never a deliverable. */
 export function fallbackArtifactRole(path: string): Exclude<ArtifactRole, 'deliverable'> {
   if (isHttpUrl(path)) return 'evidence';
   const name = (path.trim().split(/[?#]/)[0] ?? '').split(/[\\/]/).pop() ?? '';
-  if (PROCESS_FILE_NAME.test(name)) return 'process';
+  if (isExecutionRecord(name)) return 'process';
   const dot = name.lastIndexOf('.');
   if (dot <= 0) return 'evidence';
   return PROCESS_EXTENSIONS.has(name.slice(dot + 1).toLowerCase()) ? 'process' : 'evidence';
@@ -110,7 +115,7 @@ function trimLeadingDotSlashes(value: string): string {
 
 function normalizedArtifactPath(path: string): string {
   const trimmed = path.trim();
-  if (isHttpUrl(trimmed)) return trimTrailingSlashes(trimmed);
+  if (isHttpUrl(trimmed)) return workspaceAssetPathKey(trimmed);
   const withoutScheme =
     trimmed.length >= 7 && trimmed.slice(0, 7).toLowerCase() === 'file://'
       ? trimmed.slice(7)

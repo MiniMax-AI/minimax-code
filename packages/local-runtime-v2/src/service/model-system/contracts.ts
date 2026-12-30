@@ -1,8 +1,11 @@
-import type { LocalRuntimeAuthContext } from '../../infra/config/auth-context.js';
+import type {
+  LocalRuntimeAccountHold,
+  LocalRuntimeAuthContext,
+} from '../../infra/config/auth-context.js';
 import type { Api } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { LLMModelConfig } from '@mavis/agent-core/pi-turn-runner';
-import type { ModelCallRoute } from '@mavis/config';
+import type { CredentialedModelConfig } from '@mavis/harness';
 import type {
   AgentCapabilityConfig,
   Config,
@@ -12,6 +15,7 @@ import type {
   ResolvedAgentCapabilities,
 } from '@mavis/config';
 import type { IAgentConfig } from '@mavis/protocol';
+import type { CatalogModelProviderKind } from '@mavis/shared/byok-model-policy';
 
 import type { ModelProviderApi, ModelProviderSource } from './identity.js';
 
@@ -82,6 +86,8 @@ export interface LocalProviderOptions {
   baseURL?: string;
   authMode?: ProviderAuthMode;
   headers?: Record<string, string>;
+  /** Explicit override for managed outbound request-body gzip compression; false disables it. */
+  requestGzip?: boolean;
   [key: string]: unknown;
 }
 
@@ -119,6 +125,7 @@ export type LocalBetaConfig = Partial<Config['beta']>;
 
 /** Model configuration read by the resolution and management capabilities. */
 export interface LocalRuntimeConfig {
+  offline?: boolean;
   provider: LocalModelsConfig;
   minimax_api?: LocalMinimaxApiConfig;
   custom_provider?: LocalCustomProvidersConfig;
@@ -133,11 +140,7 @@ export interface LocalRuntimeConfig {
    * Global advisor switch (the user's choice, or the effective one filled at the read boundary),
    * and how the advisor joins the work (`mode`, `reviewEverySteps`; see `AdvisorConfig`).
    */
-  advisor?: {
-    readonly enabled?: boolean;
-    readonly mode?: 'tool' | 'proactive';
-    readonly reviewEverySteps?: number;
-  };
+  advisor?: Config['advisor'];
   permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'off';
   dataDir: string;
   beta?: LocalBetaConfig;
@@ -158,14 +161,23 @@ export interface LocalDefaultAdvisorConfig {
 export interface LocalConversationRuntimeConfig extends LocalRuntimeConfig {
   readonly permission?: Partial<Pick<Config['permission'], 'nativeDelete'>>;
   readonly defaultLightModel?: string;
+  /** Desktop Task child concurrency policy read during trusted runtime initialization. */
+  readonly subagent?: Partial<Config['subagent']>;
   /** Goal verifier policy consumed by process-local auxiliary model calls. */
   readonly goal?: Config['goal'];
-  readonly memory?: Partial<NonNullable<Config['memory']>>;
+  /** 深层 Partial：raw 配置里 memory.v2 也是逐字段可选（v1 类型只透传 writeEnabled）。 */
+  readonly memory?: Partial<Omit<NonNullable<Config['memory']>, 'v2'>> & {
+    readonly v2?: Partial<NonNullable<Config['memory']>['v2']>;
+  };
   /** Session title auto-generation flag — see @mavis/config SessionTitleConfig. */
   readonly sessionTitle?: Config['sessionTitle'];
   readonly promptSuggestion?: Config['promptSuggestion'];
+  readonly miniAppSuggestion?: Config['miniAppSuggestion'];
   /** Effective Next Step card opt-in, filled at the host's config read boundary. */
   readonly nextStepBox?: Config['nextStepBox'];
+  /** Effective GenUI opt-in, filled at the host's config read boundary. */
+  readonly genUi?: Config['genUi'];
+  readonly bunny?: Config['bunny'];
   /** Startup plugin policy also gates frozen plugin Agent execution. */
   readonly plugins?: Config['plugins'];
   /** Desktop plugin recommendation switch and dismissed list. */
@@ -252,11 +264,132 @@ export interface LocalModelResolverLogger {
   warn(fields: Readonly<Record<string, unknown>>, message: string): void;
 }
 
+/** Runtime-only binding metadata; never a payload, secret locator or raw identity. */
+export interface ModelAccessBindingFacts {
+  readonly kind: 'direct-owned' | 'borrowed-current' | 'public';
+  /** Bumped by every login/borrow commit (a re-login of the same account included). */
+  readonly identityRevision: number;
+  /** Runtime-only count of credential writes (commit + renewal) of the key; never persisted. */
+  readonly credentialWrites?: number;
+  readonly installationId: string;
+  readonly providerId: string;
+  /** Hash of the account identity (absent for public); never the identity itself. */
+  readonly identityHash?: string;
+  readonly namespaceHash?: string;
+  /** Display-only masked account reported at commit. */
+  readonly accountMasked?: string;
+}
+
+/** Host port for extension-owned providers. Bindings are optional for resolver-only callers. */
+export interface ModelAccessProviderPort {
+  readonly subscriptionAllowed?: (providerKey: string) => boolean;
+  /** Server-side withdrawal of an extension provider id (master switch or provider policy). */
+  readonly withdrawn?: (extensionProviderId: string, installationId?: string) => boolean;
+  readonly requests: Pick<
+    import('../model-access-extension/index.js').ModelAccessPackageService['requests'],
+    'owns' | 'begin'
+  > &
+    Partial<
+      Pick<
+        import('../model-access-extension/index.js').ModelAccessPackageService['requests'],
+        'ready'
+      >
+    >;
+  readonly dependenciesReady: () => boolean;
+  /**
+   * The `model_access_extension` authoring tool for interactive local turns; absent on owners
+   * that do not run user packages, undefined while model access is switched off.
+   */
+  readonly extensionTool?: () => import('@mavis/agent-core/tools').RuntimeTool | undefined;
+  /** Bindings moved to another installation by official delivery (a package split). */
+  readonly onCredentialsMigrated?: (
+    listener: (providerKeys: readonly string[]) => void,
+  ) => () => void;
+  /**
+   * Committed catalog metadata (limits, wire api) of a model-access entry.
+   * Never a credential or route; absent means use built-in fallbacks.
+   */
+  readonly catalogModel?: (providerKey: string, modelId: string) => LocalModelConfig | undefined;
+  readonly catalog?: (providerKey: string) => Record<string, LocalModelConfig> | undefined;
+  /**
+   * The persisted card + binding projection of one model, read without the runtime
+   * `installationActive` filter. Consulted only when the active `catalog` no longer lists the
+   * model: a grouped pool drops every member while its extension host restarts, so this port tells
+   * a transient host outage apart from a model the user really removed, disabled or unbound.
+   * Never a credential or route, and never read on the hot path where `catalog` still has it.
+   */
+  readonly configuredModel?: (providerKey: string, modelId: string) => LocalModelConfig | undefined;
+  /**
+   * Whether the committed extension card and the group root card it belongs to are enabled.
+   * Absent means not disabled.
+   */
+  readonly providerEnabled?: (providerKey: string) => boolean;
+  /**
+   * Whether the installation is active now. A disabled or uninstalled package keeps its binding
+   * (re-enabling restores it), but its providers cannot run and leave the picker meanwhile.
+   */
+  readonly installationActive?: (installationId: string) => boolean;
+  readonly bindings?: {
+    peek(providerKey: string): ModelAccessBindingFacts | undefined;
+    remove(providerKey: string): Promise<void>;
+  };
+  /** Multi-account failover pools (absent: every call uses only its own provider). */
+  readonly failover?: ModelAccessFailoverPort;
+}
+
+/** Pool hooks: told of a credential/admission failure before a member call is torn down. */
+export interface ModelAccessCallHooks {
+  readonly onPrepareFailure?: (error: unknown) => void;
+}
+
+/** One account of a failover pool. */
+export interface FailoverPoolMember {
+  readonly providerKey: string;
+  readonly installationId: string;
+  /** The extension provider the member's account is of (its mates share it); absent in old plans. */
+  readonly providerId?: string;
+  readonly primary: boolean;
+}
+
+/** Primary first, then the valid backups in the configured order. */
+export interface FailoverPlan {
+  readonly grouped?: boolean;
+  readonly primaryKey: string;
+  readonly members: readonly FailoverPoolMember[];
+}
+
+/** Host port: pool plans from config, shared in-memory state, committed member catalogs. */
+export interface ModelAccessFailoverPort {
+  plan(primaryKey: string): FailoverPlan | undefined;
+  readonly state: import('./failover/pool-state.js').FailoverPoolState;
+  catalog(providerKey: string, modelId: string): LocalModelConfig | undefined;
+  /** Binding + credential revision of a member; a new sign-in or rotation changes it. */
+  bindingStamp(providerKey: string): string | undefined;
+  installationActive?(installationId: string): boolean;
+  /** Whether a member would be sent at once (a free concurrency slot, room in its minute). */
+  ready?(providerKey: string): boolean;
+}
+
 export interface LocalModelResolverOptions {
   readonly providerConfig?: LocalModelsConfig;
   readonly providerConfigGetter?: () => LocalModelsConfig;
   readonly byokConfigGetter?: () => LocalByokProviderConfig | undefined;
   readonly authContextGetter?: () => LocalRuntimeAuthContext | undefined;
+  /**
+   * 本地封控状态。返回有效的封控时，平台模型在解析阶段就失败，不发请求。
+   * 异步是因为超过 60 秒没确认时要先复查一次状态接口。
+   */
+  readonly accountHold?: () => Promise<LocalRuntimeAccountHold | undefined>;
+  /**
+   * 登记一次托管模型解析的发送者身份，按 `turnId` 存。
+   *
+   * 模型代理的失败钩子里只有 `turnId`，没有身份；登记之后被动上报才知道这次拒绝属于哪个账号，
+   * 切换账号后迟到的拒绝不会记到新账号上。
+   */
+  readonly registerAccountHoldSender?: (
+    turnId: string,
+    sender: { readonly realUserID?: string; readonly accessToken?: string },
+  ) => void;
   /** Owner-side generation-aware recovery for a rejected managed OAuth request. */
   readonly authContextInvalidator?: (
     rejectedAccessToken?: string,
@@ -270,9 +403,15 @@ export interface LocalModelResolverOptions {
   ) => Promise<string | undefined> | string | undefined;
   readonly defaultApi?: Api;
   readonly streamFn?: StreamFn;
+  /** Binding ownership takes precedence over legacy credentials, including disabled packages. */
+  readonly modelAccess?: ModelAccessProviderPort;
   /** In-memory BYOK key rests; defaults to the process-wide pool. */
   readonly byokKeyPool?: import('./byok-keys/key-pool.js').ByokKeyPool;
   readonly fetchImpl?: LLMModelConfig['fetch'];
+  /** Explicit runtime switch for managed LLM request-body gzip compression; false disables it. */
+  readonly requestGzip?: boolean;
+  /** Optional per-origin rejection set for managed request-body gzip HTTP 415 fallback; defaults to resolver-scoped state. */
+  readonly requestGzipRejectedOrigins?: Set<string>;
   readonly logger?: LocalModelResolverLogger;
   /** Enables metadata-free custom-provider thinking only for the new TUI product. */
   readonly implicitCustomProviderThinking?: boolean;
@@ -284,31 +423,30 @@ export interface LocalModelResolveInput {
   readonly agentConfig: IAgentConfig;
 }
 
-export interface LocalResolvedModelConfig extends LLMModelConfig {
-  /** Final resolved ModelRef capability for OpenAI-compatible JSON object output. */
-  readonly supportsJsonObjectOutput?: boolean;
-  /** Provider-specific payload fields that preserve explicit Thinking Off on the wire. */
-  readonly thinkingRequestPatch?: Readonly<Record<string, unknown>>;
-  /** True only for the platform-owned Token Plan / Credits inference path. */
-  readonly managedProvider?: boolean;
-  /** Client byte budget for compaction estimates and final transformed JSON payload admission. */
-  readonly maxRequestBodyBytes?: number;
-  /** Managed-login File API transport identity; absent for every BYOK route. */
-  readonly fileApiGatewayAuth?: {
-    readonly gatewayHeaders: Readonly<Record<string, string>>;
-    readonly callerIdentityHash: string;
-  };
-  readonly route?: ModelCallRoute | 'unknown';
-  readonly turnPhaseHeader?: string;
-}
+/** A resolved model together with its credential; Turns receive the credential separately. */
+export type LocalResolvedModelConfig = CredentialedModelConfig;
 
 export interface LocalModelResolverLike {
   resolveModel(input: LocalModelResolveInput): Promise<LocalResolvedModelConfig>;
+  /** Optional snapshot of live model-access extension binding state for config-fingerprint invalidation. */
+  modelAccessBindingState?(providerKey: string): unknown;
 }
 
 export type MiniMaxM3ThinkingMode = 'on' | 'off';
 
 export type ModelProviderTestApi = ModelProviderApi;
+
+/** Runtime-only controls for extension-owned probes and catalog operations. */
+export interface ModelAccessOperationOptions {
+  readonly signal?: AbortSignal;
+  /** Absolute Unix ms deadline; cannot extend the host's ten-second operation budget. */
+  readonly deadlineAt?: number;
+}
+
+/** Explicitly scoped during migration; legacy BYOK operations retain their existing policy. */
+export interface ModelProviderOperationOptions {
+  readonly modelAccess?: ModelAccessOperationOptions;
+}
 
 export type ModelCacheState = 'unknown' | 'available' | 'failed';
 
@@ -352,7 +490,7 @@ export interface ModelCacheStatusView {
   lastErrorMessage?: string;
 }
 
-export type ModelProviderKind = 'minimax-managed' | 'minimax-api-key' | 'oauth' | 'custom';
+export type ModelProviderKind = CatalogModelProviderKind;
 
 export interface ModelThinkingConfigView {
   mode: 'switchable' | 'forced_on' | 'forced_off' | 'hidden';
@@ -372,6 +510,16 @@ export interface ModelProviderModelEntry {
   thinking?: { effort?: string };
   contextWindowOptions?: number[];
   contextWindowOptionHints?: Record<string, 'higher_usage'>;
+  /** 官方目录下发的上下文窗口选项标签，key 为十进制档位。 */
+  contextWindowOptionBadges?: Record<
+    string,
+    {
+      label: Record<string, string>;
+      style: 'outline' | 'filled';
+      link?: string;
+      tooltip?: Record<string, string>;
+    }
+  >;
   /** Usage hint delivered with the model, e.g. "用量翻倍". */
   hint?: string;
   maxOutputTokens?: number;
@@ -402,6 +550,8 @@ export interface ModelProviderView {
   configRevision?: string;
   models: ModelProviderModelEntry[];
   status?: ModelCacheStatusView;
+  /** Present only for `kind: 'model-access'` custom providers (view `kind` stays `custom`). */
+  modelAccess?: ModelAccessProviderView;
   /** Ordinary API-key providers: every key in order, never a key value. */
   apiKeys?: ApiKeyView[];
 }
@@ -415,6 +565,36 @@ export interface ApiKeyView {
   lastProbe?: import('./byok-keys/key-pool.js').ApiKeyProbeView;
 }
 
+export interface ModelAccessProviderView {
+  readonly groupProviderId?: string;
+  readonly accountMasked?: string;
+  installationId: string;
+  providerId: string;
+  bindingKind: ModelAccessBindingFacts['kind'];
+  hostAgentId?: string;
+  /** `catalog_stale`: the committed catalog belongs to an older identity revision. */
+  status: 'ready' | 'catalog_stale' | 'binding_missing' | 'binding_mismatch';
+  identityRevision?: number;
+}
+
+/** Explicit, non-persisted usage lookup. Missing `used` is unknown, never 0%. */
+export interface ModelAccessUsageView {
+  status: 'available' | 'unsupported' | 'failed' | 'unknown';
+  queriedAt: number;
+  /** Binding identity revision observed before and after the lookup. */
+  identityRevision: number;
+  plan?: string;
+  expiryStatus?: 'known' | 'unknown' | 'not_applicable';
+  windows: {
+    name: string;
+    unit: string;
+    used?: number;
+    amount?: number;
+    limit?: number;
+    resetAt?: number;
+    runsOutAt?: number;
+  }[];
+}
 
 export interface ModelDiscoveryTarget {
   api: ModelProviderApi;
@@ -478,6 +658,15 @@ export interface ModelConnectionTestResult {
  * credentials for it. Model resolution throws it; a dispatch that would create
  * a child Session on such a model refuses before the Session exists.
  */
+/**
+ * 平台模型因账号封控不可用。定义在 `@mavis/shared/account-hold-error`，这里和
+ * {@link ModelLoginRequiredError} 并列再导出一次，模型解析的调用方从本 service 取。
+ */
+export {
+  ModelAccountOnHoldError,
+  isModelAccountOnHoldError,
+} from '@mavis/shared/account-hold-error';
+
 export class ModelLoginRequiredError extends Error {
   override name = 'ModelLoginRequiredError';
   readonly code = 'MODEL_LOGIN_REQUIRED';
@@ -491,6 +680,14 @@ export class ModelLoginRequiredError extends Error {
 export function modelLoginRequiredMessage(modelName: string): string {
   return `${modelName} 需要登录，请换一个模型或请用户登录`;
 }
+
+/**
+ * Stable `code` of the refusal a resolver throws for a BYOK / model-access model the persisted
+ * configuration no longer offers. Callers that flatten the error into text (the `toTurnResult`
+ * seam keeps only `error.code` and a message) can still recognize the refusal by this code, which
+ * a model id containing a quote would otherwise defeat.
+ */
+export const BYOK_MODEL_UNAVAILABLE_CODE = 'BYOK_MODEL_UNAVAILABLE';
 
 export class LocalModelProviderError extends Error {
   override name = 'LocalModelProviderError';
@@ -604,6 +801,8 @@ export interface LocalModelProviderServiceDeps {
   removeProviderCredentials?: (providerKey: string) => void | Promise<void>;
   /** In-memory BYOK key rests and tests; defaults to the process-wide pool. */
   byokKeyPool?: import('./byok-keys/key-pool.js').ByokKeyPool;
+  /** Extension ownership precedes legacy connection tests and catalog discovery. */
+  modelAccess?: LocalModelResolverOptions['modelAccess'];
   selectModel: (modelKey: string) => Promise<void>;
   now?: () => number;
   randomHex?: () => string;

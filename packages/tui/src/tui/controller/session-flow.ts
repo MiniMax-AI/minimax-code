@@ -147,7 +147,10 @@ export class TuiSessionFlow {
     this.options.goalFlow?.reset();
     this.options.followBottom?.();
     this.options.requestWelcomeRebuild();
-    await this.options.featureFlow.refreshSelectedModel(undefined);
+    await Promise.all([
+      this.options.featureFlow.refreshSelectedModel(undefined),
+      this.options.featureFlow.syncSkillCommandsScope?.(),
+    ]);
   }
 
   async activateSessionById(
@@ -228,6 +231,7 @@ export class TuiSessionFlow {
 
     const queueHydration = this.options.queueFlow.refresh(targetSessionId);
     const modelHydration = this.options.featureFlow.refreshSelectedModel(targetSessionId);
+    const skillHydration = this.options.featureFlow.syncSkillCommandsScope?.();
     const delegationHydration = this.options.delegationFlow.refresh();
     const decisionHydration = delegationHydration.then(() =>
       this.options.interactionFlow.recover(targetSessionId),
@@ -237,6 +241,7 @@ export class TuiSessionFlow {
     await Promise.all([
       queueHydration,
       modelHydration,
+      skillHydration,
       decisionHydration,
       delegationHydration,
       activeRunHydration,
@@ -327,7 +332,7 @@ export class TuiSessionFlow {
     readonly workspaceDir: string;
   }): Promise<TuiSession | undefined> {
     if (this.isSideModeActive()) {
-      // Normally unreachable because the catalog rejects /btw in side mode;
+      // Normally unreachable because the catalog rejects /side in side mode;
       // kept as a defensive guard for non-catalog callers.
       this.options.append(
         'A side conversation is already open. Press Ctrl+C to return before starting another.',
@@ -341,7 +346,7 @@ export class TuiSessionFlow {
     const probe = this.options.runtime.getSessionForkOptions;
     if (!probe) {
       this.options.append(
-        'This Runtime does not support side sessions; update Runtime to use /btw.',
+        'This Runtime does not support side sessions; update Runtime to use /side.',
         'warning',
       );
       this.options.onChanged();
@@ -597,6 +602,7 @@ export class TuiSessionFlow {
     this.options.queueFlow.reset();
     this.options.delegationFlow.reset();
     this.options.goalFlow?.reset();
+    await this.options.featureFlow.syncSkillCommandsScope?.();
   }
 
   private async resolveSessionReference(reference: string): Promise<TuiSession | undefined> {

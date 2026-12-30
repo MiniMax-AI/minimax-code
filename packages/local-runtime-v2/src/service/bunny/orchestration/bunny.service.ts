@@ -24,11 +24,17 @@ import {
 } from '../reset/bunny-backups.js';
 
 const PERMISSION_MODE_KEY = 'bunny.permissionMode';
+/**
+ * Marks a stored `follow` as the user's own choice. A `follow` row without it was written by an
+ * older reset (or restored from such a backup), so it counts as no choice at all.
+ */
+const PERMISSION_MODE_EXPLICIT_KEY = 'bunny.permissionModeExplicit';
 /** Home entry holding the Bunny database; reset backs it up but never moves it. */
 const BUNNY_DATABASE_ENTRY = 'data';
 
 /** Serializes entry, reset and restore so concurrent clicks never create duplicate Agents or roots. */
 export class BunnyService {
+  readonly agentName = 'bunny';
   private operation: Promise<unknown> = Promise.resolve();
   private latestView?: import('../contracts.js').BunnyViewState;
   reportViewState(input: Omit<import('../contracts.js').BunnyViewState, 'reportedAtMs'>): void {
@@ -37,11 +43,33 @@ export class BunnyService {
   viewState() {
     return this.latestView;
   }
+  clearDeletedSpaceView(spaceId: string): void {
+    if (this.latestView?.spaceId === spaceId) {
+      this.latestView = {
+        panelOpen: this.latestView.panelOpen,
+        reportedAtMs: this.options.now?.().getTime() ?? Date.now(),
+      };
+    }
+  }
   async initializedAtMs(): Promise<number> {
     const value = await this.options.preferences.get('bunny.initializedAtMs');
     return typeof value === 'number' ? value : 0;
   }
   constructor(private readonly options: BunnyOptions) {}
+
+  /** Read-only zero-side-effect probe: never creates directories, agents, or sessions. */
+  async getState(): Promise<{ enabled: boolean; bunny?: BunnyState }> {
+    if (this.options.isEnabled?.() === false) return { enabled: false };
+    const homeDir = resolveBunnyHomeDir(this.options.dataDir);
+    if (!(await hasEntriesBesidesDatabase(homeDir))) {
+      return { enabled: true };
+    }
+    if (!(await this.options.roots.hasRoot(BUNNY_AGENT_NAME))) {
+      return { enabled: true };
+    }
+    const root = await this.options.roots.getRootSessionByAgent(BUNNY_AGENT_NAME);
+    return { enabled: true, bunny: await this.state(root.sessionId) };
+  }
 
   async ensure(): Promise<{ bunny: BunnyState; created: boolean }> {
     return this.serialize(() => this.ensureBunny());
@@ -53,9 +81,10 @@ export class BunnyService {
         const { bunny } = await this.ensureBunny();
         const date = this.options.now?.() ?? new Date();
         const backupDir = await this.backUpAndClear(bunny.mainSessionId, date, 'initialize');
-        await this.options.preferences.set(PERMISSION_MODE_KEY, 'follow');
-        // Reset means "as never set", so the row goes away instead of holding null: a null row
-        // still records a choice and would keep a remote default from ever applying again.
+        // Reset means "as never set", so the rows go away: permissionMode is derived again from
+        // the global mode, and taskModel lets a remote default apply again.
+        await this.options.preferences.delete(PERMISSION_MODE_KEY);
+        await this.options.preferences.delete(PERMISSION_MODE_EXPLICIT_KEY);
         await this.options.preferences.delete('bunny.taskModel');
         await this.options.preferences.set('bunny.initializedAtMs', date.getTime());
         const homeDir = resolveBunnyHomeDir(this.options.dataDir);
@@ -83,6 +112,10 @@ export class BunnyService {
         const { bunny } = await this.ensureBunny();
         const date = this.options.now?.() ?? new Date();
         const backupDir = await this.backUpAndClear(bunny.mainSessionId, date, 'restore');
+        // The backup brings back only the rows it holds, so a choice made since the backup must
+        // not survive it: neither the mode nor the marker that makes a `follow` the user's own.
+        await this.options.preferences.delete(PERMISSION_MODE_KEY);
+        await this.options.preferences.delete(PERMISSION_MODE_EXPLICIT_KEY);
         const homeDir = resolveBunnyHomeDir(this.options.dataDir);
         await cp(join(backup.dir, BUNNY_HOME_BACKUP_NAME), homeDir, { recursive: true });
         const { skippedRoutines } = await this.options.resetData.restore(backup);
@@ -115,14 +148,31 @@ export class BunnyService {
     });
   }
 
-  /** Read on every permission check, so a change applies to the next tool call. */
+  /**
+   * Read on every permission check, so a change applies to the next tool call.
+   *
+   * Only the user's own choice is stored. Without one the mode is derived, never written:
+   * `auto` (智能授权) while the global mode is `default` (主动询问) and the account is not on
+   * hold, `follow` otherwise. A stored `follow` counts as no choice unless the marker says the
+   * user picked it, because older resets wrote `follow` themselves.
+   */
   async permissionMode(): Promise<BunnyPermissionMode> {
     const stored = await this.options.preferences.get(PERMISSION_MODE_KEY);
-    return isBunnyPermissionMode(stored) ? stored : 'follow';
+    if (isBunnyPermissionMode(stored) && stored !== 'follow') return stored;
+    if (
+      stored === 'follow' &&
+      (await this.options.preferences.get(PERMISSION_MODE_EXPLICIT_KEY)) === true
+    )
+      return 'follow';
+    if (this.options.globalPermissionMode?.() !== 'default') return 'follow';
+    return this.options.accountOnHold?.() === true ? 'follow' : 'auto';
   }
 
   async setPermissionMode(mode: BunnyPermissionMode): Promise<BunnyPermissionMode> {
     await this.options.preferences.set(PERMISSION_MODE_KEY, mode);
+    // `follow` is what an older reset wrote, so the user's own `follow` needs the marker.
+    if (mode === 'follow') await this.options.preferences.set(PERMISSION_MODE_EXPLICIT_KEY, true);
+    else await this.options.preferences.delete(PERMISSION_MODE_EXPLICIT_KEY);
     return mode;
   }
 
@@ -161,8 +211,9 @@ export class BunnyService {
         );
       }
     }
-    if (!(await this.options.modelPlans?.changeTask(model)))
-      await this.options.preferences.set('bunny.taskModel', model ?? null);
+    const savePreference = () => this.options.preferences.set('bunny.taskModel', model ?? null);
+    if (this.options.modelPlans) await this.options.modelPlans.changeTask(model, savePreference);
+    else await savePreference();
     return model;
   }
 
@@ -179,6 +230,7 @@ export class BunnyService {
   ): Promise<string> {
     const cleanup = this.options.resetData;
     await cleanup.stopSession(mainSessionId);
+    await cleanup.stopRemoteTasks?.();
     const snapshot = await cleanup.snapshot();
     await Promise.all(snapshot.sessions.map((session) => cleanup.stopSession(session.sessionId)));
     const backupDir = await createBackupDir(this.options.dataDir, date);
@@ -245,7 +297,9 @@ export class BunnyService {
   }
 
   private async state(mainSessionId: string): Promise<BunnyState> {
+    const opening = this.options.opening?.();
     return {
+      ...(opening ? { greeting: { status: 'ready' as const, attempt: 0, result: opening } } : {}),
       agentName: BUNNY_AGENT_NAME,
       mainSessionId,
       homeDir: resolveBunnyHomeDir(this.options.dataDir),

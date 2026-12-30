@@ -23,3 +23,5 @@ export * from './rewind/index.js';
 export * from './search-index/index.js';
 export * from './repo/drizzle.js';
 export * from './repo/write-observers.js';
+export * from './repo/blob-store/wire-projection.js';
+export { createToolResultBlobStoreForRepo } from './repo/blob-store/tool-result-blob-store.js';

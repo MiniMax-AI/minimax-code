@@ -1,10 +1,11 @@
 import type { AuthNamespaceInput } from './contracts.js';
-import { MCodeOAuthCore } from './auth-core.js';
+import { MCodeOAuthCore, type AuthRefreshGuard } from './auth-core.js';
 import { createCredentialStore } from './credential-store/factory.js';
 import { createAuthNamespace } from './namespace.js';
 import { migrateLegacyAuthNamespace } from './namespace-migration.js';
 import type { AuthDiagnosticObserver } from './diagnostics.js';
 import { HttpOAuthClient, type HttpOAuthClientOptions } from './oauth-client.js';
+import type { AuthRefreshDiagnosticObserver } from './refresh-diagnostics.js';
 import {
   createAuthManager,
   createTokenProvider,
@@ -15,8 +16,11 @@ import {
 export interface CreateMCodeLocalAuthOptions extends AuthNamespaceInput {
   fetchImpl?: typeof fetch;
   onDiagnostic?: AuthDiagnosticObserver;
+  onRefreshDiagnostic?: AuthRefreshDiagnosticObserver;
   /** See HttpOAuthClientOptions.loginRequestTimeoutMs; unset keeps login requests unbounded. */
   loginRequestTimeoutMs?: number;
+  /** Optional host-provided online/wake guards applied right before issuing a refresh. */
+  refreshGuard?: AuthRefreshGuard;
   endpoints: Pick<
     HttpOAuthClientOptions,
     | 'deviceAuthorizationEndpoint'
@@ -49,5 +53,7 @@ function createCore(options: CreateMCodeLocalAuthOptions): MCodeOAuthCore {
     }),
     initialize: () => migrateLegacyAuthNamespace(namespace),
     onDiagnostic: options.onDiagnostic,
+    onRefreshDiagnostic: options.onRefreshDiagnostic,
+    refreshGuard: options.refreshGuard,
   });
 }

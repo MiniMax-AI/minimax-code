@@ -19,18 +19,29 @@ export function gateBunnyCommunication(
   enabled: () => boolean,
 ): RuntimeConversation {
   const ingress = conversation.ingress;
-  const submit: ConversationIngress['submit'] = async (input) => {
-    if (input.source === 'communication' && !enabled()) {
-      const target = await conversation.query.getSession(input.sessionId);
-      if (target && isBunnyAgentName(target.agentName))
-        throw new ConversationTurnRejectedError(input.sessionId, BUNNY_DISABLED_REJECTION);
+  const rejectIfBunnyDisabled = async (input: {
+    readonly source?: string;
+    readonly sessionId: string;
+  }): Promise<void> => {
+    if (input.source !== 'communication' || enabled()) return;
+    const target = await conversation.query.getSession(input.sessionId);
+    if (target && isBunnyAgentName(target.agentName)) {
+      throw new ConversationTurnRejectedError(input.sessionId, BUNNY_DISABLED_REJECTION);
     }
+  };
+  const submit: ConversationIngress['submit'] = async (input) => {
+    await rejectIfBunnyDisabled(input);
     return ingress.submit(input);
+  };
+  const steer: ConversationIngress['steer'] = async (input) => {
+    await rejectIfBunnyDisabled(input);
+    return ingress.steer(input);
   };
   // Forward every other ingress method untouched, including ones on a class prototype.
   const gated = new Proxy(ingress, {
     get(target, property) {
       if (property === 'submit') return submit;
+      if (property === 'steer') return steer;
       const value: unknown = Reflect.get(target, property, target);
       return typeof value === 'function' ? value.bind(target) : value;
     },

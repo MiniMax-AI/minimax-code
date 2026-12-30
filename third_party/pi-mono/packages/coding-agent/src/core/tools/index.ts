@@ -11,6 +11,7 @@ export {
 	createBashToolDefinition,
 	createLocalBashOperations,
 } from "./bash.ts";
+export { prewarmWindowsJobHost } from "../../utils/windows-job-object.ts";
 export {
 	createEditTool,
 	createEditToolDefinition,

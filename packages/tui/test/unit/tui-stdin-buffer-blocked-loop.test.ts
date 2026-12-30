@@ -23,8 +23,8 @@ function blockEventLoop(ms: number): void {
 }
 
 /** Feeds a StdinBuffer from a real socket so bytes can queue in the kernel while the loop is blocked. */
-async function createInputPipe(): Promise<InputPipe> {
-  const buffer = new StdinBuffer({ timeout: 10, escapeTimeout: 10 });
+async function createInputPipe(options: { pasteTimeout?: number } = {}): Promise<InputPipe> {
+  const buffer = new StdinBuffer({ timeout: 10, escapeTimeout: 10, ...options });
   const emitted: string[] = [];
   buffer.on('data', (sequence) => emitted.push(sequence));
 
@@ -110,5 +110,45 @@ describe('StdinBuffer when a render blocks the event loop', () => {
     await pipe.received(2);
 
     expect(pipe.emitted).toEqual(['\x1b', 'x']);
+  });
+
+  it('keeps draining an oversized bracketed paste without leaking CR when the event loop blocks or chunks stall', async () => {
+    const pipe = await createInputPipe();
+    const pastes: string[] = [];
+    pipe.buffer.on('paste', (content) => pastes.push(content));
+
+    const header = `\x1b[200~${'a'.repeat(1_048_577)}`;
+    pipe.write(header);
+    await pipe.received(Buffer.byteLength(header));
+
+    // Pause longer than the 10ms sequence timeout (simulating slow SSH), then block the loop while a CR tail queues
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    const tail = 'dangerous-command\r\n\x1b[201~ok';
+    pipe.write(tail);
+    blockEventLoop(40);
+    await pipe.received(Buffer.byteLength(header) + Buffer.byteLength(tail));
+    await settle();
+
+    expect(pastes).toEqual([]);
+    expect(pipe.emitted).toEqual(['o', 'k']);
+  });
+
+  it('preserves a valid bracketed paste whose end marker queues while the event loop blocks past pasteTimeout', async () => {
+    const pipe = await createInputPipe({ pasteTimeout: 25 });
+    const pastes: string[] = [];
+    pipe.buffer.on('paste', (content) => pastes.push(content));
+
+    const first = '\x1b[200~hello ';
+    pipe.write(first);
+    await pipe.received(Buffer.byteLength(first));
+
+    const second = 'world\x1b[201~';
+    pipe.write(second);
+    blockEventLoop(60);
+    await pipe.received(Buffer.byteLength(first) + Buffer.byteLength(second));
+    await settle();
+
+    expect(pastes).toEqual(['hello world']);
+    expect(pipe.emitted).toEqual([]);
   });
 });

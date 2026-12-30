@@ -286,12 +286,23 @@ export class Editor implements Component, Focusable {
     this.dismissAttachmentPreview();
   }
 
-  /** Inserts text through the regular bracketed-paste path without the `onPaste` hook. */
+  /** Pastes complete text (e.g. from the OS clipboard) without terminal stream framing while preserving `onPaste`. */
+  pasteText(text: string): void {
+    this.attachmentJumpMode = undefined;
+    this.freshAttachmentPreview = undefined;
+    this.dismissedAttachmentPreview = undefined;
+    const beforeText = this.getText();
+    this.engine.pasteText(text);
+    if (this.getText() !== beforeText) this.dismissAttachmentPreview();
+  }
+
+  /** Inserts already-accepted paste text without re-applying terminal stream framing or `onPaste`. */
   pasteInline(text: string): void {
+    this.attachmentJumpMode = undefined;
     const onPaste = this.onPaste;
     this.onPaste = undefined;
     try {
-      this.handleInput(`\x1b[200~${text}\x1b[201~`);
+      this.engine.pasteText(text);
     } finally {
       this.onPaste = onPaste;
     }

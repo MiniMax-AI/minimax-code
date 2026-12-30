@@ -33,7 +33,7 @@ function toAgentHostScopedTurnControl(control: HarnessTurnControl): AgentHostSco
     setComputerUseAvailable: control.setComputerUseAvailable
       ? (available) => control.setComputerUseAvailable?.(available)
       : undefined,
-    hasPreemptingUserSteering: control.hasPreemptingUserSteering?.bind(control),
+    peekLatestSteering: control.peekLatestSteering?.bind(control),
     steeringSignal: control.steeringSignal ? () => control.steeringSignal?.() : undefined,
     drainSteering: () => control.drainSteering(),
     ackSteering: (messages) => control.ackSteering(messages),

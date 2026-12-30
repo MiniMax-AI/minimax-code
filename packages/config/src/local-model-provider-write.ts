@@ -6,7 +6,16 @@ import yaml from 'js-yaml';
 import lockfile from 'proper-lockfile';
 
 import { isAdvisorContextWindow, isModelKey, type DefaultAdvisorConfig } from './advisor-config.js';
-import { getConfig, getConfigPath, resetConfig, type Config } from './config.js';
+import {
+  getConfig,
+  getConfigPath,
+  getRuntimeBuildEnv,
+  getRuntimePresetKey,
+  isManagedRuntime,
+  resetConfig,
+  type Config,
+} from './config.js';
+import { managedPresetDiskUpdate } from './managed-preset-urls.js';
 import { minimaxApiModels } from './byok-config.js';
 import { serializeConfigPreservingComments } from './comment-preserving-config-write.js';
 import {
@@ -79,9 +88,21 @@ export async function replaceLocalManagedMinimaxProvider(
   }
   assertSafeConfigRecord(provider);
   return withLockedConfig(async (raw) => {
+    const snapshot = structuredClone(provider);
+    const options = snapshot.options;
+    // TUI skips read-time URL sync, and another client can read the file as soon as it is published.
+    if (
+      isManagedRuntime() &&
+      getRuntimeBuildEnv() === 'prod' &&
+      isPlainRecord(options) &&
+      typeof options.baseURL === 'string'
+    ) {
+      const diskURL = managedPresetDiskUpdate(getRuntimePresetKey(), options.baseURL);
+      if (diskURL) options.baseURL = diskURL;
+    }
     raw.provider = {
       ...(isPlainRecord(raw.provider) ? raw.provider : {}),
-      [MANAGED_MINIMAX_PROVIDER_ID]: structuredClone(provider),
+      [MANAGED_MINIMAX_PROVIDER_ID]: snapshot,
     };
     const replacedDefaults = replaceRetiredDefaultModels(raw, provider);
     return { write: true, value: replacedDefaults };
@@ -470,10 +491,12 @@ function setNestedValue(
   value: unknown,
 ): void {
   const key = path.at(-1);
-  if (!key) throw new LocalModelProviderConfigValidationError('Invalid config path');
+  if (!key || DANGEROUS_CONFIG_PATH_SEGMENTS.has(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+    throw new LocalModelProviderConfigValidationError('Invalid config path');
+  }
   let target = root;
   for (const segment of path.slice(0, -1)) {
-    if (!segment || DANGEROUS_CONFIG_PATH_SEGMENTS.has(segment)) {
+    if (!segment || DANGEROUS_CONFIG_PATH_SEGMENTS.has(segment) || segment === '__proto__' || segment === 'constructor' || segment === 'prototype') {
       throw new LocalModelProviderConfigValidationError('Invalid config path');
     }
     const current = target[segment];

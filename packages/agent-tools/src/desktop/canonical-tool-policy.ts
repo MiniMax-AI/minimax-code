@@ -20,6 +20,11 @@ const READ_ONLY_CANONICAL_BLOCKED_TOOL_NAMES = new Set([
   'ask_user',
   'request_feature_enable',
   'request_plugin',
+  // Outward-facing delivery: a read-only role may not push anything off this
+  // machine, and a notification has no reply to collect.
+  'listIMBots',
+  'sendIMMsg',
+  'sendDesktopNotification',
   // Explore and Verifier may read Space but never change it.
   ...SPACE_REMOTE_WRITE_TOOL_NAMES,
 ]);

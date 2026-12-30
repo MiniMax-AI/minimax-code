@@ -1,25 +1,8 @@
-import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SegmentCompactionTokenBudget } from '@mavis/context-manager';
 
 import type { SegmentRecord } from './algorithm/contracts.js';
 import { checkSegmentSize, segmentPrefixDigestOf } from './algorithm/segment-rebuild.js';
 import type { CommitCandidate, GeneratedRebuild } from './rebuild-pipeline.js';
-
-/** Tool result text past this in the active history starts a background compaction (10.2). */
-const TOOL_RESULT_WATERMARK_BYTES = 256 * 1_024;
-
-/** Whether the tool result text in `messages` is past the byte watermark. */
-export function exceedsToolResultWatermark(messages: readonly AgentMessage[]): boolean {
-  let bytes = 0;
-  for (const message of messages) {
-    if (message.role !== 'toolResult') continue;
-    const texts = message.content.filter((block) => block.type === 'text');
-    bytes += texts.reduce((total, block) => total + Buffer.byteLength(block.text), 0);
-    bytes += Math.max(0, texts.length - 1);
-    if (bytes > TOOL_RESULT_WATERMARK_BYTES) return true;
-  }
-  return false;
-}
 
 /**
  * Length of the rebuilt prefix in a segment plan: the header and retained

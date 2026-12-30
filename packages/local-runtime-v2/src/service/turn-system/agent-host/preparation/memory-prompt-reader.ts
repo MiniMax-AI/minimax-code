@@ -54,14 +54,17 @@ export async function readMemoryPromptFacts(
   options: {
     readonly includeAgentMemory: boolean;
     readonly includeWriteGuidance: boolean;
+    /** 配置里的记忆版本选择；harness 只对显式 V2 放开资料预算。 */
+    readonly memoryV2: boolean;
   },
 ): Promise<SystemPromptMemoryFacts> {
-  const { includeWriteGuidance } = options;
+  const { includeWriteGuidance, memoryV2 } = options;
   const userProfileGuidance = userProfileGuidanceFor(includeWriteGuidance);
   if (!options.includeAgentMemory) {
     return {
       userProfile: await readUserMemory(reader, sources),
       userProfileGuidance,
+      memoryV2,
       agents: [],
     };
   }
@@ -78,6 +81,7 @@ export async function readMemoryPromptFacts(
   return {
     userProfile: snapshots.find(({ memory }) => memory.user.trim())?.memory.user,
     userProfileGuidance,
+    memoryV2,
     agents: snapshots.map((snapshot) => toAgentMemory(snapshot, includeWriteGuidance)),
     dailyNotes: canonicalAgentName
       ? await readDailyNotes(reader, canonicalAgentName, nowMs)
@@ -161,7 +165,12 @@ function memoryWording(
 }
 
 function escapeXml(value: string): string {
-  return value.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
+  return value
+    .replace(/&/gu, '&amp;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&#39;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;');
 }
 
 async function readUserMemory(

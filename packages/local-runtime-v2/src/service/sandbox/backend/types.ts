@@ -27,6 +27,7 @@ export interface SandboxEffectivePolicy {
     readonly unlinkAllowOnly: readonly SandboxPolicyPathRoot[];
     readonly denyRead: readonly string[];
     readonly denyWrite: readonly string[];
+    readonly allowGitConfig?: boolean;
   };
   readonly network: {
     readonly mode: SandboxNetworkPolicy['mode'];
@@ -45,12 +46,21 @@ export interface SandboxEffectivePolicy {
   readonly localAccess: SandboxLocalAccess;
 }
 
+export interface SandboxAllowedAuthBrokerEndpoint {
+  readonly socketPath: string;
+  readonly capabilityFile: string;
+}
+
 interface SandboxInvocationFilesystemPolicy {
   readonly allowRead: readonly string[];
   readonly allowWrite: readonly string[];
   readonly unlinkAllowOnly: readonly string[];
   readonly denyRead: readonly string[];
   readonly denyWrite: readonly string[];
+  readonly allowGitConfig?: boolean;
+  readonly protectedUnixSocketRoots?: readonly string[];
+  readonly protectedUnlinkLiterals?: readonly string[];
+  readonly allowedAuthBrokerEndpoints?: readonly SandboxAllowedAuthBrokerEndpoint[];
 }
 
 export type SandboxBackendCapabilities = {

@@ -517,7 +517,9 @@ export class TuiChatController {
                 },
               }
             : {}),
-          ...(this.writeAutomationResult ? { policy: { requireAnswer: true } } : {}),
+          ...(this.writeAutomationResult
+            ? { allowAmbientExecutionDeadline: true, policy: { requireAnswer: true } }
+            : {}),
         },
         coordinator: this.runCoordinator,
         isActive: () => this.activeTurn === activeTurn && !activeTurn.cancelling,
@@ -642,7 +644,7 @@ export class TuiChatController {
         const failure = resolveTuiRuntimeFailure(
           result.error ?? 'Run failed.',
           numericTuiRunErrorCode(result.outcome.error?.code),
-          { retryable: result.outcome.error?.retryable },
+          { retryable: result.outcome.error?.retryable, code: result.outcome.error?.code },
         );
         this.failTurn(turnId, failure.content, failure.retryable);
       }
@@ -825,6 +827,21 @@ export class TuiChatController {
       return this.turnProjection.applyStreamEvent(turnId, event);
     });
   }
+
+  resetActiveTurnOutputRate(): void {
+    if (!this.activeTurn && !this.state.activeTurnId) return;
+    this.outputRate.resetSamples();
+    if (
+      this.state.outputTokensPerSecond !== undefined ||
+      this.state.outputTokensPerSecondEstimated !== undefined
+    ) {
+      this.updateState({
+        outputTokensPerSecond: undefined,
+        outputTokensPerSecondEstimated: undefined,
+      });
+    }
+  }
+
   latestDurableMessageId(): string | undefined {
     return this.durableMessageAnchor;
   }

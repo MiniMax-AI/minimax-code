@@ -4,6 +4,7 @@ import type {
   CredentialedTurnPreparation,
   LocalTurnPreparation,
 } from '../../agent-host/preparation/contracts.js';
+import { registerPreparationGateOwner } from '../../agent-host/preparation/turn-preflight.js';
 import type { AgentExecutionBinding, ModelAccess } from '../contracts.js';
 
 /**
@@ -14,12 +15,15 @@ import type { AgentExecutionBinding, ModelAccess } from '../contracts.js';
 export function withModelCredentials<TAgent extends AgentExecutionSnapshot>(
   source: AgentExecutionBinding<TAgent>['preparation'],
   model: ModelAccess,
+  gateOwner: object = source,
 ): CredentialedPreparationSource<TAgent> {
-  return {
+  const credentialed: CredentialedPreparationSource<TAgent> = {
     prepare: async (input) => withModelCredential(await source.prepare(input), model),
     prepareCompaction: async (input) =>
       withModelCredential(await source.prepareCompaction(input), model),
   };
+  registerPreparationGateOwner(credentialed, gateOwner);
+  return credentialed;
 }
 
 async function withModelCredential(

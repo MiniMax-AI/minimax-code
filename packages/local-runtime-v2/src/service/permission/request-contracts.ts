@@ -1,5 +1,6 @@
 import type { PermissionRuleMatcher } from '@mavis/permission';
 import type { GlobalEventPayloadMap } from '@mavis/shared/global-events';
+import { resolveRuntimeProcessLocale, translateRuntimeText } from '@mavis/shared/runtime-i18n';
 
 export type LocalPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'off';
 
@@ -22,6 +23,8 @@ export interface LocalPermissionRequest {
   stopPtcOnDeny?: boolean;
   reason: string;
   createdAt: number;
+  taskSessionId?: string;
+  bunnyMainSessionId?: string;
   /**
    * In-process waiters sharing this pending request (fingerprint dedupe). A
    * reply settles all of them at once; a single waiter's abort settles only
@@ -88,6 +91,8 @@ export function serializePermissionRequest(
     reason: permissionReason(item),
     allowAlwaysSupported: item.ruleContents.length > 0 || item.persistWholeToolRuleOnReply === true,
     createdAt: item.createdAt,
+    ...(item.taskSessionId ? { taskSessionId: item.taskSessionId } : {}),
+    ...(item.bunnyMainSessionId ? { bunnyMainSessionId: item.bunnyMainSessionId } : {}),
   };
 }
 
@@ -95,8 +100,13 @@ function permissionToolDescription(item: LocalPermissionRequest): string | undef
   return item.parentToolDescription ? `PTC: ${item.parentToolDescription}` : item.toolDescription;
 }
 
-function permissionReason(item: LocalPermissionRequest): string {
-  return item.parentToolCallId ? `来自 PTC：${item.reason}` : item.reason;
+export function permissionReason(
+  item: Pick<LocalPermissionRequest, 'parentToolCallId' | 'reason'>,
+  locale: string = resolveRuntimeProcessLocale(),
+): string {
+  return item.parentToolCallId
+    ? `${translateRuntimeText(locale, 'permission.reason.fromPtcPrefix')}${item.reason}`
+    : item.reason;
 }
 
 /** Permission request protocol consumed by Channel delivery. */
@@ -153,6 +163,8 @@ export interface ChannelPermissionOrigin {
    * deliver to a Bunny chat.
    */
   senderId?: string;
+  /** Message or interaction used for a QQ passive reply. */
+  sourceMessageId?: string;
   /**
    * Thread/topic the originating inbound message lived in (Telegram forum
    * topic / Feishu thread). Delivery metadata ONLY — binding matching stays
@@ -180,3 +192,36 @@ interface ChannelPermissionRequestSnapshot {
 }
 
 export type ChannelPermissionBehavior = 'allow' | 'deny' | 'always';
+
+interface ChannelPermissionOriginInput {
+  readonly platform: string;
+  readonly chatId: string;
+  readonly chatType?: string;
+  readonly senderId?: string;
+  readonly clientName?: string;
+  readonly threadId?: string;
+  readonly sourceMessageId?: string;
+}
+
+export function buildChannelPermissionOrigin(
+  channelContext: ChannelPermissionOriginInput | undefined,
+): ChannelPermissionOrigin | undefined {
+  if (
+    !channelContext?.platform.trim() ||
+    !channelContext.clientName?.trim() ||
+    !channelContext.chatId.trim()
+  ) {
+    return undefined;
+  }
+  return {
+    platform: channelContext.platform,
+    clientName: channelContext.clientName,
+    chatId: channelContext.chatId,
+    ...(channelContext.chatType?.trim() ? { chatType: channelContext.chatType } : {}),
+    ...(channelContext.threadId?.trim() ? { threadId: channelContext.threadId } : {}),
+    ...(channelContext.senderId?.trim() ? { senderId: channelContext.senderId } : {}),
+    ...(channelContext.platform === 'qq' && channelContext.sourceMessageId?.trim()
+      ? { sourceMessageId: channelContext.sourceMessageId }
+      : {}),
+  };
+}

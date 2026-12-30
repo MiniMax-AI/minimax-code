@@ -1,10 +1,12 @@
+import { parseBunnyItemBrief } from '@mavis/shared/bunny-item-brief';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { replaceFileAtomically } from '../../../../infra/file/jsonl.js';
 import { ArtifactCatalogError } from './errors.js';
 import {
-  SPACE_CONTEXT_SUMMARY_TAG,
+  resolveSpaceContextSummaryTag,
   spaceContextConflict,
   spaceContextLockedSectionChanged,
   spaceContextRevisionEcho,
@@ -34,13 +36,45 @@ export const SPACE_CONTEXT_ARCHIVE_FILE = 'context-archive.md';
  * A write is refused only above `LIMIT`; between the soft limit and it the space is tidied in
  * the background, so Bunny is never stopped from recording what it just learned.
  */
+export function extractChangedByokPanelBriefFields(
+  previousSummary: string,
+  nextSummary: string,
+): readonly { readonly text: string; readonly label: string }[] {
+  const before = parseBunnyItemBrief(previousSummary);
+  const after = parseBunnyItemBrief(nextSummary);
+  const fields: { readonly text: string; readonly label: string }[] = [];
+  if (after.progress && after.progress !== before.progress) {
+    fields.push({ text: after.progress, label: 'context.md 最新进展' });
+  }
+  for (const [index, text] of after.suggestions.entries()) {
+    if (text !== before.suggestions[index]) {
+      fields.push({ text, label: `context.md 推进建议第 ${index + 1} 条` });
+    }
+  }
+  return fields;
+}
+
 export const SPACE_CONTEXT_SUMMARY_LIMIT = 32000;
+export const SPACE_CONTEXT_SUMMARY_HIGH_WATER_LIMIT = 24000;
 export const SPACE_CONTEXT_SUMMARY_SOFT_LIMIT = 12000;
 /**
  * The sections a tidy may never change: what the user sees on the panel, standing rules and
  * questions still awaiting an answer.
  */
 export const SPACE_CONTEXT_LOCKED_SECTIONS = ['最新进展', '推进建议', '约定', '待定问题'] as const;
+export const SPACE_CONTEXT_LOCKED_SECTIONS_EN = [
+  'Latest Progress',
+  'Suggested Next Steps',
+  'Conventions',
+  'Open Questions',
+] as const;
+export const ALL_SPACE_CONTEXT_LOCKED_SECTIONS = [
+  ...SPACE_CONTEXT_LOCKED_SECTIONS,
+  ...SPACE_CONTEXT_LOCKED_SECTIONS_EN,
+  'Latest progress',
+  'Next suggestions',
+  'Agreements',
+] as const;
 /**
  * How much of the current text a conflict carries back.
  *
@@ -61,6 +95,15 @@ export const SPACE_CONTEXT_SECTIONS = [
   '进展',
   '待定问题',
   '下一步',
+] as const;
+export const SPACE_CONTEXT_SECTIONS_EN = [
+  'Latest Progress',
+  'Suggested Next Steps',
+  'Conventions',
+  'Decisions',
+  'Progress',
+  'Open Questions',
+  'Next Steps',
 ] as const;
 
 export type SpaceContextSource = 'context' | 'empty';
@@ -96,7 +139,7 @@ export interface SpaceContextConflictDetails {
 }
 
 export class SpaceContextConflictError extends ArtifactCatalogError {
-  readonly code = 'SPACE_CONTEXT_CONFLICT';
+  override readonly code = 'SPACE_CONTEXT_CONFLICT' as const;
   /** The revision that is current. */
   readonly revision: string;
   /**
@@ -154,8 +197,7 @@ function conflictContent(
   let used = 0;
   for (const raw of headings) {
     const heading = raw.trim();
-    const range = sectionRange(lines, heading);
-    const content = range ? trimBlankEdges(lines.slice(range.start, range.end)).join('\n') : '';
+    const content = collectMatchingSections(lines, sectionHeadingCandidates(heading)).join('\n\n');
     if (used + content.length > SPACE_CONTEXT_CONFLICT_SUMMARY_LIMIT)
       return { details: { current_sections: carried }, truncated: true };
     used += content.length;
@@ -166,11 +208,22 @@ function conflictContent(
 
 /** What the caller should do with what came back. */
 function conflictNextStep(headings: readonly string[] | undefined, truncated: boolean): string {
+  if (isBunnyEnglishLocale()) {
+    const merge = headings
+      ? 'Merge the changes in `current_sections` into the `sections` you want to write'
+      : 'Merge the changes in `current_summary` into the `summary` you want to write';
+    const step = `${merge}, then write again with \`current_revision\`; nothing was written this time, so do not resend as-is.`;
+    return truncated
+      ? `The returned content was truncated at the limit; call bunny_task_space_context_read first to read the full content. ${step}`
+      : step;
+  }
   const merge = headings
     ? '把 current_sections 里这几节的改动并进你要写的 sections'
     : '把 current_summary 里的改动并进你要写的 summary';
   const step = `${merge}，用 current_revision 再写一次；这次没有写入，不要原样重发。`;
-  return truncated ? `回传的内容到上限被截断，先 bunny_task_space_context_read 读完整内容；${step}` : step;
+  return truncated
+    ? `回传的内容到上限被截断，先 bunny_task_space_context_read 读完整内容；${step}`
+    : step;
 }
 
 export function spaceContextRevision(summary: string): string {
@@ -199,9 +252,12 @@ function trimBlock(text: string): string {
 }
 
 /** @internal Exported only for focused tests. */
-export function renderSpaceContext(goal: string, summary: string): string {
+export function renderSpaceContext(goal: string, summary: string, locale?: string | null): string {
+  const comment = isBunnyEnglishLocale(locale)
+    ? '<!-- Goal is synced from item settings by the system; do not edit manually. Summary is maintained by Bunny. -->'
+    : '<!-- 目标由系统从事项设置同步写出，不要手改；现状（summary）由 Bunny 维护。 -->';
   return [
-    '<!-- 目标由系统从事项设置同步写出，不要手改；现状（summary）由 Bunny 维护。 -->',
+    comment,
     '<goal>',
     ...(goal.trim() ? [goal.trim()] : []),
     '</goal>',
@@ -217,8 +273,11 @@ export function renderSpaceContext(goal: string, summary: string): string {
  * The summary a new space starts with: the recommended sections, empty.
  * @internal Exported only for focused tests.
  */
-export function spaceContextSkeleton(): string {
-  return SPACE_CONTEXT_SECTIONS.map((heading) => `## ${heading}`).join('\n\n');
+export function spaceContextSkeleton(locale?: string | null): string {
+  const headings = isBunnyEnglishLocale(locale)
+    ? SPACE_CONTEXT_SECTIONS_EN
+    : SPACE_CONTEXT_SECTIONS;
+  return headings.map((heading) => `## ${heading}`).join('\n\n');
 }
 
 export function readSpaceContext(directory: string): SpaceContextContent {
@@ -230,18 +289,50 @@ export function readSpaceContext(directory: string): SpaceContextContent {
   return { summary: '', revision: spaceContextRevision(''), source: 'empty' };
 }
 
+export interface SpaceContextLockedSectionLength {
+  readonly heading: string;
+  readonly length: number;
+}
+
+export function measureSpaceContextLockedSections(summary: string): {
+  readonly totalLength: number;
+  readonly sections: readonly SpaceContextLockedSectionLength[];
+} {
+  const lockedSections: SpaceContextLockedSectionLength[] = [];
+  let totalLength = 0;
+  for (const heading of ALL_SPACE_CONTEXT_LOCKED_SECTIONS) {
+    const length = spaceContextLockedSection(summary, heading).length;
+    if (length > 0) {
+      lockedSections.push({ heading, length });
+      totalLength += length;
+    }
+  }
+  return { totalLength, sections: lockedSections };
+}
+
 export function validateSpaceContextSummary(summary: string): string {
-  if (summary.length > SPACE_CONTEXT_SUMMARY_LIMIT)
+  if (summary.length > SPACE_CONTEXT_SUMMARY_LIMIT) {
+    const locked = measureSpaceContextLockedSections(summary);
     throw new ArtifactCatalogError(
-      spaceContextTooLong(summary.length, SPACE_CONTEXT_SUMMARY_LIMIT),
+      spaceContextTooLong(summary.length, SPACE_CONTEXT_SUMMARY_LIMIT, undefined, {
+        ...locked,
+        softLimit: SPACE_CONTEXT_SUMMARY_SOFT_LIMIT,
+      }),
     );
-  if (summary.includes('</summary>')) throw new ArtifactCatalogError(SPACE_CONTEXT_SUMMARY_TAG);
+  }
+  if (summary.includes('</summary>'))
+    throw new ArtifactCatalogError(resolveSpaceContextSummaryTag());
   return summary.trim();
 }
 
 /** Whether a summary is long enough that the background tidy should shrink it. */
 export function spaceContextNeedsTidy(summary: string): boolean {
   return summary.length > SPACE_CONTEXT_SUMMARY_SOFT_LIMIT;
+}
+
+/** Whether a summary reached the 24,000-char high-water mark requiring immediate async tidying. */
+export function spaceContextPastHighWater(summary: string): boolean {
+  return summary.length >= SPACE_CONTEXT_SUMMARY_HIGH_WATER_LIMIT;
 }
 
 /** One section of `<summary>` to replace: its whole heading line and the text under it. */
@@ -287,7 +378,7 @@ export function nextSpaceContextSummary(current: string, input: SpaceContextWrit
  */
 export function checkTidiedSpaceContext(current: string, candidate: string): string {
   const summary = validateSpaceContextSummary(candidate);
-  for (const heading of SPACE_CONTEXT_LOCKED_SECTIONS)
+  for (const heading of ALL_SPACE_CONTEXT_LOCKED_SECTIONS)
     if (spaceContextLockedSection(summary, heading) !== spaceContextLockedSection(current, heading))
       throw new ArtifactCatalogError(spaceContextLockedSectionChanged(heading));
   if (summary.length >= current.length)
@@ -362,7 +453,9 @@ async function appendSpaceContextArchive(
   const file = path.join(directory, SPACE_CONTEXT_ARCHIVE_FILE);
   const previous = existsSync(file) ? readFileSync(file, 'utf8').trimEnd() : '';
   const time = new Date(nowMs).toISOString();
-  const block = `## ${time}（${summary.length} 字符）\n\n${summary}`;
+  const block = isBunnyEnglishLocale()
+    ? `## ${time} (${summary.length} chars)\n\n${summary}`
+    : `## ${time}（${summary.length} 字符）\n\n${summary}`;
   await replaceFileAtomically(file, previous ? `${previous}\n\n${block}\n` : `${block}\n`);
 }
 
@@ -392,36 +485,141 @@ export function mergeSpaceContextSections(
     const heading = update.heading.trim();
     const content = update.content.trim();
     const block = content ? [heading, '', ...content.split('\n')] : [];
-    const range = sectionRange(lines, heading);
-    if (PANEL_SECTION_HEADINGS.includes(heading)) {
-      const rest = range ? joinParts([lines.slice(0, range.start), lines.slice(range.end)]) : lines;
-      const at = panelSectionIndex(rest, heading);
+    const candidates = sectionHeadingCandidates(heading);
+    const slot = panelSectionSlot(heading);
+    if (slot !== undefined) {
+      const rest = removeMatchingSections(lines, candidates);
+      const at = panelSectionIndex(rest, slot);
       lines = joinParts([rest.slice(0, at), block, rest.slice(at)]);
       continue;
     }
-    lines = range
-      ? joinParts([lines.slice(0, range.start), block, lines.slice(range.end)])
+    const first = firstSectionRange(lines, candidates);
+    lines = first
+      ? joinParts([
+          lines.slice(0, first.start),
+          block,
+          removeMatchingSections(lines.slice(first.end), candidates),
+        ])
       : joinParts([lines, block]);
   }
   return lines.join('\n').trim();
 }
 
-/** The panel's sections, as heading lines, in the order they open the summary. */
-const PANEL_SECTION_HEADINGS: readonly string[] = SPACE_CONTEXT_SECTIONS.slice(0, 2).map(
-  (heading) => `## ${heading}`,
-);
+/** Synonym heading groups across Chinese, English, and legacy English aliases. */
+const SECTION_HEADING_GROUPS: ReadonlyArray<readonly string[]> = [
+  [`## ${SPACE_CONTEXT_SECTIONS[0]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[0]}`, '## Latest progress'],
+  [`## ${SPACE_CONTEXT_SECTIONS[1]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[1]}`, '## Next suggestions'],
+  [`## ${SPACE_CONTEXT_SECTIONS[2]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[2]}`, '## Agreements'],
+  [`## ${SPACE_CONTEXT_SECTIONS[3]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[3]}`],
+  [`## ${SPACE_CONTEXT_SECTIONS[4]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[4]}`],
+  [`## ${SPACE_CONTEXT_SECTIONS[5]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[5]}`],
+  [`## ${SPACE_CONTEXT_SECTIONS[6]}`, `## ${SPACE_CONTEXT_SECTIONS_EN[6]}`],
+];
+
+/** Sections a regular background brief refresh must keep verbatim (`约定`, `已定事项`, `待定问题`). */
+const REFRESH_PROTECTED_GROUPS: ReadonlyArray<readonly string[]> = [
+  SECTION_HEADING_GROUPS[2]!, // 约定 / Conventions / Agreements
+  SECTION_HEADING_GROUPS[3]!, // 已定事项 / Decisions
+  SECTION_HEADING_GROUPS[5]!, // 待定问题 / Open Questions
+];
 
 /**
- * Where a panel section goes: after the panel sections that come before it, else before the
- * first `## ` heading, else at the end (a summary of free text only).
+ * Prepares a candidate `<summary>` produced by the background silent brief refresher.
+ * On regular changes (`preserveLockedDecisions: true`, i.e. anything other than `space.merged`
+ * or `space.split`), any existing `## 约定`, `## 已定事项` and `## 待定问题` sections in
+ * `currentSummary` are preserved byte-for-byte and cannot be deleted or modified.
  */
-function panelSectionIndex(lines: readonly string[], heading: string): number {
-  for (const earlier of PANEL_SECTION_HEADINGS.slice(
-    0,
-    PANEL_SECTION_HEADINGS.indexOf(heading),
-  ).reverse()) {
-    const range = sectionRange(lines, earlier);
-    if (range) return range.end;
+export function mergeRefreshedSpaceContextSummary(
+  currentSummary: string,
+  candidateSummary: string,
+  options: { readonly preserveLockedDecisions: boolean },
+): string {
+  const parsedCandidate = validateSpaceContextSummary(parseSpaceContext(candidateSummary));
+  if (!options.preserveLockedDecisions) return parsedCandidate;
+  const currentLines = currentSummary.trim()
+    ? currentSummary.replace(/\r\n/g, '\n').split('\n')
+    : [];
+  let lines = parsedCandidate ? parsedCandidate.replace(/\r\n/g, '\n').split('\n') : [];
+  for (const group of REFRESH_PROTECTED_GROUPS) {
+    const originalBlocks = collectMatchingSections(currentLines, group);
+    if (originalBlocks.length === 0) {
+      lines = removeMatchingSections(lines, group);
+      continue;
+    }
+    const preservedLines = originalBlocks.join('\n\n').split('\n');
+    const firstInCandidate = firstSectionRange(lines, group);
+    if (firstInCandidate) {
+      lines = joinParts([
+        lines.slice(0, firstInCandidate.start),
+        preservedLines,
+        removeMatchingSections(lines.slice(firstInCandidate.end), group),
+      ]);
+    } else {
+      lines = joinParts([lines, preservedLines]);
+    }
+  }
+  return validateSpaceContextSummary(lines.join('\n').trim());
+}
+
+/** The panel's two top slots (progress first, suggestions second) across Chinese and English. */
+const PANEL_SECTION_SLOTS = SECTION_HEADING_GROUPS.slice(0, 2);
+
+function sectionHeadingCandidates(heading: string): readonly string[] {
+  return SECTION_HEADING_GROUPS.find((group) => group.includes(heading)) ?? [heading];
+}
+
+function firstSectionRange(
+  lines: readonly string[],
+  candidates: readonly string[],
+): { start: number; end: number } | undefined {
+  let earliest: { start: number; end: number } | undefined;
+  for (const candidate of candidates) {
+    const range = sectionRange(lines, candidate);
+    if (range && (!earliest || range.start < earliest.start)) earliest = range;
+  }
+  return earliest;
+}
+
+function removeMatchingSections(lines: readonly string[], candidates: readonly string[]): string[] {
+  let rest = [...lines];
+  let match = firstSectionRange(rest, candidates);
+  while (match) {
+    rest = joinParts([rest.slice(0, match.start), rest.slice(match.end)]);
+    match = firstSectionRange(rest, candidates);
+  }
+  return rest;
+}
+
+function collectMatchingSections(
+  lines: readonly string[],
+  candidates: readonly string[],
+): string[] {
+  const parts: string[] = [];
+  let rest = [...lines];
+  let match = firstSectionRange(rest, candidates);
+  while (match) {
+    parts.push(trimBlankEdges(rest.slice(match.start, match.end)).join('\n'));
+    rest = joinParts([rest.slice(0, match.start), rest.slice(match.end)]);
+    match = firstSectionRange(rest, candidates);
+  }
+  return parts;
+}
+
+function panelSectionSlot(heading: string): number | undefined {
+  const index = PANEL_SECTION_SLOTS.findIndex((group) => group.includes(heading));
+  return index < 0 ? undefined : index;
+}
+
+/**
+ * Where a panel section goes: after the panel sections that come before its slot, else before
+ * the first `## ` heading, else at the end (a summary of free text only).
+ */
+function panelSectionIndex(lines: readonly string[], slot: number): number {
+  for (const earlierGroup of PANEL_SECTION_SLOTS.slice(0, slot).reverse()) {
+    for (const earlier of earlierGroup) {
+      const range = sectionRange(lines, earlier);
+      if (range) return range.end;
+    }
   }
   const structural = structuralLines(lines);
   const first = lines.findIndex((line, index) => structural[index] && headingLevel(line) === 2);
@@ -527,6 +725,385 @@ export function spaceContextSection(summary: string, heading: string): string {
   return sections(summary).find((section) => section.heading === heading)?.body ?? '';
 }
 
+const TASK_EXCERPT_DEFAULT_LIMIT = 4_000;
+const TASK_PROGRESS_MAX_ITEMS = 5;
+
+const SUGGESTION_HEADINGS_LOWER = new Set(['推进建议', 'suggested next steps', 'next suggestions']);
+const CONVENTION_HEADINGS_LOWER = new Set(['约定', 'conventions', 'agreements']);
+const PROGRESS_HEADINGS_LOWER = new Set(['进展', 'progress']);
+const LIST_MARKER_RE = /^([ \t]*)(?:[-*+]|\d+[.)])\s+/u;
+
+export function isSpaceConventionHeading(heading: string): boolean {
+  return CONVENTION_HEADINGS_LOWER.has(heading.trim().toLowerCase());
+}
+
+function contextPathInSpace(spaceDir: string | undefined): string {
+  if (!spaceDir) return SPACE_CONTEXT_FILE;
+  let end = spaceDir.length;
+  while (end > 0 && (spaceDir[end - 1] === '/' || spaceDir[end - 1] === '\\')) end -= 1;
+  const trimmed = spaceDir.slice(0, end);
+  const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
+  return `${trimmed}${sep}${SPACE_CONTEXT_FILE}`;
+}
+
+function taskExcerptFoldHint(spaceDir: string | undefined): string {
+  const filePath = contextPathInSpace(spaceDir);
+  return isBunnyEnglishLocale()
+    ? `[Earlier progress or lengthy content folded; full item brief at ${filePath}]`
+    : `[已折叠早期进展或超长内容，完整事项简报见 ${filePath}]`;
+}
+
+function stripTrailingBareHeading(prefix: string): string {
+  let current = prefix.trimEnd();
+  while (current) {
+    const lastLine = current.split('\n').at(-1)?.trim() ?? '';
+    if (!/^#{1,6}\s+\S/u.test(lastLine)) return current;
+    const prevNewline = current.lastIndexOf('\n');
+    if (prevNewline < 0) return '';
+    current = current.slice(0, prevNewline).trimEnd();
+  }
+  return '';
+}
+
+function sliceUnicodeSafe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return end > 0 ? text.slice(0, end) : '';
+}
+
+function truncateTextToBudget(text: string, budget: number): string {
+  if (budget <= 0) return '';
+  if (text.length <= budget) return text;
+  const slice = sliceUnicodeSafe(text, budget);
+  const minCut = Math.floor(budget / 2);
+  const paraCut = slice.lastIndexOf('\n\n');
+  if (paraCut >= minCut) {
+    const cleaned = stripTrailingBareHeading(slice.slice(0, paraCut));
+    if (cleaned.length >= minCut) return cleaned;
+  }
+  const lineCut = slice.lastIndexOf('\n');
+  if (lineCut >= minCut) {
+    const cleaned = stripTrailingBareHeading(slice.slice(0, lineCut));
+    if (cleaned.length >= minCut) return cleaned;
+  }
+  return slice.trimEnd();
+}
+
+function parseTimezoneOffsetMs(tz: string | undefined): number {
+  if (!tz || tz === 'Z' || tz === 'z') return 0;
+  const sign = tz.startsWith('-') ? -1 : 1;
+  const digits = tz.slice(1).replace(':', '');
+  return sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2, 4))) * 60_000;
+}
+
+function parseClockFields(match: RegExpExecArray): number {
+  const hour = Number(match[4] ?? 0);
+  const minute = Number(match[5] ?? 0);
+  const second = Number(match[6] ?? 0);
+  const fractionMs = match[7] === undefined ? 0 : Number(`0.${match[7]}`) * 1_000;
+  return (
+    ((hour * 60 + minute) * 60 + second) * 1_000 + fractionMs - parseTimezoneOffsetMs(match[8])
+  );
+}
+
+function parseLeadingDateKey(item: string): number | undefined {
+  const cleaned = item
+    .trim()
+    .replace(/^(?:[-*+]|\d+[.)])\s+/u, '')
+    .replace(/^(?:\*\*|\[|\()?\s*/u, '');
+  const match =
+    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?)?(?=$|\D)/iu.exec(
+      cleaned,
+    );
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  return Date.UTC(year, month - 1, day) + parseClockFields(match);
+}
+
+/** Marks lines outside fenced code blocks (` ``` ` / `~~~`); fence delimiters themselves are false. */
+function outsideFenceFlags(lines: readonly string[]): readonly boolean[] {
+  let fence: string | undefined;
+  return lines.map((line) => {
+    const marker = /^[ \t]*(?:`{3,}|~{3,})/u.exec(line)?.[0]?.trimStart();
+    if (fence !== undefined) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = undefined;
+      return false;
+    }
+    if (marker !== undefined) {
+      fence = marker;
+      return false;
+    }
+    return true;
+  });
+}
+
+function listIndentWidth(ws: string): number {
+  let width = 0;
+  for (const ch of ws) width += ch === '\t' ? 2 : 1;
+  return width;
+}
+
+function minListIndent(
+  lines: readonly string[],
+  outsideFence: readonly boolean[],
+): number | undefined {
+  let min: number | undefined;
+  lines.forEach((line, index) => {
+    if (!outsideFence[index]) return;
+    const match = LIST_MARKER_RE.exec(line);
+    if (!match) return;
+    const width = listIndentWidth(match[1] ?? '');
+    if (min === undefined || width < min) min = width;
+  });
+  return min;
+}
+
+function extractTopListItems(
+  lines: readonly string[],
+  topIndent: number,
+  outsideFence: readonly boolean[],
+): readonly string[] {
+  const isTopListLine = (line: string, index: number) => {
+    if (!outsideFence[index]) return false;
+    const match = LIST_MARKER_RE.exec(line);
+    return match !== null && listIndentWidth(match[1] ?? '') <= topIndent;
+  };
+  const items: string[] = [];
+  let current: string[] = [];
+  lines.forEach((line, index) => {
+    if (isTopListLine(line, index)) {
+      if (current.length > 0) items.push(trimBlankEdges(current).join('\n').trimEnd());
+      current = [line];
+    } else if (current.length > 0 || line.trim()) {
+      current.push(line);
+    }
+  });
+  if (current.length > 0) items.push(trimBlankEdges(current).join('\n').trimEnd());
+  return items.filter(Boolean);
+}
+
+function splitProgressItems(body: string): {
+  readonly items: readonly string[];
+  readonly sep: string;
+} {
+  const lines = body.split('\n');
+  const outsideFence = outsideFenceFlags(lines);
+  const topIndent = minListIndent(lines, outsideFence);
+  if (topIndent !== undefined) {
+    return { items: extractTopListItems(lines, topIndent, outsideFence), sep: '\n' };
+  }
+  const paragraphs = body
+    .split(/\n{2,}/u)
+    .map((block) => block.trim())
+    .filter(Boolean);
+  if (paragraphs.length > 1) return { items: paragraphs, sep: '\n\n' };
+  const plainLines = lines.map((line) => line.trim()).filter(Boolean);
+  return { items: plainLines, sep: '\n' };
+}
+
+function selectRecentProgressItems(items: readonly string[], keepCount: number): readonly string[] {
+  if (keepCount <= 0) return [];
+  if (items.length <= keepCount) return items;
+  const dates = items.map(parseLeadingDateKey);
+  const strictlyDescending =
+    items.length >= 2 &&
+    dates.every((d): d is number => d !== undefined) &&
+    dates.every((d, idx) => idx === 0 || dates[idx - 1]! > d);
+  return strictlyDescending ? items.slice(0, keepCount) : items.slice(items.length - keepCount);
+}
+
+function parseH2Sections(rawLines: readonly string[], structural: readonly boolean[]): Section[] {
+  const parsedSections: Section[] = [];
+  let currentHeading = '';
+  let currentLines: string[] = [];
+  const flushSection = () => {
+    const body = trimBlankEdges(currentLines).join('\n').trimEnd();
+    if (currentHeading || body.trim()) parsedSections.push({ heading: currentHeading, body });
+  };
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i]!;
+    const match = structural[i] ? /^## +(.+?)\s*$/u.exec(line) : null;
+    if (!match) {
+      currentLines.push(line);
+      continue;
+    }
+    flushSection();
+    currentHeading = match[1]!;
+    currentLines = [];
+  }
+  flushSection();
+  return parsedSections;
+}
+
+function filterTaskExcerptSections(
+  parsedSections: readonly Section[],
+  omitConventions: boolean | undefined,
+): Section[] {
+  return parsedSections.filter((section) => {
+    if (!section.body.trim()) return false;
+    const lower = section.heading.trim().toLowerCase();
+    if (SUGGESTION_HEADINGS_LOWER.has(lower)) return false;
+    if (omitConventions && isSpaceConventionHeading(section.heading)) return false;
+    return true;
+  });
+}
+
+function renderTaskSectionsWithProgressCap(
+  keptSections: readonly Section[],
+  progressCap: number,
+): { readonly text: string; readonly folded: boolean } {
+  let folded = false;
+  const blocks: string[] = [];
+  for (const section of keptSections) {
+    const lower = section.heading.trim().toLowerCase();
+    if (!PROGRESS_HEADINGS_LOWER.has(lower)) {
+      blocks.push(section.heading ? `## ${section.heading}\n${section.body}` : section.body);
+      continue;
+    }
+    const { items, sep } = splitProgressItems(section.body);
+    if (items.length > progressCap) folded = true;
+    const chosen = selectRecentProgressItems(items, progressCap);
+    if (chosen.length > 0) {
+      blocks.push(`## ${section.heading}\n${chosen.join(sep)}`);
+    }
+  }
+  return { text: blocks.join('\n\n'), folded };
+}
+
+function appendExcerptWithHint(body: string, hint: string, limit: number): string {
+  if (limit <= hint.length + 1) return sliceUnicodeSafe(`${body}\n${hint}`, limit);
+  const bodyBudget = limit - hint.length - 1;
+  const fitted = truncateTextToBudget(body, bodyBudget);
+  return fitted ? `${fitted}\n${hint}` : sliceUnicodeSafe(hint, limit);
+}
+
+function joinBodyAndHintWithinLimit(body: string, hint: string, limit: number): string {
+  const combined = `${body}\n${hint}`;
+  return body && combined.length <= limit ? combined : appendExcerptWithHint(body, hint, limit);
+}
+
+function orderPreservedSections(
+  keptSections: readonly Section[],
+  rawConvText: string,
+  fittedOther: string,
+): string {
+  if (!fittedOther) return rawConvText;
+  const firstConvIndex = keptSections.findIndex((s) => isSpaceConventionHeading(s.heading));
+  const firstOtherIndex = keptSections.findIndex((s) => !isSpaceConventionHeading(s.heading));
+  const convComesFirst =
+    firstConvIndex >= 0 && (firstOtherIndex < 0 || firstConvIndex < firstOtherIndex);
+  return convComesFirst ? `${rawConvText}\n\n${fittedOther}` : `${fittedOther}\n\n${rawConvText}`;
+}
+
+function fitOverflowWithPreservedConventions(
+  keptSections: readonly Section[],
+  hint: string,
+  limit: number,
+): string | undefined {
+  const convSections = keptSections.filter((s) => isSpaceConventionHeading(s.heading));
+  if (convSections.length === 0) return undefined;
+  const bodyBudget = Math.max(1, limit - hint.length - 1);
+  const rawConvText = renderTaskSectionsWithProgressCap(convSections, 0).text;
+  if (!rawConvText) return undefined;
+  const otherSections = keptSections.filter((s) => !isSpaceConventionHeading(s.heading));
+  const rawOtherText =
+    otherSections.length > 0 ? renderTaskSectionsWithProgressCap(otherSections, 0).text : '';
+  if (!rawOtherText) {
+    return appendExcerptWithHint(rawConvText, hint, limit);
+  }
+  if (rawConvText.length + 2 + rawOtherText.length <= bodyBudget) {
+    return joinBodyAndHintWithinLimit(
+      orderPreservedSections(keptSections, rawConvText, rawOtherText),
+      hint,
+      limit,
+    );
+  }
+  const reservedOther = Math.min(rawOtherText.length, Math.floor(bodyBudget * 0.45));
+  const convCap = Math.min(rawConvText.length, Math.max(1, bodyBudget - reservedOther - 2));
+  const fittedConv = truncateTextToBudget(rawConvText, convCap);
+  const otherBudget = Math.max(0, bodyBudget - fittedConv.length - 2);
+  const fittedOther = otherBudget > 0 ? truncateTextToBudget(rawOtherText, otherBudget) : '';
+  return joinBodyAndHintWithinLimit(
+    orderPreservedSections(keptSections, fittedConv, fittedOther),
+    hint,
+    limit,
+  );
+}
+
+function fitOverflowFallback(
+  keptSections: readonly Section[],
+  fallbackText: string,
+  hint: string,
+  limit: number,
+): string {
+  return (
+    fitOverflowWithPreservedConventions(keptSections, hint, limit) ??
+    appendExcerptWithHint(fallbackText, hint, limit)
+  );
+}
+
+function fitStructuredSectionsToLimit(
+  keptSections: readonly Section[],
+  hint: string,
+  limit: number,
+): string {
+  const initial = renderTaskSectionsWithProgressCap(keptSections, TASK_PROGRESS_MAX_ITEMS);
+  if (!initial.folded && initial.text.length <= limit) return initial.text;
+  if (initial.folded && `${initial.text}\n${hint}`.length <= limit) {
+    return `${initial.text}\n${hint}`;
+  }
+  const bodyBudget = Math.max(1, limit - hint.length - 1);
+  for (let cap = TASK_PROGRESS_MAX_ITEMS - 1; cap >= 0; cap -= 1) {
+    const candidate = renderTaskSectionsWithProgressCap(keptSections, cap);
+    if (candidate.text && candidate.text.length <= bodyBudget) {
+      return joinBodyAndHintWithinLimit(candidate.text, hint, limit);
+    }
+    if (cap === 0) {
+      return fitOverflowFallback(keptSections, candidate.text || initial.text, hint, limit);
+    }
+  }
+  return fitOverflowFallback(keptSections, initial.text, hint, limit);
+}
+
+/**
+ * Structured `context.md` excerpt for Bunny task execution reminders, strictly `<= limit`
+ * characters INCLUDING the trailing single-line path hint when any progress folding or body
+ * truncation occurred.
+ */
+export function spaceContextTaskExcerpt(
+  summary: string,
+  options: {
+    readonly limit?: number;
+    readonly spaceDir?: string;
+    readonly omitConventions?: boolean;
+  } = {},
+): string {
+  const limit = options.limit ?? TASK_EXCERPT_DEFAULT_LIMIT;
+  const normalized = summary.replace(/\r\n/g, '\n').trim();
+  if (!normalized || limit <= 0) return '';
+
+  const hint = taskExcerptFoldHint(options.spaceDir);
+  const rawLines = normalized.split('\n');
+  const structural = structuralLines(rawLines);
+  const hasH2 = rawLines.some((line, index) => structural[index] && /^## +.+$/u.test(line));
+  if (!hasH2) {
+    return normalized.length <= limit ? normalized : appendExcerptWithHint(normalized, hint, limit);
+  }
+
+  const keptSections = filterTaskExcerptSections(
+    parseH2Sections(rawLines, structural),
+    options.omitConventions,
+  );
+  if (keptSections.length === 0) return '';
+  return fitStructuredSectionsToLimit(keptSections, hint, limit);
+}
+
 /**
  * The first ~`limit` characters of the summary's non-empty sections, leaving out the `omit`
  * headings, cut at a section boundary when one is close enough, else at a line break.
@@ -563,25 +1140,8 @@ export function spaceContextSections(summary: string): readonly Section[] {
   return sections(summary);
 }
 
-/** `## ` sections of a Markdown text; text before the first heading has an empty heading. */
+/** `## ` sections of a Markdown text (ignoring headings inside fenced code); text before the first heading has an empty heading. */
 function sections(text: string): Section[] {
-  const result: Section[] = [];
-  let heading = '';
-  let lines: string[] = [];
-  const flush = () => {
-    const body = lines.join('\n').trim();
-    if (heading || body) result.push({ heading, body });
-  };
-  for (const line of text.replace(/\r\n/g, '\n').split('\n')) {
-    const match = /^## +(.+?)\s*$/.exec(line);
-    if (!match) {
-      lines.push(line);
-      continue;
-    }
-    flush();
-    heading = match[1]!;
-    lines = [];
-  }
-  flush();
-  return result;
+  const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+  return parseH2Sections(rawLines, structuralLines(rawLines));
 }

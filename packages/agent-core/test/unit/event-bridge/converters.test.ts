@@ -190,6 +190,17 @@ describe('event-bridge/converters: isAssistantError / extractAssistantErrorMessa
 });
 
 describe('event-bridge/converters: toolCallFromRuntime', () => {
+  it.each(['started', 'completed', 'failed'] as const)('keeps the task identity snapshot in %s history payloads', (status) => {
+    const details = {
+      agent_name: '435264403501156', agent_display_name: '测试一下agent',
+      sub_session_id: 'original-child',
+    };
+    const wire = toolCallFromRuntime({
+      tool_name: 'task', tool_call_id: 'named-task', status, result: { details },
+    });
+    expect(JSON.parse(wire.tool_call_result_data!)).toEqual({ details });
+  });
+
   it('maps started status to ToolCallStatus.Start', () => {
     expect(
       toolCallFromRuntime({
@@ -820,6 +831,32 @@ describe('extractAssistantUsage', () => {
     );
     expect(result).toEqual({ total_tokens: 500, context_window: 200_000 });
   });
+
+  it('propagates context_tokens when multi-hop continuation reports contextTokens', () => {
+    const result = extractAssistantUsage(
+      {
+        role: 'assistant',
+        stopReason: 'end_turn',
+        usage: {
+          input: 200,
+          output: 131_089,
+          cacheRead: 400,
+          cacheWrite: 0,
+          totalTokens: 131_689,
+          contextTokens: 131_189,
+        },
+      },
+      1_048_576,
+    );
+    expect(result).toEqual({
+      total_tokens: 131_689,
+      context_tokens: 131_189,
+      context_window: 1_048_576,
+      input_tokens: 200,
+      output_tokens: 131_089,
+      cache_read: 400,
+    });
+  });
 });
 
 // ─── Buffer-walk helpers (sub-agent extraction) ─────────────────────────
@@ -967,6 +1004,32 @@ describe('extractFinalAssistantUsageFromBuffer', () => {
       context_window: 200_000,
       cache_read: 800,
       cache_write: 200,
+    });
+  });
+
+  it('propagates context_tokens when present in buffered AgentMessage usage', () => {
+    const buffered: RuntimeEvent[] = [
+      fakeStreamResp({
+        type: RespDataType.AgentMessage,
+        agent_message: {
+          msg_id: 'msg-1',
+          msg_type: MsgType.AgentContent,
+          role: 'assistant',
+          msg_content: 'done',
+          timestamp: fixture.nowMs,
+          usage: {
+            total_tokens: 131_689,
+            context_tokens: 131_189,
+            context_window: 1_048_576,
+          },
+        },
+      }),
+    ];
+
+    expect(extractFinalAssistantUsageFromBuffer(buffered)).toEqual({
+      total_tokens: 131_689,
+      context_tokens: 131_189,
+      context_window: 1_048_576,
     });
   });
 

@@ -56,8 +56,9 @@ export function readIndexColumns(
       if (columnName === null && declared === undefined) {
         throw new Error(`Database schema expression index metadata missing: ${name}`);
       }
+      const expressionSql = declared?.replace(/\s+(?:asc|desc)$/iu, '');
       return normalizeSql(
-        `${columnName ?? declared}${readNumber(column, 'desc') === 1 ? ' desc' : ''}`,
+        `${columnName ?? expressionSql}${readNumber(column, 'desc') === 1 ? ' desc' : ''}`,
       );
     }),
     collations: rows.map((column) => readString(column, 'coll').toUpperCase()),

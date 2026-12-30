@@ -46,6 +46,7 @@ export function createTurnPromptSuggestionCapture(
   if (
     !port ||
     !port.enabled() ||
+    isTurnPromptSuggestionDisabledByAgentConfig(input) ||
     prepared.caller !== 'chat' ||
     input.session.parentSessionId ||
     (input.session.interactionMode ?? 'default') !== 'default' ||
@@ -132,24 +133,60 @@ export function withPromptSuggestionHooks(
   };
 }
 
+function isTurnPromptSuggestionDisabledByAgentConfig(input: LocalTurnExecutionInput): boolean {
+  const raw = input.preparation.agentConfig.prompt_suggestion_policy;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false;
+  const policy = raw as {
+    readonly enabled?: unknown;
+    readonly kill_switch?: unknown;
+    readonly sample_rate?: unknown;
+  };
+  return (
+    policy.enabled !== true ||
+    policy.kill_switch === true ||
+    (typeof policy.sample_rate === 'number' && !(policy.sample_rate > 0))
+  );
+}
+
+function isNonComposerTurnSource(
+  provenance: LocalTurnExecutionInput['request']['provenance'],
+): boolean {
+  const source = provenance.source.trim().toLowerCase();
+  if (
+    source === 'cron' ||
+    source === 'cron-report' ||
+    source === 'communication' ||
+    source === 'team-engine' ||
+    source === 'system' ||
+    source === 'turn-continuation' ||
+    source.startsWith('channel:')
+  )
+    return true;
+  return provenance.sourceContext?.unattended === true;
+}
+
 function isAutomaticOrPlannedTurn(input: LocalTurnExecutionInput): boolean {
   return Boolean(
     input.assemblyContext.plan?.active ||
     input.assemblyContext.turnIntent?.kind.startsWith('goal-') ||
     input.request.provenance.source === 'thread-goal' ||
+    isNonComposerTurnSource(input.request.provenance) ||
     !isUserDrivenTurn(input),
   );
 }
 
 /**
  * The user is at the composer for this Turn: they typed its query, or it
- * resumes on their questionnaire answer (which carries no user-authored query
- * text, yet the answer it produces is read right there).
+ * resumes on their questionnaire answer / explicit continue (which carries no
+ * user-authored query text, yet the answer it produces is read right there).
  */
 function isUserDrivenTurn(input: LocalTurnExecutionInput): boolean {
   return (
     input.request.genuineUserQueryText.trim().length > 0 ||
-    input.request.provenance.source === 'questionnaire'
+    input.request.provenance.source === 'questionnaire' ||
+    input.request.continuation?.resumeFrom === 'pending-tool-calls' ||
+    (input.request.executionMode === 'continuation' &&
+      input.request.continuation?.interruptedToolCalls !== true)
   );
 }
 

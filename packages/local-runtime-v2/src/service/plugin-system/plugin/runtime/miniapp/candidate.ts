@@ -1,6 +1,20 @@
+import type {
+  MiniAppAgentCapability,
+  MiniAppDesktopWidget,
+  MiniAppFileHandler,
+} from '@mavis/shared/miniapp-surface';
+
+import {
+  MINIAPP_AGENT_DEFAULT_CONCURRENCY,
+  type MiniAppToolPolicy,
+} from '../../../../miniapp/index.js';
+
 import { PluginSystemError } from '../../../errors.js';
-import type { RuntimeEligibleScannedReadPluginPackage } from '../../package/types.js';
-import type { PluginSnapshot } from '../snapshot-builder.js';
+import type {
+  MiniAppSurfaceWindow,
+  RuntimeEligibleScannedReadPluginPackage,
+} from '../../package/types.js';
+import { isEffectiveLocalPlugin, type PluginSnapshot } from '../snapshot-builder.js';
 
 /** Candidate projection consumed by PluginSystem's publication participant. */
 export interface PluginMiniAppCandidate {
@@ -9,6 +23,8 @@ export interface PluginMiniAppCandidate {
   readonly packageDigest: string;
   readonly clientDigest: string;
   readonly surfacePath: string;
+  /** Manifest-declared window whitelist; absent means Host defaults apply on detach. */
+  readonly surfaceWindow?: MiniAppSurfaceWindow;
   readonly lifecycle: 'on-demand';
   readonly nodeDigest: string;
   readonly nodeEntry: string;
@@ -16,13 +32,40 @@ export interface PluginMiniAppCandidate {
   readonly hostConnectorPolicy:
     | { readonly kind: 'deny-all' }
     | { readonly kind: 'allowlist'; readonly providers: readonly string[] };
+  readonly agentPolicy?:
+    | { readonly kind: 'deny-all' }
+    | {
+        readonly kind: 'allowlist';
+        readonly capabilities: readonly MiniAppAgentCapability[];
+        readonly maxConcurrent: number;
+      };
+  readonly toolPolicy?: MiniAppToolPolicy;
+}
+
+export interface PluginMiniAppPublishedView {
+  readonly pluginId: string;
+  readonly miniAppGeneration: string;
+  readonly packageRoot: string;
+  readonly packageDigest: string;
+  readonly clientDigest: string;
+  readonly surfacePath: string;
+  readonly nodeDigest: string;
+  readonly processGeneration?: string;
+  readonly lifecycle: 'on-demand';
+  readonly origin?: string;
 }
 
 export interface MiniAppDefinition {
+  readonly widget?: MiniAppDesktopWidget;
   readonly source: 'official' | 'local';
   readonly displayName?: string;
   readonly description?: string;
   readonly iconPath?: string;
+  readonly iconUrl?: string;
+  /** Package version from the manifest; absent for packages that declare none. */
+  readonly version?: string;
+  /** Manifest `fileHandlers`; definition-level like `displayName`, never part of the candidate. */
+  readonly fileHandlers?: readonly MiniAppFileHandler[];
   readonly candidate: PluginMiniAppCandidate;
 }
 
@@ -36,6 +79,32 @@ export function sameMiniAppCandidate(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+/** A cold projection has no process identity or Host-private runtime credential. */
+export function isColdMiniAppTarget(
+  target: PluginMiniAppPublishedView,
+  loopbackToken: string | undefined,
+): boolean {
+  return (
+    target.origin === undefined &&
+    target.processGeneration === undefined &&
+    loopbackToken === undefined
+  );
+}
+
+/** A published definition is running only while the exact process generation remains current. */
+export function sameRunningGeneration(
+  current: PluginMiniAppPublishedView | undefined,
+  accepted: PluginMiniAppPublishedView,
+): boolean {
+  return Boolean(
+    current?.processGeneration &&
+    accepted.processGeneration &&
+    current.pluginId === accepted.pluginId &&
+    current.miniAppGeneration === accepted.miniAppGeneration &&
+    current.processGeneration === accepted.processGeneration,
+  );
+}
+
 /** Enabled and valid authored definitions, independent from Host runtime acceptance. */
 export function listEnabledMiniAppDefinitions(
   snapshot: PluginSnapshot,
@@ -43,7 +112,10 @@ export function listEnabledMiniAppDefinitions(
   const packages = [
     ...snapshot.officialPackages.flatMap(({ plugin }) => (plugin?.miniapp ? [plugin] : [])),
     ...snapshot.localPlugins
-      .filter((projection) => projection.enabled && projection.plugin.miniapp !== undefined)
+      .filter(
+        (projection) =>
+          isEffectiveLocalPlugin(projection) && projection.plugin.miniapp !== undefined,
+      )
       .map(({ plugin }) => plugin),
   ];
   return packages
@@ -52,6 +124,11 @@ export function listEnabledMiniAppDefinitions(
       ...(plugin.displayName ? { displayName: plugin.displayName } : {}),
       ...(plugin.description ? { description: plugin.description } : {}),
       ...(plugin.iconPath ? { iconPath: plugin.iconPath } : {}),
+      ...(plugin.miniapp?.surface.widget ? { widget: plugin.miniapp.surface.widget } : {}),
+      ...(plugin.version ? { version: plugin.version } : {}),
+      ...(plugin.miniapp?.fileHandlers?.length
+        ? { fileHandlers: plugin.miniapp.fileHandlers }
+        : {}),
       candidate: miniAppCandidateFromPackage({ plugin }),
     }))
     .sort((left, right) => left.candidate.pluginId.localeCompare(right.candidate.pluginId));
@@ -75,12 +152,23 @@ export function miniAppCandidateFromPackage(packageEntry: {
     packageDigest: miniapp.contentDigest,
     clientDigest: miniapp.clientDigest,
     surfacePath: miniapp.surface.path,
+    ...(miniapp.surface.window ? { surfaceWindow: miniapp.surface.window } : {}),
     lifecycle: miniapp.runtime.lifecycle,
     nodeDigest: miniapp.nodeDigest,
     nodeEntry: miniapp.runtime.entry,
     mcpEndpoints: miniapp.mcpEndpoints.map(({ server, path }) => ({ id: server, path })),
     hostConnectorPolicy: miniapp.hostConnectorAccess?.providers.length
       ? { kind: 'allowlist', providers: [...miniapp.hostConnectorAccess.providers] }
+      : { kind: 'deny-all' },
+    agentPolicy: miniapp.agentAccess?.length
+      ? {
+          kind: 'allowlist',
+          capabilities: [...miniapp.agentAccess],
+          maxConcurrent: miniapp.agentConcurrency ?? MINIAPP_AGENT_DEFAULT_CONCURRENCY,
+        }
+      : { kind: 'deny-all' },
+    toolPolicy: miniapp.toolAccess?.length
+      ? { kind: 'allowlist', capabilities: [...miniapp.toolAccess] }
       : { kind: 'deny-all' },
   };
 }

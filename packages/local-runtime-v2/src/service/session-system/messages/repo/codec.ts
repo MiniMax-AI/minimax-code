@@ -6,10 +6,23 @@ import type {
   DisplayMessageRecord,
   MessageSourceRecord,
   NormalizedDisplayMessage,
+  UserMessageCommitInput,
 } from './contract.js';
 import { sanitizeDisplayMessageRecord } from '../display-binary-sanitizer.js';
 
 export type MessageStorageRow = typeof messageRows.$inferSelect;
+
+export function normalizedFromRow(row: MessageStorageRow): NormalizedDisplayMessage {
+  return {
+    msgId: row.messageId,
+    role: row.role,
+    turnId: row.turnId,
+    source: row.source,
+    sourceContextJson: row.sourceContextJson,
+    createdAtMs: row.createdAtMs,
+    dataJson: row.dataJson,
+  };
+}
 
 export function normalizeDisplayMessage(
   message: DisplayMessageRecord,
@@ -139,4 +152,94 @@ function parseTime(value: unknown): number | undefined {
 }
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function unconsumedSteeringTransfer(
+  stored: NormalizedDisplayMessage,
+  intended: NormalizedDisplayMessage,
+  input: Pick<UserMessageCommitInput, 'unconsumedFromTurnIds' | 'unstartedFromTurnIds'>,
+): NormalizedDisplayMessage | undefined {
+  if (stored.role !== 'user') return undefined;
+  if (!canTransferUnconsumedDisplay(stored, input)) return undefined;
+  const oldData = parseJsonRecord(stored.dataJson);
+  const newData = parseJsonRecord(intended.dataJson);
+  const samePayload = { ...newData };
+  for (const field of ['kind', 'query_key', 'turnId']) {
+    if (Object.hasOwn(oldData, field)) samePayload[field] = oldData[field];
+    else delete samePayload[field];
+  }
+  if (
+    !sameUserMessageCommit(stored, {
+      ...intended,
+      turnId: stored.turnId,
+      dataJson: JSON.stringify(samePayload),
+    })
+  ) {
+    return undefined;
+  }
+  return {
+    ...intended,
+    createdAtMs: stored.createdAtMs,
+    dataJson: JSON.stringify({
+      ...newData,
+      timestamp: oldData.timestamp,
+      ...(oldData.created_at !== undefined ? { created_at: oldData.created_at } : {}),
+    }),
+  };
+}
+
+/**
+ * The requeue names the Turns that never consumed this message, so their row
+ * may move to the Turn that finally runs it. How the row was displayed does not
+ * matter: a teardown that could not finish leaves a peer message's row in its
+ * own display kind, not `steered_user`, and refusing it would conflict forever.
+ */
+function canTransferUnconsumedDisplay(
+  stored: NormalizedDisplayMessage,
+  input: Pick<UserMessageCommitInput, 'unconsumedFromTurnIds' | 'unstartedFromTurnIds'>,
+): boolean {
+  const turnId = stored.turnId ?? '';
+  return (
+    input.unstartedFromTurnIds?.includes(turnId) === true ||
+    input.unconsumedFromTurnIds?.includes(turnId) === true
+  );
+}
+
+/** @internal */
+export function sameUserMessageCommit(
+  stored: NormalizedDisplayMessage,
+  intended: NormalizedDisplayMessage,
+): boolean {
+  return JSON.stringify(commitIdentity(stored)) === JSON.stringify(commitIdentity(intended));
+}
+
+function commitIdentity(message: NormalizedDisplayMessage): unknown {
+  const data = parseJsonRecord(message.dataJson);
+  delete data.timestamp;
+  delete data.created_at;
+  return canonicalJsonValue({
+    role: message.role,
+    turnId: message.turnId,
+    source: message.source,
+    sourceContext: message.sourceContextJson ? parseJsonRecord(message.sourceContextJson) : null,
+    data,
+  });
+}
+
+function parseJsonRecord(value: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(value);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TypeError('Committed user Message JSON must be an object');
+  }
+  return { ...(parsed as Record<string, unknown>) };
+}
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value as Readonly<Record<string, unknown>>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => [key, canonicalJsonValue(entry)]),
+  );
 }

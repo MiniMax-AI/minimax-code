@@ -1,4 +1,5 @@
 import { estimateCharsToTokensCjkAware } from '@mavis/context-manager';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 
 import {
   defaultSearchTokenizer,
@@ -61,7 +62,9 @@ const RARE_MAX_MESSAGES = 5;
 const VERY_RARE_MAX_MESSAGES = 2;
 const POINTER_TOKEN_BUDGET = 400;
 const POINTER_SNIPPET_CHARS = 120;
-const RECALL_CUES = /之前|上次|那天|说过|定的|还记得/u;
+const RECALL_CUES_ZH = /之前|上次|那天|说过|定的|还记得/u;
+const RECALL_CUES_EN =
+  /之前|上次|那天|说过|定的|还记得|\b(?:before|earlier|previously|last time|that day|remember|we agreed|you said)\b/iu;
 const TASK_ID = /\b(?:tsk|mvs|ses|task)[_-][A-Za-z0-9_-]{3,}\b/giu;
 const PATH = /(?:[A-Za-z]:)?(?:[\w.-]+[\\/])+[\w.-]+/gu;
 const FILE_NAME = /\b[\w-]+\.[A-Za-z][A-Za-z0-9]{0,7}\b/gu;
@@ -118,7 +121,24 @@ const COMMON_WORDS = new Set([
   '那里',
   '这里',
 ]);
-const COMMON_ASCII = new Set(['this', 'that', 'with', 'from', 'have', 'what', 'when', 'please']);
+const COMMON_ASCII_ZH = new Set([
+  'this',
+  'that',
+  'with',
+  'from',
+  'have',
+  'what',
+  'when',
+  'please',
+]);
+const COMMON_ASCII_EN = new Set([
+  ...COMMON_ASCII_ZH,
+  'before',
+  'earlier',
+  'previously',
+  'remember',
+  'agreed',
+]);
 
 /**
  * Runtime pre-check of a user message (spec 15.7): no model call. Rare terms from the
@@ -145,9 +165,13 @@ export function precheckConversation(
 }
 
 /** The pointer section of a delta block or a hidden pointer message; empty without pointers. */
+const RECALL_POINTERS_HEADER_EN =
+  'Potentially relevant earlier conversation (each line is only a truncated excerpt and usually omits the conclusion; call conversation_read to read the original message before answering, quoting, or paraphrasing):';
+
 export function renderPrecheckPointers(pointers: readonly PrecheckPointer[]): string {
   if (pointers.length === 0) return '';
-  return [RECALL_POINTERS_HEADER, ...pointers.map(recallPointerLine)].join('\n');
+  const header = isBunnyEnglishLocale() ? RECALL_POINTERS_HEADER_EN : RECALL_POINTERS_HEADER;
+  return [header, ...pointers.map(recallPointerLine)].join('\n');
 }
 
 function extractTerms(text: string, tokenizer: SearchTokenizer): Term[] {
@@ -163,7 +187,8 @@ function extractTerms(text: string, tokenizer: SearchTokenizer): Term[] {
     rest = rest.replace(pattern, ' ');
   }
   for (const match of rest.matchAll(ASCII_WORD)) {
-    if (!COMMON_ASCII.has(match[0].toLowerCase())) add(match[0], 'word');
+    const commonAscii = isBunnyEnglishLocale() ? COMMON_ASCII_EN : COMMON_ASCII_ZH;
+    if (!commonAscii.has(match[0].toLowerCase())) add(match[0], 'word');
   }
   for (const word of chineseWords(rest, tokenizer)) add(word, 'word');
   return [...terms.values()];
@@ -208,7 +233,8 @@ function lookUp(
       candidates.set(message.messageId, candidate);
     }
   }
-  const cue = RECALL_CUES.test(input.userText);
+  const recallCues = isBunnyEnglishLocale() ? RECALL_CUES_EN : RECALL_CUES_ZH;
+  const cue = recallCues.test(input.userText);
   const trusted = [...candidates.values()]
     .filter((candidate) => isTrusted(candidate, cue))
     .sort(
@@ -283,7 +309,10 @@ function pointersWithin(candidates: readonly Candidate[], limit: number): Preche
 function oneLine(body: string, center: number, limit: number): string {
   const snippet = snippetAround(body, center, limit).replace(/\s+/gu, ' ');
   const total = Array.from(body).length;
-  return total > limit ? `${snippet}（原文 ${total} 字）` : snippet;
+  if (total <= limit) return snippet;
+  return isBunnyEnglishLocale()
+    ? `${snippet} (${total} chars total)`
+    : `${snippet}（原文 ${total} 字）`;
 }
 
 function firstTermOffset(body: string, terms: readonly Term[]): number {

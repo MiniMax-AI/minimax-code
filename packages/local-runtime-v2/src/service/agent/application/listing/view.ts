@@ -43,6 +43,27 @@ export interface AgentProfileRenderContext {
   readonly coordination?: BuiltinAgentDefinition['coordination'];
 }
 
+function bunnyRenderSwitches(
+  input: AgentProfileRequest,
+): Pick<
+  BuiltinRenderInput,
+  'bunnyHelperAgents' | 'bunnyMemory' | 'bunnyVerdictGate' | 'bunnyNonZhLocale'
+> {
+  return {
+    ...(input.bunnyHelperAgents === true ? { bunnyHelperAgents: true } : {}),
+    ...(input.bunnyMemory === true ? { bunnyMemory: true } : {}),
+    ...(input.bunnyVerdictGate === true ? { bunnyVerdictGate: true } : {}),
+    ...(input.bunnyNonZhLocale === true ? { bunnyNonZhLocale: true } : {}),
+  };
+}
+
+function isPromptMemoryEnabled(context: AgentProfileRenderContext): boolean {
+  return (
+    context.memoryReadAgentNames.length > 0 &&
+    context.surface !== 'task-child' &&
+    context.input.memoryEnabled === true
+  );
+}
 export function toBuiltinRenderInput(
   context: AgentProfileRenderContext,
   resolveLocale: () => string,
@@ -58,11 +79,9 @@ export function toBuiltinRenderInput(
     locale: input.locale ?? resolveLocale(),
     promptChannel: input.promptChannel ?? 'online',
     capabilities: context.capabilities,
-    memoryEnabled: input.memoryEnabled,
+    memoryEnabled: isPromptMemoryEnabled(context),
     cronEnabled: input.cronEnabled,
-    ...(input.bunnyHelperAgents === true ? { bunnyHelperAgents: true } : {}),
-    ...(input.bunnyMemory === true ? { bunnyMemory: true } : {}),
-    ...(input.bunnyVerdictGate === true ? { bunnyVerdictGate: true } : {}),
+    ...bunnyRenderSwitches(input),
     ...(input.inlineActions === true ? { inlineActions: true } : {}),
     ...(input.dataDirToken === undefined ? {} : { dataDirToken: input.dataDirToken }),
   };
@@ -129,6 +148,19 @@ export async function readAgentViewReferences(
   return { identity, config, canonicalOwner };
 }
 
+function resolveAgentViewDescription(
+  builtin: boolean,
+  identity: Awaited<ReturnType<AgentStorePort['getIdentity']>>,
+  definition?: BuiltinAgentDefinition,
+): string | undefined {
+  const stored = identity?.description;
+  const builtinDefault = definition?.identity.description;
+  if (builtin && (!stored || definition?.defaultDescriptions?.includes(stored))) {
+    return builtinDefault ?? stored;
+  }
+  return stored ?? builtinDefault;
+}
+
 function toAgentViewOptionalFields(input: {
   readonly meta: AgentStoreMeta;
   readonly canonical: string;
@@ -146,7 +178,7 @@ function toAgentViewOptionalFields(input: {
     ...(meta.rootSessionId ? { rootSessionId: meta.rootSessionId } : {}),
     ...toOptionalTextField(
       'description',
-      identity?.description ?? definition?.identity.description,
+      resolveAgentViewDescription(builtin, identity, definition),
     ),
     ...toOptionalTextField('avatar', identity?.avatar ?? definition?.identity.avatar),
     ...(config?.defaultWorkspaceDir ? { defaultWorkspaceDir: config.defaultWorkspaceDir } : {}),

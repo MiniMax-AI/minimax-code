@@ -39,9 +39,10 @@
  * `ReadOperations` and never reach these wrapper-level guards.
  */
 
+import { isConnectorAvailabilityError } from '../core-tools/paths.js';
 import type { CoreToolFs } from '../core-tools/ports.js';
 import { physicalToolFs } from './physical-fs.js';
-import { basename, extname } from 'node:path';
+import { basename, extname, posix, win32 } from 'node:path';
 
 import { inferReadVideoMimeType } from './read-video.js';
 
@@ -102,7 +103,9 @@ export function checkBlockedDeviceRead(absolutePath: string): string | null {
       (normalized.endsWith('/fd/0') ||
         normalized.endsWith('/fd/1') ||
         normalized.endsWith('/fd/2'))) ||
-    (process.platform === 'win32' && isWindowsReservedDeviceName(basename(absolutePath)));
+    ((process.platform === 'win32' ||
+      (!posix.isAbsolute(absolutePath) && win32.isAbsolute(absolutePath))) &&
+      isWindowsReservedDeviceName(win32.basename(absolutePath) || basename(absolutePath)));
   if (!blocked) return null;
   return `Cannot read '${absolutePath}': this device file would block or produce infinite output.`;
 }
@@ -128,7 +131,10 @@ export async function checkNonRegularFileRead(
   let st;
   try {
     st = await fs.stat(absolutePath); // follows symlinks → catches link → fifo/device
-  } catch {
+  } catch (err) {
+    if (isConnectorAvailabilityError(err)) {
+      throw err;
+    }
     return null; // ENOENT / EACCES etc. surface downstream, not here
   }
   if (st.isFile() || st.isDirectory()) return null;

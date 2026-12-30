@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { listByokRuntimeModels } from '../catalog/list-models.js';
 import { LocalModelProviderError, type LocalModelConfig } from '../contracts.js';
 import {
   applyProviderCredentialUpdate,
@@ -251,6 +252,118 @@ describe('model provider value normalization', () => {
     expect(() => modelsFromInputs([{ modelId: 'model', limit: { output: 1.5 } }])).toThrowError(
       expect.objectContaining({ code: 'VALIDATION_ERROR' }),
     );
+  });
+});
+
+describe('explicit no-thinking refresh', () => {
+  const existing: Record<string, LocalModelConfig> = {
+    'model-1': {
+      reasoning: true,
+      thinking: { effortOptions: ['low', 'high'], defaultEffort: 'high' },
+      thinking_config: { mode: 'switchable', default_value: 'true' },
+    },
+  };
+
+  function listedEntry(saved: LocalModelConfig | undefined) {
+    const [entry] = listByokRuntimeModels(
+      {
+        dataDir: '/tmp/service-input-test',
+        provider: {},
+        custom_provider: { work: { models: { 'model-1': saved ?? {} } } },
+      },
+      undefined,
+      undefined,
+      { implicitCustomProviderThinking: true },
+    );
+    return entry;
+  }
+
+  it.each([
+    {
+      label: 'an explicit empty tier list',
+      input: [{ modelId: 'model-1', effortOptions: [], reasoning: false }],
+    },
+    {
+      label: 'an explicit opt-out without tiers',
+      input: [{ modelId: 'model-1', reasoning: false }],
+    },
+  ])('drops stored thinking state on $label', ({ input }) => {
+    for (const saved of [
+      modelsFromInputs(input, existing)['model-1'],
+      mergeModelsFromInputs(existing, input)['model-1'],
+    ]) {
+      expect(saved?.reasoning).toBe(false);
+      expect(saved).not.toHaveProperty('thinking');
+      expect(saved).not.toHaveProperty('thinking_config');
+
+      const entry = listedEntry(saved);
+      expect(entry).toBeDefined();
+      expect(entry).not.toHaveProperty('effortOptions');
+      expect(entry).not.toHaveProperty('defaultEffort');
+      expect(entry).not.toHaveProperty('thinkingConfig');
+    }
+  });
+
+  it('keeps stored thinking state when a patch never mentions it', () => {
+    const patch = [{ modelId: 'model-1', limit: { context: 200_000 } }];
+    for (const saved of [
+      modelsFromInputs(patch, existing)['model-1'],
+      mergeModelsFromInputs(existing, patch)['model-1'],
+    ]) {
+      expect(saved?.thinking).toEqual({ effortOptions: ['low', 'high'], defaultEffort: 'high' });
+      expect(saved?.thinking_config).toEqual({ mode: 'switchable', default_value: 'true' });
+      expect(listedEntry(saved)).toMatchObject({
+        effortOptions: ['low', 'high'],
+        defaultEffort: 'high',
+        thinkingConfig: { mode: 'switchable', default_value: 'true' },
+      });
+    }
+  });
+});
+
+describe('model context window floor normalization', () => {
+  it('rejects context limits below 32000 with dynamic unit suggestions and accepts valid limits', () => {
+    expect(() => modelsFromInputs([{ modelId: 'model', limit: { context: 400 } }])).toThrowError(
+      expect.objectContaining({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('400000'),
+      }),
+    );
+    expect(() => modelsFromInputs([{ modelId: 'model', limit: { context: 1 } }])).toThrowError(
+      expect.objectContaining({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('1000000'),
+      }),
+    );
+    expect(() => modelsFromInputs([{ modelId: 'model', limit: { context: 8_192 } }])).toThrowError(
+      expect.objectContaining({
+        code: 'VALIDATION_ERROR',
+        message: expect.not.stringContaining('8192K'),
+      }),
+    );
+    expect(
+      modelsFromInputs([{ modelId: 'model', limit: { context: 32_000, output: 4_096 } }]).model,
+    ).toEqual({
+      limit: { context: 32_000, output: 4_096 },
+    });
+    // Toggling or reordering an existing legacy small-window model preserves its unchanged limit,
+    // while modifying it to another < 32000 value is still rejected.
+    const legacyExisting: Record<string, LocalModelConfig> = {
+      legacy: { enabled: true, limit: { context: 400, output: 64_000 } },
+    };
+    expect(
+      mergeModelsFromInputs(legacyExisting, [
+        { modelId: 'legacy', enabled: false, limit: { context: 400, output: 64_000 } },
+      ]).legacy,
+    ).toEqual({
+      enabled: false,
+      limit: { context: 400, output: 64_000 },
+    });
+    expect(() =>
+      mergeModelsFromInputs(legacyExisting, [
+        { modelId: 'legacy', enabled: true, limit: { context: 500, output: 64_000 } },
+      ]),
+    ).toThrowError(expect.objectContaining({ code: 'VALIDATION_ERROR' }));
   });
 });
 

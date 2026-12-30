@@ -1,42 +1,99 @@
+import { resolveSupportedRuntimeLocale } from '@mavis/shared/runtime-i18n';
+
 const PERMISSION_MODE_OPTIONS = [
   {
     value: 'default',
-    labelI18n: { zhHans: '主动询问', en: 'Ask for approval' },
+    labelI18n: {
+      zhHans: '主动询问',
+      en: 'Ask for approval',
+      ru: 'Запрашивать подтверждение',
+      de: 'Um Genehmigung bitten',
+      es: 'Pedir aprobación',
+      ptBR: 'Pedir aprovação',
+    },
     descriptionI18n: {
       zhHans: '需要权限时主动询问确认',
       en: 'Ask for confirmation when permission is required',
+      ru: 'Запрашивать подтверждение, когда требуется разрешение',
+      de: 'Bestätigung anfordern, wenn eine Berechtigung erforderlich ist',
+      es: 'Solicitar confirmación cuando se requiera permiso',
+      ptBR: 'Solicitar confirmação quando uma permissão for necessária',
     },
   },
   {
     value: 'auto',
-    labelI18n: { zhHans: '智能授权', en: 'Smart authorization' },
+    labelI18n: {
+      zhHans: '智能授权',
+      en: 'Smart authorization',
+      ru: 'Умная авторизация',
+      de: 'Intelligente Autorisierung',
+      es: 'Autorización inteligente',
+      ptBR: 'Autorização inteligente',
+    },
     descriptionI18n: {
       zhHans: 'AI 判断操作安全性，仅高风险时询问',
       en: 'AI evaluates risk, only asks on high-risk ops',
+      ru: 'ИИ оценивает риск и спрашивает только при опасных операциях',
+      de: 'KI bewertet das Risiko und fragt nur bei riskanten Aktionen',
+      es: 'La IA evalúa el riesgo y solo pregunta en operaciones de alto riesgo',
+      ptBR: 'A IA avalia o risco e pergunta apenas em operações de alto risco',
     },
   },
   {
     value: 'bypassPermissions',
-    labelI18n: { zhHans: '始终授权', en: 'Full access' },
+    labelI18n: {
+      zhHans: '始终授权',
+      en: 'Full access',
+      ru: 'Полный доступ',
+      de: 'Vollzugriff',
+      es: 'Acceso completo',
+      ptBR: 'Acesso total',
+    },
     descriptionI18n: {
       zhHans: '跳过所有权限检查，不再弹出授权确认',
       en: 'Skip all permission checks, no confirmation',
+      ru: 'Пропускать все проверки разрешений без подтверждения',
+      de: 'Alle Berechtigungsprüfungen ohne Bestätigung überspringen',
+      es: 'Omitir todas las comprobaciones de permisos sin confirmación',
+      ptBR: 'Ignorar todas as verificações de permissão, sem confirmação',
     },
   },
   {
     value: 'acceptEdits',
-    labelI18n: { zhHans: '接受编辑', en: 'Accept Edits' },
+    labelI18n: {
+      zhHans: '接受编辑',
+      en: 'Accept Edits',
+      ru: 'Принимать правки',
+      de: 'Bearbeitungen akzeptieren',
+      es: 'Aceptar ediciones',
+      ptBR: 'Aceitar edições',
+    },
     descriptionI18n: {
       zhHans: '允许读写，阻止命令',
       en: 'Allow read & write, block commands',
+      ru: 'Разрешить чтение и запись, блокировать команды',
+      de: 'Lesen und Schreiben erlauben, Befehle blockieren',
+      es: 'Permitir lectura y escritura, bloquear comandos',
+      ptBR: 'Permitir leitura e escrita, bloquear comandos',
     },
   },
   {
     value: 'off',
-    labelI18n: { zhHans: '关闭权限检查', en: 'Disable Permission Checks' },
+    labelI18n: {
+      zhHans: '关闭权限检查',
+      en: 'Disable Permission Checks',
+      ru: 'Отключить проверку разрешений',
+      de: 'Berechtigungsprüfungen deaktivieren',
+      es: 'Desactivar comprobaciones de permisos',
+      ptBR: 'Desativar verificações de permissão',
+    },
     descriptionI18n: {
       zhHans: '关闭权限检查流程，仅供内部或无人值守场景使用',
       en: 'Disable the permission-check pipeline for internal or unattended scenarios',
+      ru: 'Отключить конвейер проверки разрешений для внутренних или автономных сценариев',
+      de: 'Berechtigungsprüfung für interne oder unbeaufsichtigte Szenarien deaktivieren',
+      es: 'Desactivar la verificación de permisos para escenarios internos o desatendidos',
+      ptBR: 'Desativar o fluxo de verificação de permissões para cenários internos ou autônomos',
     },
   },
 ] as const;
@@ -62,20 +119,21 @@ export function normalizePermissionModeConfigBody(
 
 const EXPOSED_PERMISSION_MODE_VALUES = new Set(['default', 'auto', 'bypassPermissions']);
 
-export type PermissionModeOptionLocale = 'zhHans' | 'en';
+export type PermissionModeOptionLocale =
+  keyof (typeof PERMISSION_MODE_OPTIONS)[number]['labelI18n'];
 
 function resolvePermissionModeOptionLocale(): PermissionModeOptionLocale {
-  const fromDesktop = process.env.NEXT_PUBLIC_LOCALE || process.env.MAVIS_ELECTRON_LOCALE;
-  return normalizePermissionModeOptionLocale(
-    fromDesktop || Intl.DateTimeFormat().resolvedOptions().locale || process.env.LANG,
-  );
-}
-
-function normalizePermissionModeOptionLocale(
-  locale: string | undefined,
-): PermissionModeOptionLocale {
-  const normalized = locale?.trim().toLowerCase().replace('_', '-');
-  return normalized?.startsWith('zh') ? 'zhHans' : 'en';
+  const locale =
+    resolveSupportedRuntimeLocale(process.env.MAVIS_ELECTRON_LOCALE) ??
+    resolveSupportedRuntimeLocale(
+      process.env.NEXT_PUBLIC_LOCALE ||
+        Intl.DateTimeFormat().resolvedOptions().locale ||
+        process.env.LANG,
+    ) ??
+    'en';
+  if (locale === 'zh-Hans') return 'zhHans';
+  if (locale === 'pt-BR') return 'ptBR';
+  return locale;
 }
 
 export function buildPermissionModeOptionsResponse(

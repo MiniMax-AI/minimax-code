@@ -1,5 +1,3 @@
-import type { InternalTurnPromptReadRegistry } from '@mavis/agent-runtime';
-
 import { createCoordinatorConfigRepair } from './coordinator-config-repair.js';
 import { createV2AgentExecutionSource } from './execution-source.js';
 import { createV2AgentProfileSource } from './profile-source.js';
@@ -21,6 +19,7 @@ import {
 } from './capability-owned-skills.js';
 import type { RuntimeTool } from '@mavis/agent-core/tools';
 import { isPtcTurnEnabled } from '@mavis/config';
+import { parseBunnyAssignmentPurpose } from '@mavis/shared/bunny-assignment-purpose';
 import {
   readPromptOverrideTurnFacts,
   resolveAgentPromptSurface,
@@ -29,6 +28,13 @@ import {
   type ProductionAgentProductCapabilities,
   type SystemPromptOverrides,
 } from '../../service/turn-system/index.js';
+
+const QQ_FILE_DELIVERY_REMINDER = [
+  'QQ replies can carry native file attachments. When the user asks for a new local file in this conversation, create it in the conversation workspace.',
+  'Verify the file exists and is inside the conversation workspace or an eligible task workspace available through the task reporting flow. Attach its absolute path as <deliver-assets><media type="file" src="absolute local file path" /></deliver-assets>. If the file is outside those workspaces, explain the limit and ask the user to place a copy in the conversation workspace.',
+  'Keep Bunny task deliverables in their task workspaces and follow the existing task reporting rules.',
+  'Use send_to_user when available. For a local file, use a cloud download link only if the user requests a link.',
+].join(' ');
 
 export interface CreateRuntimeAgentProductOptions {
   readonly baseProduct: Omit<ProductionAgentProductCapabilities, 'agents'>;
@@ -49,8 +55,6 @@ export interface CreateRuntimeAgentProductOptions {
     ProductionAgentProductCapabilities['inputPreparation']['agentReferenceProjection']
   >;
   readonly inspector?: ComposedInspector;
-  readonly promptSnapshots?: ProductionAgentProductCapabilities['promptSnapshots'];
-  readonly internalTurnPromptReads: InternalTurnPromptReadRegistry;
   readonly browserUse: BrowserUseService;
   readonly globalInstructions: Pick<GlobalInstructions, 'readForPrompt'>;
   /**
@@ -78,8 +82,6 @@ export function createRuntimeAgentProduct(
     systemPromptOverrides,
     agentReferenceProjection,
     inspector,
-    promptSnapshots,
-    internalTurnPromptReads,
     browserUse,
     globalInstructions,
   } = options;
@@ -90,6 +92,13 @@ export function createRuntimeAgentProduct(
   const pluginRecommendationHost = ownsDesktopConversationCapabilities(runtimeOwnerKind);
   return {
     ...baseProduct,
+    turnRuntimeFacts: {
+      ...baseProduct.turnRuntimeFacts,
+      snapshot: () => ({
+        ...baseProduct.turnRuntimeFacts.snapshot(),
+        interactiveDesktop: runtimeOwnerKind === 'electron',
+      }),
+    },
     coordinatorConfigRepair: createCoordinatorConfigRepair(agentService),
     toolSources: {
       resolve: async (turnInput) => {
@@ -109,11 +118,19 @@ export function createRuntimeAgentProduct(
           turnId: turnInput.turnId,
           surface: resolveAgentPromptSurface(turnInput.session, runtimeOwnerKind),
           workspaceRoot: turnInput.session.workspaceDir,
+          ...(parseBunnyAssignmentPurpose(turnInput.session.purpose)
+            ? { bunnyAssignment: true }
+            : {}),
           baseTools: base.nativeTools,
           // The same decision and Session mode as the PTC prompt section and catalog.
           ptc: isPtcTurnEnabled({ requested: turnInput.session.toolCallMode === 'ptc' }),
           ...(turnInput.desktopCapabilities
             ? { desktopCapabilities: turnInput.desktopCapabilities }
+            : {}),
+          // Trusted coordinator capabilities: a profile that blocks operator tools gets no
+          // Browser tools and no wrapped `skill` tool from this service.
+          ...(turnInput.coordination?.blockOperatorTools === true
+            ? { operatorToolsBlocked: true }
             : {}),
         });
         return {
@@ -142,8 +159,13 @@ export function createRuntimeAgentProduct(
                   : {}),
               });
           const diagnostic = mergeReminderDiagnostic(base.diagnostic, browser.diagnostic);
+          const qqFileReminder =
+            runtimeOwnerKind === 'electron' && input.channelPlatform === 'qq'
+              ? QQ_FILE_DELIVERY_REMINDER
+              : '';
           return {
-            content: combineSystemReminderContent(base.content, [browser.content]),
+            content: combineSystemReminderContent(base.content, [browser.content, qqFileReminder]),
+            ...(base.staticContent ? { staticContent: base.staticContent } : {}),
             ...diagnostic,
             ...(base.finalizeTelemetry ? { finalizeTelemetry: base.finalizeTelemetry } : {}),
           };
@@ -153,8 +175,6 @@ export function createRuntimeAgentProduct(
     agents: createV2AgentExecutionSource(agentService, logger, {
       ensureSessionAgentDefinition: options.ensureSessionAgentDefinition,
     }),
-    ...(promptSnapshots ? { promptSnapshots } : {}),
-    internalTurnPromptReads,
     preparation: {
       ...baseProduct.preparation,
       configBuilder: {
@@ -175,7 +195,6 @@ export function createRuntimeAgentProduct(
         modelRepairLogger: logger,
         staticPrompts: createLocalStaticPromptReader({ logger, globalInstructions }),
         tuiProductPolicy: runtimeOwnerKind === 'tui',
-        ...(promptSnapshots ? { promptSnapshots } : {}),
         ...(implicitCustomProviderThinking ? { implicitCustomProviderThinking: true } : {}),
         systemPromptOverrides,
         profile: createV2AgentProfileSource(

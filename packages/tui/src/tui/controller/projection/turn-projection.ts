@@ -308,15 +308,7 @@ export class TuiTurnProjection {
   }
 
   private keepPendingSteersTrailing(): void {
-    for (const cell of this.transcript.snapshot()) {
-      if (
-        cell.kind !== 'user' ||
-        cell.userPresentation !== 'pending-steer' ||
-        (cell.status !== 'pending' && cell.status !== 'running')
-      )
-        continue;
-      this.transcript.moveToEnd(cell.id);
-    }
+    this.transcript.keepPendingSteersTrailing();
   }
 
   failTurn(turnId: string, message: string): void {

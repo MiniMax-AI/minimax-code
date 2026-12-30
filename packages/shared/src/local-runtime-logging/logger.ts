@@ -1,11 +1,18 @@
+import path from 'node:path';
 import type { Logger as PinoLogger } from 'pino';
 
 import {
   createDiskLogTransport,
+  createSessionLogger,
+  createSessionLogTransport,
   createStructuredLogger,
+  readLogSessionId,
+  SESSION_LOG_DIR,
   wrapTraceContextLogger,
   type DiskLogTransport,
   type DiskLogTransportOptions,
+  type SessionLogTransport,
+  type SessionLogTransportOptions,
   type StructuredLoggerOptions,
   type TraceContextLike,
 } from '../logging/index.js';
@@ -23,7 +30,7 @@ import {
  * `ctxInfo`, `ctxWarn`, `ctxError`.
  *
  * Diagnostic events (privacy-tagged JSONL, redaction metadata, diagnostic
- * bundles) intentionally stay in `packages/local-runtime/src/observability/`
+ * bundles) intentionally stay in `packages/local-runtime-v2/src/infra/observability/`
  * — that module is the diagnostic event sink, not the engineering logger.
  *
  * Persistent-disk fan-out (hourly-rotating file, retention cutoff, total-bytes
@@ -34,9 +41,22 @@ import {
  * local diagnostic bundles scan that prefix, so once disk fan-out is on,
  * every module that uses this facade shows up in user-triggered diagnostics
  * automatically.
+ *
+ * Permission records and Bunny's own lines (`bunny.*`, `bunny_context_config`) that name a
+ * Session (top-level `session_id` or `sessionId`) are written to that Session's own file instead,
+ * `<dir>/sessions/<sessionId>/runtime-MM-DD.log`, and not to the terminal or
+ * the hourly file; warnings and errors go to both. The Session files get the
+ * same size limits and retention as the hourly file. Diagnostic bundles take
+ * the Session files of the Session they are about.
+ *
+ * 每条日志在调用返回前就写进了文件，runtime 随后崩溃也不丢。`loggerOptions.diskOnly` 打开时
+ * （桌面端打包版），日志只写文件，写文件失败的那一行才打到终端，由 main 记下来。
  */
 
 export type LogFields = Record<string, unknown>;
+
+// Layout of the per-Session files, for readers such as diagnostic bundles.
+export { isSessionLogFile, SESSION_LOG_DIR } from '../logging/index.js';
 
 /**
  * Options for {@link configureLocalRuntimeLogging}. The disk-transport knobs
@@ -51,12 +71,17 @@ export interface ConfigureLocalRuntimeLoggingOptions extends Omit<DiskLogTranspo
    * before this facade grew a disk arm).
    */
   dir?: string;
-  /** Overrides for the pino logger factory. Rarely used outside tests. */
+  /**
+   * pino logger 的选项。桌面端打包版在这里打开 `diskOnly`，测试也会用。Session 文件的 logger
+   * 只取其中的 `level`、`env` 和 `destination`（写 Session 文件失败的行改写到这里）。
+   */
   loggerOptions?: Omit<StructuredLoggerOptions, 'disk'>;
 }
 
 let activeDisk: DiskLogTransport | null = null;
+let activeSessionDisk: SessionLogTransport | null = null;
 let baseLogger: PinoLogger = wrapTraceContextLogger(createStructuredLogger());
+let sessionLogger: PinoLogger | null = null;
 
 /**
  * Install (or re-install) the local-runtime engineering logger. Called by
@@ -70,7 +95,10 @@ let baseLogger: PinoLogger = wrapTraceContextLogger(createStructuredLogger());
  */
 export function configureLocalRuntimeLogging(opts: ConfigureLocalRuntimeLoggingOptions = {}): void {
   const previous = activeDisk;
+  const previousSession = activeSessionDisk;
   activeDisk = null;
+  activeSessionDisk = null;
+  sessionLogger = null;
 
   if (opts.dir) {
     const {
@@ -93,26 +121,34 @@ export function configureLocalRuntimeLogging(opts: ConfigureLocalRuntimeLoggingO
     const disk = createDiskLogTransport(diskOpts);
     activeDisk = disk;
     baseLogger = wrapTraceContextLogger(createStructuredLogger({ ...loggerOptions, disk }));
+
+    // Session files use the same limits as the hourly log, counted separately.
+    const sessionDiskOpts: SessionLogTransportOptions = { dir: path.join(dir, SESSION_LOG_DIR) };
+    if (maxBytesPerFile !== undefined) sessionDiskOpts.maxBytesPerFile = maxBytesPerFile;
+    if (maxTotalBytes !== undefined) sessionDiskOpts.maxTotalBytes = maxTotalBytes;
+    if (retentionMs !== undefined) sessionDiskOpts.retentionMs = retentionMs;
+    if (now !== undefined) sessionDiskOpts.now = now;
+    if (onError !== undefined) sessionDiskOpts.onError = onError;
+    const sessionDisk = createSessionLogTransport(sessionDiskOpts);
+    activeSessionDisk = sessionDisk;
+    sessionLogger = wrapTraceContextLogger(createSessionLogger(sessionDisk, loggerOptions));
   } else {
     baseLogger = wrapTraceContextLogger(createStructuredLogger(opts.loggerOptions ?? {}));
   }
 
-  if (previous) {
-    // Fire-and-forget: the previous transport keeps draining its own write
-    // chain in the background. Any close errors already routed through the
-    // transport's `onError` sink; we just prevent an unhandled rejection.
-    void previous.close().catch(() => {});
-  }
+  // Fire-and-forget: the previous transports keep draining their own write
+  // chains in the background. Any close errors already routed through the
+  // transports' `onError` sink; we just prevent an unhandled rejection.
+  if (previous) void previous.close().catch(() => {});
+  if (previousSession) void previousSession.close().catch(() => {});
 }
 
 /**
- * Flush pending disk writes without tearing down the base logger. Callers
- * (feedback upload path, forced diagnostics dump) invoke this before reading
- * the log directory to make sure the tail of the file is on disk.
+ * 日志已经是当场写进文件的；这里等 Session 文件的后台清理跑完，不拆掉 logger。上传日志、
+ * 导出诊断包之前调用，读日志目录时不会碰上正在删的文件。
  */
 export async function flushLocalRuntimeLogging(): Promise<void> {
-  if (!activeDisk) return;
-  await activeDisk.flush();
+  await Promise.all([activeDisk?.flush(), activeSessionDisk?.flush()]);
 }
 
 /**
@@ -126,12 +162,12 @@ export async function flushLocalRuntimeLogging(): Promise<void> {
 export async function shutdownLocalRuntimeLogging(): Promise<void> {
   if (!activeDisk) return;
   const old = activeDisk;
+  const oldSession = activeSessionDisk;
   activeDisk = null;
-  try {
-    await old.close();
-  } catch {
-    // Already surfaced via onError.
-  }
+  activeSessionDisk = null;
+  sessionLogger = null;
+  // Close errors were already surfaced via onError.
+  await Promise.allSettled([old.close(), oldSession?.close()]);
   baseLogger = wrapTraceContextLogger(createStructuredLogger());
 }
 
@@ -154,24 +190,49 @@ export interface LocalRuntimeLogger {
   ctxError(ctx: TraceContextLike, fields: LogFields, message: string): void;
 }
 
+/**
+ * Permission and Bunny records that name a Session go to that Session's file instead of
+ * the terminal and the hourly runtime log; warnings and errors go to both.
+ */
+function write(level: 'info' | 'warn' | 'error', fields: LogFields, message: string): void {
+  if (sessionLogger && isSessionRecord(message) && readLogSessionId(fields)) {
+    sessionLogger[level](fields, message);
+    if (level === 'info') return;
+  }
+  baseLogger[level](fields, message);
+}
+
+/**
+ * Records kept with their Session: permission decisions and Bunny's own lines (`bunny.*`,
+ * `bunny_context_config`).
+ */
+function isSessionRecord(message: string): boolean {
+  return (
+    message.startsWith('permission.') ||
+    message.startsWith('[permission] ') ||
+    message.startsWith('bunny.') ||
+    message === 'bunny_context_config'
+  );
+}
+
 export const logger: LocalRuntimeLogger = {
   info(fields: LogFields, message: string): void {
-    baseLogger.info(fields, message);
+    write('info', fields, message);
   },
   warn(fields: LogFields, message: string): void {
-    baseLogger.warn(fields, message);
+    write('warn', fields, message);
   },
   error(fields: LogFields, message: string): void {
-    baseLogger.error(fields, message);
+    write('error', fields, message);
   },
   ctxInfo(ctx: TraceContextLike, fields: LogFields, message: string): void {
-    baseLogger.info({ ctx, ...fields }, message);
+    write('info', { ctx, ...fields }, message);
   },
   ctxWarn(ctx: TraceContextLike, fields: LogFields, message: string): void {
-    baseLogger.warn({ ctx, ...fields }, message);
+    write('warn', { ctx, ...fields }, message);
   },
   ctxError(ctx: TraceContextLike, fields: LogFields, message: string): void {
-    baseLogger.error({ ctx, ...fields }, message);
+    write('error', { ctx, ...fields }, message);
   },
 };
 

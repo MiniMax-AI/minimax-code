@@ -4,6 +4,7 @@ import {
   nextTuiPermissionMode,
   type TuiPermissionMode,
 } from '../../../application/permission-mode.js';
+import { isAccountOnHoldFailure } from '../../../account-hold.js';
 import { formatTuiActionFailure } from '../../../user-facing-failure.js';
 
 export interface TuiPermissionModeSnapshot {
@@ -86,7 +87,8 @@ export class TuiPermissionModeFlow {
       this.options.append(
         formatTuiActionFailure(error, {
           summary: 'Permission mode was not changed.',
-          nextStep: 'Retry /permission or Alt+M.',
+          // 封控期切到智能授权会被运行时拒绝，重试没有意义，不给重试提示。
+          ...(isAccountOnHoldFailure(error) ? {} : { nextStep: 'Retry /permission or Alt+M.' }),
         }),
         'warning',
       );

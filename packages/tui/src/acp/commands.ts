@@ -42,14 +42,17 @@ export const TUI_ACP_AVAILABLE_COMMANDS = [
     input: { hint: '[instructions]' },
   },
   {
-    ...TUI_COMMAND_DESCRIPTORS.btw,
+    ...TUI_COMMAND_DESCRIPTORS.side,
     input: { hint: '<question>' },
   },
 ] satisfies readonly acp.AvailableCommand[];
 
-/** Keep native commands authoritative and expose only invocable Skill names. */
+/** Keep native commands (and their aliases) authoritative and expose only invocable Skill names. */
 export function availableSkillCommands(result: TuiSkillList): acp.AvailableCommand[] {
-  const seen = new Set<string>(TUI_ACP_AVAILABLE_COMMANDS.map((command) => command.name));
+  const seen = new Set<string>([
+    ...TUI_ACP_AVAILABLE_COMMANDS.map((command) => command.name),
+    'btw',
+  ]);
   return (result.skills ?? [])
     .flatMap((skill): acp.AvailableCommand[] => {
       const name = skill.name.trim().toLowerCase();
@@ -189,11 +192,11 @@ export async function executeTuiAcpCommand(options: {
       result.error ?? result.code ?? 'Runtime rejected the compaction request.',
     );
   }
-  if (command.name === 'btw') {
+  if (command.name === 'side' || command.name === 'btw') {
     if (!command.input) {
       throw acp.RequestError.invalidParams(
         undefined,
-        'Use `/btw <question>` to ask a side question.',
+        `Use \`/${command.name} <question>\` to ask a side question.`,
       );
     }
     if (!options.askSideQuestion) return { handled: false };
@@ -288,10 +291,15 @@ function formatMcpServers(servers: Awaited<ReturnType<TuiAcpRuntime['listMcpServ
   if (servers.length === 0) return 'No configured MCP servers matched the filter.';
   return [
     `MCP servers · ${String(servers.length)}`,
-    ...servers.map(
-      (server) =>
-        `- ${server.name} — ${server.enabled ? 'enabled' : 'disabled'} · ${server.transport ?? 'unknown transport'}${server.description ? ` — ${server.description}` : ''}`,
-    ),
+    ...servers.map((server) => {
+      const state =
+        server.status === 'pending_approval'
+          ? 'pending approval'
+          : server.enabled
+            ? 'enabled'
+            : 'disabled';
+      return `- ${server.name} — ${state} · ${server.transport ?? 'unknown transport'}${server.description ? ` — ${server.description}` : ''}`;
+    }),
   ].join('\n');
 }
 

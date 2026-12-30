@@ -2,6 +2,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { usesSegmentContextProfile } from '@mavis/shared/agent-coordination';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 
 import type { DisplayMessageRecord, SessionSystemOwner } from '../../../session-system/index.js';
 import { isUserMessageId } from '../../../session-system/index.js';
@@ -21,7 +22,9 @@ const RECORDS_FILE = 'bunny-context-reset.jsonl';
 /** Display kind of the separator a reset leaves in the conversation (6.1). */
 const CONTEXT_RESET_DISPLAY_KIND = 'context_reset';
 /** The separator's text where a client shows no text of its own (6.1). */
-const CONTEXT_RESET_SEPARATOR_TEXT = '新对话';
+function contextResetSeparatorText(): string {
+  return isBunnyEnglishLocale() ? 'New chat' : '新对话';
+}
 /** Display rows read at a time while looking back for the coordinator's last visible words (4.2). */
 const UNREPLIED_PAGE_ROWS = 500;
 const UNDELIVERED_KINDS = new Set(['input_rejected', 'undelivered_user']);
@@ -71,7 +74,7 @@ export function productionContextResetPort(
           msg_id: `context-reset-${input.turnId}`,
           role: 'system',
           kind: CONTEXT_RESET_DISPLAY_KIND,
-          msg_content: CONTEXT_RESET_SEPARATOR_TEXT,
+          msg_content: contextResetSeparatorText(),
           timestamp: input.timestampMs,
         },
       });

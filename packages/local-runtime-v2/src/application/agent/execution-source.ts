@@ -15,6 +15,19 @@ import type {
 
 type ExecutionSnapshotContext = Parameters<AgentExecutionSource['getExecutionSnapshot']>[1];
 
+function frozenTaskExecutionSnapshot(
+  exactOwnerName: string,
+  definition: Extract<SessionAgentDefinition['definition'], { definitionVersion: 2 }>,
+): AgentExecutionSnapshot {
+  return {
+    agentName: exactOwnerName,
+    executionOwnerName: definition.exactOwnerName,
+    resourceAgentName: definition.exactOwnerName,
+    displayName: definition.pluginSource?.displayName ?? definition.exactOwnerName,
+    systemPrompt: definition.systemPrompt,
+  };
+}
+
 export function createV2AgentExecutionSource(
   agentService: LocalAgentService,
   logger: PluginServiceLogger,
@@ -34,14 +47,7 @@ export function createV2AgentExecutionSource(
         ) {
           throw new Error(`Session Agent definition is invalid: ${context.sessionId}`);
         }
-        const definition = binding.definition;
-        return {
-          agentName: exactOwnerName,
-          executionOwnerName: definition.exactOwnerName,
-          resourceAgentName: definition.exactOwnerName,
-          displayName: definition.exactOwnerName,
-          systemPrompt: definition.systemPrompt,
-        };
+        return frozenTaskExecutionSnapshot(exactOwnerName, binding.definition);
       }
       // Ordinary Sessions and non-Session callers retain the live owner lookup.
       const readPersistedOwner = (ownerName: string) =>

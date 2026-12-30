@@ -20,7 +20,14 @@
  */
 
 import { getPermissionCheckApiUrl } from './classifier/cloud-classify-client.js';
-import { logger, backgroundCtx, getPermissionManagedAuthToken } from './host-utils.js';
+import {
+  logger,
+  backgroundCtx,
+  getPermissionAccountHoldReporter,
+  getPermissionManagedAuthToken,
+  getPermissionManagedBackendRoutingHeaders,
+} from './host-utils.js';
+import type { AccountHoldReporter } from './host-ports.js';
 import type {
   CloudGatewayClient,
   CloudClassifyFailureReason,
@@ -41,17 +48,33 @@ export interface HttpCloudGatewayClientOptions {
    * pulls from `getPermissionManagedAuthToken()`.
    */
   authTokenProvider?: () => string | undefined;
+  /**
+   * Optional managed-backend routing headers override — primarily for tests.
+   * Production pulls from `getPermissionManagedBackendRoutingHeaders()`.
+   * Routing headers never override Authorization / Content-Type / User-Agent.
+   */
+  routingHeadersProvider?: () => Record<string, string>;
+  /**
+   * Optional account-hold reporter override — primarily for tests. Production
+   * reads the host port registered through `configurePermissionHost`.
+   */
+  accountHoldReporter?: AccountHoldReporter;
 }
 
 export class HttpCloudGatewayClient implements CloudGatewayClient {
   private readonly timeoutMs: number;
   private readonly endpointOverride?: string;
   private readonly authTokenProvider: () => string | undefined;
+  private readonly routingHeadersProvider: () => Record<string, string>;
+  private readonly accountHoldReporter: AccountHoldReporter | undefined;
 
   constructor(opts: HttpCloudGatewayClientOptions = {}) {
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.endpointOverride = opts.endpointOverride;
     this.authTokenProvider = opts.authTokenProvider ?? getPermissionManagedAuthToken;
+    this.routingHeadersProvider =
+      opts.routingHeadersProvider ?? getPermissionManagedBackendRoutingHeaders;
+    this.accountHoldReporter = opts.accountHoldReporter;
   }
 
   async classify(req: CloudClassifyRequest): Promise<CloudClassifyVerdict> {
@@ -74,13 +97,19 @@ export class HttpCloudGatewayClient implements CloudGatewayClient {
       ...(req.daemonPromptVersion ? { daemon_prompt_version: req.daemonPromptVersion } : {}),
     };
 
+    // 发这次请求用的凭据：被动上报按它判断归属，切换账号后迟到的拒绝不会记到新账号上。
+    const accessToken = this.authTokenProvider();
+    const sender = accessToken ? { accessToken } : undefined;
+
     try {
       const resp = await fetch(url, {
         method: 'POST',
         headers: {
+          // 泳道头在前：鉴权和内容协商头由本客户端自己定，路由头改不了它们。
+          ...readRoutingHeaders(this.routingHeadersProvider()),
           'User-Agent': 'MiniMaxAgent',
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.authTokenProvider() ?? ''}`,
+          Authorization: `Bearer ${accessToken ?? ''}`,
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -94,6 +123,9 @@ export class HttpCloudGatewayClient implements CloudGatewayClient {
           backgroundCtx(),
           `[cloud-gateway-v2] non-2xx: status=${resp.status} body=${respText.slice(0, 200)}`,
         );
+        // A refusal can arrive as a non-2xx body too (the model proxy answers
+        // HTTP 400 + errorCode 40321), so the hold is learned from it as well.
+        this.reportAccountHold(parseJsonBody(respText), sender);
         return fallbackTimeout(
           `permission/check returned ${resp.status}`,
           httpFailureReason(resp.status),
@@ -113,6 +145,12 @@ export class HttpCloudGatewayClient implements CloudGatewayClient {
         logger.warn(backgroundCtx(), `[cloud-gateway-v2] non-JSON body=${respText.slice(0, 200)}`);
         return fallbackTimeout('permission/check returned non-JSON', 'non_json', durationMs);
       }
+
+      // Report every parsed body, not just the ones that look like a refusal:
+      // the host owns the hold wire shape and answers `false` for a body that
+      // carries none, so this client never has to know the hold vocabulary.
+      // A throw here is swallowed — the verdict below is unaffected.
+      this.reportAccountHold(data, sender);
 
       const statusCode = data.base_resp?.status_code;
       if (typeof statusCode === 'number' && statusCode !== 0) {
@@ -161,6 +199,24 @@ export class HttpCloudGatewayClient implements CloudGatewayClient {
     }
   }
 
+  /**
+   * Hand a response body to the host's account-hold state. Never throws: a
+   * failing reporter must not change this call's verdict.
+   */
+  private reportAccountHold(
+    body: unknown,
+    sender?: { readonly realUserID?: string; readonly accessToken?: string },
+  ): void {
+    if (body === undefined) return;
+    const reporter = this.accountHoldReporter ?? getPermissionAccountHoldReporter();
+    if (reporter === undefined) return;
+    try {
+      reporter(body, sender);
+    } catch (err) {
+      logger.warn(backgroundCtx(), `[cloud-gateway-v2] account hold report failed: ${String(err)}`);
+    }
+  }
+
   private resolveUrl(): string | undefined {
     try {
       return getPermissionCheckApiUrl();
@@ -169,6 +225,29 @@ export class HttpCloudGatewayClient implements CloudGatewayClient {
       return undefined;
     }
   }
+}
+
+/** Parse a body for reporting only; a non-JSON body reports nothing. */
+function parseJsonBody(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 泳道头不得改写鉴权与内容协商头；HTTP 头名大小写不敏感。 */
+const PROTECTED_REQUEST_HEADERS = new Set(['authorization', 'content-type', 'user-agent']);
+
+function readRoutingHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  if (!headers) return {};
+  const safe: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (PROTECTED_REQUEST_HEADERS.has(name.toLowerCase())) continue;
+    if (typeof value !== 'string') continue;
+    safe[name] = value;
+  }
+  return safe;
 }
 
 function httpFailureReason(status: number): CloudClassifyFailureReason {

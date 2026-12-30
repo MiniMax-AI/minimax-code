@@ -1,3 +1,4 @@
+import { getConfig, isBackgroundTelemetryDisabled } from '@mavis/config';
 import { logger } from '@mavis/shared/local-runtime-logging';
 
 import { settleInBackground } from '../../infra/async/settle.js';
@@ -35,6 +36,7 @@ export interface CommonConfigStoreOptions {
   /** Jitter source in [0, 1). */
   readonly random?: () => number;
   readonly nowMs?: () => number;
+  readonly remoteRefreshEnabled?: () => boolean;
 }
 
 export interface CommonConfigStore {
@@ -68,6 +70,9 @@ export function createCommonConfigStore(options: CommonConfigStoreOptions): Comm
   const keys = [...new Set(options.keys)];
   const registered = new Set(keys);
   const fetchValues = options.fetchValues ?? fetchRuntimeCommonConfig;
+  const remoteRefreshEnabled =
+    options.remoteRefreshEnabled ??
+    (options.fetchValues ? () => true : () => !isBackgroundTelemetryDisabled(getConfig()));
   const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
   const random = options.random ?? Math.random;
   const now = options.nowMs ?? Date.now;
@@ -84,12 +89,17 @@ export function createCommonConfigStore(options: CommonConfigStoreOptions): Comm
     values ? intervalMs : Math.min(intervalMs, FIRST_RETRY_MS * 2 ** (failuresBeforeFirstRead - 1));
   const schedule = (): void => {
     clearTimeout(timer);
-    if (closed) return;
+    if (closed || !remoteRefreshEnabled()) return;
     timer = setTimeout(refresh, nextDelayMs() * (1 - JITTER_RATIO * random()));
     timer.unref();
   };
   const refresh = (): void => {
     if (closed || inFlight) return;
+    if (!remoteRefreshEnabled()) {
+      clearTimeout(timer);
+      timer = undefined;
+      return;
+    }
     inFlight = true;
     lastAttemptMs = now();
     settleInBackground(read());

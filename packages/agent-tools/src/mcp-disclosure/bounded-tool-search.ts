@@ -51,6 +51,8 @@ export interface BoundedToolSearchOptions {
   maxResultBytes?: number;
   /** PTC Turn: say how to call a hit inside run_code (see TOOL_SEARCH_PTC_CALL_SENTENCE). */
   ptc?: boolean;
+  /** PTC Turn: `r.data` declarations keyed by trusted native tool name. */
+  ptcDataTypes?: Readonly<Record<string, string>>;
   /** `select:` exact loading and zero-hit guidance (`mcp__<server>` listing is always on). */
   exactSelect?: boolean;
   /** Deferred tools are callable directly by name; the description says so. */
@@ -249,6 +251,10 @@ export function createBoundedToolSearchTool(
       // notes, exceeds the budget; only then is it named `oversized` (later ones are left
       // for the next page). Such a page may exceed the budget by its notes and the
       // `not_found`/`already_available` lists, which the 512-character query bounds.
+      const decorateHit = (match: McpSearchHit): McpSearchHit => {
+        const dataType = opts.ptc ? opts.ptcDataTypes?.[match.name] : undefined;
+        return dataType ? { ...match, ptc_data_type: dataType } : match;
+      };
       const aloneBytes = (match: McpSearchHit) =>
         Buffer.byteLength(
           JSON.stringify({ hits: [match], total: matches.length, returned: 1 }),
@@ -256,7 +262,7 @@ export function createBoundedToolSearchTool(
         );
       let consumed = Math.min(offset, matches.length);
       while (consumed < pageEnd) {
-        const match = matches[consumed]!;
+        const match = decorateHit(matches[consumed]!);
         hits.push(match);
         if (Buffer.byteLength(serialize(consumed + 1), 'utf8') > budget) {
           hits.pop();

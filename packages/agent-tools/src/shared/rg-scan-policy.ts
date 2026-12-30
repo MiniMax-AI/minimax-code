@@ -7,9 +7,16 @@
  */
 
 import { realpath } from './physical-fs.js';
-import { isAbsolute, relative, resolve } from 'node:path';
+import * as nodePath from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import { braceExpand, makeRe, Minimatch } from 'minimatch';
+
+function pathImplFor(rootPath: string): typeof posix {
+  return process.platform !== 'win32' && !posix.isAbsolute(rootPath) && win32.isAbsolute(rootPath)
+    ? win32
+    : nodePath;
+}
 
 export const DEFAULT_SCAN_DIRECTORY_NAMES = [
   '.worktrees',
@@ -131,9 +138,16 @@ export async function isNarrowSearchRoot(
   defaultRoot: string,
   canonicalize: CanonicalizePath = realpath,
 ): Promise<boolean> {
-  const resolvedSearch = resolve(searchRoot);
-  const resolvedDefault = resolve(defaultRoot);
-  if (resolvedSearch === resolvedDefault) return false;
+  const pathImpl = pathImplFor(defaultRoot);
+  const resolvedSearch = pathImpl.resolve(searchRoot);
+  const resolvedDefault = pathImpl.resolve(defaultRoot);
+  if (
+    pathImpl === win32
+      ? resolvedSearch.toLowerCase() === resolvedDefault.toLowerCase()
+      : resolvedSearch === resolvedDefault
+  ) {
+    return false;
+  }
   const canonicalOrResolved = async (resolved: string) => {
     try {
       return await canonicalize(resolved);
@@ -145,7 +159,9 @@ export async function isNarrowSearchRoot(
     canonicalOrResolved(resolvedSearch),
     canonicalOrResolved(resolvedDefault),
   ]);
-  return resolve(searchCanonical) !== resolve(defaultCanonical);
+  const cmpA = pathImpl.resolve(searchCanonical);
+  const cmpB = pathImpl.resolve(defaultCanonical);
+  return pathImpl === win32 ? cmpA.toLowerCase() !== cmpB.toLowerCase() : cmpA !== cmpB;
 }
 
 /**
@@ -157,8 +173,9 @@ export function defaultScanNoiseDirectoriesInSearchRoot(
   searchRoot: string,
   defaultRoot: string,
 ): string[] {
-  const rel = relative(resolve(defaultRoot), resolve(searchRoot));
-  if (rel === '' || isAbsolute(rel)) return [];
+  const pathImpl = pathImplFor(defaultRoot);
+  const rel = pathImpl.relative(pathImpl.resolve(defaultRoot), pathImpl.resolve(searchRoot));
+  if (rel === '' || pathImpl.isAbsolute(rel)) return [];
   const segments = rel.split(/[\\/]+/);
   if (segments[0] === '..') return [];
   const matched = new Set<string>();
@@ -180,16 +197,17 @@ export function findGlobMagicIndex(pattern: string): number {
 }
 
 export function resolveGlobStaticSearchRoot(pattern: string, searchRoot: string): string {
+  const pathImpl = pathImplFor(searchRoot);
   const normalized = pattern.replaceAll('\\', '/');
   const magicIndex = findGlobMagicIndex(normalized);
   const staticPart = magicIndex < 0 ? normalized : normalized.slice(0, magicIndex);
   const slash = staticPart.lastIndexOf('/');
-  if (slash < 0) return resolve(searchRoot);
+  if (slash < 0) return pathImpl.resolve(searchRoot);
   const prefix = staticPart.slice(0, slash);
-  if (prefix.length === 0) return resolve(searchRoot);
-  const candidate = resolve(searchRoot, prefix);
-  const rel = relative(resolve(searchRoot), candidate);
-  if (rel.startsWith('..') || isAbsolute(rel)) return resolve(searchRoot);
+  if (prefix.length === 0) return pathImpl.resolve(searchRoot);
+  const candidate = pathImpl.resolve(searchRoot, prefix);
+  const rel = pathImpl.relative(pathImpl.resolve(searchRoot), candidate);
+  if (rel.startsWith('..') || pathImpl.isAbsolute(rel)) return pathImpl.resolve(searchRoot);
   return candidate;
 }
 

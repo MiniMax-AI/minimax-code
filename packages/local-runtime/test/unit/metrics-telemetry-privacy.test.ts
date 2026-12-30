@@ -42,7 +42,7 @@ describe('automatic runtime metrics consent', () => {
     client.counter('started_total', 1);
     await client.flush();
     expect(fetchRequest).toHaveBeenCalledOnce();
-    expect(String(fetchRequest.mock.calls[0]![0])).toBe('https://agent.minimax.io/matrix/api/v1/metrics/batch');
+    expect(String(fetchRequest.mock.calls[0]![0])).toBe('https://code.minimax.io/matrix/api/v1/metrics/batch');
   });
 
   it.each(['MCODE_DISABLE_TELEMETRY', 'DO_NOT_TRACK'])('%s overrides the metrics opt-in', async (key) => {

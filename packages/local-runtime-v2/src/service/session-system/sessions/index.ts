@@ -45,6 +45,7 @@ export type {
 export * from './recovery/capabilities.js';
 export * from './recovery/recovery-contract.js';
 export * from './recovery/recovery-service.js';
+export * from './recovery/stale-empty-session-sweep.js';
 export * from './root/archived-root-title.js';
 export * from './root/archive-title-model-adapter.js';
 export * from './root/root-archive-title-model.js';

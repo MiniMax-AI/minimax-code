@@ -1,15 +1,17 @@
+import type { PeerRuntimeHost } from '../../service/peer-runtime/index.js';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import type { InternalTurnPromptReadRegistry, PromptSnapshotSource } from '@mavis/agent-core';
+import type { AssignmentTools } from './bunny-composition-contracts.js';
 import type {
   PiLLMRequestFailureHook,
   PiLLMRequestObserver,
 } from '@mavis/agent-core/pi-turn-runner';
-import type { MatrixToolLogger } from '@mavis/agent-tools/cloud';
+import type { MatrixToolLogger } from '@mavis/agent-tools/desktop';
 import type {
   BackgroundTaskHost,
   BackgroundTaskRuntime,
   LocalBackgroundTaskService,
   LocalMavisCronAdapter,
+  LocalRemoteSessionHost,
   LocalSandboxBashExecutionPort,
   LocalTaskRunResult,
   ManagedBackendRoutingContext,
@@ -18,12 +20,14 @@ import type {
   ConversationPluginAgentDefinition,
   ConversationSessionKind,
   ConversationTaskModelSelection,
+  ConversationTaskToolEntry,
   RuntimeConversation,
 } from '@mavis/conversation-contract';
 import type { CronStorePort } from '@mavis/cron';
 import type { McpRuntimeLogger } from '@mavis/mcp/runtime/types';
 import type { LocalPluginHookPermissionCapability, ShellFamily } from '@mavis/permission';
 import type { GlobalEventInput } from '@mavis/shared/global-events';
+import type { RuntimePtcDefault } from './ptc-default-state.js';
 import type { ObservabilityLogger } from '@mavis/shared/local-runtime-diagnostics/types';
 import type {
   MetricsBatchReporter,
@@ -36,12 +40,15 @@ import type {
   LocalSkillRegistryDiagnosticSink,
   RuntimeSkillCapability,
 } from '@mavis/shared/local-runtime-skills';
+import type { AccountHoldService } from '../../service/account-hold/index.js';
 import type { AgentReferenceResolver, LocalAgentRuntimePort } from '../../service/agent/index.js';
 import type { LocalTaskRunnerHost } from '../../service/background-bash/index.js';
 import type {
+  ActiveTurnChannelProbe,
   HostChannelSubsystemPort,
   HostChannelWireInput,
   HostedChannelCapabilities,
+  MergedChannelEventLookup,
   WeChatRuntimeSdk,
 } from '../../service/channel-system/index.js';
 import type { ContentSafetyChecker } from '../../service/content-safety/index.js';
@@ -66,11 +73,10 @@ import type {
 } from '../../service/questionnaire/index.js';
 import type { LocalCronRuntime } from '../../service/cron/index.js';
 import type { LocalEvalReporterFactory } from '../../service/session-clio/index.js';
-import type { HostedAgentCapabilities } from '../../service/session-handoff/index.js';
+type HostedAgentCapabilities = unknown;
 import type {
   LocalPiHistoryStore,
   LocalSessionController,
-  SessionSendWaitGraph,
 } from '../../service/session-system/index.js';
 import type { runForegroundLocalTask } from '../../service/team/index.js';
 import type {
@@ -79,16 +85,14 @@ import type {
   LocalTurnFileChangeCaptureService,
   OwnerTurnToolSources,
 } from '../../service/turn-system/index.js';
-import type {
-  CollectionPolicyGetter,
-  WorkspaceIndexingObservationSinkFactory,
-  WorkspaceIndexingRemoteClient,
-  WorkspaceIndexingRemoteWorker,
-  WorkspaceIndexingScanService,
-  WorkspaceIndexingStore,
-  WorkspaceSemanticIndexStore,
-  WorkspaceSemanticSearchService,
-} from '../../service/workspace/index.js';
+type CollectionPolicyGetter = unknown;
+type WorkspaceIndexingObservationSinkFactory = unknown;
+type WorkspaceIndexingRemoteClient = unknown;
+type WorkspaceIndexingRemoteWorker = unknown;
+type WorkspaceIndexingScanService = unknown;
+type WorkspaceIndexingStore = unknown;
+type WorkspaceSemanticIndexStore = unknown;
+type WorkspaceSemanticSearchService = unknown;
 
 export type { LocalRuntimeAuthContext } from '../../service/model-system/index.js';
 /** 复用 Task 执行宿主的完整配置输入，不使用 ModelSystem 的局部配置视图。 */
@@ -144,12 +148,12 @@ export interface ProcessLocalProductHostOptions {
   agentResolver?: AgentReferenceResolver;
   agentRuntimePort?: LocalAgentRuntimePort;
   sandboxOperationsFactory?: LocalSandboxBashExecutionPort;
-  promptSnapshots?: PromptSnapshotSource;
   disableLegacyConversation?: boolean;
   deferQuestionnaireRecovery?: boolean;
   workspaceIndexingEnabled?: () => Promise<boolean>;
+  /** Internal desktop builds keep a per-Turn eval Revision chain for feedback. */
+  workspaceEvalTurnCaptures?: boolean;
   composerSendBehavior?: () => Promise<'queue' | 'steer'>;
-  /** V2 后台任务 owner 的运行时工厂。 */
   createBackgroundTaskRuntime?: (host: BackgroundTaskHost) => BackgroundTaskRuntime;
   runLegacyImCredentialMigration?: (action: () => Promise<void>) => Promise<void>;
   telemetry?: (event: {
@@ -171,6 +175,8 @@ export interface ProcessLocalProductHostOptions {
   routingContextGetter?: () => ManagedBackendRoutingContext | undefined;
   isContextWindowUsageEnabled?: () => boolean;
   getCollectionPolicy?: CollectionPolicyGetter;
+  /** Set by the runtime composition, never by a product: the device decision Apollo gets once. */
+  ptcDefault?: RuntimePtcDefault;
   createWorkspaceIndexingObservationSink?: WorkspaceIndexingObservationSinkFactory;
   fetchImpl?: typeof fetch;
   evalCapture?: LocalEvalReporterFactoryOptions;
@@ -180,6 +186,10 @@ export interface ProcessLocalProductHostOptions {
       body: Record<string, unknown>,
     ): Promise<Record<string, unknown>> | Record<string, unknown>;
   };
+  /** Desktop host access to SSH projects and the Remote Control identity for remote session reads. */
+  remoteSessionHost?: LocalRemoteSessionHost;
+  /** Desktop host peer transport bridge for SSH assignment execution and file uploads. */
+  peerRuntimeHost?: PeerRuntimeHost;
   skillRegistryDiagnostics?: LocalSkillRegistryDiagnosticSink;
   skillEnabledState?: LocalSkillEnabledStatePort;
   cliSunsetNotice?: CliSunsetNoticeEvaluator;
@@ -191,6 +201,8 @@ export interface ProcessLocalProductHostOptions {
   mcpLogger?: McpRuntimeLogger;
   observability?: ObservabilityLogger;
   wechatRuntimeSdk?: WeChatRuntimeSdk;
+  /** Disable automatic Runtime metrics and model failure uploads without changing local logging. */
+  readonly diagnosticUploadsEnabled?: boolean;
   metricsClient?: MetricsClient;
   metricsReporter?: MetricsBatchReporter;
 }
@@ -242,6 +254,7 @@ interface ProcessLocalAgentRoutes {
     effectiveModelVariant?: string | null;
     effectiveModelThinking?: LocalSessionRecord['effectiveModelThinking'];
     taskModelSelection?: ConversationTaskModelSelection;
+    taskToolEntry?: ConversationTaskToolEntry;
     pluginAgentDefinition?: ConversationPluginAgentDefinition;
     isDefaultWorkspace?: boolean;
     origin?: LocalSessionRecord['origin'];
@@ -259,13 +272,19 @@ interface ProcessLocalAgentRoutes {
  * runtime 装配返回的具体实例由 TypeScript 按此契约检查。
  */
 interface ProcessLocalApiHost {
+  readonly accountHold?: Pick<AccountHoldService, 'currentHold' | 'subscribe'>;
+  readonly assignmentTools?: AssignmentTools;
   readonly controller: LocalSessionController;
   readonly runtimeConversation: RuntimeConversation | undefined;
   readonly useImmediateTaskAdmission: boolean;
   readonly reviewPromptDir: string;
   hasPendingUserSteeringProbe?: (sessionId: string) => Promise<boolean> | boolean;
+  /** IM follow-up routing ports, late-bound by the V2 runtime (unset: IM follow-ups queue). */
+  activeTurnChannelProbe?: ActiveTurnChannelProbe;
+  findMergedChannelEvent?: MergedChannelEventLookup;
   isQuestionnaireGoalActive?: (sessionId: string) => Promise<boolean>;
   isQuestionnaireOriginTurnRunning?: (sessionId: string, turnId: string) => boolean;
+  prewritePendingAssistantDisplay?: LocalQuestionnaireServiceDeps['prewritePendingAssistantDisplay'];
   hasQueuedUserInputSinceProbe?: (sessionId: string, sinceMs: number) => Promise<boolean>;
   readSessionPinned?: (sessionId: string) => Promise<boolean>;
   readonly matrixLogger: MatrixToolLogger | undefined;
@@ -277,7 +296,6 @@ interface ProcessLocalApiHost {
   readonly routingContextGetter: ProcessLocalProductHostOptions['routingContextGetter'];
   readonly isContextWindowUsageEnabled: () => boolean;
   readonly fetchImpl: typeof fetch | undefined;
-  readonly sessionSendWaitGraph: SessionSendWaitGraph;
   readonly composerSendBehavior: ProcessLocalProductHostOptions['composerSendBehavior'];
   readonly llmRequestFailureHook: PiLLMRequestFailureHook | undefined;
   readonly recordSessionBashCompletion: (
@@ -323,10 +341,6 @@ interface ProcessLocalApiHost {
   supportsInteraction(
     capability: 'questionnaireReply' | 'permissionPrompt' | 'elicitation',
   ): boolean;
-  bindPromptSnapshots(source: PromptSnapshotSource | undefined): void;
-  bindInternalTurnPromptReads(registry: InternalTurnPromptReadRegistry | undefined): void;
-  getPromptSnapshots(): PromptSnapshotSource | undefined;
-  getInternalTurnPromptReads(): InternalTurnPromptReadRegistry | undefined;
   buildOwnerTurnToolSources(input: BuildOwnerTurnToolSourcesInput): Promise<OwnerTurnToolSources>;
   createHostedAgentCapabilities(): HostedAgentCapabilities;
   createHostedChannelCapabilities(): HostedChannelCapabilities;
@@ -401,6 +415,10 @@ interface ProcessLocalApiHost {
   prewarmWorkspaceIndexing(workspaceDir: string): void;
   closeWorkspaceIndexingPrewarm(): void;
   captureWorkspaceRevisionAfterTurn(sessionId: string): Promise<void>;
+  captureWorkspaceFeedbackSnapshot(
+    sessionId: string,
+    outputDir: string,
+  ): Promise<WorkspaceSnapshotResult>;
   logWorkspaceSemanticSearchUnavailable(sessionId: string, error: unknown): void;
   getRuntimeOwnerKind(): string;
   subscribeGlobalEvents(subscriber: {
@@ -433,4 +451,6 @@ export interface ProcessLocalCreatedHost {
   notifyAuthContextChanged?: (
     authState?: 'pending' | 'authenticated' | 'logged_out',
   ) => void | Promise<void>;
+  /** The value behind `routingContextGetter` changed (a client swim-lane switch). */
+  notifyRoutingContextChanged?: () => void;
 }

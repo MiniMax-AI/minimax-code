@@ -2,6 +2,7 @@ import { platformModifier, splitKeyCombo } from '../browser-action-helpers.js';
 import {
   MainFrameNavigationPending,
   pendingLoadFacts,
+  pendingNavigationReport,
   pendingNavigationResult,
 } from '../browser-main-frame-load.js';
 import { selectMutationFailure, SELECT_MUTATION_FUNCTION } from '../browser-extended-actions.js';
@@ -12,6 +13,7 @@ import {
   watchMainFrameNavigation,
   type MainFrameNavigationFacts as NavigationFacts,
 } from '../browser-navigation-watch.js';
+import { deliverInputRelease, type BrowserHeldInput } from '../browser-held-input.js';
 import { asString, cdp, delay, isRecord, type BrowserSessionState } from '../browser-state.js';
 import { isBrowserOperationInterruption } from '../operation-timeout.js';
 import {
@@ -56,10 +58,12 @@ const MAX_OBSERVE_ELEMENTS = 300;
 /** What Browser Core's session lends the ops; everything else they do in the page. */
 export interface BrowserProgramHost {
   readonly state: BrowserSessionState;
+  /** Keys and buttons the page's programs hold, and the pointer position. */
+  readonly input: BrowserHeldInput;
   dispatchMouse(
     x: number,
     y: number,
-    type: 'mouseMoved' | 'mousePressed' | 'mouseReleased',
+    type: 'mouseMoved' | 'mousePressed' | 'mouseReleased' | 'mouseWheel',
     extra?: Record<string, unknown>,
   ): Promise<void>;
   dispatchKey(key: string, modifiers: string[]): Promise<void>;
@@ -135,6 +139,8 @@ export class BrowserProgramOps {
         return this.click(op.target, op.op === 'dblclick' ? 2 : 1, this.actionTimeout(op));
       case 'hover':
         return this.hover(op.target, this.actionTimeout(op));
+      case 'scrollIntoView':
+        return this.scrollIntoView(op.target, this.actionTimeout(op));
       case 'check':
       case 'uncheck':
         return this.setChecked(op.target, op.op === 'check', this.actionTimeout(op));
@@ -160,6 +166,10 @@ export class BrowserProgramOps {
           op.afterSequence,
           op.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS,
         );
+      case 'consoleMessages':
+        return this.consoleMessages(op);
+      case 'networkRequests':
+        return this.networkRequests(op);
       case 'observe':
         return this.observe(op.mode ?? 'interactive');
       case 'url':
@@ -173,6 +183,13 @@ export class BrowserProgramOps {
         return this.mouseMove(op.x, op.y);
       case 'mouseWheel':
         return this.mouseWheel(op.x, op.y, op.deltaX, op.deltaY);
+      case 'keyDown':
+      case 'mouseDown':
+      case 'keyUp':
+      case 'mouseUp':
+        return this.holdOrLift(op);
+      case 'releaseInput':
+        return this.releaseInput();
       case 'evaluate':
         return runPageScript(this.host, op);
       default:
@@ -229,9 +246,56 @@ export class BrowserProgramOps {
     deltaY: number,
   ): Promise<Record<string, unknown>> {
     await awaitMainFrameCommit(this.state, Date.now() + DEFAULT_ACTION_TIMEOUT_MS);
-    await cdp(this.state, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY });
+    await this.host.dispatchMouse(x, y, 'mouseWheel', { deltaX, deltaY });
     this.host.invalidateObservation();
     return { success: true, value: {}, effect: { dispatched: true } };
+  }
+
+  /**
+   * keyboard.down / mouse.down: the key or button stays down for the ops that
+   * follow (a game's movement, a drag) until the program lifts it with
+   * keyboard.up / mouse.up, or ends. Lifting never waits for a pending load.
+   */
+  private async holdOrLift(
+    op: Extract<ProgramOp, { op: 'keyDown' | 'mouseDown' | 'keyUp' | 'mouseUp' }>,
+  ): Promise<Record<string, unknown>> {
+    const { input } = this.host;
+    const lifting = op.op === 'keyUp' || op.op === 'mouseUp';
+    // Lifting runs without control of the page: it only ever lifts what this
+    // page's programs hold, never sends a stray keyup or mouseup to the page.
+    if (lifting && !('key' in op ? input.isKeyHeld(op.key) : input.isButtonHeld(op.button))) {
+      return { success: true, value: { released: [] } };
+    }
+    if (!lifting) await awaitMainFrameCommit(this.state, Date.now() + DEFAULT_ACTION_TIMEOUT_MS);
+    if ('key' in op) {
+      await input.key(op.op === 'keyDown' ? 'down' : 'up', op.key);
+    } else {
+      const type = op.op === 'mouseDown' ? 'mousePressed' : 'mouseReleased';
+      await input.button(type, op.button, op.clickCount);
+    }
+    this.host.invalidateObservation();
+    return { success: true, value: {}, effect: { dispatched: true } };
+  }
+
+  /**
+   * Lifts every key and button the page's programs hold, on its own budget
+   * like run_script's release. What did not reach the page stays on the
+   * session, and the op ends as an interruption so Browser Core resends it on
+   * the recovered connection (or recreates the page).
+   */
+  private async releaseInput(): Promise<Record<string, unknown>> {
+    const { released, events } = this.host.input.takeRelease();
+    const undelivered = await deliverInputRelease(this.state, events);
+    if (undelivered.length > 0) {
+      this.state.pendingInputRelease = undelivered;
+      throw Object.assign(
+        new Error(
+          `BROWSER_OPERATION_TIMEOUT: held input could not be released (${released.join(', ')})`,
+        ),
+        { code: 'BROWSER_OPERATION_TIMEOUT' },
+      );
+    }
+    return { success: true, value: { released } };
   }
 
   private async goto(
@@ -451,6 +515,21 @@ export class BrowserProgramOps {
     return { success: true, value: {}, effect: { dispatched: true } };
   }
 
+  /**
+   * locator.scrollIntoViewIfNeeded(): waits for the element to be visible and
+   * scrolls it to the middle of the viewport unless it is already in view, as
+   * Playwright's does; covered or moving elements are fine. Bench: 20 programs
+   * failed calling it (lazy review sections, a screenshot of one block).
+   */
+  private async scrollIntoView(
+    target: ProgramLocator,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown>> {
+    await retryUntilOk(this.state, target, { kind: 'probe', checks: { scroll: true } }, timeoutMs);
+    this.host.invalidateObservation();
+    return { success: true, value: {} };
+  }
+
   private async setChecked(
     target: ProgramLocator,
     checked: boolean,
@@ -649,8 +728,14 @@ export class BrowserProgramOps {
     if ((await at({ kind: 'focused' })).focused !== true) {
       throw notActionable(describeProgramLocator(target), 'not_focusable', timeoutMs);
     }
+    // A code editor selects all on its own key and takes the text as a paste:
+    // inserted text is typed, and Monaco indents each new line.
+    const codeEditor = prepared.mode === 'codeEditor';
+    if (codeEditor) await this.host.dispatchKey('a', ['Control']);
     if (value === '') await this.host.dispatchKey('Backspace', []);
-    else await cdp(this.state, 'Input.insertText', { text: value });
+    else if (!codeEditor || (await at({ kind: 'pasteCodeEditor', value })).pasted !== true) {
+      await cdp(this.state, 'Input.insertText', { text: value });
+    }
     return this.verifyFill(value, generation, at);
   }
 
@@ -687,8 +772,20 @@ export class BrowserProgramOps {
     value: string,
     timeoutMs: number,
   ): Promise<Record<string, unknown>> {
-    if (target) await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
-    await cdp(this.state, 'Input.insertText', { text: value });
+    const focused = target
+      ? await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs)
+      : undefined;
+    // A code editor takes the text as a paste, kept as it is (see fill),
+    // whether addressed by locator or typed at the currently focused editor.
+    const pasted =
+      value !== '' &&
+      (target !== undefined
+        ? focused?.codeEditor === true &&
+          (await callAtLocator(this.state, target, { kind: 'pasteCodeEditor', value })).pasted ===
+            true
+        : (await callProgramPage(this.state, { kind: 'pasteFocusedCodeEditor', value })).pasted ===
+          true);
+    if (!pasted) await cdp(this.state, 'Input.insertText', { text: value });
     this.host.invalidateObservation();
     return { success: true, value: {}, effect: { dispatched: true } };
   }
@@ -698,9 +795,11 @@ export class BrowserProgramOps {
     combo: string,
     timeoutMs: number,
   ): Promise<Record<string, unknown>> {
-    if (target) await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
     const parts = splitKeyCombo(combo);
     const key = parts.at(-1) ?? combo;
+    // Before focusing anything: a refused press changes nothing on the page.
+    this.host.input.assertNotHeld(key);
+    if (target) await retryUntilOk(this.state, target, { kind: 'focus' }, timeoutMs);
     await this.host.enableNetworkForSubmit();
     await ensureMainFrameKnown(this.state);
     const watch = watchMainFrameNavigation(this.state);
@@ -915,6 +1014,84 @@ export class BrowserProgramOps {
     return { success: true, value: result.entry ?? {} };
   }
 
+  private async consoleMessages(
+    op: Extract<ProgramOp, { op: 'consoleMessages' }>,
+  ): Promise<Record<string, unknown>> {
+    await awaitMainFrameCommit(
+      this.state,
+      Date.now() + (op.timeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS),
+    );
+    const page = await this.host.query({
+      kind: 'console',
+      ...(op.levels ? { levels: op.levels } : {}),
+      ...(op.filter === undefined ? {} : { filter: op.filter }),
+      limit: op.limit ?? 50,
+    });
+    if (!isRecord(page))
+      throw new BrowserProgramError('BROWSER_OP_FAILED', 'consoleMessages returned nothing.');
+    if (page.success === false) return page;
+    const entries = Array.isArray(page.entries)
+      ? page.entries.filter(isRecord).map((entry) => ({
+          sequence: entry.sequence,
+          level: asString(entry.level),
+          source: asString(entry.source),
+          message: asString(entry.message),
+          ...(typeof entry.url === 'string' && entry.url ? { url: entry.url } : {}),
+          ...(typeof entry.lineNumber === 'number' ? { lineNumber: entry.lineNumber } : {}),
+        }))
+      : [];
+    return {
+      success: true,
+      url: page.url,
+      value: entries,
+    };
+  }
+
+  private async networkRequests(
+    op: Extract<ProgramOp, { op: 'networkRequests' }>,
+  ): Promise<Record<string, unknown>> {
+    await awaitMainFrameCommit(
+      this.state,
+      Date.now() + (op.timeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS),
+    );
+    const page = await this.host.query({
+      kind: 'network',
+      ...(op.status ? { status: op.status } : {}),
+      ...(op.resourceTypes ? { resourceTypes: op.resourceTypes } : {}),
+      ...(op.filter === undefined ? {} : { filter: op.filter }),
+      ...(op.afterSequence === undefined ? {} : { afterSequence: op.afterSequence }),
+      limit: op.limit ?? 50,
+    });
+    if (!isRecord(page))
+      throw new BrowserProgramError('BROWSER_OP_FAILED', 'networkRequests returned nothing.');
+    if (page.success === false) return page;
+    const entries = Array.isArray(page.entries)
+      ? page.entries.filter(isRecord).map((entry) => ({
+          sequence: entry.sequence,
+          method: asString(entry.method),
+          url: asString(entry.url),
+          resourceType: asString(entry.resourceType),
+          outcome: asString(entry.outcome),
+          ...(typeof entry.status === 'number' ? { status: entry.status } : {}),
+          ...(typeof entry.failureReason === 'string' && entry.failureReason
+            ? { failureReason: entry.failureReason }
+            : {}),
+          ...(typeof entry.durationMs === 'number' ? { durationMs: entry.durationMs } : {}),
+          ...(entry.interrupted === true ? { interrupted: true } : {}),
+        }))
+      : [];
+    return {
+      success: true,
+      url: page.url,
+      value: {
+        entries,
+        lastSequence: typeof page.lastSequence === 'number' ? page.lastSequence : 0,
+        ...(page.truncated === true ? { truncated: true } : {}),
+        ...(typeof page.notice === 'string' && page.notice ? { notice: page.notice } : {}),
+      },
+    };
+  }
+
   private async observe(mode: 'outline' | 'interactive'): Promise<Record<string, unknown>> {
     const page = await this.host.inspect({ limit: MAX_OBSERVE_ELEMENTS });
     if (!isRecord(page))
@@ -948,11 +1125,34 @@ export class BrowserProgramOps {
     };
   }
 
+  /**
+   * page.url() and page.title() answer even while a new document is still
+   * loading (as Playwright's do): after waiting for the commit within the op
+   * timeout, a load still pending gets the committed entry from the browser's
+   * history, which needs no renderer, and the step says the page shown is the
+   * one from before that load. Bench: 23 programs failed on page.url() after
+   * a forum submit whose next page took 40 s.
+   */
   private async pageFact(
     fact: 'url' | 'title',
     timeoutMs: number,
   ): Promise<Record<string, unknown>> {
-    await awaitMainFrameCommit(this.state, Date.now() + timeoutMs);
+    const load = this.state.mainFrameLoad;
+    if (load?.pending) await load.waitForCommit(timeoutMs, this.state.commandSignal);
+    const pending = load?.pending;
+    if (pending) {
+      const history = await cdp<{
+        currentIndex: number;
+        entries: readonly { url: string; title: string }[];
+      }>(this.state, 'Page.getNavigationHistory');
+      const entry = history.entries[history.currentIndex];
+      return {
+        success: true,
+        url: entry?.url ?? '',
+        value: (fact === 'url' ? entry?.url : entry?.title) ?? '',
+        pendingNavigation: pendingNavigationReport(pending),
+      };
+    }
     const page = await callProgramPage(this.state, { kind: 'page' });
     return { success: true, url: asString(page.url), value: asString(page[fact]) };
   }

@@ -1,5 +1,5 @@
 import { validateToolArguments } from '@earendil-works/pi-ai';
-import { Kind, Type } from '@sinclair/typebox';
+import { Kind, Type, TypeRegistry, type TSchema } from '@sinclair/typebox';
 import { describe, expect, it } from 'vitest';
 
 import { defineRuntimeTool } from '../../../src/tools/define.js';
@@ -126,6 +126,83 @@ describe('validateRuntimeToolInput', () => {
     });
   });
 
+  it('validates top-level and nested Type.Unsafe raw JSON Schemas while failing closed on malformed or non-JSON nodes', () => {
+    const unsafeRoot = Type.Unsafe<Record<string, unknown>>(schema);
+    expect(validateRuntimeToolInput(unsafeRoot, valid)).toEqual({ valid: true });
+    expect(validateRuntimeToolInput(unsafeRoot, { ...valid, extra: 1 })).toMatchObject({
+      valid: false,
+      reason: 'invalid',
+      paths: [undefined],
+    });
+    expect(
+      validateRuntimeToolInput(unsafeRoot, {
+        ...valid,
+        options: { count: 0, enabled: false },
+      }),
+    ).toMatchObject({
+      valid: false,
+      reason: 'invalid',
+      paths: ['/options/count'],
+    });
+
+    const nestedUnsafe = Type.Object(
+      {
+        scope: Type.Union([Type.Literal('running'), Type.Literal('all')]),
+        filter: Type.Optional(Type.Unsafe<Record<string, unknown>>(schema)),
+      },
+      { additionalProperties: false },
+    );
+    expect(validateRuntimeToolInput(nestedUnsafe, { scope: 'running' })).toEqual({ valid: true });
+    expect(validateRuntimeToolInput(nestedUnsafe, { scope: 'all', filter: valid })).toEqual({
+      valid: true,
+    });
+    expect(
+      validateRuntimeToolInput(nestedUnsafe, {
+        scope: 'all',
+        filter: { ...valid, query: 99 },
+      }),
+    ).toMatchObject({
+      valid: false,
+      reason: 'invalid',
+      paths: ['/filter/query'],
+    });
+
+    for (const bad of [
+      Type.Unsafe({ type: 'invalid' }),
+      Type.Unsafe({ type: 'object', required: 'query' } as unknown as Record<string, unknown>),
+      Type.Unsafe({ $ref: '#/$defs/missing' }),
+      Type.Object({
+        ok: Type.Unsafe({ type: 'string' }),
+        unknownKind: { [Kind]: 'Unregistered', type: 'object' } as unknown as TSchema,
+      }),
+      Type.Object({
+        ok: Type.Unsafe({ type: 'string' }),
+        nonJson: Type.BigInt(),
+      }),
+    ]) {
+      expect(validateRuntimeToolInput(bad, { ok: 'x', unknownKind: {}, nonJson: 1n })).toEqual({
+        valid: false,
+        reason: 'unsupported',
+        issues: [],
+      });
+    }
+
+    TypeRegistry.Set('CustomRegistered', (_schema, candidate) => candidate === 'allowed');
+    try {
+      const customMixed = Type.Object({
+        ok: Type.Unsafe({ type: 'string' }),
+        custom: { [Kind]: 'CustomRegistered', type: 'string' } as unknown as TSchema,
+      });
+      expect(validateRuntimeToolInput(customMixed, { ok: 'x', custom: 'denied' })).toEqual({
+        valid: false,
+        reason: 'unsupported',
+        issues: [],
+      });
+    } finally {
+      TypeRegistry.Delete('CustomRegistered');
+    }
+  });
+
   it('keeps unconstrained and boolean JSON Schema semantics', () => {
     expect(validateRuntimeToolInput({}, valid).valid).toBe(true);
     expect(validateRuntimeToolInput(true, valid).valid).toBe(true);
@@ -207,6 +284,17 @@ describe('isRuntimeToolInputValid', () => {
       }),
     ).toBe(false);
     expect(isRuntimeToolInputValid([providerTool], 'unknown', valid)).toBe(false);
+
+    const unsafeTool = defineRuntimeTool({
+      name: 'computer_like',
+      description: '',
+      schema: Type.Unsafe<Record<string, unknown>>(schema),
+      execute: async () => ({ tool_name: 'computer_like', text: '', content: [] }),
+    });
+    expect(isRuntimeToolInputValid([unsafeTool], 'computer_like', valid)).toBe(true);
+    expect(
+      isRuntimeToolInputValid([unsafeTool], 'computer_like', { ...valid, extra: 'blocked' }),
+    ).toBe(false);
   });
 });
 
@@ -231,6 +319,7 @@ describe('repairRuntimeToolInput', () => {
   it.each([
     ['TypeBox', typeboxSchema],
     ['plain JSON Schema', JSON.parse(JSON.stringify(typeboxSchema)) as unknown],
+    ['Type.Unsafe JSON Schema', Type.Unsafe(JSON.parse(JSON.stringify(typeboxSchema)) as Record<string, unknown>)],
   ])('repairs stringified integers for %s without mutating the input', (_name, target) => {
     const value = deepFreeze({ session_id: 'abc', limit: '2' });
     expect(executable(target, value)).toEqual({ session_id: 'abc', limit: 2 });

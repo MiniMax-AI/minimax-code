@@ -265,6 +265,20 @@ export interface TuiSkillList {
   hasMore?: boolean;
 }
 
+export interface TuiSetSkillEnabledInput {
+  readonly skillName: string;
+  readonly enabled: boolean;
+  readonly locationUri?: string;
+  readonly agentName?: string;
+  readonly workspaceDir?: string;
+}
+
+export interface TuiSetSkillEnabledResult {
+  readonly ok: true;
+  readonly name: string;
+  readonly enabled: boolean;
+}
+
 export interface TuiMcpServer {
   name: string;
   enabled: boolean;
@@ -273,9 +287,12 @@ export interface TuiMcpServer {
   sourceKind?: 'builtin' | 'configured';
   sourceScope?: 'project' | 'session';
   managed?: boolean;
-  status?: 'available' | 'configured' | 'disabled' | 'error' | 'unavailable';
+  status?: 'available' | 'configured' | 'pending_approval' | 'disabled' | 'error' | 'unavailable';
   available?: boolean;
   error?: string;
+  target?: string;
+  entryDigest?: string;
+  referencedEnvVars?: string[];
   tools?: Array<{ name: string; description?: string }>;
   configJson?: string;
 }

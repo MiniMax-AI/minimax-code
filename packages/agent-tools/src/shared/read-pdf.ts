@@ -22,7 +22,10 @@
 
 import type { CoreToolFs } from '../core-tools/ports.js';
 import { physicalToolFs } from './physical-fs.js';
-import { extname } from 'node:path';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, extname, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import type { ToolResult } from '@mavis/agent-core/tools';
 
@@ -107,15 +110,40 @@ export interface ReadPdfOptions {
   toolName: string;
   absolutePath: string;
   pages?: string;
+  pdfOffset?: number;
   signal?: AbortSignal;
   /** Filesystem port; defaults to physical-fs. */
   fs?: Pick<CoreToolFs, 'readFile'>;
 }
 
-/**
- * Read a PDF as per-page text. `offset`/`limit` do not apply here (the
- * reference CLI ignores them for PDFs too) — paging is expressed with `pages`.
- */
+function cmapDirectory(): string {
+  // 独立 CLI 没有完整 node_modules。两种发行方式均只读取随包提供的本地映射。
+  const bundled = fileURLToPath(new URL('./assets/pdf-cmaps', import.meta.url));
+  const directory = existsSync(bundled)
+    ? bundled
+    : dirname(createRequire(import.meta.url).resolve('pdfjs-dist/cmaps/LICENSE'));
+  // PDF.js 校验的是字面量 "/"，Windows 也不能用系统分隔符结尾。
+  return `${directory.split(sep).join('/')}/`;
+}
+
+function continuation(start: number, end: number, offset?: number) {
+  const pages = `${start}-${end}`;
+  const extra = offset ? ` and pdf_offset=${offset}` : '';
+  return {
+    text: `\n\n[Truncated at page ${start}. Use pages="${pages}"${extra} to continue.]`,
+    next: { pages, ...(offset ? { pdf_offset: offset } : {}) },
+  };
+}
+
+/** 页内游标只计提取正文的 UTF-8 字节，不计标题、分隔符或续读提示。 */
+function partialPage(body: Buffer, offset: number, page: number, end: number, header: string) {
+  const reserve = Buffer.byteLength(header + continuation(page, end, body.length).text);
+  let next = offset + PDF_MAX_OUTPUT_BYTES - reserve;
+  while ((body.readUInt8(next) & 0xc0) === 0x80) next--;
+  const hint = continuation(page, end, next);
+  return { text: header + body.toString('utf8', offset, next) + hint.text, next: hint.next };
+}
+
 export async function readPdfAsToolResult(opts: ReadPdfOptions): Promise<ToolResult> {
   const { toolName, absolutePath, pages, fs = physicalToolFs } = opts;
 
@@ -124,6 +152,15 @@ export async function readPdfAsToolResult(opts: ReadPdfOptions): Promise<ToolRes
     const invalid = validatePdfPagesParam(pages);
     if (invalid) return readErrorResult(toolName, invalid);
   }
+
+  const { pdfOffset } = opts;
+  if (pdfOffset !== undefined && (!pages || !Number.isSafeInteger(pdfOffset) || pdfOffset < 1)) {
+    return readErrorResult(
+      toolName,
+      'Use pdf_offset only with the pages and positive byte position returned by a previous PDF read.',
+    );
+  }
+  if (opts.signal?.aborted) throw new Error('Operation aborted');
 
   // 2. Read bytes. ENOENT gets a friendly recoverable error. Callers that need
   // pi-compatible filename variants resolve them before invoking this helper.
@@ -143,67 +180,97 @@ export async function readPdfAsToolResult(opts: ReadPdfOptions): Promise<ToolRes
   // and off every non-PDF read (locked by unit test).
   try {
     const { getDocumentProxy } = await import('unpdf');
-    const pdf = await getDocumentProxy(data);
-    const totalPages = pdf.numPages;
+    const pdf = await getDocumentProxy(data, {
+      cMapUrl: cmapDirectory(),
+      cMapPacked: true,
+      useWorkerFetch: false,
+    });
+    try {
+      const totalPages = pdf.numPages;
 
-    if (pages === undefined && totalPages > PDF_FULL_READ_PAGE_THRESHOLD) {
-      return readErrorResult(
-        toolName,
-        `This PDF has ${totalPages} pages, which is too many to read at once. ` +
-          'Use the pages parameter to read specific page ranges (e.g., pages: "1-5"). ' +
-          `Maximum ${PDF_MAX_PAGES_PER_READ} pages per request.`,
-      );
-    }
-
-    const range = pages !== undefined ? parsePdfPageRange(pages) : null;
-    const firstPage = range ? range.firstPage : 1;
-    const lastPage = range ? Math.min(range.lastPage, totalPages) : totalPages;
-    if (firstPage > totalPages) {
-      return readErrorResult(
-        toolName,
-        `Page range "${pages}" is out of range: the PDF has ${totalPages} pages.`,
-      );
-    }
-    if (lastPage - firstPage + 1 > PDF_MAX_PAGES_PER_READ) {
-      return readErrorResult(
-        toolName,
-        `Page range "${pages}" exceeds maximum of ${PDF_MAX_PAGES_PER_READ} pages per request. ` +
-          'Please use a smaller range.',
-      );
-    }
-
-    // Per-page extraction (CR !4027 round-2 P2): unpdf's extractText parses
-    // the WHOLE document, which would defeat the 20-page cap on a
-    // hundreds-of-pages PDF (timeouts / memory). pdfjs loads pages lazily,
-    // so pulling text page-by-page keeps the cost proportional to the
-    // requested range — pinned by a getPage call-count test.
-    let output = '';
-    let truncatedAtPage: number | undefined;
-    for (let page = firstPage; page <= lastPage; page += 1) {
-      if (opts.signal?.aborted) throw new Error('Operation aborted');
-      const pageText = await extractPdfPageText(pdf, page);
-      const segment = `${output === '' ? '' : '\n\n'}== Page ${page} ==\n${pageText}`;
-      if (Buffer.byteLength(output + segment, 'utf-8') > PDF_MAX_OUTPUT_BYTES) {
-        truncatedAtPage = page;
-        break;
+      if (pages === undefined && totalPages > PDF_FULL_READ_PAGE_THRESHOLD) {
+        return readErrorResult(
+          toolName,
+          `This PDF has ${totalPages} pages, which is too many to read at once. ` +
+            'Use the pages parameter to read specific page ranges (e.g., pages: "1-5"). ' +
+            `Maximum ${PDF_MAX_PAGES_PER_READ} pages per request.`,
+        );
       }
-      output += segment;
-    }
-    if (truncatedAtPage !== undefined) {
-      output += `\n\n[Truncated at page ${truncatedAtPage} (${PDF_MAX_OUTPUT_BYTES} byte limit). Use pages="${truncatedAtPage}-${Math.min(truncatedAtPage + PDF_MAX_PAGES_PER_READ - 1, totalPages)}" to continue.]`;
-    }
 
-    return {
-      tool_name: toolName,
-      text: output,
-      content: [{ type: 'text', text: output }],
-      details: {
-        pdf: {
-          total_pages: totalPages,
-          pages_read: [firstPage, truncatedAtPage !== undefined ? truncatedAtPage - 1 : lastPage],
+      const range = pages !== undefined ? parsePdfPageRange(pages) : null;
+      const firstPage = range ? range.firstPage : 1;
+      const lastPage = range ? Math.min(range.lastPage, totalPages) : totalPages;
+      if (firstPage > totalPages) {
+        return readErrorResult(
+          toolName,
+          `Page range "${pages}" is out of range: the PDF has ${totalPages} pages.`,
+        );
+      }
+      if (lastPage - firstPage + 1 > PDF_MAX_PAGES_PER_READ) {
+        return readErrorResult(
+          toolName,
+          `Page range "${pages}" exceeds maximum of ${PDF_MAX_PAGES_PER_READ} pages per request. ` +
+            'Please use a smaller range.',
+        );
+      }
+
+      // Per-page extraction (CR !4027 round-2 P2): unpdf's extractText parses
+      // the WHOLE document, which would defeat the 20-page cap on a
+      // hundreds-of-pages PDF (timeouts / memory). pdfjs loads pages lazily,
+      // so pulling text page-by-page keeps the cost proportional to the
+      // requested range — pinned by a getPage call-count test.
+      let output = '';
+      let end = firstPage;
+      let next: ReturnType<typeof continuation>['next'] | undefined;
+      for (let page = firstPage; page <= lastPage; page += 1) {
+        if (opts.signal?.aborted) throw new Error('Operation aborted');
+        const text = await extractPdfPageText(pdf, page);
+        if (opts.signal?.aborted) throw new Error('Operation aborted');
+        const offset = page === firstPage ? (pdfOffset ?? 0) : 0;
+        const bytes = Buffer.from(text);
+        if (offset && (offset >= bytes.length || (bytes.readUInt8(offset) & 0xc0) === 0x80)) {
+          return readErrorResult(
+            toolName,
+            'Invalid pdf_offset for this page. Retry the requested pages without pdf_offset.',
+          );
+        }
+        const header = `${output ? '\n\n' : ''}== Page ${page} ==\n`;
+        // 完整页优先。后面还有页时先留出提示空间，避免追加提示后超过总上限。
+        const reserve = page < lastPage ? continuation(page + 1, lastPage).text : '';
+        if (
+          Buffer.byteLength(output + header + reserve) + bytes.length - offset >
+          PDF_MAX_OUTPUT_BYTES
+        ) {
+          if (output) {
+            const hint = continuation(page, lastPage);
+            output += hint.text;
+            next = hint.next;
+          } else {
+            const part = partialPage(bytes, offset, page, lastPage, header);
+            output = part.text;
+            next = part.next;
+          }
+          break;
+        }
+        output += header + (offset ? bytes.toString('utf8', offset) : text);
+        end = page;
+      }
+
+      return {
+        tool_name: toolName,
+        text: output,
+        content: [{ type: 'text', text: output }],
+        details: {
+          pdf: {
+            total_pages: totalPages,
+            pages_read: [firstPage, end],
+            ...(next ? { next } : {}),
+          },
         },
-      },
-    };
+      };
+    } finally {
+      await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.();
+    }
   } catch (err) {
     if ((err as Error).message === 'Operation aborted') throw err;
     // Encrypted, corrupt or misnamed (text renamed to .pdf) files land here.
@@ -231,8 +298,22 @@ interface PdfDocumentLike {
 export async function extractPdfPageText(pdf: unknown, pageNumber: number): Promise<string> {
   const page = await (pdf as PdfDocumentLike).getPage(pageNumber);
   const content = await page.getTextContent();
-  return content.items
+  const text = content.items
     .map((item) => (item.str ?? '') + (item.hasEOL ? '\n' : ' '))
     .join('')
     .trim();
+  // 部分打印件把汉字映射到兼容部首。只还原与汉字相邻的部首，保留独立符号和数学排版。
+  return text.replace(
+    /[\u2e80-\u2eff\u2f00-\u2fdf](?:[ \t]*[\u2e80-\u2eff\u2f00-\u2fdf])*/gu,
+    (run, start: number) => {
+      const neighbor = /[\u3400-\u9fff]/u;
+      let left = start - 1;
+      let right = start + run.length;
+      while (left >= 0 && /[ \t]/u.test(text.charAt(left))) left--;
+      while (right < text.length && /[ \t]/u.test(text.charAt(right))) right++;
+      return neighbor.test(text[left] ?? '') || neighbor.test(text[right] ?? '')
+        ? run.normalize('NFKC')
+        : run;
+    },
+  );
 }

@@ -542,7 +542,7 @@ const HARD_BLOCKED_BASH_PATTERNS: ReadonlyArray<{
     description: 'mkfs targeting a device node',
   },
   {
-    pattern: /\bdd\b.*\bof=\/dev\//i,
+    pattern: /\bdd\b.*\bof=\/dev\/(?!(?:null|stdout|stderr|fd\/\d+)(?:$|\s|[;'"|&)]))/i,
     category: 'disk-erase',
     description: 'dd writing to a device node',
   },
@@ -1378,6 +1378,10 @@ export const SUBCOMMAND_DANGEROUS_PATTERNS: ReadonlyArray<{
     pattern: new RegExp(`${SEP}git\\s+${FLAGS}worktree\\s+remove\\b`),
     category: 'git worktree remove',
   },
+  // Note: `git -c <executable-config>`, `--config-env`, `--upload-pack`,
+  // `--receive-pack`, `--exec-path`, and `--exec` are evaluated with Git
+  // argv/option-value awareness by `detectDangerousGitExecutionOption` so
+  // read-only search values like `git log --grep='--exec'` do not false-positive.
   // -----------------------------------------------------------------------
   // glab — GitLab CLI
   // -----------------------------------------------------------------------
@@ -1406,6 +1410,19 @@ export const SUBCOMMAND_DANGEROUS_PATTERNS: ReadonlyArray<{
   {
     pattern: new RegExp(`${SEP}(?:npm|yarn|pnpm|bun)\\s+${FLAGS}unpublish\\b`),
     category: 'npm/yarn/pnpm/bun unpublish',
+  },
+  // Dynamic package execution subcommands (`npm exec`, `pnpm exec`, `pnpm dlx`, `yarn dlx`, `bun x`)
+  {
+    pattern: new RegExp(`${SEP}(?:npm|pnpm)\\s+${FLAGS}(?:exec|dlx)\\b`),
+    category: 'npm/pnpm exec / dlx (arbitrary package execution)',
+  },
+  {
+    pattern: new RegExp(`${SEP}yarn\\s+${FLAGS}dlx\\b`),
+    category: 'yarn dlx (arbitrary package execution)',
+  },
+  {
+    pattern: new RegExp(`${SEP}bun\\s+${FLAGS}x\\b`),
+    category: 'bun x (arbitrary package execution)',
   },
   // npm-specific registry-mutating subcommands
   {
@@ -1452,28 +1469,21 @@ export const SUBCOMMAND_DANGEROUS_PATTERNS: ReadonlyArray<{
   // write-authorized location (workspace / temp). Anything else falls
   // through to this SUBCOMMAND_DANGEROUS pattern and routes to ASK.
   {
-    pattern: new RegExp(`${SEP}sed\\s+${FLAGS}(?:-i\\b|--in-place\\b)`),
+    pattern: new RegExp(`${SEP}sed\\s+${FLAGS}(?:-[A-Za-dg-z]*i|--in-place\\b)`),
     category: 'sed -i (in-place file rewrite outside write-authorized targets)',
   },
   // -----------------------------------------------------------------------
-  // POSIX shell `-c` inline script — arbitrary code execution
+  // POSIX shell `-c` / `-lc` / `-s` inline or stdin script — arbitrary code execution
   // -----------------------------------------------------------------------
-  // `bash -c "..."` / `sh -c "..."` / `zsh -c "..."` / `dash -c "..."` are
-  // free-form code payloads that we cannot statically inspect — equivalent
-  // to `eval`. The shell binaries themselves stay in SAFE_BASH_FIRST_WORDS
-  // so `bash ./build.sh` / `sh /tmp/setup.sh` (local-script relaxation)
-  // continue to fast-allow, but the `-c` form always routes to ASK.
   {
-    pattern: new RegExp(`${SEP}(?:bash|sh|zsh|dash)\\s+${FLAGS}-c\\b`),
-    category: '<shell> -c <inline script> (arbitrary code execution)',
+    pattern: new RegExp(
+      `${SEP}(?:bash|sh|zsh|dash)\\s+${FLAGS}(?:-[A-Za-z0-9]*[cs]\\b|--command(?:=|\\b))`,
+    ),
+    category: '<shell> -c/-s <inline or stdin script> (arbitrary code execution)',
   },
   // -----------------------------------------------------------------------
-  // sqlite3 — destructive SQL statements
+  // sqlite3 — destructive SQL statements, dot-commands & extension loading
   // -----------------------------------------------------------------------
-  // `sqlite3 <db> "<sql>"` is read-only for queries but can DROP / DELETE
-  // FROM / TRUNCATE entire tables. Match the destructive keywords inside
-  // any of the arg tokens; ATTACH / DETACH / VACUUM are similarly write-
-  // adjacent so we also gate them.
   {
     pattern: new RegExp(
       `${SEP}sqlite3\\b[^;&|\\n]*\\b(?:drop|delete|truncate|alter|attach|detach|vacuum|replace\\s+into)\\b`,
@@ -1481,6 +1491,45 @@ export const SUBCOMMAND_DANGEROUS_PATTERNS: ReadonlyArray<{
     ),
     category:
       'sqlite3 <destructive SQL> (DROP / DELETE / TRUNCATE / ALTER / ATTACH / DETACH / VACUUM)',
+  },
+  {
+    pattern: new RegExp(
+      `${SEP}sqlite3\\b[^;&|\\n]*(?:\\s-init\\b|(?:^|[\\s"';|])\\.(?:shell|system|output|once|log|save|backup|clone|load|read|import)\\b)`,
+      'i',
+    ),
+    category: 'sqlite3 dot-command or extension load (.shell/.system/.output/.save/.load/...)',
+  },
+  // -----------------------------------------------------------------------
+  // tar — external command execution flags
+  // -----------------------------------------------------------------------
+  {
+    pattern: new RegExp(
+      `${SEP}tar\\b[^;&|\\n]*(?:--checkpoint-action|--to-command|--use-compress-program|(?:\\s)-[A-Za-z0-9]*I)(?:=|\\b|\\S)`,
+    ),
+    category:
+      'tar command-execution flag (--checkpoint-action / --to-command / --use-compress-program / -I)',
+  },
+  // -----------------------------------------------------------------------
+  // find / fd — arbitrary command execution, file output & credential-dir traversal
+  // -----------------------------------------------------------------------
+  {
+    pattern: new RegExp(
+      `${SEP}find\\b[^;&|\\n]*\\s-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)\\b`,
+    ),
+    category: 'find -exec / -delete / -fprint (command execution or filesystem write)',
+  },
+  {
+    pattern: new RegExp(
+      `${SEP}fd(?:find)?\\b[^;&|\\n]*(?:\\s-[A-Za-z0-9]*[xX]\\b|\\s--exec(?:-batch)?\\b)`,
+    ),
+    category: 'fd -x / --exec (command execution)',
+  },
+  {
+    pattern: new RegExp(
+      `${SEP}(?:find|fd|fdfind)\\b[^;&|\\n]*(?:~|[\\\\/])\\.(?:ssh|aws|gnupg)(?:$|[\\\\/\\s"'])`,
+      'i',
+    ),
+    category: 'find/fd traversal of sensitive credential directory (.ssh / .aws / .gnupg)',
   },
   // -----------------------------------------------------------------------
   // cp / mv / tee — destination must be write-authorized

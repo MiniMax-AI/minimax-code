@@ -7,10 +7,29 @@ import {
   type ResolvedAgentCapabilities,
 } from '@mavis/config';
 import { roleDirectoryText } from '@mavis/agent-tools/desktop/subagent-roles';
+import { formatPtcFileToolList } from '@mavis/agent-tools/ptc';
 
 import type { BuiltinRenderInput } from './definitions.js';
 
 const BUILTIN_HANDLEBARS = Handlebars.create();
+
+/**
+ * The file tools this Turn's `run_code` really has, as one English list for the PTC
+ * section's first bullet; empty when the Turn has none of them. Handlebars cannot join a
+ * conditional list on its own, so this only adapts the template's `tools` object to the
+ * capability predicate the shared formatter takes; the section must never name a tool
+ * this Turn does not have.
+ */
+function ptcFileTools(tools: unknown): string {
+  return formatPtcFileToolList(
+    (name) =>
+      typeof tools === 'object' &&
+      tools !== null &&
+      (tools as Record<string, unknown>)[name] === true,
+  );
+}
+
+BUILTIN_HANDLEBARS.registerHelper('ptcFileTools', ptcFileTools);
 
 export function createBuiltinPromptContext(
   input: BuiltinRenderInput,
@@ -39,7 +58,7 @@ export function createBuiltinPromptContext(
       work: promptMode === 'work',
       tui: promptMode === 'tui',
     },
-    memory: { enabled: input.memoryEnabled ?? capabilities.features.mavis },
+    memory: { enabled: input.memoryEnabled === true },
     cron: { enabled: input.cronEnabled ?? capabilities.features.mavis },
     surface: {
       interactive: input.surface !== 'task-child',

@@ -1,8 +1,18 @@
+import { safeCompactionId } from '@mavis/harness';
 import type { SessionHistoryMutationCapability } from '../messages/history/mutation/session-history-mutation-adapter.js';
-import type { MessageRepository } from '../messages/repo/contract.js';
+import type { DisplayMessageRecord, MessageRepository } from '../messages/repo/contract.js';
+import { isSettledCompactionDisplayRow } from '../shared/user-message-id.js';
 import { logger } from '../../../infra/logging/logger.js';
-import { resolveForkDisplayBoundary } from './display-boundary.js';
+import { resolveForkDisplayBoundary, type ForkDisplayBoundary } from './display-boundary.js';
 import { resolveSideHistoryBoundary } from './side-history-boundary.js';
+
+type HistoryRead = Awaited<ReturnType<SessionHistoryMutationCapability['read']>>;
+
+const SNAPSHOT_COMPACTION_ID_RE = /^g\d{12}--([A-Za-z0-9][A-Za-z0-9._-]*)\.jsonl$/u;
+
+function snapshotCompactionId(fileName: string): string | undefined {
+  return SNAPSHOT_COMPACTION_ID_RE.exec(fileName)?.[1];
+}
 
 /** Session-owned Display boundary and projection operations used by Application Fork. */
 export function createSessionForkDisplayCapability(
@@ -12,7 +22,7 @@ export function createSessionForkDisplayCapability(
   return {
     list: async (sessionId: string) => (await messages.list(sessionId)).messages,
     boundary: {
-      resolve: async ({
+      resolve: ({
         sessionId,
         assistantDisplayMessageId,
         sideHistory,
@@ -20,54 +30,14 @@ export function createSessionForkDisplayCapability(
         readonly sessionId: string;
         readonly assistantDisplayMessageId?: string;
         readonly sideHistory?: { readonly throughMessageId?: string };
-      }) => {
-        const display = (await messages.list(sessionId)).messages;
-        const boundary = resolveForkDisplayBoundary(display, assistantDisplayMessageId);
-        if (!boundary.assistant || boundary.assistantIndex < 0) return undefined;
-        if (sideHistory) {
-          const history = await historyMutation.read(sessionId);
-          const messageId = await resolveReadableSideHistoryBoundary(
-            historyMutation,
-            sessionId,
-            history,
-            sideHistory.throughMessageId,
-          );
-          return {
-            messages: display,
-            assistant: boundary.assistant,
-            assistantIndex: boundary.assistantIndex,
-            isLatestConversationMessage: boundary.isLatestConversationMessage,
-            canonicalBoundaryReachable: messageId !== undefined,
-            ...(messageId ? { sideHistoryMessageId: messageId } : {}),
-          };
-        }
-        const candidates = [
-          boundary.assistantCanonicalMessageId,
-          boundary.beforeUserMessageId,
-        ].filter((candidate): candidate is string => Boolean(candidate));
-        const history = candidates.length > 0 ? await historyMutation.read(sessionId) : undefined;
-        const canonical = resolveCanonicalBoundary(history, boundary);
-        return {
-          messages: display,
-          assistant: boundary.assistant,
-          assistantIndex: boundary.assistantIndex,
-          // A boundary that is itself the latest conversation message needs no
-          // canonical cut point: nothing follows it, so the Fork copies the whole
-          // active history (see canonicalHistoryBoundaryInput's empty fallback).
-          // Without this an interrupted Turn, whose Display anchor can name a
-          // canonical id that the settled history no longer holds, permanently
-          // fails Fork preflight until another Turn completes.
-          canonicalBoundaryReachable:
-            candidates.length === 0 || canonical.reachable || boundary.isLatestConversationMessage,
-          isLatestConversationMessage: boundary.isLatestConversationMessage,
-          ...(canonical.assistantMessageId
-            ? { assistantCanonicalMessageId: canonical.assistantMessageId }
-            : {}),
-          ...(canonical.beforeUserMessageId
-            ? { beforeUserMessageId: canonical.beforeUserMessageId }
-            : {}),
-        };
-      },
+      }) =>
+        resolveForkBoundary({
+          messages,
+          historyMutation,
+          sessionId,
+          assistantDisplayMessageId,
+          sideHistory,
+        }),
     },
     probePrefix: (input: ForkDisplayPrefixProbe) => probeDisplayPrefix(messages, input),
     copyPrefix: (input: Parameters<MessageRepository['copyPrefix']>[0]) =>
@@ -82,14 +52,173 @@ export function createSessionForkDisplayCapability(
   };
 }
 
-/**
- * The snapshot list and the snapshot's records are read separately, so a concurrent Rewind can
- * remove the generation in between. Preflight then reports the boundary as unreachable.
- */
+async function resolveForkBoundary({
+  messages,
+  historyMutation,
+  sessionId,
+  assistantDisplayMessageId,
+  sideHistory,
+}: {
+  readonly messages: MessageRepository;
+  readonly historyMutation: SessionHistoryMutationCapability;
+  readonly sessionId: string;
+  readonly assistantDisplayMessageId?: string;
+  readonly sideHistory?: { readonly throughMessageId?: string };
+}) {
+  const display = messages.listForkBoundaryRows
+    ? await messages.listForkBoundaryRows(sessionId, assistantDisplayMessageId)
+    : (await messages.list(sessionId)).messages;
+  const boundary = resolveForkDisplayBoundary(display, assistantDisplayMessageId);
+  if (!boundary.assistant || boundary.assistantIndex < 0) return undefined;
+  if (sideHistory) {
+    return resolveSideHistoryResult({
+      historyMutation,
+      sessionId,
+      display,
+      boundary,
+      throughMessageId: sideHistory.throughMessageId,
+    });
+  }
+  return resolveStandardBoundaryResult({
+    messages,
+    historyMutation,
+    sessionId,
+    assistantDisplayMessageId,
+    display,
+    boundary,
+  });
+}
+
+async function resolveSideHistoryResult({
+  historyMutation,
+  sessionId,
+  display,
+  boundary,
+  throughMessageId,
+}: {
+  readonly historyMutation: SessionHistoryMutationCapability;
+  readonly sessionId: string;
+  readonly display: readonly DisplayMessageRecord[];
+  readonly boundary: ForkDisplayBoundary;
+  readonly throughMessageId: string | undefined;
+}) {
+  const history = await historyMutation.read(sessionId);
+  const messageId = await resolveReadableSideHistoryBoundary(
+    historyMutation,
+    sessionId,
+    history,
+    throughMessageId,
+  );
+  return {
+    ...baseBoundaryFields(display, boundary),
+    canonicalBoundaryReachable: messageId !== undefined,
+    ...(messageId ? { sideHistoryMessageId: messageId } : {}),
+  };
+}
+
+async function maybeRefreshCompactionBoundary(input: {
+  readonly messages: MessageRepository;
+  readonly sessionId: string;
+  readonly assistantDisplayMessageId?: string;
+  readonly history: HistoryRead | undefined;
+  readonly display: readonly DisplayMessageRecord[];
+  readonly boundary: ForkDisplayBoundary;
+}): Promise<{
+  readonly display: readonly DisplayMessageRecord[];
+  readonly boundary: ForkDisplayBoundary;
+}> {
+  const { messages, sessionId, assistantDisplayMessageId, history, display, boundary } = input;
+  const compaction = boundary.compaction;
+  const listRows = messages.listForkBoundaryRows;
+  if (!compaction || !history || !listRows) return { display, boundary };
+  const matchedDirectly =
+    matchGenerationByCompactionId(history, compaction) !== undefined ||
+    matchGenerationByCommittedRevision(history, compaction) !== undefined;
+  if (matchedDirectly) return { display, boundary };
+  const refreshedDisplay = await listRows.call(messages, sessionId, assistantDisplayMessageId, {
+    includeAllCompactions: true,
+  });
+  const refreshedBoundary = resolveForkDisplayBoundary(refreshedDisplay, assistantDisplayMessageId);
+  return {
+    display: refreshedDisplay,
+    boundary:
+      refreshedBoundary.assistant && refreshedBoundary.assistantIndex >= 0
+        ? refreshedBoundary
+        : boundary,
+  };
+}
+
+async function resolveStandardBoundaryResult({
+  messages,
+  historyMutation,
+  sessionId,
+  assistantDisplayMessageId,
+  display,
+  boundary,
+}: {
+  readonly messages: MessageRepository;
+  readonly historyMutation: SessionHistoryMutationCapability;
+  readonly sessionId: string;
+  readonly assistantDisplayMessageId?: string;
+  readonly display: readonly DisplayMessageRecord[];
+  readonly boundary: ForkDisplayBoundary;
+}) {
+  const candidates = [boundary.assistantCanonicalMessageId, boundary.beforeUserMessageId].filter(
+    (candidate): candidate is string => Boolean(candidate),
+  );
+  const history =
+    Boolean(boundary.compaction) || candidates.length > 0
+      ? await historyMutation.read(sessionId)
+      : undefined;
+  const effective = await maybeRefreshCompactionBoundary({
+    messages,
+    sessionId,
+    assistantDisplayMessageId,
+    history,
+    display,
+    boundary,
+  });
+  const canonical = resolveCanonicalBoundary(history, effective.display, effective.boundary);
+  const reachable = effective.boundary.compaction
+    ? canonical.reachable
+    : candidates.length === 0 ||
+      canonical.reachable ||
+      effective.boundary.isLatestConversationMessage;
+  return {
+    ...baseBoundaryFields(effective.display, effective.boundary),
+    canonicalBoundaryReachable: reachable,
+    ...(canonical.targetGeneration !== undefined
+      ? { targetGeneration: canonical.targetGeneration }
+      : {}),
+    ...(canonical.assistantMessageId
+      ? { assistantCanonicalMessageId: canonical.assistantMessageId }
+      : {}),
+    ...(canonical.beforeUserMessageId
+      ? { beforeUserMessageId: canonical.beforeUserMessageId }
+      : {}),
+  };
+}
+
+function baseBoundaryFields(
+  display: readonly DisplayMessageRecord[],
+  boundary: ForkDisplayBoundary,
+) {
+  return {
+    messages: display,
+    assistant: boundary.assistant!,
+    assistantIndex: boundary.assistantIndex,
+    throughDisplayIndex: boundary.throughDisplayIndex,
+    ...(boundary.throughDisplayMessageId
+      ? { throughDisplayMessageId: boundary.throughDisplayMessageId }
+      : {}),
+    isLatestConversationMessage: boundary.isLatestConversationMessage,
+  };
+}
+
 async function resolveReadableSideHistoryBoundary(
   historyMutation: SessionHistoryMutationCapability,
   sessionId: string,
-  history: Awaited<ReturnType<SessionHistoryMutationCapability['read']>>,
+  history: HistoryRead,
   throughMessageId: string | undefined,
 ): Promise<string | undefined> {
   try {
@@ -106,9 +235,13 @@ async function resolveReadableSideHistoryBoundary(
 }
 
 function resolveCanonicalBoundary(
-  history: Awaited<ReturnType<SessionHistoryMutationCapability['read']>> | undefined,
-  boundary: ReturnType<typeof resolveForkDisplayBoundary>,
+  history: HistoryRead | undefined,
+  display: readonly DisplayMessageRecord[],
+  boundary: ForkDisplayBoundary,
 ): ResolvedCanonicalBoundary {
+  if (boundary.compaction) {
+    return resolveCompactedCanonicalBoundary(history, display, boundary, boundary.compaction);
+  }
   if (hasCanonicalBoundary(history, boundary.assistantCanonicalMessageId)) {
     return {
       reachable: true,
@@ -132,16 +265,152 @@ function resolveCanonicalBoundary(
   };
 }
 
+function resolveCompactedCanonicalBoundary(
+  history: HistoryRead | undefined,
+  display: readonly DisplayMessageRecord[],
+  boundary: ForkDisplayBoundary,
+  compaction: DisplayMessageRecord,
+): ResolvedCanonicalBoundary {
+  const targetGeneration = resolveCompactionTargetGeneration(history, display, compaction);
+  if (targetGeneration === undefined) {
+    return {
+      reachable: false,
+      assistantMessageId: boundary.assistantCanonicalMessageId,
+      beforeUserMessageId: boundary.beforeUserMessageId,
+    };
+  }
+  if (
+    hasCanonicalBoundaryInGeneration(
+      history,
+      targetGeneration,
+      boundary.assistantCanonicalMessageId,
+    )
+  ) {
+    return {
+      reachable: true,
+      targetGeneration,
+      assistantMessageId: boundary.assistantCanonicalMessageId,
+      beforeUserMessageId: undefined,
+    };
+  }
+  if (hasCanonicalBoundaryInGeneration(history, targetGeneration, boundary.beforeUserMessageId)) {
+    return {
+      reachable: true,
+      targetGeneration,
+      assistantMessageId: undefined,
+      beforeUserMessageId: boundary.beforeUserMessageId,
+    };
+  }
+  return {
+    reachable: true,
+    targetGeneration,
+    assistantMessageId: undefined,
+    beforeUserMessageId: undefined,
+  };
+}
+
 interface ResolvedCanonicalBoundary {
   readonly reachable: boolean;
+  readonly targetGeneration?: number;
   readonly assistantMessageId: string | undefined;
-  readonly beforeUserMessageId: ReturnType<
-    typeof resolveForkDisplayBoundary
-  >['beforeUserMessageId'];
+  readonly beforeUserMessageId: ForkDisplayBoundary['beforeUserMessageId'];
+}
+
+function hasHistoryGeneration(history: HistoryRead, generation: number): boolean {
+  return (
+    generation === history.activeGeneration ||
+    history.snapshots.some((snapshot) => snapshot.generation === generation)
+  );
+}
+
+function extractCandidateCompactionIds(compaction: DisplayMessageRecord): string[] {
+  const rawMetadata =
+    typeof compaction.metadata === 'object' && compaction.metadata !== null
+      ? (compaction.metadata as Record<string, unknown>)
+      : undefined;
+  const metaId =
+    typeof rawMetadata?.compactionId === 'string' && rawMetadata.compactionId.length > 0
+      ? safeCompactionId(rawMetadata.compactionId)
+      : undefined;
+  const opId =
+    typeof compaction.operationId === 'string' && compaction.operationId.length > 0
+      ? compaction.operationId
+      : undefined;
+  return [metaId, opId, opId ? safeCompactionId(opId) : undefined].filter((id): id is string =>
+    Boolean(id),
+  );
+}
+
+function matchGenerationByCompactionId(
+  history: HistoryRead,
+  compaction: DisplayMessageRecord,
+): number | undefined {
+  for (const candidateId of extractCandidateCompactionIds(compaction)) {
+    const archived = history.snapshots.find(
+      (snapshot) => snapshotCompactionId(snapshot.fileName) === candidateId,
+    );
+    if (archived && hasHistoryGeneration(history, archived.generation + 1)) {
+      return archived.generation + 1;
+    }
+  }
+  return undefined;
+}
+
+function matchGenerationByCommittedRevision(
+  history: HistoryRead,
+  compaction: DisplayMessageRecord,
+): number | undefined {
+  const revision =
+    typeof compaction.committedRevision === 'string' && compaction.committedRevision.length > 0
+      ? compaction.committedRevision
+      : undefined;
+  if (!revision) return undefined;
+  if (history.revision === revision) return history.activeGeneration;
+  return history.snapshots.find((snapshot) => snapshot.revision === revision)?.generation;
+}
+
+function matchGenerationByPosition(
+  history: HistoryRead,
+  display: readonly DisplayMessageRecord[],
+  compaction: DisplayMessageRecord,
+): number | undefined {
+  if (history.activeGeneration <= 0) return undefined;
+  const completedCompactions = display.filter(isSettledCompactionDisplayRow);
+  const index = completedCompactions.findIndex((message) => message.msg_id === compaction.msg_id);
+  if (index < 0) return undefined;
+  const trailingCount = completedCompactions.length - 1 - index;
+  const candidate = Math.max(1, history.activeGeneration - trailingCount);
+  return hasHistoryGeneration(history, candidate) ? candidate : undefined;
+}
+
+function resolveCompactionTargetGeneration(
+  history: HistoryRead | undefined,
+  display: readonly DisplayMessageRecord[],
+  compaction: DisplayMessageRecord,
+): number | undefined {
+  if (!history) return undefined;
+  return (
+    matchGenerationByCompactionId(history, compaction) ??
+    matchGenerationByCommittedRevision(history, compaction) ??
+    matchGenerationByPosition(history, display, compaction)
+  );
+}
+
+function hasCanonicalBoundaryInGeneration(
+  history: HistoryRead | undefined,
+  generation: number,
+  messageId: string | undefined,
+): boolean {
+  if (!history || !messageId) return false;
+  if (generation === history.activeGeneration) {
+    return history.active.some((envelope) => envelope.message_id === messageId);
+  }
+  const snapshot = history.snapshots.find((entry) => entry.generation === generation);
+  return snapshot ? snapshot.entries.some((entry) => entry.messageId === messageId) : false;
 }
 
 function hasCanonicalBoundary(
-  history: Awaited<ReturnType<SessionHistoryMutationCapability['read']>> | undefined,
+  history: HistoryRead | undefined,
   messageId: string | undefined,
 ): boolean {
   if (!history || !messageId) return false;

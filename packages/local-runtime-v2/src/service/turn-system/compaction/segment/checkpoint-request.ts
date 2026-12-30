@@ -7,8 +7,9 @@ import {
 
 import type { CheckpointSharedPrefix } from '@mavis/harness/compaction';
 import type { SegmentRecord, SegmentRecordFacts } from './algorithm/contracts.js';
+import { parseSegmentCheckpoint } from './algorithm/output-parser.js';
 import {
-  SEGMENT_PROTOCOL,
+  resolveSegmentProtocol,
   buildSegmentControlText,
   buildSegmentSharedPrefixControlText,
   type SegmentControlInput,
@@ -29,13 +30,21 @@ import {
 const SEGMENT_CHECKPOINT_TIMEOUT_MS = 300_000;
 
 /**
- * The checkpoint is a strict-format rewrite, not a reasoning task. At the
- * session's effort a model whose thinking cannot be turned off drafts the whole
- * handoff inside thinking until the output budget or the timeout runs out
- * and no text block arrives (`empty`); at `low` it writes the text directly.
+ * Isolated fallback effort: when the shared-prefix request at the session's own
+ * effort fails (tool call, empty/incomplete summary, length truncation, timeout
+ * or upstream error), the fallback isolated request lowers effort to `low` so a
+ * forced-thinking model writes the handoff directly instead of exhausting its
+ * output budget inside reasoning.
  */
 const SEGMENT_CHECKPOINT_EFFORT = 'low';
-const AT_OR_BELOW_CHECKPOINT_EFFORT = new Set(['none', 'minimal', SEGMENT_CHECKPOINT_EFFORT]);
+const AT_OR_BELOW_CHECKPOINT_EFFORT = new Set([
+  'none',
+  'minimal',
+  SEGMENT_CHECKPOINT_EFFORT,
+  'NONE',
+  'MINIMAL',
+  'LOW',
+]);
 
 type SegmentCheckpointShape = 'shared_prefix' | 'isolated';
 
@@ -93,31 +102,81 @@ interface SentRequest {
 }
 
 /**
- * One Bunny compaction model call. With a main-request snapshot it first sends
- * the shared-prefix shape (system prompt and tools byte-identical to the last
- * main request, the protocol in the final control message); a tool call there
- * re-sends the same input once in the isolated shape. A route whose effort the
- * checkpoint lowers sends the isolated shape directly: the lowered effort
- * already breaks the cached prefix on routes that cache it implicitly, so the
- * shared shape would pay for the whole history uncached.
+ * One Bunny compaction model call. When `sharedPrefix` is available, first sends
+ * the `shared_prefix` shape keeping the main conversation's exact `thinkingLevel`
+ * / effort, `systemPrompt` and `tools` so prefix cache hits even on reasoning
+ * models. If that attempt fails with `tool_call`, `empty` (or incomplete
+ * 5-section summary), `stopReason === 'length'`, timeout or non-abort provider
+ * error, immediately falls back once to `'low'`-effort `isolated`. External
+ * cancellation (`input.signal.aborted`) aborts directly without falling back.
  */
 export async function requestSegmentCheckpoint(
   input: SegmentCheckpointRequestInput,
 ): Promise<SegmentCheckpointResponse> {
-  const timeout = AbortSignal.timeout(input.timeoutMs ?? SEGMENT_CHECKPOINT_TIMEOUT_MS);
-  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
-  if (input.sharedPrefix && !checkpointLowersEffort(input)) {
-    const shared = await send(input, buildSharedContext(input, input.sharedPrefix), signal, {
-      sessionId: input.sharedPrefix.sessionId,
-      timeout,
+  const timeoutMs = input.timeoutMs ?? SEGMENT_CHECKPOINT_TIMEOUT_MS;
+  if (input.signal?.aborted) {
+    throw new SegmentCheckpointRequestError('aborted', 'Bunny compaction was aborted.', {
+      cause: input.signal.reason,
     });
-    if (!hasToolCall(shared.final)) return toResponse(input, shared, 'shared_prefix');
   }
+  if (input.sharedPrefix) {
+    const sharedResponse = await trySharedPrefixCheckpoint(input, input.sharedPrefix, timeoutMs);
+    if (sharedResponse) return sharedResponse;
+  }
+  const isolatedTimeout = AbortSignal.timeout(timeoutMs);
+  const isolatedSignal = input.signal
+    ? AbortSignal.any([input.signal, isolatedTimeout])
+    : isolatedTimeout;
   return toResponse(
     input,
-    await send(input, buildIsolatedContext(input), signal, { timeout }),
+    await send(input, buildIsolatedContext(input), isolatedSignal, {
+      timeout: isolatedTimeout,
+      lowerEffort: true,
+    }),
     'isolated',
   );
+}
+
+async function trySharedPrefixCheckpoint(
+  input: SegmentCheckpointRequestInput,
+  prefix: CheckpointSharedPrefix,
+  timeoutMs: number,
+): Promise<SegmentCheckpointResponse | undefined> {
+  const sharedTimeout = AbortSignal.timeout(timeoutMs);
+  const sharedSignal = input.signal
+    ? AbortSignal.any([input.signal, sharedTimeout])
+    : sharedTimeout;
+  try {
+    const shared = await send(input, buildSharedContext(input, prefix), sharedSignal, {
+      sessionId: prefix.sessionId,
+      timeout: sharedTimeout,
+      lowerEffort: false,
+    });
+    if (shared.final.stopReason === 'length') return undefined;
+    const response = toResponse(input, shared, 'shared_prefix');
+    parseSegmentCheckpoint(response.text);
+    return response;
+  } catch (error) {
+    if (isExternalAbortError(input.signal, error)) {
+      throw toAbortedCheckpointError(error);
+    }
+    return undefined;
+  }
+}
+
+function isExternalAbortError(signal: AbortSignal | undefined, error: unknown): boolean {
+  return Boolean(
+    signal?.aborted ||
+      (error instanceof SegmentCheckpointRequestError && error.reason === 'aborted'),
+  );
+}
+
+function toAbortedCheckpointError(error: unknown): SegmentCheckpointRequestError {
+  return error instanceof SegmentCheckpointRequestError
+    ? error
+    : new SegmentCheckpointRequestError('aborted', 'Bunny compaction was aborted.', {
+        cause: error,
+      });
 }
 
 function buildSharedContext(
@@ -146,7 +205,7 @@ function buildIsolatedContext(
     input.model,
   ).messages;
   return {
-    systemPrompt: SEGMENT_PROTOCOL,
+    systemPrompt: resolveSegmentProtocol(),
     messages: [...projected, controlMessage(buildSegmentControlText(input.control), projected)],
   };
 }
@@ -166,7 +225,7 @@ async function send(
   input: SegmentCheckpointRequestInput,
   context: Parameters<StreamFn>[1],
   signal: AbortSignal,
-  options: { readonly sessionId?: string; readonly timeout: AbortSignal },
+  options: { readonly sessionId?: string; readonly timeout: AbortSignal; readonly lowerEffort: boolean },
 ): Promise<SentRequest> {
   let final: AssistantMessage;
   let sent: RequestFingerprint | undefined;
@@ -175,16 +234,20 @@ async function send(
     const stream = await input.streamFn(
       input.model,
       request,
-      streamOptions(input, signal, options.sessionId, (payload) => {
-        sent = fingerprintRequest(payload);
+      streamOptions(input, signal, {
+        sessionId: options.sessionId,
+        sent: (payload) => {
+          sent = fingerprintRequest(payload);
+        },
+        lower: options.lowerEffort,
       }),
     );
     final = await stream.result();
   } catch (error) {
-    throw requestError(error, signal, options.timeout);
+    throw requestError(error, input.signal, signal, options.timeout);
   }
   if (final.stopReason === 'aborted' || signal.aborted) {
-    throw requestError(final.errorMessage, signal, options.timeout);
+    throw requestError(final.errorMessage, input.signal, signal, options.timeout);
   }
   if (final.stopReason === 'error') {
     throw new SegmentCheckpointRequestError(
@@ -195,11 +258,6 @@ async function send(
   return { final, sent };
 }
 
-/**
- * The main request replaces a video the provider would reject (a broken
- * container, a frame sampling or length rule) in its own copy only; the
- * records keep it, so the compaction request repeats that replacement.
- */
 async function withSampleableVideos(
   context: Parameters<StreamFn>[1],
   model: SegmentCheckpointRequestInput['model'],
@@ -212,37 +270,54 @@ async function withSampleableVideos(
 function streamOptions(
   input: SegmentCheckpointRequestInput,
   signal: AbortSignal,
-  sessionId: string | undefined,
-  sent: (payload: unknown) => void,
+  call: {
+    readonly sessionId: string | undefined;
+    readonly sent: (payload: unknown) => void;
+    readonly lower: boolean;
+  },
 ): NonNullable<Parameters<StreamFn>[2]> {
+  const effectiveThinkingLevel =
+    call.lower && checkpointLowersEffort(input) ? SEGMENT_CHECKPOINT_EFFORT : input.thinkingLevel;
   return {
     ...(input.apiKey === undefined ? {} : { apiKey: input.apiKey }),
     ...(input.headers === undefined ? {} : { headers: { ...input.headers } }),
     reasoning:
-      input.model.reasoning && input.thinkingLevel !== 'off' ? input.thinkingLevel : undefined,
+      input.model.reasoning && effectiveThinkingLevel !== 'off'
+        ? effectiveThinkingLevel
+        : undefined,
     maxTokens: input.maxOutputTokens,
-    ...(sessionId === undefined ? {} : { sessionId }),
-    onPayload: checkpointPayload(input.payloadTransform, sent),
+    ...(call.sessionId === undefined ? {} : { sessionId: call.sessionId }),
+    onPayload: checkpointPayload(input.payloadTransform, call.sent, call.lower),
     signal,
   } as NonNullable<Parameters<StreamFn>[2]>;
 }
 
-/**
- * The route's own transform decides thinking and effort for the session; the
- * checkpoint then lowers an effort level the request carries. A request
- * without one keeps whatever the route sent.
- */
 function checkpointPayload(
   transform: SegmentCheckpointRequestInput['payloadTransform'],
   sent: (payload: unknown) => void,
+  lower: boolean,
 ): NonNullable<SegmentCheckpointRequestInput['payloadTransform']> {
   return async (payload, model) => {
     const transformed = (await transform?.(payload, model)) ?? payload;
-    const lowered = lowerEffort(transformed, model.api);
+    const lowered = lower ? lowerEffort(transformed, model.api) : false;
     sent(transformed);
     if (lowered) return transformed;
     return transformed === payload ? undefined : transformed;
   };
+}
+
+function lowerContentsThinkingLevel(payload: Record<string, unknown>): boolean {
+  if (!isRecord(payload.generationConfig) || !isRecord(payload.generationConfig.thinkingConfig)) {
+    return false;
+  }
+  const thinkingConfig = payload.generationConfig.thinkingConfig;
+  const level = thinkingConfig.thinkingLevel;
+  if (typeof level !== 'string' || !aboveCheckpointEffort(level)) return false;
+  thinkingConfig.thinkingLevel =
+    level === level.toUpperCase()
+      ? SEGMENT_CHECKPOINT_EFFORT.toUpperCase()
+      : SEGMENT_CHECKPOINT_EFFORT;
+  return true;
 }
 
 function lowerEffort(payload: unknown, api: Api): boolean {
@@ -252,17 +327,15 @@ function lowerEffort(payload: unknown, api: Api): boolean {
     payload.reasoning_effort = SEGMENT_CHECKPOINT_EFFORT;
     return true;
   }
+  if (isRecord(payload.generationConfig)) {
+    return lowerContentsThinkingLevel(payload);
+  }
   const holder = api === 'anthropic-messages' ? payload.output_config : payload.reasoning;
   if (!isRecord(holder) || !aboveCheckpointEffort(holder.effort)) return false;
   holder.effort = SEGMENT_CHECKPOINT_EFFORT;
   return true;
 }
 
-/**
- * Whether the request carries an effort above the checkpoint's, which
- * `lowerEffort` then rewrites. The route sends the Turn's thinking level as its
- * effort whenever the model reasons and thinking is on.
- */
 function checkpointLowersEffort(
   input: Pick<SegmentCheckpointRequestInput, 'model' | 'thinkingLevel'>,
 ): boolean {
@@ -283,13 +356,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function requestError(
   cause: unknown,
-  signal: AbortSignal,
+  externalSignal: AbortSignal | undefined,
+  combinedSignal: AbortSignal,
   timeout: AbortSignal,
 ): SegmentCheckpointRequestError {
+  if (externalSignal?.aborted) {
+    return new SegmentCheckpointRequestError('aborted', 'Bunny compaction was aborted.', { cause });
+  }
   if (timeout.aborted) {
     return new SegmentCheckpointRequestError('timeout', 'Bunny compaction timed out.', { cause });
   }
-  if (signal.aborted) {
+  if (combinedSignal.aborted) {
     return new SegmentCheckpointRequestError('aborted', 'Bunny compaction was aborted.', { cause });
   }
   return new SegmentCheckpointRequestError(
@@ -299,21 +376,12 @@ function requestError(
   );
 }
 
-/** An answer a rebuild rejected, and the rule the answer itself broke when it broke one. */
 export interface RejectedSegmentCheckpointAnswer extends SegmentCheckpointAnswer {
   readonly rule?: string;
 }
 
-/** Answers that arrived for a rebuild that failed all the same, by the error that ended it. */
 const rejectedAnswers = new WeakMap<object, RejectedSegmentCheckpointAnswer>();
 
-/**
- * Keeps the answer a rebuild was rejected with, so the failure's trace can tell what came back.
- * `rule` says what the answer itself broke and is traced as written: pass only a fixed phrase
- * of this module, with at most a line or section number it counted, never an error's message
- * that may quote the answer, an upstream error or the conversation. A result rejected for its
- * size, not for what the answer is, has no rule.
- */
 export function rejectedWith<E>(error: E, answer: SegmentCheckpointAnswer, rule?: string): E {
   if (typeof error === 'object' && error !== null) {
     rejectedAnswers.set(error, {
@@ -328,12 +396,10 @@ export function rejectedWith<E>(error: E, answer: SegmentCheckpointAnswer, rule?
   return error;
 }
 
-/** The answer `error` rejected; undefined when the request itself failed and none arrived. */
 export function rejectedAnswerOf(error: unknown): RejectedSegmentCheckpointAnswer | undefined {
   return typeof error === 'object' && error !== null ? rejectedAnswers.get(error) : undefined;
 }
 
-/** An answer rejected for what it is; its fixed message is also the rule its trace names. */
 function rejectedAnswer(
   reason: 'tool_call' | 'empty',
   message: string,

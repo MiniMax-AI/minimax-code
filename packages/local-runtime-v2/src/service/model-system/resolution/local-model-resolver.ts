@@ -7,9 +7,12 @@ import {
 import { type Api, type Model, type ThinkingLevelMap } from '@earendil-works/pi-ai';
 import type { StreamFn, ThinkingLevel as PiThinkingLevel } from '@earendil-works/pi-agent-core';
 import {
+  canResolveGatewayFileUploadEndpoint,
+  DEFAULT_MAX_IMAGES_PER_REQUEST,
   knownMaxImagesPerRequestForBaseUrl,
   normalizeMaxImagesPerRequest,
   type ModelAudioInput,
+  type ModelExternalRequestMedia,
   type ModelRequestImageLimit,
   type ModelRequestMediaSupport,
   type ModelThinkingPrefixBinding,
@@ -27,8 +30,11 @@ import type { ManagedBackendRoutingContext } from '@mavis/agent-tools/desktop';
 import { withOpenCodeGoHeaders, withOpenRouterAttributionHeaders } from '@mavis/shared';
 
 import {
+  BYOK_MODEL_UNAVAILABLE_CODE,
+  ModelAccountOnHoldError,
   ModelLoginRequiredError,
   type LocalModelCompatOverrides,
+  type LocalModelConfig,
   type LocalModelResolveInput,
   type LocalModelResolverLike,
   type LocalModelResolverOptions,
@@ -37,8 +43,10 @@ import {
   type LocalProviderOptions,
 } from '../contracts.js';
 import type { LocalRuntimeAuthContext } from '../../../infra/config/auth-context.js';
+import { accountHoldSenderOf } from '../../account-hold/index.js';
 import { normalizeProviderBaseUrl } from '../connectivity/provider-request.js';
 import {
+  isModelAccessApi,
   isModelProviderApi,
   MANAGED_MINIMAX_PROVIDER_ID,
   MINIMAX_API_PROVIDER_ID,
@@ -65,6 +73,7 @@ import {
 import {
   buildLocalProviderHeaders,
   createManagedAuthRetryFetch,
+  createManagedRequestGzipFetch,
   modelCallRouteView,
   readAgentHeaderId,
   stripUrlCredentials,
@@ -77,21 +86,12 @@ import { createByokKeyLifecycle } from '../byok-keys/key-lifecycle.js';
 import { sharedByokKeyPool } from '../byok-keys/key-pool.js';
 import { resolveLocalRequestBodyBytes } from './file-api-capabilities.js';
 import { resolveLocalFileApiGatewayAuth } from './file-api-gateway-auth.js';
-/** Strips trailing `char` repeats in linear time (no backtracking regex). */
-function trimTrailingChar(value: string, char: string): string {
-  let end = value.length;
-  while (end > 0 && value[end - 1] === char) end -= 1;
-  return value.slice(0, end);
-}
+import {
+  createModelAccessLifecycle,
+  requireModelAccessAttempt,
+} from '../model-access/lifecycle.js';
+import { ModelAccessRequestError } from '../../model-access-extension/index.js';
 
-/**
- * Images per request for a model that declares none. The Messages API accepts
- * 100 on 200K-context models and 600 otherwise, OpenAI 1500; MiniMax M3 models
- * accept 20 and Mistral's API 8, recognized below.
- */
-const LOCAL_DEFAULT_MAX_IMAGES_PER_REQUEST = 100;
-const MINIMAX_M3_MAX_IMAGES_PER_REQUEST = 20;
-const MINIMAX_M3_FAMILY = /^minimax-m3(?:[.-]|$)/iu;
 export const MANAGED_PROVIDER_API_KEY_PLACEHOLDER = 'sk-xxx';
 
 const THINKING_LEVEL_TO_PI: Record<ThinkingLevel, PiThinkingLevel> = {
@@ -131,22 +131,63 @@ interface FinishResolveInput extends ModelIdentity {
   readonly customProvider: boolean;
   readonly runtimeProvider?: string;
   readonly configHeaders?: Record<string, string>;
+  readonly providerRequestGzip?: boolean;
   readonly modelCompat?: LocalModelCompatOverrides;
   readonly thinkingCapable?: true;
   readonly catalogModel?: Model<Api>;
   readonly authContext?: LocalRuntimeAuthContext;
   readonly routingContext?: ManagedBackendRoutingContext;
+  /** True when the route belongs to an extension binding; its endpoint stays out of logs. */
+  readonly extensionRoute?: boolean;
 }
 
 export class LocalModelResolver implements LocalModelResolverLike {
   private readonly defaultApi: Api;
+  private readonly requestGzipRejectedOrigins: Set<string>;
 
   constructor(private readonly options: LocalModelResolverOptions = {}) {
     this.defaultApi = options.defaultApi ?? DEFAULT_LOCAL_PI_API;
+    this.requestGzipRejectedOrigins = options.requestGzipRejectedOrigins ?? new Set<string>();
+  }
+
+  modelAccessBindingState(providerKey: string): unknown {
+    const access = this.options.modelAccess;
+    if (!access) return undefined;
+    try {
+      const owned = access.requests.owns(providerKey);
+      const grouped = Boolean(access.failover?.plan(providerKey)?.grouped);
+      if (!owned && !grouped) {
+        return { owned: false, grouped: false };
+      }
+      return {
+        owned,
+        grouped,
+        subscriptionAllowed: access.subscriptionAllowed?.(providerKey) !== false,
+        bindingStamp: access.failover?.bindingStamp(providerKey) ?? null,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   async resolveModel(input: LocalModelResolveInput): Promise<LocalResolvedModelConfig> {
     const identity = requireModelIdentity(input.agentConfig);
+    const providerKey = parseProviderId(identity.provider)?.providerKey ?? identity.provider;
+    const access = this.options.modelAccess;
+    // Ownership is asked first and short-circuits the pool plan: `failover.plan` re-reads the
+    // member bindings, so a bound provider must not pay for a plan it does not need.
+    if (
+      access &&
+      (access.requests.owns(providerKey) || access.failover?.plan(providerKey)?.grouped === true)
+    ) {
+      // An extension serves this provider: its legacy config is never read and
+      // the extension's own transport reaches the upstream, so the route comes
+      // from the provider id alone and no phase header is named.
+      return {
+        ...this.resolveAccessModel(input, identity, providerKey),
+        route: resolveModelCallRoute({}, identity.provider),
+      };
+    }
     const providerConfig = this.options.providerConfigGetter?.() ?? this.options.providerConfig;
     const resolved = await this.resolveConfiguredModel(input, providerConfig);
     // A metric label only, so dashboards tell managed Token Plan calls from the user's keys.
@@ -168,6 +209,67 @@ export class LocalModelResolver implements LocalModelResolverLike {
     return this.resolveManagedModel(input, switched.identity, providerConfig);
   }
 
+  private resolveAccessModel(
+    input: LocalModelResolveInput,
+    identity: ModelIdentity,
+    providerKey: string,
+  ): LocalResolvedModelConfig {
+    const access = this.options.modelAccess!;
+    if (access.subscriptionAllowed?.(providerKey) === false)
+      throw new Error(
+        'MODEL_ACCESS_SUBSCRIPTION_DISABLED: Agent subscriptions are disabled; enable them or choose another model',
+      );
+    // The committed extension catalog states limits and wire protocol; the
+    // per-attempt transport still decides the real route and may override api.
+    // One resolution reads that projection at most once: `catalog` and `catalogModel` are two
+    // views of the same pool projection, and every read recomputes the pool plan and re-reads the
+    // member binding files, so a second read would only repeat that cost. It is never cached
+    // across resolutions, because the pool membership changes with the bindings.
+    const catalog = access.catalog?.(providerKey);
+    // An owner that injects no `catalog` port still answers through `catalogModel`; an own-property
+    // read keeps a model id that names an inherited key from resolving to something.
+    let committed: LocalModelConfig | undefined;
+    if (catalog === undefined) {
+      committed = access.catalogModel?.(providerKey, identity.modelId);
+    } else {
+      committed = Object.hasOwn(catalog, identity.modelId) ? catalog[identity.modelId] : undefined;
+    }
+    assertAccessModelAvailable({ access, identity, providerKey, committed, catalog });
+    const fallback = lookupLocalModelLimits(identity.provider, identity.modelId);
+    const committedApi = committed?.provider?.api;
+    const api =
+      typeof committedApi === 'string' && isModelAccessApi(committedApi)
+        ? committedApi
+        : this.defaultApi;
+    const resolved = this.finishResolve({
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      agentConfig: input.agentConfig,
+      ...identity,
+      api,
+      apiKey: '',
+      baseUrl: 'https://model-access.invalid',
+      contextWindow:
+        positive(committed?.limit?.context) ||
+        (fallback.fromCatalog ? fallback.contextWindow : BYOK_FALLBACK_MODEL_LIMITS.contextWindow),
+      maxTokens: positive(committed?.limit?.output) || fallback.maxTokens,
+      managedProvider: false,
+      byokProvider: false,
+      customProvider: false,
+      extensionRoute: true,
+    });
+    return {
+      ...resolved,
+      // Model selection is metadata-only. The guarded stream cannot use this placeholder route.
+      headers: undefined,
+      fetch: undefined,
+      streamFn: requireModelAccessAttempt(resolved.streamFn),
+      callLifecycle: createModelAccessLifecycle(access, providerKey, {
+        modelId: identity.modelId,
+        ...(this.options.logger ? { logger: this.options.logger } : {}),
+      }),
+    };
+  }
 
   private async finishByok(
     input: LocalModelResolveInput,
@@ -235,6 +337,12 @@ export class LocalModelResolver implements LocalModelResolverLike {
       providerConfig,
       authContext,
     );
+    // 只有平台模型受影响：自带 Key、模型接入扩展和 OAuth 借用的模型都走别的分支。
+    if (credentials.authMode === 'managed-login') {
+      this.registerAccountHoldSender(input.turnId, authContext);
+      const hold = await this.options.accountHold?.();
+      if (hold) throw new ModelAccountOnHoldError(hold.endAt);
+    }
     const limits = managedModelLimits(provider, modelId, providerConfig);
     const openAiCodex = provider === OPENAI_CODEX_PROVIDER_ID;
     const apiKey = await resolveProviderApiKey(provider, credentials.apiKey, this.options);
@@ -255,10 +363,26 @@ export class LocalModelResolver implements LocalModelResolverLike {
       byokProvider: credentials.authMode === 'oauth',
       customProvider: false,
       configHeaders: credentials.headers,
+      ...(typeof credentials.rawProviderOptions?.requestGzip === 'boolean'
+        ? { providerRequestGzip: credentials.rawProviderOptions.requestGzip }
+        : {}),
       catalogModel: lookupLocalCatalogModel(provider, modelId),
       ...(authContext ? { authContext } : {}),
       ...(routingContext ? { routingContext } : {}),
     });
+  }
+
+  /**
+   * 失败钩子里只有 turnId：把这次解析读到的登录态按 turnId 登记，被动上报才能判断归属。
+   * 没有登记入口（宿主没接封控服务）或读不到登录态时什么都不做。
+   */
+  private registerAccountHoldSender(
+    turnId: string,
+    authContext: LocalRuntimeAuthContext | undefined,
+  ): void {
+    const register = this.options.registerAccountHoldSender;
+    if (!register || !authContext) return;
+    register(turnId, accountHoldSenderOf(authContext));
   }
 
   private finishResolve(input: FinishResolveInput): LocalResolvedModelConfig {
@@ -270,19 +394,31 @@ export class LocalModelResolver implements LocalModelResolverLike {
       api: input.api,
       baseUrl,
     });
-    const model = buildResolvedModel({ input, contextWindow, maxTokens, baseUrl, thinking });
-    const streamFn = resolveModelStream(input, this.options.streamFn);
     const fileApiGatewayAuth = input.managedProvider
       ? resolveLocalFileApiGatewayAuth(input.authContext, input.routingContext)
       : undefined;
-    const fetchImpl = resolveModelFetch(input, this.options);
+    const model = buildResolvedModel({
+      input,
+      contextWindow,
+      maxTokens,
+      baseUrl,
+      thinking,
+      externalizesRequestMedia: doesLocalRouteExternalizeMedia(
+        input,
+        baseUrl,
+        fileApiGatewayAuth !== undefined,
+      ),
+    });
+    const streamFn = resolveModelStream(input, this.options.streamFn, maxRequestBodyBytes);
+    const fetchImpl = resolveModelFetch(input, this.options, this.requestGzipRejectedOrigins);
     this.options.logger?.info(
       {
         sessionId: input.sessionId,
         provider: input.provider,
         modelId: input.modelId,
         api: input.api,
-        baseUrl,
+        // Extension endpoints can be account-specific; keep them out of logs.
+        ...(input.extensionRoute ? { extensionRoute: true } : { baseUrl }),
         managed: input.managedProvider,
         contextWindow,
         maxTokens,
@@ -328,10 +464,24 @@ export class LocalModelResolver implements LocalModelResolverLike {
 function resolveModelFetch(
   input: FinishResolveInput,
   options: LocalModelResolverOptions,
+  rejectedOrigins: Set<string>,
 ): LocalResolvedModelConfig['fetch'] {
-  return input.managedProvider
-    ? createManagedAuthRetryFetch({ ...options, authContext: input.authContext })
-    : options.fetchImpl;
+  if (!input.managedProvider) return options.fetchImpl;
+  const authFetch = createManagedAuthRetryFetch({ ...options, authContext: input.authContext });
+  return createManagedRequestGzipFetch({
+    fetchImpl: authFetch,
+    enabled: resolveManagedRequestGzipSetting(input, options),
+    rejectedOrigins,
+  });
+}
+
+function resolveManagedRequestGzipSetting(
+  input: FinishResolveInput,
+  options: LocalModelResolverOptions,
+): boolean | undefined {
+  if (options.requestGzip === false || input.providerRequestGzip === false) return false;
+  if (options.requestGzip === true) return true;
+  return input.providerRequestGzip;
 }
 
 function selectModel(
@@ -350,9 +500,53 @@ function selectModel(
 }
 
 function unavailableByokModelError(provider: string, modelId: string): Error {
-  return new Error(
-    `LocalModelResolver: BYOK model configuration "${provider}/${modelId}" is unavailable or disabled.`,
+  // The stable code survives the `toTurnResult` seam, which flattens the refusal into text and
+  // keeps only `error.code`: a hand-typed model id may contain a quote, which no message pattern
+  // can match reliably, while the code is the same for every id.
+  return Object.assign(
+    new Error(
+      `LocalModelResolver: BYOK model configuration "${provider}/${modelId}" is unavailable or disabled.`,
+    ),
+    { code: BYOK_MODEL_UNAVAILABLE_CODE },
   );
+}
+
+/**
+ * byok-v2 §8 for extension routes: a switched-off provider card, a switched-off model and a model
+ * the user deleted are configuration errors. Nothing is opened and no other account is used.
+ *
+ * An extension route never reads the legacy BYOK config: the card state comes from the port's
+ * `providerEnabled`, and the model state from its committed projection (`catalog` /
+ * `catalogModel`), which stays available while any member of a grouped pool still serves the model.
+ *
+ * A model the active projection dropped is not always a persisted deletion: a grouped pool also
+ * loses every member while its extension host restarts, so the persisted projection
+ * (`configuredModel`) decides whether the refusal is permanent or a retryable host outage.
+ */
+function assertAccessModelAvailable(input: AccessModelAvailabilityInput): void {
+  const { access, identity, providerKey, committed, catalog } = input;
+  const permanent = () => unavailableByokModelError(identity.provider, identity.modelId);
+  if (access.providerEnabled?.(providerKey) === false) throw permanent();
+  if (committed?.enabled === false) throw permanent();
+  // No `catalog` port (or one that answers nothing) leaves the per-model read authoritative.
+  if (catalog === undefined || Object.hasOwn(catalog, identity.modelId)) return;
+  // Cold path only: the active projection lists no member for this model. The persisted cards and
+  // bindings still offering it mean the extension host is merely inactive right now, so the
+  // request is refused as a runtime outage the next attempt may have recovered from — never as a
+  // permanent configuration defect that cancels retries or trips the memory-model breaker.
+  const configured = access.configuredModel?.(providerKey, identity.modelId);
+  if (configured !== undefined && configured.enabled !== false) {
+    throw new ModelAccessRequestError('request_unavailable');
+  }
+  throw permanent();
+}
+
+interface AccessModelAvailabilityInput {
+  readonly access: NonNullable<LocalModelResolverOptions['modelAccess']>;
+  readonly identity: ModelIdentity;
+  readonly providerKey: string;
+  readonly committed: LocalModelConfig | undefined;
+  readonly catalog: Record<string, LocalModelConfig> | undefined;
 }
 
 function requireModelIdentity(agentConfig: IAgentConfig): ModelIdentity {
@@ -692,9 +886,25 @@ function thinkingCompatibilityFields(
 }
 
 function normalizeResolvedBaseUrl(api: Api, baseUrl: string): string {
-  return isModelProviderApi(api)
-    ? normalizeProviderBaseUrl(api, baseUrl)
-    : trimTrailingChar(baseUrl, '/');
+  if (isModelProviderApi(api)) return normalizeProviderBaseUrl(api, baseUrl);
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl.charCodeAt(end - 1) === 47) end -= 1;
+  return baseUrl.slice(0, end);
+}
+
+function doesLocalRouteExternalizeMedia(
+  input: FinishResolveInput,
+  baseUrl: string,
+  hasFileApiAuth: boolean,
+): boolean {
+  const capabilities = input.modelRef.capabilities as LocalModelRefCapabilities | undefined;
+  return (
+    input.api === 'anthropic-messages' &&
+    input.managedProvider === true &&
+    hasFileApiAuth &&
+    capabilities?.support_files_api === true &&
+    canResolveGatewayFileUploadEndpoint(capabilities.files_api_upload_endpoint, baseUrl)
+  );
 }
 
 function buildResolvedModel(scope: {
@@ -703,19 +913,19 @@ function buildResolvedModel(scope: {
   readonly maxTokens: number;
   readonly baseUrl: string;
   readonly thinking: ResolvedThinking;
+  readonly externalizesRequestMedia: boolean;
 }): Model<Api> {
-  const { input, contextWindow, maxTokens, baseUrl, thinking } = scope;
+  const { input, contextWindow, maxTokens, baseUrl, thinking, externalizesRequestMedia } = scope;
   const thinkingLevelMap = resolvedThinkingLevelMap(thinking);
   const compat = resolvedModelCompatibility(input, thinking);
   const capabilities = input.modelRef.capabilities as LocalModelRefCapabilities | undefined;
   const maxImagesPerRequest =
     normalizeMaxImagesPerRequest(capabilities?.max_images_per_request) ??
     knownMaxImagesPerRequestForBaseUrl(baseUrl) ??
-    (MINIMAX_M3_FAMILY.test(input.modelId.trim())
-      ? MINIMAX_M3_MAX_IMAGES_PER_REQUEST
-      : LOCAL_DEFAULT_MAX_IMAGES_PER_REQUEST);
+    DEFAULT_MAX_IMAGES_PER_REQUEST;
   const model: Model<Api> &
     ModelRequestImageLimit &
+    ModelExternalRequestMedia &
     ModelRequestMediaSupport &
     ModelThinkingPrefixBinding &
     ModelAudioInput = {
@@ -734,6 +944,7 @@ function buildResolvedModel(scope: {
     // Request builders read this from the model so agent turns, compaction
     // checkpoints and footprint estimates share one image ceiling (#425).
     ...(maxImagesPerRequest === undefined ? {} : { maxImagesPerRequest }),
+    ...(externalizesRequestMedia ? { externalizesRequestMedia: true } : {}),
     ...modelMediaFlags(capabilities),
   };
   return model;
@@ -788,11 +999,16 @@ function resolvedModelCompatibility(
 function resolveModelStream(
   input: FinishResolveInput,
   streamFn: StreamFn | undefined,
+  maxRequestBodyBytes: number | undefined,
 ): StreamFn | undefined {
-  const dynamicStream = withLocalDynamicMaxTokens(streamFn);
+  const dynamicStream = withLocalDynamicMaxTokens(
+    streamFn,
+    maxRequestBodyBytes === undefined ? undefined : { maxRequestBodyBytes },
+  );
   if (!input.byokProvider) return dynamicStream;
   return withByokErrorAttribution({
     providerId: input.provider,
+    apiKeyRoute: input.customProvider || input.provider === MINIMAX_API_PROVIDER_ID,
     ...(dynamicStream ? { streamFn: dynamicStream } : {}),
   });
 }

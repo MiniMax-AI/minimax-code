@@ -109,7 +109,11 @@ export const AGENT_READ_ACTIONS: Readonly<Record<string, true>> = {
   get_js_dialog: true,
 };
 
-/** Browser program ops that only read a page (the program forms of AGENT_READ_ACTIONS). */
+/**
+ * Browser program ops that run without control of their page: the program
+ * forms of AGENT_READ_ACTIONS, and the ops that only lift keys and buttons a
+ * program holds (a page that lost control must not keep a key down).
+ */
 export const PROGRAM_READ_OPS: Readonly<Record<string, true>> = {
   read: true,
   readAll: true,
@@ -121,6 +125,11 @@ export const PROGRAM_READ_OPS: Readonly<Record<string, true>> = {
   title: true,
   screenshot: true,
   networkCheckpoint: true,
+  consoleMessages: true,
+  networkRequests: true,
+  keyUp: true,
+  mouseUp: true,
+  releaseInput: true,
 };
 
 type ControlListener = (sessionId: string, snapshot: BrowserControlSnapshot) => void;

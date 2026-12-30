@@ -26,6 +26,7 @@ export interface BackgroundTaskSession {
   sessionKind?: string;
   visibility?: string;
   purpose?: string;
+  archived?: boolean;
 }
 export function isBackgroundTaskChildSession(session: BackgroundTaskSession): boolean {
   if (!session.parentSessionId) return false;

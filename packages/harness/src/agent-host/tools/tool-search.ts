@@ -5,6 +5,7 @@
  */
 export {
   compactionSummaryKey,
+  compactionSummaryTimestamp,
   createToolSearchContextHook,
   createToolSearchResponseHook,
   disposeToolSearchSession,

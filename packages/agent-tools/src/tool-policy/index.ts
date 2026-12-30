@@ -13,4 +13,5 @@ export {
   withPermissionWriteTarget,
 } from '../desktop/permission-execution.js';
 export { coordinatorToolDefinition } from '../desktop/local-mavis-coordinator.js';
+export { COORDINATOR_TASK_REACH_SESSION_SENTENCE } from '../desktop/builtin-defs.js';
 export { getSuppressedToolNamesForModelCapabilities } from './model-capability-suppression.js';

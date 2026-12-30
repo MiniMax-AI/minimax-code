@@ -4,12 +4,20 @@ import type {
   AssignmentVerdict,
   SessionAssignment,
 } from '../../session-system/index.js';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import {
   assertFieldsWritable,
+  currentDispatchDecision,
+  isByokCoordinatorTarget,
+  isByokOutboundPair,
+  isReviewSummaryChecked,
   type ReviewedField,
   WITHHELD_CANCEL_REASON,
+  WITHHELD_CANCEL_REASON_EN,
   WITHHELD_CONCLUSION,
+  WITHHELD_CONCLUSION_EN,
   WITHHELD_SUMMARY,
+  WITHHELD_SUMMARY_EN,
 } from './task-text.js';
 
 /**
@@ -35,15 +43,19 @@ export const ASSIGNMENT_TASK_WRITE_REVIEW = {
   restore: 'runtime',
   reopen: 'runtime',
   clearPendingStart: 'runtime',
+  recordRestartRetry: 'runtime',
   resumeReview: 'runtime',
   startVerdictReview: 'runtime',
   claimVerdict: 'runtime',
+  updateRemoteState: 'runtime',
   abandonVerdictReview: 'runtime',
   appendEvent: 'runtime',
   deleteForSession: 'runtime',
   deleteForSessions: 'runtime',
   get: 'read',
+  resolveBunnySessionAttribution: 'read',
   getMany: 'read',
+  externalBindings: 'read',
   list: 'read',
   listEvents: 'read',
   listSessionIds: 'read',
@@ -66,40 +78,81 @@ type SourcedField = ReviewedField & { readonly source: AssignmentWriteSource };
 
 type Completion = NonNullable<SessionAssignment['completion']>;
 
+async function isByokInboundTask(
+  gates: AssignmentWriteReviews,
+  tasks: AssignmentTaskRepository,
+  sessionId: string,
+  assignment?: SessionAssignment,
+): Promise<boolean> {
+  const current = assignment ?? (await tasks.get(sessionId));
+  return isByokCoordinatorTarget(gates, current, gates.currentRoot);
+}
+
+async function isByokOutboundTask(
+  gates: AssignmentWriteReviews,
+  tasks: AssignmentTaskRepository,
+  sessionId: string,
+  assignment?: SessionAssignment,
+): Promise<boolean> {
+  const pinned = currentDispatchDecision({ sessionId });
+  if (pinned) return pinned.byok;
+  const current = assignment ?? (await tasks.get(sessionId));
+  return isByokOutboundPair(
+    gates,
+    current?.assignerSessionId,
+    async () => (await gates.isByokSession?.(sessionId)) === true,
+  );
+}
+
 /** What each reviewed method is about to store, read from its arguments. */
 const STORED_TEXT: {
   readonly [K in ReviewedMethod]: (
     tasks: AssignmentTaskRepository,
+    gates: AssignmentWriteReviews,
     args: MethodArgs<K>,
   ) => Promise<readonly SourcedField[]> | readonly SourcedField[];
 } = {
-  open: (_tasks, [, assignment]) => assignmentText(assignment),
-  openInSpace: (_tasks, [, assignment]) => assignmentText(assignment),
+  open: async (tasks, gates, [sessionId, assignment]) =>
+    assignmentText(assignment, await isByokOutboundTask(gates, tasks, sessionId, assignment)),
+  openInSpace: async (tasks, gates, [sessionId, assignment]) =>
+    assignmentText(assignment, await isByokOutboundTask(gates, tasks, sessionId, assignment)),
   // A new round carries the task's own words on: only words that changed are new to the store.
-  reassign: async (tasks, [sessionId, assignment]) => {
-    const before = new Set(assignmentText(await tasks.get(sessionId)).map((field) => field.text));
-    return assignmentText(assignment).filter((field) => !before.has(field.text));
+  reassign: async (tasks, gates, [sessionId, assignment]) => {
+    const byok = await isByokOutboundTask(gates, tasks, sessionId, assignment);
+    const before = new Set(
+      assignmentText(await tasks.get(sessionId), byok).map((field) => field.text),
+    );
+    return assignmentText(assignment, byok).filter((field) => !before.has(field.text));
   },
   // A hung round's close carries the runtime's own stall notice, never words anyone wrote.
-  close: (_tasks, [, completion]) =>
+  close: (_tasks, _gates, [, completion]) =>
     completion.reason === 'stalled' ? [] : closingText(completion),
   // A review that ends without a conclusion closes on the report's summary, copied from the row:
   // words the store already holds, reviewed when the report was recorded. Reviewing the copy again
   // could refuse it once the gate no longer remembers it, and a refusal here would leave the task
   // in review with nothing to retry it. Only a summary the row does not hold is new.
-  finishReview: async (tasks, [sessionId, input]) => {
+  finishReview: async (tasks, _gates, [sessionId, input]) => {
     const summary = input.completion?.summary;
     if (summary === undefined) return [];
     if (summary === (await tasks.get(sessionId))?.review?.summary) return [];
     return closingText(input.completion);
   },
-  recordReport: (_tasks, [, , input]) => reviewSummaryText(input.review?.summary),
+  recordReport: async (tasks, gates, [sessionId, , input]) => {
+    if (isReviewSummaryChecked(input.review)) return [];
+    const targetSessionId = input.review?.sessionId;
+    const byok = targetSessionId
+      ? (await gates.isByokSession?.(targetSessionId)) === true
+      : await isByokInboundTask(gates, tasks, sessionId);
+    return reviewSummaryText(input.review?.summary, byok);
+  },
   // A reviewer's verdict (source `runtime`) is parsed from its final reply, which the runtime
   // reviewed whole before parsing it and swapped for a notice when refused. The parsed fields are
   // not a substring of that reply, so a second look would be a new review call, and a refusal here
   // would drop the verdict with no retry and leave the checked task waiting for the review timeout.
-  recordVerdict: (_tasks, [, verdict]) =>
-    verdict.source === 'runtime' ? [] : verdictText(verdict),
+  recordVerdict: async (tasks, gates, [sessionId, verdict]) =>
+    verdict.source === 'runtime'
+      ? []
+      : verdictText(verdict, await isByokInboundTask(gates, tasks, sessionId)),
 };
 
 /**
@@ -109,8 +162,11 @@ const STORED_TEXT: {
  */
 const WITHHELD_NOTICES: ReadonlySet<string> = new Set([
   WITHHELD_SUMMARY,
+  WITHHELD_SUMMARY_EN,
   WITHHELD_CANCEL_REASON,
+  WITHHELD_CANCEL_REASON_EN,
   WITHHELD_CONCLUSION,
+  WITHHELD_CONCLUSION_EN,
 ]);
 
 /** Whether a summary holds written words to review: present, and not a runtime notice. */
@@ -122,25 +178,56 @@ function writtenSummary(summary: string | undefined): summary is string {
 function closingText(completion: Completion | undefined): SourcedField[] {
   const summary = completion?.summary;
   if (!writtenSummary(summary)) return [];
+  const en = isBunnyEnglishLocale();
   return completion?.state === 'cancelled'
-    ? [{ label: '任务取消原因', text: summary, source: 'cancelReason' }]
-    : [{ label: '任务结案摘要', text: summary, source: 'summary' }];
+    ? [
+        {
+          label: en ? 'task cancellation reason' : '任务取消原因',
+          text: summary,
+          source: 'cancelReason',
+        },
+      ]
+    : [{ label: en ? 'task closing summary' : '任务结案摘要', text: summary, source: 'summary' }];
 }
 
-function reviewSummaryText(summary: string | undefined): SourcedField[] {
+function reviewSummaryText(summary: string | undefined, byok = false): SourcedField[] {
   return writtenSummary(summary)
-    ? [{ label: '任务回报摘要', text: summary, source: 'report' }]
+    ? [
+        {
+          label: isBunnyEnglishLocale() ? 'task report summary' : '任务回报摘要',
+          text: summary,
+          source: byok ? 'summary' : 'report',
+        },
+      ]
     : [];
 }
 
-function verdictText(verdict: AssignmentVerdict | undefined): SourcedField[] {
+function verdictText(verdict: AssignmentVerdict | undefined, byok = false): SourcedField[] {
   if (!verdict) return [];
+  const en = isBunnyEnglishLocale();
+  if (byok) {
+    return writtenSummary(verdict.summary)
+      ? [
+          {
+            label: en ? 'verification verdict summary' : '核对结论摘要',
+            text: verdict.summary,
+            source: 'summary',
+          },
+        ]
+      : [];
+  }
   const fields: ReviewedField[] = [
-    ...(verdict.summary === undefined ? [] : [{ label: '核对结论摘要', text: verdict.summary }]),
-    ...(verdict.raw === undefined ? [] : [{ label: '核对结论原文', text: verdict.raw }]),
+    ...(verdict.summary === undefined
+      ? []
+      : [{ label: en ? 'verification verdict summary' : '核对结论摘要', text: verdict.summary }]),
+    ...(verdict.raw === undefined
+      ? []
+      : [{ label: en ? 'verification verdict raw text' : '核对结论原文', text: verdict.raw }]),
     ...verdict.evidence.flatMap((item) => [
-      { label: '核对证据', text: item.ref },
-      ...(item.detail === undefined ? [] : [{ label: '核对证据说明', text: item.detail }]),
+      { label: en ? 'verification evidence' : '核对证据', text: item.ref },
+      ...(item.detail === undefined
+        ? []
+        : [{ label: en ? 'verification evidence detail' : '核对证据说明', text: item.detail }]),
     ]),
   ];
   return fields.map((field) => ({ ...field, source: 'verdict' }));
@@ -152,23 +239,40 @@ function verdictText(verdict: AssignmentVerdict | undefined): SourcedField[] {
  * A review task's first message also quotes the checked round's reply; review-target-reader
  * reviews that reply before quoting it and hands over a notice in place of a refused one.
  */
-function assignmentText(assignment: SessionAssignment | undefined): SourcedField[] {
+function assignmentText(assignment: SessionAssignment | undefined, byok = false): SourcedField[] {
   if (!assignment) return [];
+  const en = isBunnyEnglishLocale();
   return [
-    ...(assignment.goal === undefined
+    ...(byok
       ? []
-      : [{ label: '任务目标', text: assignment.goal, source: 'taskGoal' as const }]),
-    ...(assignment.doneWhen ?? []).map((text) => ({
-      label: '完成标准',
-      text,
-      source: 'doneWhen' as const,
-    })),
-    ...(assignment.userWords === undefined
-      ? []
-      : [{ label: '用户原话', text: assignment.userWords, source: 'userWords' as const }]),
-    ...reviewSummaryText(assignment.review?.summary),
+      : [
+          ...(assignment.goal === undefined
+            ? []
+            : [
+                {
+                  label: en ? 'task goal' : '任务目标',
+                  text: assignment.goal,
+                  source: 'taskGoal' as const,
+                },
+              ]),
+          ...(assignment.doneWhen ?? []).map((text) => ({
+            label: en ? 'completion criterion' : '完成标准',
+            text,
+            source: 'doneWhen' as const,
+          })),
+          ...(assignment.userWords === undefined
+            ? []
+            : [
+                {
+                  label: en ? "user's words" : '用户原话',
+                  text: assignment.userWords,
+                  source: 'userWords' as const,
+                },
+              ]),
+        ]),
+    ...reviewSummaryText(assignment.review?.summary, byok),
     ...closingText(assignment.completion),
-    ...verdictText(assignment.verdict),
+    ...verdictText(assignment.verdict, byok),
   ];
 }
 
@@ -216,10 +320,11 @@ export function reviewTaskWrites<T extends AssignmentTaskRepository>(
       if (!isReviewed(key)) return value.bind(target);
       const storedText = STORED_TEXT[key] as (
         tasks: AssignmentTaskRepository,
+        gates: AssignmentWriteReviews,
         args: readonly unknown[],
       ) => Promise<readonly SourcedField[]> | readonly SourcedField[];
       return async (...args: unknown[]) => {
-        await assertSourcedWritable(gates, await storedText(target, args));
+        await assertSourcedWritable(gates, await storedText(target, gates, args));
         return Reflect.apply(value, target, args) as unknown;
       };
     },

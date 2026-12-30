@@ -198,6 +198,8 @@ export class ExecRunSupervisor {
         status: 'error',
         turnId,
         message: session.errorMessage ?? 'Runtime turn failed.',
+        // 会话状态上的平台错误码（例如封控 40321）要跟着失败事件走，Exec 才认得出来。
+        ...(session.errorCode !== undefined ? { errorCode: session.errorCode } : {}),
       };
       return { progressed: historyProgressed, recoverable: false, terminal: true };
     }

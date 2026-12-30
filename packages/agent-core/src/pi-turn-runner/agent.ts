@@ -317,6 +317,7 @@ async function startAgent(
 ): Promise<void> {
   switch (startMode) {
     case 'continue':
+      if (!(await appendContinuationMessages(agent, turn, emit))) return;
       return agent.continue();
     case 'resume-tool-calls':
       return resumePendingToolCalls(agent, turn, emit);
@@ -328,6 +329,22 @@ async function startAgent(
         toPiUserMessage(turn.input.userMessage),
       ]);
   }
+}
+
+async function appendContinuationMessages(
+  agent: Agent,
+  turn: turnState,
+  emit: AgentEventSink,
+): Promise<boolean> {
+  const continuationMessages = turn.input.continuationMessages;
+  if (!continuationMessages || continuationMessages.length === 0) return true;
+  for (const message of continuationMessages) {
+    if (turn.input.signal?.aborted) return false;
+    agent.state.messages.push(message);
+    await emit({ type: 'message_start', message });
+    await emit({ type: 'message_end', message });
+  }
+  return !turn.input.signal?.aborted;
 }
 
 /**
@@ -342,6 +359,16 @@ async function resumePendingToolCalls(
   turn: turnState,
   emit: AgentEventSink,
 ): Promise<void> {
+  if (!(await executePendingToolCallsBatch(agent, turn, emit))) return;
+  if (!(await appendContinuationMessages(agent, turn, emit))) return;
+  await agent.continue();
+}
+
+async function executePendingToolCallsBatch(
+  agent: Agent,
+  turn: turnState,
+  emit: AgentEventSink,
+): Promise<boolean> {
   const { assistant, pending, settled } = pendingToolCalls(agent.state.messages);
   const anchor = turn.input.resumeAssistantMessageId;
   if (anchor) {
@@ -356,7 +383,7 @@ async function resumePendingToolCalls(
   const outcomes: FinalizedToolCallOutcome[] = [];
   const toolResults: ToolResultMessage[] = [];
   for (const toolCall of pending) {
-    if (turn.input.signal?.aborted) return;
+    if (turn.input.signal?.aborted) return false;
     const outcome = await executeToolCall(
       context,
       assistant,
@@ -373,8 +400,7 @@ async function resumePendingToolCalls(
     toolResults.push(message);
   }
   await emit({ type: 'turn_end', message: assistant, toolResults });
-  if (turn.input.signal?.aborted || stopsAgent(outcomes)) return;
-  await agent.continue();
+  return !turn.input.signal?.aborted && !stopsAgent(outcomes);
 }
 
 const INTERRUPTED_TOOL_CALL_CODE = 'TOOL_CALL_INTERRUPTED_BY_RUN_RESTART';
@@ -395,6 +421,16 @@ async function settleInterruptedToolCalls(
   turn: turnState,
   emit: AgentEventSink,
 ): Promise<void> {
+  if (!(await settleInterruptedToolCallsBatch(agent, turn, emit))) return;
+  if (!(await appendContinuationMessages(agent, turn, emit))) return;
+  await agent.continue();
+}
+
+async function settleInterruptedToolCallsBatch(
+  agent: Agent,
+  turn: turnState,
+  emit: AgentEventSink,
+): Promise<boolean> {
   const { assistant, pending, settled } = pendingToolCalls(agent.state.messages);
   const anchor = turn.input.resumeAssistantMessageId;
   if (anchor) {
@@ -402,7 +438,7 @@ async function settleInterruptedToolCalls(
   }
   const toolResults: ToolResultMessage[] = [];
   for (const toolCall of pending) {
-    if (turn.input.signal?.aborted) return;
+    if (turn.input.signal?.aborted) return false;
     const result = {
       content: [{ type: 'text' as const, text: INTERRUPTED_TOOL_CALL_MESSAGE }],
       details: { interrupted: { code: INTERRUPTED_TOOL_CALL_CODE, outcome_unknown: true } },
@@ -431,8 +467,7 @@ async function settleInterruptedToolCalls(
     toolResults.push(message);
   }
   await emit({ type: 'turn_end', message: assistant, toolResults });
-  if (turn.input.signal?.aborted) return;
-  await agent.continue();
+  return !turn.input.signal?.aborted;
 }
 
 function pendingToolCalls(messages: readonly AgentMessage[]): {

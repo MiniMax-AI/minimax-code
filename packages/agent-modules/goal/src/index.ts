@@ -102,6 +102,7 @@ export {
   renderRecoveryPrompt,
   renderRecoveryTerminalAuditPrompt,
   renderTerminalAuditPrompt,
+  type GoalNudgeRuntimeFacts,
 } from './continuation.js';
 export {
   DEFAULT_OBJECTIVE_UPDATED_TEMPLATE,
@@ -197,6 +198,8 @@ export {
 } from './tool-defs.js';
 export { CreateGoalTool, UpdateGoalTool, GetGoalTool } from './tool-impls.js';
 export type {
+  ThreadGoalContextWindowResolver,
+  ThreadGoalContextWindowSnapshot,
   ThreadGoalSignalCollector,
   ThreadGoalToolMutationListener,
   ThreadGoalTokenBudgetMutationInput,

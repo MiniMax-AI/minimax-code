@@ -40,11 +40,9 @@ import {
 } from '@mavis/config';
 
 import type { SessionModelSnapshot } from '../../../session-system/index.js';
-import type {
-  LocalAgentExecutionProfile,
-  SessionContext,
-} from '@mavis/harness';
+import type { LocalAgentExecutionProfile, SessionContext } from '@mavis/harness';
 import {
+  MIN_MODEL_CONTEXT_WINDOW,
   resolveEffectiveAgentModelSelection,
   resolveLegacyMinimaxModel,
   sanitizeStoredModelParameters,
@@ -583,7 +581,8 @@ function modelOverrideFromSession(session: SessionContext): LocalAgentModelOverr
     ...(typeof session.effectiveModelVariant === 'string'
       ? { variant: session.effectiveModelVariant }
       : {}),
-    ...(session.effectiveModelContextWindow != null
+    ...(typeof session.effectiveModelContextWindow === 'number' &&
+    session.effectiveModelContextWindow >= MIN_MODEL_CONTEXT_WINDOW
       ? { contextLimit: session.effectiveModelContextWindow }
       : {}),
     ...(session.effectiveModelThinking ? { thinking: session.effectiveModelThinking } : {}),
@@ -629,7 +628,7 @@ export function withFrozenSessionModelLimits(
   if (!isTask || session.effectiveModel !== `${selection.providerId}/${selection.modelId}`) {
     return model;
   }
-  const contextWindow = positiveSessionLimit(session.effectiveModelContextWindow);
+  const contextWindow = validSessionContextWindow(session.effectiveModelContextWindow);
   const maxTokens = positiveSessionLimit(session.effectiveModelMaxOutputTokens);
   if (contextWindow === undefined && maxTokens === undefined) return model;
   return {
@@ -665,6 +664,14 @@ export function sessionWithFrozenModel(
       ? { effectiveModelMaxOutputTokens: null }
       : { effectiveModelMaxOutputTokens: model.maxOutputTokens }),
   };
+}
+
+function validSessionContextWindow(value: number | null | undefined): number | undefined {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_MODEL_CONTEXT_WINDOW
+    ? value
+    : undefined;
 }
 
 function positiveSessionLimit(value: number | null | undefined): number | undefined {

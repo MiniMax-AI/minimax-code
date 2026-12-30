@@ -5,7 +5,6 @@ import type {
   AssignmentTaskRepository,
   SessionAssignment,
   SessionRecord,
-  SessionRepository,
 } from '../../session-system/index.js';
 import type { AssignmentStateRead, AssignmentStatus } from '../contracts.js';
 
@@ -13,7 +12,9 @@ import type { AssignmentStateRead, AssignmentStatus } from '../contracts.js';
 const ASSIGNMENT_STATE_READ_CAP_MS = 200;
 
 export interface AssignmentStateViewOptions {
-  readonly sessions: Pick<SessionRepository, 'get'>;
+  readonly sessions: {
+    get(sessionId: string, assignment: SessionAssignment): Promise<SessionRecord | undefined>;
+  };
   readonly tasks: Pick<AssignmentTaskRepository, 'list'>;
   /** A task's live status; the same projection `assignment.updated` publishes. */
   readonly status: (
@@ -39,13 +40,17 @@ interface KnownStatus {
  * the record rides along in `status.session`, which each read refreshes. A Session field
  * added to the status derivation belongs here too.
  */
-function sessionStateFingerprint(session: SessionRecord): string {
+function sessionStateFingerprint(
+  session: SessionRecord,
+  assignment: SessionAssignment | undefined,
+): string {
   return JSON.stringify([
     session.status,
     session.errorSource ?? null,
     session.errorMessage ?? null,
     session.agentName,
     executionLocationLabel(session),
+    assignment,
   ]);
 }
 
@@ -71,7 +76,7 @@ export class AssignmentStateView {
   observe(status: AssignmentStatus): void {
     this.statuses.set(status.session.sessionId, {
       status,
-      fingerprint: sessionStateFingerprint(status.session),
+      fingerprint: sessionStateFingerprint(status.session, status.assignment),
     });
   }
 
@@ -127,7 +132,7 @@ export class AssignmentStateView {
       archived: false,
     });
     const records = await Promise.all(
-      tasks.map((task) => this.options.sessions.get(task.sessionId)),
+      tasks.map(({ sessionId, assignment }) => this.options.sessions.get(sessionId, assignment)),
     );
     const live = new Set<string>();
     const statuses = await Promise.all(
@@ -135,11 +140,9 @@ export class AssignmentStateView {
         const session = records[index];
         if (!session || session.archived) return undefined;
         live.add(session.sessionId);
-        const fingerprint = sessionStateFingerprint(session);
+        const fingerprint = sessionStateFingerprint(session, assignment);
         const known = this.statuses.get(session.sessionId);
-        // The task graph owns closure and assignment; the projection owns the live state,
-        // but only while the Session record it was derived from still stands. `state` is
-        // derived from that record, so one that moved is read again rather than reused.
+        // 验收失败、结案和续发只改任务图也会改变状态；不能把新 assignment 拼到旧缓存状态上。
         if (known && known.fingerprint === fingerprint)
           return { ...known.status, session, assignment };
         // A projection derived from a record newer than the one this read got wins: the

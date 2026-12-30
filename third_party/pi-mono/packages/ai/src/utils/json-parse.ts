@@ -2,84 +2,109 @@ import { parse as partialParse } from "partial-json";
 
 const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
 
-function isControlCharacter(char: string): boolean {
-	const codePoint = char.codePointAt(0);
-	return codePoint !== undefined && codePoint >= 0x00 && codePoint <= 0x1f;
-}
+/** Default character ceiling for per-chunk partial JSON parsing during toolcall_delta streaming. */
+export const MAX_STREAMING_JSON_PARSE_CHARS = 16_384;
 
-function escapeControlCharacter(char: string): string {
-	switch (char) {
-		case "\b":
+function escapeControlCode(code: number): string {
+	switch (code) {
+		case 0x08:
 			return "\\b";
-		case "\f":
+		case 0x0c:
 			return "\\f";
-		case "\n":
+		case 0x0a:
 			return "\\n";
-		case "\r":
+		case 0x0d:
 			return "\\r";
-		case "\t":
+		case 0x09:
 			return "\\t";
 		default:
-			return `\\u${char.codePointAt(0)?.toString(16).padStart(4, "0") ?? "0000"}`;
+			return `\\u${code.toString(16).padStart(4, "0")}`;
 	}
+}
+
+function isHexDigit(code: number): boolean {
+	return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function hasFourHexDigits(json: string, start: number): boolean {
+	if (start + 4 > json.length) return false;
+	return (
+		isHexDigit(json.charCodeAt(start)) &&
+		isHexDigit(json.charCodeAt(start + 1)) &&
+		isHexDigit(json.charCodeAt(start + 2)) &&
+		isHexDigit(json.charCodeAt(start + 3))
+	);
 }
 
 /**
  * Repairs malformed JSON string literals by:
  * - escaping raw control characters inside strings
  * - doubling backslashes before invalid escape characters
+ *
+ * Uses slice-based segment assembly and returns the input string untouched when no repair is needed.
  */
 export function repairJson(json: string): string {
-	let repaired = "";
+	let parts: string[] | undefined;
+	let segmentStart = 0;
 	let inString = false;
 
+	const replaceAt = (index: number, replacement: string): void => {
+		parts ??= [];
+		if (index > segmentStart) {
+			parts.push(json.slice(segmentStart, index));
+		}
+		parts.push(replacement);
+		segmentStart = index + 1;
+	};
+
 	for (let index = 0; index < json.length; index++) {
-		const char = json[index];
+		const code = json.charCodeAt(index);
 
 		if (!inString) {
-			repaired += char;
-			if (char === '"') {
+			if (code === 0x22) {
 				inString = true;
 			}
 			continue;
 		}
 
-		if (char === '"') {
-			repaired += char;
+		if (code === 0x22) {
 			inString = false;
 			continue;
 		}
 
-		if (char === "\\") {
+		if (code === 0x5c) {
 			const nextChar = json[index + 1];
 			if (nextChar === undefined) {
-				repaired += "\\\\";
+				replaceAt(index, "\\\\");
 				continue;
 			}
 
-			if (nextChar === "u") {
-				const unicodeDigits = json.slice(index + 2, index + 6);
-				if (/^[0-9a-fA-F]{4}$/.test(unicodeDigits)) {
-					repaired += `\\u${unicodeDigits}`;
-					index += 5;
-					continue;
-				}
+			if (nextChar === "u" && hasFourHexDigits(json, index + 2)) {
+				index += 5;
+				continue;
 			}
 
-			if (VALID_JSON_ESCAPES.has(nextChar)) {
-				repaired += `\\${nextChar}`;
+			if (nextChar !== "u" && VALID_JSON_ESCAPES.has(nextChar)) {
 				index += 1;
 				continue;
 			}
 
-			repaired += "\\\\";
+			replaceAt(index, "\\\\");
 			continue;
 		}
 
-		repaired += isControlCharacter(char) ? escapeControlCharacter(char) : char;
+		if (code <= 0x1f) {
+			replaceAt(index, escapeControlCode(code));
+		}
 	}
 
-	return repaired;
+	if (!parts) {
+		return json;
+	}
+	if (segmentStart < json.length) {
+		parts.push(json.slice(segmentStart));
+	}
+	return parts.join("");
 }
 
 type JsonReviver = (this: unknown, key: string, value: unknown, context?: { source?: string }) => unknown;
@@ -120,6 +145,14 @@ export function parseJsonWithRepair<T>(json: string, reviver?: JsonReviver): T {
 	}
 }
 
+function mayBeCompleteJson(trimmed: string): boolean {
+	const first = trimmed[0];
+	const last = trimmed[trimmed.length - 1];
+	if (first === "{") return last === "}";
+	if (first === "[") return last === "]";
+	return true;
+}
+
 /**
  * Attempts to parse potentially incomplete JSON during streaming.
  * Always returns a valid object, even if the JSON is incomplete.
@@ -129,23 +162,51 @@ export function parseJsonWithRepair<T>(json: string, reviver?: JsonReviver): T {
  * @returns Parsed object or empty object if parsing fails
  */
 export function parseStreamingJson<T = Record<string, unknown>>(partialJson: string | undefined): T {
-	if (!partialJson || partialJson.trim() === "") {
+	if (!partialJson) {
+		return {} as T;
+	}
+	const trimmed = partialJson.trim();
+	if (trimmed === "") {
 		return {} as T;
 	}
 
-	try {
-		return parseJsonWithRepair<T>(partialJson, preserveUnsafeIntegerSource);
-	} catch {
+	if (mayBeCompleteJson(trimmed)) {
 		try {
-			const result = partialParse(partialJson);
-			return (result ?? {}) as T;
+			return parseJsonWithRepair<T>(partialJson, preserveUnsafeIntegerSource);
 		} catch {
-			try {
-				const result = partialParse(repairJson(partialJson));
-				return (result ?? {}) as T;
-			} catch {
-				return {} as T;
-			}
+			// Incomplete nested object/array ending with } or ]: fall through to partial-json.
 		}
 	}
+
+	try {
+		const result = partialParse(partialJson);
+		return (result ?? {}) as T;
+	} catch {
+		try {
+			const result = partialParse(repairJson(partialJson));
+			return (result ?? {}) as T;
+		} catch {
+			return {} as T;
+		}
+	}
+}
+
+/**
+ * Incremental helper for `toolcall_delta` events: parses partial JSON while it stays within
+ * `maxInlineChars` (default 16 KiB) and reuses `previous` once the buffer grows past that
+ * threshold so large streamed tool arguments remain O(N) instead of O(N^2).
+ * Callers must still invoke `parseStreamingJson(partialJson)` once when the tool call finishes.
+ */
+export function parseStreamingJsonChunk<T = Record<string, unknown>>(
+	partialJson: string | undefined,
+	previous?: T,
+	maxInlineChars: number = MAX_STREAMING_JSON_PARSE_CHARS,
+): T {
+	if (!partialJson || partialJson.trim() === "") {
+		return {} as T;
+	}
+	if (partialJson.length > maxInlineChars) {
+		return previous ?? ({} as T);
+	}
+	return parseStreamingJson<T>(partialJson);
 }

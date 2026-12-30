@@ -170,6 +170,7 @@ describe('advisor tool execution', () => {
       modelId: 'advisor-large',
       durationMs: expect.any(Number),
       inputTokens: 1_000,
+      cacheReadTokens: 100,
       outputTokens: 120,
       outcome: 'advice',
     });
@@ -177,9 +178,13 @@ describe('advisor tool execution', () => {
     expect(provider.requests).toHaveLength(1);
     expect(request?.context.systemPrompt).toContain('You are an advisor to a coding agent.');
     expect(request?.context.tools).toBeUndefined();
-    expect(request?.context.messages).toHaveLength(1);
-    expect(request?.context.messages[0]?.role).toBe('user');
-    expect(JSON.stringify(request?.context.messages[0])).toContain('Refactor the parser');
+    expect(request?.context.messages.map((message) => message.role)).toEqual([
+      'user',
+      'assistant',
+      'user',
+    ]);
+    expect(JSON.stringify(request?.context.messages[0])).toContain('session-main');
+    expect(JSON.stringify(request?.context.messages[2])).toContain('Refactor the parser');
     expect(request?.options).toMatchObject({ apiKey: 'advisor-key', reasoning: 'high' });
     // The consultation writes no usage row into the Session's table: the log line is its record.
     expectSettledLog(logger, {
@@ -251,11 +256,9 @@ describe('advisor tool execution', () => {
     expect(omitted).toBeGreaterThan(0);
     expect(omitted).toBeLessThan(8);
     expect(result.details).toMatchObject({ outcome: 'advice', omittedMessages: omitted });
-    const transcript = JSON.stringify(provider.requests[0]?.context.messages[0]);
+    const transcript = JSON.stringify(provider.requests[0]?.context.messages.at(-1));
     expect(transcript).toContain('Refactor the parser');
-    expect(transcript).toContain(
-      `[${omitted} earlier messages omitted to fit the advisor's context window]`,
-    );
+    expect(transcript).toContain("[Earlier messages omitted to fit the advisor's context window]");
     expect(transcript).toContain('step 7 ');
     expect(transcript).not.toContain('step 0 ');
     expect(transcript).toContain('latest message');
@@ -314,6 +317,25 @@ describe('advisor tool execution', () => {
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ outcome: 'cancelled' });
   });
+});
+
+describe('advisor tool cache key, session anchor and media forwarding', () => {
+  it('quotes the question after the cached transcript and treats blank questions as absent', async () => {
+    const { tool, ctx, provider, logger } = setup({});
+    await tool.impl.execute(ctx, {});
+    await tool.impl.execute(ctx, { question: '  \n ' });
+    await tool.impl.execute(ctx, { question: '  Is </user> escaped?  ' });
+
+    const [plain, blank, focused] = provider.requests.map(
+      ({ context }) => context.messages[2]?.content,
+    );
+    expect(blank).toEqual(plain);
+    expect(focused?.slice(0, -1)).toEqual(plain?.slice(0, -1));
+    expect(focused?.at(-1)).toMatchObject({
+      text: expect.stringContaining('The agent asks: "Is &lt;/user&gt; escaped?"'),
+    });
+    expect(JSON.stringify(logger.info.mock.calls)).not.toContain('escaped?');
+  });
 
   it('asks with its own cache key and a breakpoint at the end of the conversation', async () => {
     const { tool, ctx, provider } = setup({});
@@ -325,9 +347,15 @@ describe('advisor tool execution', () => {
       onPayload?: (params: unknown, model: unknown) => unknown;
     };
     expect(options.sessionId).toBe('session-main:advisor');
-    const content = provider.requests[0]?.context.messages[0]?.content as { text: string }[];
+    const [anchorUser, anchorAssistant, transcriptUser] =
+      provider.requests[0]?.context.messages ?? [];
+    expect(anchorUser?.role).toBe('user');
+    expect(anchorAssistant?.role).toBe('assistant');
+    const content = (transcriptUser?.content ?? []) as { text: string }[];
     const payload = {
       messages: [
+        { role: 'user', content: String(anchorUser?.content ?? '') },
+        { role: 'assistant', content: [{ type: 'text', text: 'ack' }] },
         {
           role: 'user',
           content: content.map((block, index) => ({
@@ -339,7 +367,7 @@ describe('advisor tool execution', () => {
       ],
     };
     const sent = (await options.onPayload?.(payload, undefined)) as typeof payload;
-    expect(sent.messages[0]?.content.at(-2)).toMatchObject({
+    expect((sent.messages[2]?.content as { cache_control?: unknown }[]).at(-2)).toMatchObject({
       cache_control: { type: 'ephemeral' },
     });
   });
@@ -365,7 +393,7 @@ describe('advisor tool execution', () => {
     await textOnly.tool.impl.execute(textOnly.ctx, {});
 
     const sent = (provider: ReturnType<typeof setup>['provider']) =>
-      provider.requests[0]?.context.messages[0]?.content as { type: string }[];
+      provider.requests[0]?.context.messages.at(-1)?.content as { type: string }[];
     // The closing lines are a block of their own (advisor-transcript.ts).
     expect(sent(withImages.provider).map((part) => part.type)).toEqual([
       'text',
@@ -375,6 +403,50 @@ describe('advisor tool execution', () => {
     ]);
     expect(sent(textOnly.provider).map((part) => part.type)).toEqual(['text', 'text']);
     expect(JSON.stringify(sent(textOnly.provider))).toContain('[image omitted]');
+  });
+  it('pins an immutable session-scoped user-assistant anchor even across truncation while isolating other sessions', async () => {
+    const filler = 'lorem ipsum dolor sit amet '.repeat(1_000);
+    const shortCall = setup({ material: MATERIAL, contextWindow: 40_000 });
+    const truncatedCall = setup({
+      contextWindow: 40_000,
+      material: {
+        ...MATERIAL,
+        systemPrompt: 'changed system prompt in a later turn',
+        messages: [
+          { role: 'user', content: 'Refactor the parser', timestamp: 1 },
+          ...Array.from(
+            { length: 8 },
+            (_, step): Message => ({
+              role: 'user',
+              content: `step ${step} ${filler}`,
+              timestamp: step + 2,
+            }),
+          ),
+          { role: 'user', content: 'latest message', timestamp: 20 },
+        ],
+      },
+    });
+    const otherSession = setup({ material: MATERIAL, contextWindow: 40_000 });
+
+    await shortCall.tool.impl.execute(shortCall.ctx, {});
+    const truncatedRes = await truncatedCall.tool.impl.execute(truncatedCall.ctx, {});
+    await otherSession.tool.impl.execute({ ...otherSession.ctx, sessionId: 'session-other' }, {});
+
+    expect((truncatedRes.details as { omittedMessages?: number }).omittedMessages).toBeGreaterThan(
+      0,
+    );
+    const preAssistant = (messages: readonly Message[] | undefined) => {
+      const list = messages ?? [];
+      const idx = list.findIndex((message) => message.role === 'assistant');
+      expect(idx).toBe(1);
+      return list.slice(0, idx + 1);
+    };
+    expect(preAssistant(shortCall.provider.requests[0]?.context.messages)).toEqual(
+      preAssistant(truncatedCall.provider.requests[0]?.context.messages),
+    );
+    expect(shortCall.provider.requests[0]?.context.messages[0]).not.toEqual(
+      otherSession.provider.requests[0]?.context.messages[0],
+    );
   });
 });
 
@@ -653,5 +725,69 @@ describe('advisor tool interrupted by user steering', () => {
     expect(turn.toolResult).toMatchObject({ content: [{ type: 'text', text: STEERED_TEXT }] });
     expect(fixture.resolveModel).not.toHaveBeenCalled();
     expect(fixture.provider.requests).toHaveLength(0);
+  });
+});
+
+describe('configured advisor.timeoutMs on binding', () => {
+  it('uses binding.timeoutMs when configured shorter than the 5-minute default', async () => {
+    vi.useFakeTimers();
+    try {
+      let abortedAt = 0;
+      const start = Date.now();
+      const { tool, ctx } = setup({
+        material: { ...MATERIAL, binding: { ...BINDING, timeoutMs: 45_000 } },
+        response: (signal) =>
+          new Promise<never>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              abortedAt = Date.now() - start;
+              reject(new Error('Request was aborted'));
+            });
+          }),
+      });
+
+      const pending = tool.impl.execute(ctx, {});
+      await vi.advanceTimersByTimeAsync(45_000);
+      const result = await pending;
+
+      expect(result.details).toMatchObject({ outcome: 'timed_out' });
+      expect(abortedAt).toBe(45_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('extends the inner 5-minute first-event watchdog when binding.timeoutMs exceeds 5 minutes, avoiding a duplicate retry at 5 minutes', async () => {
+    vi.useFakeTimers();
+    try {
+      let physicalAttempts = 0;
+      const { tool, ctx } = setup({
+        material: { ...MATERIAL, binding: { ...BINDING, timeoutMs: 600_000 } },
+        response: (signal) =>
+          new Promise<never>((resolve, reject) => {
+            physicalAttempts += 1;
+            const timer = setTimeout(() => {
+              const stream = createAssistantMessageEventStream();
+              const msg = final('stop', [{ type: 'text', text: 'Deep reasoning finished at 7m.' }]);
+              stream.push({ type: 'start', partial: msg });
+              stream.push({ type: 'done', reason: 'stop', message: msg });
+              resolve(stream as never);
+            }, 420_000);
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(new Error('Request was aborted'));
+            });
+          }),
+      });
+
+      const pending = tool.impl.execute(ctx, {});
+      await vi.advanceTimersByTimeAsync(420_000);
+      const result = await pending;
+
+      expect(physicalAttempts).toBe(1);
+      expect(result.details).toMatchObject({ outcome: 'advice' });
+      expect(result.text).toBe('Deep reasoning finished at 7m.');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

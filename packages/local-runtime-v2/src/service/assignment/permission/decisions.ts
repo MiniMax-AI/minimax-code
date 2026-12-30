@@ -9,17 +9,17 @@ import type {
 } from '../../session-system/index.js';
 import { isAssignedByBunny } from '../../session-system/index.js';
 import { createProtectedRootDecisions } from '../../permission/index.js';
-import { PERMISSION_UNKNOWN_OWNER } from '../../coordinator-text/index.js';
+import { findManagedAssignmentAncestor } from '../boundary/index.js';
+import { externalPermissionMode } from './remote-mode.js';
+import type { ExternalAssignmentTasksReader } from '../executor/contract.js';
+import { resolvePermissionUnknownOwner } from '../../coordinator-text/index.js';
 import type { ProductionAgentProductCapabilities } from '../../turn-system/index.js';
 import {
   assignmentProtectedRoots,
   isProtectedSpacePath,
   type AssignmentProtectedRoots,
 } from './protected-paths.js';
-import {
-  isDefaultWorkspaceAssignment,
-  isProjectApprovedAssignmentTool,
-} from './tool-input.js';
+import { isDefaultWorkspaceAssignment, isProjectApprovedAssignmentTool } from './tool-input.js';
 
 type Decisions = ProductionAgentProductCapabilities['permission']['decisions'];
 type PermissionRequest = Parameters<Decisions['check']>[0];
@@ -28,13 +28,7 @@ type PermissionRequest = Parameters<Decisions['check']>[0];
  * of these, and a request's own `permissionMode` is narrower again; the dispatch
  * reason names whichever one is in force.
  */
-type DispatchMode =
-  | 'default'
-  | 'acceptEdits'
-  | 'bypassPermissions'
-  | 'auto'
-  | 'dontAsk'
-  | 'off';
+type DispatchMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'auto' | 'dontAsk' | 'off';
 
 /** The coordinator's permission mode for the work it owns; `follow` keeps the global mode. */
 export type CoordinatorPermissionMode = 'follow' | NonNullable<PermissionRequest['permissionMode']>;
@@ -48,6 +42,8 @@ export interface AssignmentPermissionReaders {
     args: Readonly<Record<string, unknown>>,
   ) => Promise<string | undefined>;
   readonly tasks: Pick<AssignmentTaskRepository, 'get'>;
+  /** Executor-side external tasks table, consulted when an SSH host runs a remote Bunny task. */
+  readonly externalTasks?: Pick<ExternalAssignmentTasksReader, 'get'>;
   readonly ownership: Pick<CoordinatorOwnership, 'owner' | 'roster'>;
   /**
    * The live global permission mode, read per check. `owned.input.permissionMode`
@@ -93,6 +89,10 @@ function createOwnedAssignmentDecisions(
       const session = await readers.sessions.get(request.sessionId);
       const owner = session ? await readOwner(readers, session) : { owned: false };
       if (!owner.owned && !owner.unknown) return decisions.check(request);
+      // A remote worker inherits the mode only, never the local coordinator's dispatch exemptions.
+      if (owner.externalMode) {
+        return decisions.check({ ...request, permissionMode: owner.externalMode });
+      }
       const owned = await readOwnership(
         readers,
         owner.owned ? session : undefined,
@@ -184,7 +184,7 @@ function ownedDecision(
   if (owned.unknownOwner && decision.behavior === 'allow')
     return {
       behavior: 'ask',
-      reason: PERMISSION_UNKNOWN_OWNER,
+      reason: resolvePermissionUnknownOwner(),
       ...(decision.executionPlan ? { executionPlan: decision.executionPlan } : {}),
     };
   if (owned.defaultAssignment && decision.behavior !== 'deny')
@@ -199,12 +199,37 @@ function ownedDecision(
  * anything (its parent chain, in the shared database); a chain that cannot be
  * read leaves the owner unknown.
  */
+const MAX_EXTERNAL_ANCESTOR_DEPTH = 10;
+
+async function findExternalMode(readers: AssignmentPermissionReaders, session: SessionRecord) {
+  if (!readers.externalTasks) return undefined;
+  const match = await findManagedAssignmentAncestor(
+    {
+      sessions: readers.sessions,
+      tasks: { get: async () => undefined },
+      externalTasks: readers.externalTasks,
+    },
+    session,
+    MAX_EXTERNAL_ANCESTOR_DEPTH,
+  );
+  if (match?.kind === 'missing-external') return 'default';
+  return match?.kind === 'external'
+    ? externalPermissionMode(match.task, match.session.purpose)
+    : undefined;
+}
+
 async function readOwner(
-  { ownership }: AssignmentPermissionReaders,
+  readers: AssignmentPermissionReaders,
   session: SessionRecord,
-): Promise<{ readonly owned: boolean; readonly unknown?: boolean }> {
+): Promise<{
+  readonly owned: boolean;
+  readonly unknown?: boolean;
+  readonly externalMode?: NonNullable<PermissionRequest['permissionMode']>;
+}> {
   try {
-    return { owned: (await ownership.owner(session)) !== undefined };
+    const externalMode = await findExternalMode(readers, session);
+    if (externalMode) return { owned: true, externalMode };
+    return { owned: (await readers.ownership.owner(session)) !== undefined };
   } catch {
     return { owned: false, unknown: true };
   }
@@ -249,20 +274,25 @@ async function readOwnership(
     false,
   );
   const input = session
-    ? await unless(() => withBunnyMode(session, assignment, mapped, bunnyPermissionMode), mapped)
+    ? await unless(
+        () => withBunnyMode({ session, assignment }, mapped, bunnyPermissionMode),
+        mapped,
+      )
     : mapped;
   return { input, defaultAssignment, unknownOwner };
 }
 
 /** Coordinator-owned work: trust its own space write target and apply Bunny's permission mode. */
 async function withBunnyMode(
-  session: SessionRecord,
-  assignment: SessionAssignment | undefined,
+  subject: {
+    readonly session: SessionRecord;
+    readonly assignment: SessionAssignment | undefined;
+  },
   request: PermissionRequest,
   bunnyPermissionMode: () => Promise<CoordinatorPermissionMode>,
 ): Promise<PermissionRequest> {
   let input = request;
-  const target = spaceWriteTarget(session, assignment, input);
+  const target = spaceWriteTarget(subject.session, subject.assignment, input);
   if (target)
     input = {
       ...input,

@@ -4,6 +4,7 @@ import type { CompactionModelSource } from '@mavis/harness';
 import type {
   LocalConversationRuntimeConfig,
   LocalModelResolverLike,
+  LocalRuntimeAuthContext,
 } from '../../../../model-system/index.js';
 import { createCompactionModelSource } from './compaction-model-source.js';
 import type { CompactionMetricsClient } from './compaction-model-transport.js';
@@ -20,25 +21,24 @@ export interface HostCompactionModelWiring {
 export function createHostCompactionModelWiring(input: {
   readonly resolveModel: LocalModelResolverLike['resolveModel'];
   readonly readConfig: () => LocalConversationRuntimeConfig;
-  /** The remote Apollo kill switch, already guarded against a throwing getter. */
-  readonly readToolResultCompactionOverride: () => {
-    readonly checkpointSharedPrefix?: boolean;
-  } | undefined;
+  readonly authContextGetter?: () => LocalRuntimeAuthContext | undefined;
+  /** The model Apollo's one-shot first write put in `config.yaml`; absent for a user's own. */
+  readonly readApolloWrittenModel?: () => string | undefined;
   readonly metricsClient?: CompactionMetricsClient;
 }): HostCompactionModelWiring {
   return {
     compactionModel: createCompactionModelSource({
       resolveModel: input.resolveModel,
       readConfig: input.readConfig,
+      ...(input.authContextGetter ? { authContextGetter: input.authContextGetter } : {}),
+      ...(input.readApolloWrittenModel
+        ? { readApolloWrittenModel: input.readApolloWrittenModel }
+        : {}),
       ...(input.metricsClient ? { metricsClient: input.metricsClient } : {}),
     }),
-    // The local `compaction.requestShape` first, then the remote kill switch: `isolated` restores
-    // the standalone checkpoint request without touching Apollo, which is the per-user rollback
-    // for the shared-prefix default.
-    checkpointSharedPrefixEnabled: () => {
-      if (readCompactionConfig(input.readConfig)?.requestShape === 'isolated') return false;
-      return input.readToolResultCompactionOverride()?.checkpointSharedPrefix !== false;
-    },
+    // Local `compaction.requestShape: 'isolated'` restores the standalone checkpoint request.
+    checkpointSharedPrefixEnabled: () =>
+      readCompactionConfig(input.readConfig)?.requestShape !== 'isolated',
   };
 }
 

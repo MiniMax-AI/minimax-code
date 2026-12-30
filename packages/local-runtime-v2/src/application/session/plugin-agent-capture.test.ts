@@ -2,12 +2,21 @@ import { resolve } from 'node:path';
 
 import { defineRuntimeTool } from '@mavis/agent-core/tools';
 import type { McpToolEntry } from '@mavis/agent-tools';
-import type { ConversationPluginAgentDefinition } from '@mavis/conversation-contract';
+import type {
+  ConversationPluginAgentDefinition,
+  ConversationTaskToolEntry,
+} from '@mavis/conversation-contract';
+import { logger } from '@mavis/shared/local-runtime-logging';
 import { Type } from '@sinclair/typebox';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AgentExecutionProfile, LocalAgentService } from '../../service/agent/index.js';
-import type { LocalConversationRuntimeConfig } from '../../service/model-system/index.js';
+import {
+  createSubagentModelRuleRuntime,
+  SUBAGENT_MODEL_RULES_CONFIG_KEY,
+  type LocalConversationRuntimeConfig,
+  type SubagentModelRuleRuntime,
+} from '../../service/model-system/index.js';
 import {
   decodeSessionAgentDefinition,
   serializeSessionAgentDefinition,
@@ -372,11 +381,103 @@ describe('Plugin Agent Task snapshot scope', () => {
   );
 });
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('Plugin Agent model tier under subagent model rules', () => {
+  const TASK_ENTRY: ConversationTaskToolEntry = {
+    toolCallId: 'tool-call-1',
+    parentTurnId: 'turn-1',
+    runInBackground: false,
+  };
+  const RULES_VALUE = {
+    version: 'plugin-tier',
+    rules: [
+      {
+        id: 'inherited-to-replacement',
+        parent_model: 'parent/inherited',
+        target: { model: 'target/replacement', effort: 'medium' },
+      },
+    ],
+  };
+
+  function tierFixture() {
+    return createFixture({
+      parent: session({
+        effectiveModel: 'parent/inherited',
+        effectiveModelThinking: { effort: 'high' },
+      }),
+      rules: createSubagentModelRuleRuntime({
+        store: {
+          start: vi.fn(),
+          get: (key) =>
+            key === SUBAGENT_MODEL_RULES_CONFIG_KEY
+              ? { state: 'present', value: RULES_VALUE }
+              : { state: 'absent' },
+          close: vi.fn(),
+        },
+        log: { info: vi.fn(), warn: vi.fn() },
+      }),
+      taskToolEntry: TASK_ENTRY,
+    });
+  }
+
+  function decisionLog(spy: ReturnType<typeof vi.spyOn>) {
+    return spy.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((fields) => fields.event === 'subagent_model_rule_decision');
+  }
+
+  it('keeps a Follow Plugin Agent on the parent model and logs target_agent_model=follow', async () => {
+    const info = vi.spyOn(logger, 'info');
+    const warn = vi.spyOn(logger, 'warn');
+
+    const captured = await tierFixture().capture(pluginAgent({ modelMode: 'follow' }));
+
+    expect(captured.effectiveModel).toBe('parent/inherited');
+    expect(decisionLog(info)[0]).toMatchObject({
+      target_agent: 'review:security',
+      target_agent_model: 'follow',
+      config_state: 'present',
+      decision: 'kept',
+      reason: 'target_agent_follows_parent',
+      matched_rule_id: '',
+      final_model: 'parent/inherited',
+    });
+    expect(warn).not.toHaveBeenCalled();
+    const definition = captured.agentDefinition.definition;
+    expect(definition.definitionVersion === 2 && definition.model).not.toHaveProperty(
+      'modelSource',
+    );
+    expect(definition.definitionVersion === 2 && definition.model).not.toHaveProperty(
+      'modelRuleId',
+    );
+  });
+
+  it('still substitutes an Auto Plugin Agent under the same rules', async () => {
+    const info = vi.spyOn(logger, 'info');
+
+    const captured = await tierFixture().capture(pluginAgent());
+
+    expect(captured.effectiveModel).toBe('target/replacement');
+    expect(decisionLog(info)[0]).toMatchObject({
+      target_agent_model: 'auto',
+      decision: 'substituted',
+      reason: 'substituted',
+      matched_rule_id: 'inherited-to-replacement',
+      final_model: 'target/replacement',
+    });
+  });
+});
+
 function createFixture(
   input: {
     readonly parent?: SessionRecord;
     readonly mcpEntries?: readonly McpToolEntry[];
     readonly desktopCapabilities?: AgentHostTurnCapabilityView;
+    readonly rules?: SubagentModelRuleRuntime;
+    readonly taskToolEntry?: ConversationTaskToolEntry;
   } = {},
 ) {
   const parent = input.parent ?? session();
@@ -393,6 +494,7 @@ function createFixture(
   const coordinator = createTaskAgentBindingCaptureCoordinator({
     agentService: agentService as unknown as LocalAgentService,
     config: () => CONFIG,
+    ...(input.rules ? { subagentModelRules: input.rules } : {}),
     inventory: {
       capture: async () => ({
         sources: {
@@ -415,6 +517,7 @@ function createFixture(
         session: taskSession(),
         parent,
         pluginAgent: agent,
+        ...(input.taskToolEntry ? { taskToolEntry: input.taskToolEntry } : {}),
       }),
   };
 }

@@ -185,6 +185,11 @@ export function decideAskUserReminders(input: {
   readonly managedProvider: boolean;
   /** Runtime-owned text of earlier user messages, oldest first. */
   readonly historyTexts: readonly string[];
+  /**
+   * When true, `<ask-user-guidance>` is already carried by the window's static
+   * first user message, so per-turn dynamic reminders only emit policy changes.
+   */
+  readonly guidanceInStaticPrefix?: boolean;
 }): AskUserReminderDecision {
   const effective = input.effectivePolicy;
   if (!input.hasAskUserTool) {
@@ -201,7 +206,7 @@ export function decideAskUserReminders(input: {
     policyReason === 'restore-auto';
   const guidanceReason: AskUserGuidanceReminderReason = !input.managedProvider
     ? 'unmanaged-provider'
-    : hasAskUserGuidance(input.historyTexts)
+    : input.guidanceInStaticPrefix || hasAskUserGuidance(input.historyTexts)
       ? 'already-in-history'
       : 'missing-from-history';
   const injectGuidance = guidanceReason === 'missing-from-history';

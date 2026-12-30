@@ -10,6 +10,7 @@ import { CoreGrepTool } from '../core-tools/grep-tool.js';
 import { LocalGrepToolDef } from './builtin-defs.js';
 import { localCoreToolHost } from './local-core-tool-host.js';
 import type { RunRgOptions } from './local-rg-runner.js';
+import { defaultPrivateRuntimeRoot } from './local-sensitive.js';
 import type { LocalRuntimeToolContext } from './types.js';
 
 export {
@@ -19,13 +20,33 @@ export {
   sortFilesByMtime,
 } from '../core-tools/grep-tool.js';
 
+/** Runner overrides plus the profile's private directory to prune from a search. */
+export type LocalSearchToolOptions = Pick<
+  RunRgOptions,
+  'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'
+> & {
+  /**
+   * The active profile's `dataDir`. `<home>/.minimax` is pruned either way;
+   * without this a search root containing a custom dataDir still reaches it.
+   */
+  privateRuntimeRoots?: readonly string[];
+};
+
+export function resolveDesktopPrivateRuntimeRoots(
+  configured: readonly string[] | undefined,
+): readonly string[] {
+  return [
+    ...new Set([...(configured ?? []), ...defaultPrivateRuntimeRoot(localCoreToolHost.homedir())]),
+  ];
+}
+
 @bindTool(LocalGrepToolDef)
 export class LocalGrepTool extends CoreGrepTool<LocalRuntimeToolContext> {
-  constructor(
-    workspaceRoot: string,
-    /** Runner overrides (byte cap / timeouts) — used by tests; production uses defaults. */
-    rgOptions: Pick<RunRgOptions, 'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'> = {},
-  ) {
-    super(workspaceRoot, localCoreToolHost, { rgOptions });
+  constructor(workspaceRoot: string, options: LocalSearchToolOptions = {}) {
+    const { privateRuntimeRoots, ...rgOptions } = options;
+    super(workspaceRoot, localCoreToolHost, {
+      rgOptions,
+      privateRuntimeRoots: resolveDesktopPrivateRuntimeRoots(privateRuntimeRoots),
+    });
   }
 }

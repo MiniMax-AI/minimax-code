@@ -47,6 +47,7 @@ export interface ProgramLocator {
 
 export type ProgramReadWhat =
   | 'text'
+  | 'textContent'
   | 'innerText'
   | 'value'
   | 'selectedText'
@@ -70,8 +71,10 @@ export interface ProgramElementRead {
 /** `html` is the element's innerHTML (readAll's `"@html"`). */
 export type ProgramFieldWhat =
   | 'text'
+  | 'textContent'
   | 'innerText'
   | 'value'
+  | 'checked'
   | 'html'
   | { readonly attr: string }
   | { readonly element: ProgramElementRead };
@@ -91,7 +94,7 @@ export type ProgramOp = ProgramOpBase &
     | { readonly op: 'goto'; readonly url: string; readonly wait?: ProgramLoadState }
     | { readonly op: 'back' | 'reload'; readonly wait?: ProgramLoadState }
     | {
-        readonly op: 'click' | 'dblclick' | 'hover' | 'check' | 'uncheck';
+        readonly op: 'click' | 'dblclick' | 'hover' | 'check' | 'uncheck' | 'scrollIntoView';
         readonly target: ProgramLocator;
       }
     | { readonly op: 'fill'; readonly target: ProgramLocator; readonly value: string }
@@ -131,6 +134,20 @@ export type ProgramOp = ProgramOpBase &
         readonly afterSequence?: number;
       }
     | { readonly op: 'networkCheckpoint' }
+    | {
+        readonly op: 'consoleMessages';
+        readonly levels?: readonly string[];
+        readonly filter?: string;
+        readonly limit?: number;
+      }
+    | {
+        readonly op: 'networkRequests';
+        readonly status?: readonly string[];
+        readonly resourceTypes?: readonly string[];
+        readonly filter?: string;
+        readonly afterSequence?: number;
+        readonly limit?: number;
+      }
     | { readonly op: 'observe'; readonly mode?: 'outline' | 'interactive' }
     | { readonly op: 'url' | 'title' }
     | { readonly op: 'screenshot'; readonly fullPage?: boolean }
@@ -149,6 +166,13 @@ export type ProgramOp = ProgramOpBase &
         readonly deltaX: number;
         readonly deltaY: number;
       }
+    | { readonly op: 'keyDown' | 'keyUp'; readonly key: string }
+    | {
+        readonly op: 'mouseDown' | 'mouseUp';
+        readonly button: ProgramMouseButton;
+        readonly clickCount: number;
+      }
+    | { readonly op: 'releaseInput' }
     | {
         readonly op: 'handleDialog';
         readonly dialogId: string;
@@ -265,6 +289,7 @@ const ELEMENT_STATES: Readonly<Record<string, true>> = {
 };
 const READ_KINDS: Readonly<Record<string, true>> = {
   text: true,
+  textContent: true,
   innerText: true,
   value: true,
   selectedText: true,
@@ -277,9 +302,42 @@ const READ_KINDS: Readonly<Record<string, true>> = {
 };
 const FIELD_KINDS: Readonly<Record<string, true>> = {
   text: true,
+  textContent: true,
   innerText: true,
   value: true,
+  checked: true,
   html: true,
+};
+const CONSOLE_LEVELS: Readonly<Record<string, true>> = {
+  debug: true,
+  info: true,
+  log: true,
+  warn: true,
+  warning: true,
+  error: true,
+};
+const NETWORK_STATUSES: Readonly<Record<string, true>> = {
+  pending: true,
+  success: true,
+  failed: true,
+  '2xx': true,
+  '3xx': true,
+  '4xx': true,
+  '5xx': true,
+};
+const NETWORK_RESOURCE_TYPES: Readonly<Record<string, true>> = {
+  document: true,
+  stylesheet: true,
+  image: true,
+  media: true,
+  font: true,
+  script: true,
+  xhr: true,
+  fetch: true,
+  eventsource: true,
+  manifest: true,
+  preflight: true,
+  other: true,
 };
 /** A page script's source, as page.evaluate in a run_script page script allows. */
 const MAX_EVALUATE_SOURCE_CHARS = 64 * 1024;
@@ -486,6 +544,7 @@ export function parseProgramOp(raw: unknown): ProgramOp {
     case 'hover':
     case 'check':
     case 'uncheck':
+    case 'scrollIntoView':
       return { ...base, op: raw.op, target: parseLocator(raw.target) };
     case 'fill':
       return {
@@ -576,7 +635,21 @@ export function parseProgramOp(raw: unknown): ProgramOp {
     case 'networkCheckpoint':
     case 'url':
     case 'title':
+    case 'releaseInput':
       return { ...base, op: raw.op };
+    case 'consoleMessages':
+      return parseConsoleMessagesOp(raw, base);
+    case 'networkRequests':
+      return parseNetworkRequestsOp(raw, base);
+    case 'keyDown':
+    case 'keyUp': {
+      const key = boundedString(raw.key, 'key', 128);
+      if (!key) throw invalid(`${raw.op} needs a key, for example "ArrowLeft" or "KeyW".`);
+      return { ...base, op: raw.op, key };
+    }
+    case 'mouseDown':
+    case 'mouseUp':
+      return { ...base, op: raw.op, ...parseButton(raw) };
     case 'observe':
       return {
         ...base,
@@ -636,19 +709,19 @@ function parseMouseOp(raw: Record<string, unknown>, base: ProgramOpBase): Progra
       deltaY: raw.deltaY === undefined ? 0 : viewportNumber(raw.deltaY, 'deltaY'),
     };
   }
+  return { ...base, op: 'mouseClick', x, y, ...parseButton(raw) };
+}
+
+function parseButton(raw: Record<string, unknown>): {
+  readonly button: ProgramMouseButton;
+  readonly clickCount: number;
+} {
   const button = raw.button === undefined ? 'left' : raw.button;
   if (typeof button !== 'string' || MOUSE_BUTTONS[button] !== true) {
     throw invalid('button must be "left", "right" or "middle".');
   }
   const clickCount = optionalNumber(raw.clickCount, 'clickCount', 1, 3) ?? 1;
-  return {
-    ...base,
-    op: 'mouseClick',
-    x,
-    y,
-    button: button as ProgramMouseButton,
-    clickCount,
-  };
+  return { button: button as ProgramMouseButton, clickCount };
 }
 
 function parseEvaluateOp(raw: Record<string, unknown>, base: ProgramOpBase): ProgramOp {
@@ -679,6 +752,70 @@ function parseEvaluateOp(raw: Record<string, unknown>, base: ProgramOpBase): Pro
     ...(target ? { target } : {}),
     ...(raw.all === true ? { all: true } : {}),
     ...(raw.poll === true ? { poll: true } : {}),
+  };
+}
+
+function parseEnumArray(
+  raw: unknown,
+  allowed: Readonly<Record<string, true>>,
+  label: string,
+  maxItems: number,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > maxItems) {
+    throw invalid(`${label} must be an array of 1-${maxItems} values.`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || allowed[item] !== true) {
+      throw invalid(`Unknown ${label} entry ${JSON.stringify(item)}.`);
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function parseConsoleMessagesOp(raw: Record<string, unknown>, base: ProgramOpBase): ProgramOp {
+  const levels = parseEnumArray(raw.levels, CONSOLE_LEVELS, 'levels', 6);
+  const filter = raw.filter === undefined ? undefined : boundedString(raw.filter, 'filter', 1_000);
+  const limit = optionalNumber(raw.limit, 'limit', 1, 200);
+  return {
+    ...base,
+    op: 'consoleMessages',
+    ...(levels ? { levels } : {}),
+    ...(filter === undefined ? {} : { filter }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
+
+function parseNetworkRequestsOp(raw: Record<string, unknown>, base: ProgramOpBase): ProgramOp {
+  const status = parseEnumArray(raw.status, NETWORK_STATUSES, 'status', 7);
+  const resourceTypes = parseEnumArray(
+    raw.resourceTypes,
+    NETWORK_RESOURCE_TYPES,
+    'resourceTypes',
+    12,
+  );
+  const filter = raw.filter === undefined ? undefined : boundedString(raw.filter, 'filter', 1_000);
+  const afterSequence = optionalNumber(
+    raw.afterSequence,
+    'afterSequence',
+    0,
+    Number.MAX_SAFE_INTEGER,
+  );
+  const limit = optionalNumber(raw.limit, 'limit', 1, 200);
+  return {
+    ...base,
+    op: 'networkRequests',
+    ...(status ? { status } : {}),
+    ...(resourceTypes ? { resourceTypes } : {}),
+    ...(filter === undefined ? {} : { filter }),
+    ...(afterSequence === undefined ? {} : { afterSequence }),
+    ...(limit === undefined ? {} : { limit }),
   };
 }
 
@@ -738,27 +875,142 @@ export function describeProgramLocator(locator: ProgramLocator): string {
   return describeChain(locator.chain).slice(0, 200);
 }
 
+/**
+ * Executable guest-library expression (`page.<steps>`) for `locator`, or
+ * `undefined` when any literal would have to be truncated or the expression is
+ * too long to suggest reliably in an error hint.
+ */
+export function formatProgramLocatorExpression(locator: ProgramLocator): string | undefined {
+  const formatted = formatExecutableChain(locator.chain, 'page');
+  return formatted && formatted.length < 200 ? formatted : undefined;
+}
+
+function quoteExactMatch(value: ProgramTextMatch): string | undefined {
+  if (typeof value === 'string') {
+    return value.length <= 120 ? JSON.stringify(value) : undefined;
+  }
+  if (value.regex.length > 120) return undefined;
+  try {
+    return new RegExp(value.regex, value.flags ?? '').toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function formatExecutableChain(
+  chain: readonly ProgramLocatorStep[],
+  root: string,
+): string | undefined {
+  let expr = root;
+  for (const step of chain) {
+    const next = formatExecutableStep(step, expr);
+    if (!next) return undefined;
+    expr = step.by === 'or' ? next : `${expr}.${next}`;
+  }
+  return expr === root ? undefined : expr;
+}
+
+function formatExecutableStep(step: ProgramLocatorStep, prefix: string): string | undefined {
+  const exactOpt = 'exact' in step && step.exact === true ? ', { exact: true }' : '';
+  switch (step.by) {
+    case 'role': {
+      const opts: string[] = [];
+      if (step.name !== undefined) {
+        const quoted = quoteExactMatch(step.name);
+        if (!quoted) return undefined;
+        opts.push(`name: ${quoted}`);
+      }
+      if (step.exact === true) opts.push('exact: true');
+      return `getByRole(${JSON.stringify(step.role)}${opts.length > 0 ? `, { ${opts.join(', ')} }` : ''})`;
+    }
+    case 'text':
+    case 'label':
+    case 'placeholder': {
+      const quoted = quoteExactMatch(step.value);
+      if (!quoted) return undefined;
+      const method =
+        step.by === 'text' ? 'getByText' : step.by === 'label' ? 'getByLabel' : 'getByPlaceholder';
+      return `${method}(${quoted}${exactOpt})`;
+    }
+    case 'css':
+      return step.selector.length <= 120 ? `locator(${JSON.stringify(step.selector)})` : undefined;
+    case 'ref':
+      return `ref(${JSON.stringify(step.ref)})`;
+    case 'nth':
+      return step.index === 0 ? 'first()' : step.index === -1 ? 'last()' : `nth(${step.index})`;
+    case 'filter': {
+      const opts: string[] = [];
+      if (step.hasText !== undefined) {
+        const quoted = quoteExactMatch(step.hasText);
+        if (!quoted) return undefined;
+        opts.push(`hasText: ${quoted}`);
+      }
+      if (step.hasNotText !== undefined) {
+        const quoted = quoteExactMatch(step.hasNotText);
+        if (!quoted) return undefined;
+        opts.push(`hasNotText: ${quoted}`);
+      }
+      if (step.visible !== undefined) opts.push(`visible: ${String(step.visible)}`);
+      return opts.length > 0 ? `filter({ ${opts.join(', ')} })` : undefined;
+    }
+    case 'or': {
+      const branches: string[] = [];
+      for (const branch of step.chains) {
+        const formatted = formatExecutableChain(branch, prefix);
+        if (!formatted) return undefined;
+        branches.push(formatted);
+      }
+      const [first, ...rest] = branches;
+      return first && rest.length > 0
+        ? rest.reduce((acc, item) => `${acc}.or(${item})`, first)
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
 function describeChain(chain: readonly ProgramLocatorStep[]): string {
   return chain
     .map((step, index) => {
       const dot = index === 0 ? '' : '.';
+      // exact is shown: it is often why nothing matched ("Create blank project"
+      // against the link's whole name "Create blank project Create a blank…").
+      const exact = 'exact' in step && step.exact === true ? ', { exact: true }' : '';
       switch (step.by) {
         case 'role':
-          return `${dot}getByRole(${JSON.stringify(step.role)}${step.name === undefined ? '' : `, ${quoteMatch(step.name)}`})`;
+          return `${dot}getByRole(${JSON.stringify(step.role)}${
+            step.name === undefined
+              ? ''
+              : exact
+                ? `, { name: ${quoteMatch(step.name)}, exact: true }`
+                : `, ${quoteMatch(step.name)}`
+          })`;
         case 'text':
-          return `${dot}getByText(${quoteMatch(step.value)})`;
+          return `${dot}getByText(${quoteMatch(step.value)}${exact})`;
         case 'label':
-          return `${dot}getByLabel(${quoteMatch(step.value)})`;
+          return `${dot}getByLabel(${quoteMatch(step.value)}${exact})`;
         case 'placeholder':
-          return `${dot}getByPlaceholder(${quoteMatch(step.value)})`;
+          return `${dot}getByPlaceholder(${quoteMatch(step.value)}${exact})`;
         case 'css':
           return `${dot}locator(${JSON.stringify(step.selector.slice(0, 120))})`;
         case 'ref':
           return `${dot}ref(${JSON.stringify(step.ref)})`;
         case 'nth':
           return `${dot}nth(${step.index})`;
-        case 'filter':
-          return `${dot}filter(${step.hasText === undefined ? '' : quoteMatch(step.hasText)})`;
+        case 'filter': {
+          if (step.hasNotText === undefined && step.visible === undefined) {
+            return `${dot}filter(${step.hasText === undefined ? '' : quoteMatch(step.hasText)})`;
+          }
+          const options = [
+            ...(step.hasText === undefined ? [] : [`hasText: ${quoteMatch(step.hasText)}`]),
+            ...(step.hasNotText === undefined
+              ? []
+              : [`hasNotText: ${quoteMatch(step.hasNotText)}`]),
+            ...(step.visible === undefined ? [] : [`visible: ${String(step.visible)}`]),
+          ];
+          return `${dot}filter({ ${options.join(', ')} })`;
+        }
         case 'or':
           return `${dot}or(${step.chains.map(describeChain).join(', ')})`;
         default:

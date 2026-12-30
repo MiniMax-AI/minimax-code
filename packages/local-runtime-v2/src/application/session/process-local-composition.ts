@@ -14,6 +14,8 @@ export function composeProcessLocalApplication(input: {
   readonly usageCommits: ProcessLocalApplicationOptions['usageCommits'];
   readonly compatibility: Pick<V1ServiceCompatibility, 'skills' | 'peripherals'>;
   readonly listRuntimeSkills: ProcessLocalApplicationOptions['skills']['listRuntimeSkills'];
+  readonly getSkill: ProcessLocalApplicationOptions['skills']['getSkill'];
+  readonly setSkillEnabled: ProcessLocalApplicationOptions['skills']['setSkillEnabled'];
   readonly plugins: ProcessLocalApplicationOptions['plugins'];
   readonly pluginControl: ProcessLocalMiniAppArgs[0];
   readonly miniApp: ProcessLocalMiniAppArgs[1];
@@ -33,6 +35,8 @@ export function composeProcessLocalApplication(input: {
     skills: {
       listSkills: (request) => input.compatibility.skills.listSkills(request),
       listRuntimeSkills: (request) => input.listRuntimeSkills(request),
+      getSkill: (request, options) => input.getSkill(request, options),
+      setSkillEnabled: (request, enabled) => input.setSkillEnabled(request, enabled),
     },
     plugins: input.plugins,
     miniApps: createProcessLocalMiniAppApplication(input.pluginControl, input.miniApp),

@@ -520,7 +520,6 @@ export class TuiModelPicker implements Component, Focusable {
       : `↑↓ select · type to search · enter apply${contextHint}${favoriteHint} · esc cancel`;
   }
 
-
   private renderEffortControl(): string[] {
     const model = this.focusedModel();
     if (!model) return [];

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 
 import { isPidAlive } from '@mavis/shared';
+import { unlinkMigrationFileIfPresent } from '@mavis/shared/local-runtime-migration-lock';
 
 import { PRIVATE_CONFIG_FILE_MODE } from './private-config-file.js';
 
@@ -91,7 +92,7 @@ function acquireGuard(guardPath: string, deadline: number): number | undefined {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') return undefined;
       const guard = inspectLock(guardPath);
       if (guard.kind === 'held' && Date.now() - guard.mtimeMs > GUARD_STALE_MS) {
-        fs.rmSync(guardPath, { force: true });
+        unlinkMigrationFileIfPresent(guardPath, (p) => fs.unlinkSync(p));
       }
       if (Date.now() >= deadline) return undefined;
       sleep(POLL_MS);
@@ -110,7 +111,8 @@ function underGuard(guardPath: string, deadline: number, action: () => void): bo
     fs.closeSync(guard);
     // A guard reclaimed as stale (this holder was suspended) now belongs to
     // its reclaimer; leave it to them.
-    if (holderOf(guardPath) === token) fs.rmSync(guardPath, { force: true });
+    if (holderOf(guardPath) === token)
+      unlinkMigrationFileIfPresent(guardPath, (p) => fs.unlinkSync(p));
   }
   return true;
 }
@@ -129,8 +131,7 @@ function reclaimIfAbandoned(
   underGuard(paths.guardPath, deadline, () => {
     const now = inspectLock(paths.lockPath);
     if (now.kind === 'held' && now.holder === seen.holder && now.mtimeMs === seen.mtimeMs) {
-      fs.rmSync(paths.lockPath, { force: true });
-      removed = true;
+      removed = unlinkMigrationFileIfPresent(paths.lockPath, (p) => fs.unlinkSync(p));
     }
   });
   return removed;
@@ -148,12 +149,13 @@ function markAbandoned(fd: number): void {
 /** Shares the call's deadline; a release that cannot get the guard in time backdates its lock. */
 function release(paths: StateLockPaths, fd: number, token: string, deadline: number): void {
   try {
+    let unlinked = true;
     const released = underGuard(paths.guardPath, deadline, () => {
       if (holderOf(paths.lockPath) === token) {
-        fs.rmSync(paths.lockPath, { force: true });
+        unlinked = unlinkMigrationFileIfPresent(paths.lockPath, (p) => fs.unlinkSync(p));
       }
     });
-    if (!released) markAbandoned(fd);
+    if (!released || !unlinked) markAbandoned(fd);
   } finally {
     fs.closeSync(fd);
   }

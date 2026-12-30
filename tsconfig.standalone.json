@@ -82,9 +82,6 @@
       "@mavis/agent-core/pi-turn-runner": [
         "./packages/agent-core/src/pi-turn-runner/index.ts"
       ],
-      "@mavis/agent-core/prompt-read": [
-        "./packages/agent-core/src/prompt-read.ts"
-      ],
       "@mavis/agent-core/protocol": [
         "./packages/agent-core/src/protocol/index.ts"
       ],
@@ -322,6 +319,12 @@
       "@mavis/shared": [
         "./packages/shared/src/index.ts"
       ],
+      "@mavis/shared/account-hold-error": [
+        "./packages/shared/src/account-hold-error.ts"
+      ],
+      "@mavis/shared/account-hold-status": [
+        "./packages/shared/src/account-hold-status.ts"
+      ],
       "@mavis/shared/advisor-call": [
         "./packages/shared/src/advisor-call.ts"
       ],
@@ -346,6 +349,12 @@
       "@mavis/shared/bunny-assignment-purpose": [
         "./packages/shared/src/bunny-assignment-purpose.ts"
       ],
+      "@mavis/shared/bunny-assistant-targets": [
+        "./packages/shared/src/bunny-assistant-targets.ts"
+      ],
+      "@mavis/shared/bunny-item-brief": [
+        "./packages/shared/src/bunny-item-brief.ts"
+      ],
       "@mavis/shared/bunny-links": [
         "./packages/shared/src/bunny-links.ts"
       ],
@@ -355,6 +364,15 @@
       "@mavis/shared/byok-error-attribution": [
         "./packages/shared/src/byok-error-attribution.ts"
       ],
+      "@mavis/shared/byok-model-policy": [
+        "./packages/shared/src/byok-model-policy.ts"
+      ],
+      "@mavis/shared/canvas-agent": [
+        "./packages/shared/src/canvas-agent.ts"
+      ],
+      "@mavis/shared/collection-policy": [
+        "./packages/shared/src/collection-policy/index.ts"
+      ],
       "@mavis/shared/cron-model": [
         "./packages/shared/src/cron-model.ts"
       ],
@@ -363,6 +381,18 @@
       ],
       "@mavis/shared/daily-signin": [
         "./packages/shared/src/daily-signin.ts"
+      ],
+      "@mavis/shared/data-dir-variables": [
+        "./packages/shared/src/data-dir-variables.ts"
+      ],
+      "@mavis/shared/desktop-project-workspace-key": [
+        "./packages/shared/src/desktop-project-workspace-key.ts"
+      ],
+      "@mavis/shared/desktop-runtime": [
+        "./packages/shared/src/desktop-runtime.ts"
+      ],
+      "@mavis/shared/document-preview": [
+        "./packages/shared/src/document-preview.ts"
       ],
       "@mavis/shared/drive-assets": [
         "./packages/shared/src/drive-assets.ts"
@@ -385,6 +415,12 @@
       "@mavis/shared/hard-link-support": [
         "./packages/shared/src/hard-link-support.ts"
       ],
+      "@mavis/shared/html-preview": [
+        "./packages/shared/src/html-preview.ts"
+      ],
+      "@mavis/shared/image-aigc-metadata": [
+        "./packages/shared/src/image-aigc-metadata.ts"
+      ],
       "@mavis/shared/image-dimensions": [
         "./packages/shared/src/image-dimensions.ts"
       ],
@@ -399,6 +435,9 @@
       ],
       "@mavis/shared/local-resource-errors": [
         "./packages/shared/src/local-resource-errors.ts"
+      ],
+      "@mavis/shared/local-runtime-agent-resource-instance": [
+        "./packages/shared/src/local-runtime-agent-resource-instance.ts"
       ],
       "@mavis/shared/local-runtime-diagnostics": [
         "./packages/shared/src/local-runtime-diagnostics/index.ts"
@@ -433,14 +472,23 @@
       "@mavis/shared/local-runtime-managed-skills": [
         "./packages/shared/src/local-runtime-managed-skills.ts"
       ],
+      "@mavis/shared/local-runtime-migration-lock": [
+        "./packages/shared/src/local-runtime-migration-lock.ts"
+      ],
       "@mavis/shared/local-runtime-paths": [
         "./packages/shared/src/local-runtime-paths.ts"
       ],
       "@mavis/shared/local-runtime-safety": [
         "./packages/shared/src/local-runtime-safety.ts"
       ],
+      "@mavis/shared/local-runtime-skills": [
+        "./packages/shared/src/local-runtime-skills.ts"
+      ],
       "@mavis/shared/local-user-input": [
         "./packages/shared/src/local-user-input.ts"
+      ],
+      "@mavis/shared/locale": [
+        "./packages/shared/src/locale.ts"
       ],
       "@mavis/shared/logging": [
         "./packages/shared/src/logging/index.ts"
@@ -478,6 +526,12 @@
       "@mavis/shared/metrics-proxy": [
         "./packages/shared/src/metrics-proxy.ts"
       ],
+      "@mavis/shared/miniapp-desktop": [
+        "./packages/shared/src/miniapp-desktop.ts"
+      ],
+      "@mavis/shared/miniapp-send-origin": [
+        "./packages/shared/src/miniapp-send-origin.ts"
+      ],
       "@mavis/shared/miniapp-suggestion": [
         "./packages/shared/src/miniapp-suggestion.ts"
       ],
@@ -496,14 +550,35 @@
       "@mavis/shared/next-step": [
         "./packages/shared/src/next-step.ts"
       ],
+      "@mavis/shared/office-preview-limits": [
+        "./packages/shared/src/office-preview-limits.ts"
+      ],
       "@mavis/shared/platform-error-codes": [
         "./packages/shared/src/platform-error-codes.ts"
+      ],
+      "@mavis/shared/plugin-appearance": [
+        "./packages/shared/src/plugin-appearance.ts"
+      ],
+      "@mavis/shared/plugin-appearance-validation": [
+        "./packages/shared/src/plugin-appearance-validation.ts"
+      ],
+      "@mavis/shared/plugin-extension": [
+        "./packages/shared/src/plugin-extension/index.ts"
       ],
       "@mavis/shared/plugin-id": [
         "./packages/shared/src/plugin-id.ts"
       ],
+      "@mavis/shared/plugin-keyword-match": [
+        "./packages/shared/src/plugin-keyword-match.ts"
+      ],
       "@mavis/shared/plugin-mention": [
         "./packages/shared/src/plugin-mention.ts"
+      ],
+      "@mavis/shared/ppt-preview": [
+        "./packages/shared/src/ppt-preview.ts"
+      ],
+      "@mavis/shared/pptx-editing": [
+        "./packages/shared/src/pptx-editing.ts"
       ],
       "@mavis/shared/pptx-rendering": [
         "./packages/shared/src/pptx-rendering.ts"
@@ -522,6 +597,9 @@
       ],
       "@mavis/shared/questionnaire": [
         "./packages/shared/src/questionnaire.ts"
+      ],
+      "@mavis/shared/questionnaire-response": [
+        "./packages/shared/src/questionnaire-response.ts"
       ],
       "@mavis/shared/rollout-bucket": [
         "./packages/shared/src/rollout-bucket.ts"
@@ -547,6 +625,9 @@
       "@mavis/shared/shell-source-stages": [
         "./packages/shared/src/shell-source-stages.ts"
       ],
+      "@mavis/shared/sidechat-send-origin": [
+        "./packages/shared/src/sidechat-send-origin.ts"
+      ],
       "@mavis/shared/source-citation-id": [
         "./packages/shared/src/source-citation-id.ts"
       ],
@@ -561,6 +642,9 @@
       ],
       "@mavis/shared/subagent-roles": [
         "./packages/shared/src/subagent-roles.ts"
+      ],
+      "@mavis/shared/text-preview-limits": [
+        "./packages/shared/src/text-preview-limits.ts"
       ],
       "@mavis/shared/thinking-effort": [
         "./packages/shared/src/thinking-effort.ts"

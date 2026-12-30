@@ -1,3 +1,5 @@
+import { isModelAccountOnHoldError } from '@mavis/shared/account-hold-error';
+
 import { usesSegmentContextProfile } from '@mavis/shared/agent-coordination';
 
 import type { SessionSystemOwner } from '../../../session-system/index.js';
@@ -51,13 +53,20 @@ export function productionEmergencyPorts(input: {
   readonly metrics: SegmentMetricsSink | undefined;
 }): Pick<
   SegmentCompactionPorts,
-  'emergency' | 'emergencyFiles' | 'classifyFailure' | 'historyRepair' | 'configRepair' | 'metrics'
+  | 'emergency'
+  | 'emergencyFiles'
+  | 'classifyFailure'
+  | 'isUnrepairablePreparationFailure'
+  | 'historyRepair'
+  | 'configRepair'
+  | 'metrics'
 > {
   const artifacts = createEmergencyArtifacts(input.sessions.artifacts);
   return {
     emergency: artifacts.store,
     emergencyFiles: artifacts.files,
     classifyFailure: classifyTurnFailure,
+    isUnrepairablePreparationFailure: isModelAccountOnHoldError,
     historyRepair: createHistoryRepair(input.sessions, input.getImageEncoding),
     ...(input.configRepair ? { configRepair: input.configRepair } : {}),
     ...(input.metrics ? { metrics: input.metrics } : {}),

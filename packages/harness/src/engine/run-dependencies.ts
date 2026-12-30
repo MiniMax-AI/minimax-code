@@ -108,15 +108,14 @@ function agentHostScopedDependencies<TAgent extends AgentExecutionSnapshot>(
       skillReceipts.settlePreloadReceipts(sessionId, turnId, false);
     },
     isRuntimeErrorRetryable: dependencies.isRuntimeErrorRetryable,
+    terminalProtocolError: dependencies.terminalProtocolError,
     ...(dependencies.policy.alignAssistantMessageIds === true
       ? { alignAssistantMessageIds: true }
       : {}),
     buildRequestPayloadTransform: (input) => buildLocalRequestPayloadTransform(input, payload),
     promptSuggestion: dependencies.promptSuggestion,
     agents: agent.source,
-    preparation: withModelCredentials(agent.preparation, scope.model),
-    promptSnapshots: agent.promptSnapshots,
-    internalTurnPromptReads: agent.internalTurnPromptReads,
+    preparation: withModelCredentials(agent.preparation, scope.model, state),
     turnRuntimeFacts: agent.turnRuntimeFacts,
     pluginHooks: state.pluginHooks,
     ptcPrefixBaselines: state.ptcPrefixBaselines,

@@ -116,6 +116,7 @@ export function subscribeEvents(
   let queue: Promise<void> = Promise.resolve();
   let forcedTermination: TurnTerminationReason | undefined;
   let continuationsClosed = false;
+  let steeringModeBeforeResend: Agent['steeringMode'] | undefined;
   const existingShouldStopAfterTurn = agent.shouldStopAfterTurn;
   // A recovered response leaves the loop to the runner, which repeats the call:
   // no queued steering may reach the provider ahead of that repeat.
@@ -598,17 +599,27 @@ export function subscribeEvents(
             workClosed ? { boundary, workClosed } : { boundary, resendBatch: resending },
           )) ?? []),
         ];
+        const hasSteeredUserInput = steering.some(
+          (msg) => (msg as { role?: string }).role === 'user',
+        );
         if (
           resending &&
           boundary === 'mid-turn' &&
           (await turn.input.shouldStopAfterSteering?.()) !== true
         ) {
           try {
-            // One batch: Pi drains single steering messages one request at a time.
+            // An older batch can still be waiting in Pi after a tool. The very next
+            // request must include it and the trigger in FIFO order.
+            const hasBacklog = agent.hasQueuedMessages();
             agent.steerBatch([
               llmCallPreemptedNotice({ timestamp: nowMs(), ...discarded }),
               ...steering,
             ]);
+            if (hasBacklog) {
+              steeringModeBeforeResend = agent.steeringMode;
+              agent.steeringMode = 'all';
+            }
+            if (hasSteeredUserInput) delete turn.preemption.priorReplyDelivered;
             return;
           } catch (error) {
             // Without the notice the steering still joins the next call, as it always did.
@@ -626,6 +637,7 @@ export function subscribeEvents(
           }
         }
         enqueueSteering(agent, steering);
+        if (hasSteeredUserInput) delete turn.preemption.priorReplyDelivered;
         if (steering.length > 0 || hasToolCalls || agent.hasQueuedMessages()) return;
         if (!turn.input.tryBeginClose) return;
         if (
@@ -822,6 +834,11 @@ export function subscribeEvents(
   };
 
   const handleAgentEvent = async (event: AgentEvent, observedAtMs: number): Promise<void> => {
+    // Pi drains steering between turn_end and the next turn_start.
+    if (steeringModeBeforeResend && (event.type === 'turn_start' || event.type === 'agent_end')) {
+      agent.steeringMode = steeringModeBeforeResend;
+      steeringModeBeforeResend = undefined;
+    }
     // A yielded run writes nothing more: the resuming run re-emits what it
     // owns. History still flows so the host fence keeps settled tool results.
     if (turn.input.isYieldStopped?.() === true) {
@@ -837,6 +854,7 @@ export function subscribeEvents(
       turn.input.llmPreemption?.deliversOnToolStart?.(event.toolName, event.args) === true
     ) {
       turn.preemption.deliveredInCall = true;
+      turn.preemption.priorReplyDelivered = true;
     }
     try {
       const abandoned =
@@ -856,7 +874,20 @@ export function subscribeEvents(
           (await applyAfterLlmControl(event)) === 'discard';
         if (discardMessage) discardAssistantMessage(event);
       }
-      if (!discardMessage) await writeAgentEvent(event, observedAtMs);
+      if (!discardMessage) {
+        if (
+          event.type === 'message_end' &&
+          event.message.role === 'assistant' &&
+          event.message.stopReason !== 'aborted' &&
+          event.message.stopReason !== 'error' &&
+          event.message.content.some(
+            (block) => block.type === 'text' && block.text.trim().length > 0,
+          )
+        ) {
+          turn.preemption.priorReplyDelivered = true;
+        }
+        await writeAgentEvent(event, observedAtMs);
+      }
     } catch (err) {
       turn.logger.error(
         {

@@ -8,6 +8,8 @@ function initializeChannelSystem(
 ): ChannelSystemOwner {
   const turnLifecycle = new ChannelTurnLifecycle({ typing: options.product.typing });
   return {
+    finalReplies: { bindHandoff: () => {}, deliverHandedOff: async () => undefined } as any,
+    resolveTurnReplyChannel: async () => undefined,
     turnLifecycle,
     terminalReplies: new ChannelFinalReplyObserver({
       messages: options.messages,

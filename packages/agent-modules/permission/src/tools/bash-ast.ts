@@ -181,9 +181,10 @@ function containsForbiddenConstruct(script: string): boolean {
 
 /**
  * Split a script into top-level command segments on the allowed operators
- * `&&`, `||`, `;`, `|` (quote-aware). Returns undefined if it finds a doubled
- * or dangling operator (empty command position), matching Codex parse errors
- * like `ls ;;`, `ls &&`, `ls | | wc`, `&& ls`.
+ * `&&`, `||`, `;`, `|` and unquoted bare newlines (quote-aware). Returns
+ * undefined if it finds a doubled or dangling operator (empty command
+ * position), matching Codex parse errors like `ls ;;`, `ls &&`, `ls | | wc`,
+ * `&& ls`.
  */
 function splitTopLevelSegments(script: string): string[] | undefined {
   const segments: string[] = [];
@@ -191,6 +192,7 @@ function splitTopLevelSegments(script: string): string[] | undefined {
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
+  let awaitingOperandAfterOperator = false;
 
   const pushSegment = (): boolean => {
     // An empty segment between two operators is an empty command position.
@@ -207,6 +209,7 @@ function splitTopLevelSegments(script: string): string[] | undefined {
     if (escaped) {
       current += ch;
       escaped = false;
+      awaitingOperandAfterOperator = false;
       continue;
     }
     if (ch === '\\' && !inSingle) {
@@ -217,11 +220,13 @@ function splitTopLevelSegments(script: string): string[] | undefined {
     if (ch === "'" && !inDouble) {
       inSingle = !inSingle;
       current += ch;
+      awaitingOperandAfterOperator = false;
       continue;
     }
     if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
       current += ch;
+      awaitingOperandAfterOperator = false;
       continue;
     }
     if (inSingle || inDouble) {
@@ -232,23 +237,37 @@ function splitTopLevelSegments(script: string): string[] | undefined {
     // `&&` and `||`
     if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
       if (!pushSegment()) return undefined;
+      awaitingOperandAfterOperator = true;
       i += 1;
       continue;
     }
     // single `|` (pipe) and `;`
     if (ch === '|' || ch === ';') {
       if (!pushSegment()) return undefined;
+      awaitingOperandAfterOperator = ch === '|';
+      continue;
+    }
+    // Unquoted bare newline: separates commands unless continuing after `&&` / `||` / `|`
+    // or skipping blank lines.
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && next === '\n') i += 1;
+      if (current.trim().length > 0) {
+        pushSegment();
+        awaitingOperandAfterOperator = false;
+      }
       continue;
     }
 
+    if (!isWhitespace(ch)) {
+      awaitingOperandAfterOperator = false;
+    }
     current += ch;
   }
 
-  // Trailing operator leaves a dangling empty segment ⇒ reject.
+  // Trailing `&&` / `||` / `|` (or trailing `;` on a single line, matching Codex)
   if (current.trim().length === 0) {
-    // If we have already collected segments, a trailing-empty means a dangling
-    // operator (`ls &&`). An all-empty script also yields no commands.
-    return segments.length > 0 ? undefined : [];
+    if (awaitingOperandAfterOperator) return undefined;
+    return segments;
   }
   segments.push(current);
   return segments;

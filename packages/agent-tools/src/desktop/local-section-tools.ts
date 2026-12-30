@@ -164,14 +164,16 @@ export const SectionReorderToolDef = {
   namespace: 'sidebar.section' as const,
   loading: 'on_demand' as const,
   description:
-    'Set the top-to-bottom order of the sidebar blocks: the 置顶 area and every section. Pass the ' +
-    'whole order, using the literal "pinned" for 置顶 and a section id or exact name for each ' +
-    'section. Blocks you leave out keep their place relative to the ones you name.',
+    "Set the top-to-bottom order of this device's sidebar blocks: every section plus the 项目 " +
+    'list ("projects") and the 最近任务 block ("recent"). 置顶 is always first and cannot be ' +
+    'moved. Pass the whole order, using a section id or exact name for each section and those ' +
+    'two literals for the built-in blocks. Blocks you leave out keep their place relative to ' +
+    'the ones you name.',
   schema: Type.Object({
     order: Type.Array(Type.String({ minLength: 1 }), {
       minItems: 1,
       maxItems: MAX_BATCH,
-      description: 'Block order, top first. "pinned" is the 置顶 area.',
+      description: 'Block order, top first: section ids or names, "projects", "recent".',
     }),
   }),
 } as const;

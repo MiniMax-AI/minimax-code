@@ -1,5 +1,16 @@
-import type { McodePluginView } from '../../../plugin/contract.js';
-import { formatTuiActionFailure } from '../../../user-facing-failure.js';
+import {
+  isBuiltInPluginMarketplace,
+  LOCAL_PLUGIN_MARKETPLACE,
+  OFFICIAL_PLUGIN_MARKETPLACE,
+} from '@mavis/shared';
+
+import type {
+  McodePluginCatalog,
+  McodePluginCatalogFailure,
+  McodePluginMarketplaceView,
+  McodePluginView,
+} from '../../../plugin/contract.js';
+import { formatTuiActionFailure, tuiErrorDiagnostic } from '../../../user-facing-failure.js';
 import { Input, matchesKey, VStack } from '../../engine/public.js';
 import type { Component, Focusable } from '../../rendering/component.js';
 import { truncateToWidth, visibleWidth } from '../../rendering/text.js';
@@ -12,16 +23,45 @@ import {
 } from '../../theme/runtime.js';
 import { TuiSelectionScrollView } from '../../widgets/selection-scroll-view.js';
 
-type PluginTab = 'all' | 'installed' | 'official' | 'local';
-const TABS: readonly PluginTab[] = ['all', 'installed', 'official', 'local'];
+interface PluginTab {
+  /** `all`, `installed`, or `@<marketplace>`; marketplace names never start with `@`. */
+  readonly key: string;
+  readonly label: string;
+}
 
-export interface TuiPluginManagerOptions {
+const ALL_TAB_KEY = 'all';
+const INSTALLED_TAB_KEY = 'installed';
+const TAB_SEPARATOR = '  ';
+
+export interface TuiPluginManagerContent {
   readonly plugins: readonly McodePluginView[];
+  /** User-added marketplaces; each gets a tab after MiniMax Official and Local. */
+  readonly marketplaces?: readonly McodePluginMarketplaceView[];
+  /** User-added catalogs that couldn't be listed. */
+  readonly failures?: readonly McodePluginCatalogFailure[];
+  /** Installed Plugins upgraded during a marketplace refresh. */
+  readonly updatedPlugins?: readonly string[];
+  /** Installed Plugins whose upgrade failed during a marketplace refresh (distinct from catalog sync errors). */
+  readonly failedPluginUpgrades?: readonly {
+    readonly pluginId: string;
+    readonly errorCode: string;
+  }[];
+}
+
+export function toPluginManagerContent(catalog: McodePluginCatalog): TuiPluginManagerContent {
+  return {
+    plugins: [...catalog.installed, ...catalog.available],
+    marketplaces: catalog.marketplaces,
+    failures: catalog.failures,
+  };
+}
+
+export interface TuiPluginManagerOptions extends TuiPluginManagerContent {
   readonly initialQuery?: string;
   readonly onInstall: (plugin: McodePluginView) => Promise<McodePluginView>;
   readonly onRemove: (plugin: McodePluginView) => Promise<McodePluginView>;
   readonly onSetEnabled: (plugin: McodePluginView, enabled: boolean) => Promise<McodePluginView>;
-  readonly onRefresh: () => Promise<readonly McodePluginView[]>;
+  readonly onRefresh: () => Promise<TuiPluginManagerContent>;
   readonly onCancel: () => void;
   readonly requestRender: () => void;
 }
@@ -30,8 +70,11 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
   readonly id = 'plugins';
   readonly layoutRoot: Component;
   focused = false;
-  private plugins: McodePluginView[];
-  private tab: PluginTab = 'all';
+  private plugins: McodePluginView[] = [];
+  private marketplaces: McodePluginMarketplaceView[] = [];
+  /** Marketplace name → why its catalog couldn't be listed. */
+  private failures = new Map<string, string>();
+  private tabKey = ALL_TAB_KEY;
   private readonly searchInput = new Input({ prompt: '' });
   private readonly bodyViewport: TuiSelectionScrollView;
   private selectedIndex = 0;
@@ -40,7 +83,8 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
   private disposed = false;
 
   constructor(private readonly options: TuiPluginManagerOptions) {
-    this.plugins = [...options.plugins];
+    this.setContent(options);
+    this.status = this.failureSummary();
     this.searchInput.setValue(options.initialQuery?.trim() ?? '');
     this.searchInput.moveCursorToEnd();
     const header: Component = {
@@ -139,12 +183,15 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
     const searchPrompt = chalk.hex(colors.muted)('Search: ');
     const searchWidth = Math.max(0, safeWidth - visibleWidth(searchPrompt));
     const searchLine = `${searchPrompt}${this.searchInput.render(searchWidth)[0] ?? ''}`;
+    const sources = this.marketplaces.length
+      ? 'MiniMax Official, Local, and added marketplace'
+      : 'MiniMax Official and Local';
     return [
       chalk.bold.hex(colors.signal)('Plugins'),
       chalk.hex(colors.muted)(
-        `Browse MiniMax Official and Local plugins · Installed ${installedCount} of ${this.plugins.length}`,
+        `Browse ${sources} plugins · Installed ${installedCount} of ${this.plugins.length}`,
       ),
-      renderTabs(this.tab, installedCount),
+      renderTabs(this.tabs(), this.tabKey, safeWidth),
       searchLine,
       chalk.hex(colors.line)('─'.repeat(safeWidth)),
     ].map((line) => truncateToWidth(line, safeWidth, '…'));
@@ -156,7 +203,17 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
     const rows = this.visiblePlugins();
     this.selectedIndex = rows.length ? Math.min(this.selectedIndex, rows.length - 1) : 0;
     this.bodyViewport.setActiveRow(this.selectedIndex);
-    if (rows.length === 0) return [chalk.hex(colors.muted)('No matching plugins')];
+    if (rows.length === 0) {
+      const marketplace = this.activeMarketplace();
+      const failure = marketplace === undefined ? undefined : this.failures.get(marketplace);
+      return [
+        chalk.hex(colors.muted)(
+          failure
+            ? `Couldn't load this marketplace: ${failure}. Press Ctrl+R to retry.`
+            : 'No matching plugins',
+        ),
+      ];
+    }
     return rows.map((plugin, index) =>
       truncateToWidth(
         renderPluginRow(plugin, index === this.selectedIndex, safeWidth),
@@ -176,20 +233,38 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
             'Enter install · Space enable/disable · Delete remove · Ctrl+R refresh',
           ),
       renderTuiActionHint(
-        '↑↓ select · PgUp/PgDn scroll · Tab source · ←→ edit search · Esc clear/close',
+        '↑↓ select · PgUp/PgDn scroll · Tab marketplace · ←→ edit search · Esc clear/close',
       ),
     ].map((line) => truncateToWidth(line, safeWidth, '…'));
+  }
+
+  private tabs(): PluginTab[] {
+    const installedCount = this.plugins.filter((plugin) => plugin.installed).length;
+    return [
+      { key: ALL_TAB_KEY, label: 'All Plugins' },
+      { key: INSTALLED_TAB_KEY, label: `Installed (${installedCount})` },
+      marketplaceTab(OFFICIAL_PLUGIN_MARKETPLACE, 'MiniMax Official'),
+      marketplaceTab(LOCAL_PLUGIN_MARKETPLACE, 'Local'),
+      ...this.marketplaces.map((marketplace) => marketplaceTab(marketplace.name, marketplace.name)),
+    ];
+  }
+
+  private activeMarketplace(): string | undefined {
+    return this.tabKey.startsWith('@') ? this.tabKey.slice(1) : undefined;
+  }
+
+  private inActiveTab(plugin: McodePluginView): boolean {
+    if (this.tabKey === ALL_TAB_KEY) return true;
+    if (this.tabKey === INSTALLED_TAB_KEY) return plugin.installed;
+    return plugin.marketplace === this.activeMarketplace();
   }
 
   private visiblePlugins(): McodePluginView[] {
     const query = this.searchInput.getValue().trim().toLocaleLowerCase();
     return this.plugins.filter((plugin) => {
-      const inTab =
-        this.tab === 'all' ||
-        (this.tab === 'installed' ? plugin.installed : plugin.marketplace === this.tab);
-      if (!inTab) return false;
+      if (!this.inActiveTab(plugin)) return false;
       if (!query) return true;
-      return [plugin.name, plugin.displayName, plugin.description, plugin.author]
+      return [plugin.name, plugin.displayName, plugin.description, plugin.author, plugin.pluginId]
         .filter((value): value is string => Boolean(value))
         .some((value) => value.toLocaleLowerCase().includes(query));
     });
@@ -208,8 +283,12 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
   }
 
   private cycleTab(delta: number): void {
-    const current = TABS.indexOf(this.tab);
-    this.tab = TABS[(current + delta + TABS.length) % TABS.length] ?? 'all';
+    const tabs = this.tabs();
+    const current = Math.max(
+      0,
+      tabs.findIndex((tab) => tab.key === this.tabKey),
+    );
+    this.tabKey = tabs[(current + delta + tabs.length) % tabs.length]?.key ?? ALL_TAB_KEY;
     this.resetSelection();
     this.requestRender();
   }
@@ -255,16 +334,33 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
     this.status = 'Refreshing Plugin catalogs…';
     this.requestRender();
     try {
-      const plugins = await this.options.onRefresh();
+      const content = await this.options.onRefresh();
       if (this.disposed) return;
-      this.plugins = [...plugins];
+      this.setContent(content);
+      if (!this.tabs().some((tab) => tab.key === this.tabKey)) this.tabKey = ALL_TAB_KEY;
       this.resetSelection();
-      this.status = 'Plugin catalogs refreshed.';
+      const unsynced = this.marketplaces.filter((marketplace) => marketplace.lastErrorCode);
+      const upgradeFailures = content.failedPluginUpgrades ?? [];
+      const upgradeWarning = upgradeFailures.length
+        ? `Couldn't upgrade ${upgradeFailures
+            .map((failure) => sanitizeTerminalText(`${failure.pluginId} (${failure.errorCode})`))
+            .join(', ')}.`
+        : '';
+      const baseStatus =
+        this.failureSummary() ||
+        (unsynced.length
+          ? `Plugin catalogs refreshed. Couldn't sync ${unsynced
+              .map((marketplace) =>
+                sanitizeTerminalText(`${marketplace.name} (${marketplace.lastErrorCode})`),
+              )
+              .join(', ')}; showing the last catalog.`
+          : 'Plugin catalogs refreshed.');
+      this.status = upgradeWarning ? `${baseStatus} ${upgradeWarning}` : baseStatus;
     } catch (error) {
       if (this.disposed) return;
       this.status = formatTuiActionFailure(error, {
         summary: "Couldn't refresh Plugins.",
-        nextStep: 'Retry or run mcode plugin marketplace upgrade.',
+        nextStep: 'Retry or run mcode plugin marketplace refresh.',
       });
     } finally {
       if (!this.disposed) {
@@ -272,6 +368,25 @@ export class TuiPluginManager implements TuiFeatureScreen, Component, Focusable 
         this.requestRender();
       }
     }
+  }
+
+  private setContent(content: TuiPluginManagerContent): void {
+    this.plugins = [...content.plugins];
+    this.marketplaces = (content.marketplaces ?? []).filter(
+      (marketplace) => !isBuiltInPluginMarketplace(marketplace.name),
+    );
+    this.failures = new Map(
+      (content.failures ?? []).map((failure) => [
+        failure.marketplace,
+        tuiErrorDiagnostic(failure.error) || 'unknown error',
+      ]),
+    );
+  }
+
+  private failureSummary(): string {
+    if (this.failures.size === 0) return '';
+    const names = sanitizeTerminalText([...this.failures.keys()].join(', '));
+    return `Couldn't load ${names}; other Plugins are listed. Press Ctrl+R to retry.`;
   }
 
   private requestRender(): void {
@@ -285,25 +400,44 @@ function isPluginAuthRequired(error: unknown): boolean {
   return code === 'PLUGIN_AUTH_REQUIRED';
 }
 
-function renderTabs(tab: PluginTab, installedCount: number): string {
-  const entries: ReadonlyArray<readonly [PluginTab, string]> = [
-    ['all', 'All Plugins'],
-    ['installed', `Installed (${installedCount})`],
-    ['official', 'MiniMax Official'],
-    ['local', 'Local'],
-  ];
-  return entries
-    .map(([id, label]) =>
-      id === tab ? chalk.bold.hex(colors.signal)(`[${label}]`) : chalk.hex(colors.muted)(label),
-    )
-    .join('  ');
+function marketplaceTab(marketplace: string, label: string): PluginTab {
+  return { key: `@${marketplace}`, label: sanitizeTerminalText(label) };
+}
+
+/** Renders every tab when it fits; otherwise a window that keeps the active tab visible. */
+function renderTabs(tabs: readonly PluginTab[], activeKey: string, width: number): string {
+  const active = Math.max(
+    0,
+    tabs.findIndex((tab) => tab.key === activeKey),
+  );
+  const labels = tabs.map((tab, index) =>
+    index === active
+      ? chalk.bold.hex(colors.signal)(`[${tab.label}]`)
+      : chalk.hex(colors.muted)(tab.label),
+  );
+  const windowed = (start: number, end: number) =>
+    `${start > 0 ? `…${TAB_SEPARATOR}` : ''}${labels.slice(start, end).join(TAB_SEPARATOR)}${
+      end < labels.length ? `${TAB_SEPARATOR}…` : ''
+    }`;
+  let start = 0;
+  let end = labels.length;
+  if (visibleWidth(windowed(start, end)) > width) {
+    start = active;
+    end = active + 1;
+    for (;;) {
+      if (end < labels.length && visibleWidth(windowed(start, end + 1)) <= width) end += 1;
+      else if (start > 0 && visibleWidth(windowed(start - 1, end)) <= width) start -= 1;
+      else break;
+    }
+  }
+  return windowed(start, end);
 }
 
 function renderPluginRow(plugin: McodePluginView, selected: boolean, width: number): string {
   const marker = plugin.enabled ? '[*]' : plugin.installed ? '[-]' : '[ ]';
   const state = plugin.installed ? (plugin.enabled ? 'Enabled' : 'Disabled') : 'Available';
   const left = `${selected ? '›' : ' '} ${marker} ${sanitizeTerminalText(plugin.displayName)}`;
-  const detail = `${state} · ${plugin.marketplace} · ${sanitizeTerminalText(plugin.description ?? capabilitySummary(plugin))}`;
+  const detail = `${state} · ${sanitizeTerminalText(plugin.pluginId)} · ${sanitizeTerminalText(plugin.description ?? capabilitySummary(plugin))}`;
   const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(detail));
   return `${selected ? chalk.bold.hex(colors.signal)(left) : chalk.hex(colors.text)(left)}${' '.repeat(gap)}${chalk.hex(colors.muted)(detail)}`;
 }

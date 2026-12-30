@@ -163,7 +163,7 @@ export function createBunnyFeedbackReport(options: BunnyFeedbackReportOptions) {
   ) => {
     const { all, assignments, owned } = owners;
     const initializedAt = readBunnyInitializedAt(bunnyDb);
-    const byId = new Map(all.map((session: any) => [session.sessionId, session]));
+    const byId = new Map(all.map((session) => [session.sessionId, session]));
     const ownedNow = all.filter(
       (session) =>
         session.sessionId === mainSessionId ||
@@ -180,10 +180,10 @@ export function createBunnyFeedbackReport(options: BunnyFeedbackReportOptions) {
         !byId.has(session.parentSessionId),
     );
     const messages = subtreeMessageAt(
-      tops.map((session: any) => session.sessionId),
+      tops.map((session) => session.sessionId),
       ownedNow,
       byId,
-      lastMessageAt(ownedNow.map((session: any) => session.sessionId)),
+      lastMessageAt(ownedNow.map((session) => session.sessionId)),
     );
     const lastRounds = await readLastRoundEvents(system.repositories, failures);
     const candidates: Candidate[] = [];

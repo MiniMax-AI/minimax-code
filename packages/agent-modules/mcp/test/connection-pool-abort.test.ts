@@ -31,6 +31,7 @@ import type {
 interface RecordedCall {
   readonly toolName: string;
   readonly options?: { timeout?: number; signal?: AbortSignal };
+  readonly meta?: unknown;
 }
 
 interface RecordedList {
@@ -82,11 +83,15 @@ function seedFakeConnection(
 ): void {
   const fakeClient = {
     async callTool(
-      params: { name: string; arguments: Record<string, unknown> },
+      params: { name: string; arguments: Record<string, unknown>; _meta?: unknown },
       _resultSchema: unknown,
       options?: { timeout?: number; signal?: AbortSignal },
     ): Promise<McpToolCallResult> {
-      recorded.push({ toolName: params.name, options });
+      recorded.push({
+        toolName: params.name,
+        options,
+        ...('_meta' in params ? { meta: params._meta } : {}),
+      });
       return behaviour(options);
     },
     async close(): Promise<void> {},
@@ -380,7 +385,7 @@ describe('McpConnectionPool.callTool — abort propagation', () => {
       pool.callTool('matrix', 'image_synthesize', { prompt: 'x' }, undefined, {
         signal: controller.signal,
       }),
-    ).rejects.toThrow(/aborted before dispatch/);
+    ).rejects.toBeInstanceOf(McpToolCallNotDispatchedError);
     // Never dispatched — nothing recorded.
     expect(recorded).toEqual([]);
 
@@ -452,7 +457,7 @@ describe('McpConnectionPool.callTool — abort propagation', () => {
     // we release the head call — and without ever dispatching to the
     // fake client.
     followController.abort();
-    await expect(followPromise).rejects.toThrow(/aborted before dispatch/);
+    await expect(followPromise).rejects.toBeInstanceOf(McpToolCallNotDispatchedError);
     const followElapsed = Date.now() - followStarted;
     expect(followElapsed).toBeLessThan(1_000);
 
@@ -637,5 +642,26 @@ describe('McpConnectionPool.callTool — server timeout', () => {
       name: 'Error',
       message: 'MCP tool call "search" on "slow" timed out after 20ms',
     });
+  });
+});
+
+describe('McpConnectionPool.callTool — request _meta', () => {
+  const server: ResolvedMcpServer = {
+    name: 'docs',
+    enabled: true,
+    transport: { type: 'stdio', command: 'node', args: [] },
+  };
+
+  it('sends caller meta as tools/call _meta and omits it otherwise', async () => {
+    const pool = new McpConnectionPool(stubLookup(server));
+    const recorded: RecordedCall[] = [];
+    seedFakeConnection(pool, 'docs', async () => ({ content: [] }), recorded);
+
+    await pool.callTool('docs', 'search', {}, undefined, { meta: { 'minimax/sessionId': 's-1' } });
+    await pool.callTool('docs', 'search', {});
+
+    expect(recorded.map((call) => call.meta)).toEqual([{ 'minimax/sessionId': 's-1' }, undefined]);
+    expect(recorded[1]).not.toHaveProperty('meta');
+    await pool.shutdown();
   });
 });

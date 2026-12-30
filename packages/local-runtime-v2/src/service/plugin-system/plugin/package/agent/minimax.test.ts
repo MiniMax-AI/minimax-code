@@ -67,6 +67,30 @@ describe('MiniMax Plugin Agents', () => {
     expect(custom.systemPrompt).toBe(`Review the diff in ${pluginRootToken}.\n`);
   });
 
+  it('keeps the Follow model tier declared by an Agent file', async () => {
+    const root = await pluginRoot('minimax-agent-follow');
+    const follower = [
+      '---',
+      'name: reviewer',
+      'description: Reviews a change',
+      'modelMode: follow',
+      '---',
+      '',
+      'Review the diff.',
+      '',
+    ].join('\n');
+    await writePluginTree(
+      root,
+      miniMaxFiles({ agents: ['agents/reviewer.md'] }, { 'agents/reviewer.md': follower }),
+    );
+
+    const plugin = await readMiniMaxPlugin(root, { source: 'LOCAL_MINIMAX' });
+
+    expect(plugin.diagnostics).toEqual([]);
+    expect(plugin.agents?.[0]).toMatchObject({ scopedName: 'demo:reviewer', modelMode: 'follow' });
+    expect(plugin.agents?.[0]).not.toHaveProperty('model');
+  });
+
   it('keeps the file stem as identity and reports Custom Agent field diagnostics', async () => {
     const root = await pluginRoot('minimax-agent-diagnostics');
     await writePluginTree(
@@ -143,6 +167,10 @@ describe('MiniMax Plugin Agents', () => {
     ['inherit model literal', 'description: Reviews\nmodel: inherit'],
     ['comma-separated tools', 'description: Reviews\ntools: read, grep'],
     ['blank description', 'description: " "'],
+    [
+      'model together with modelMode',
+      'description: Reviews\nmodel: minimax/MiniMax-M2\nmodelMode: follow',
+    ],
   ])('rejects the package for an invalid Agent file: %s', async (_label, fields) => {
     const root = await pluginRoot('minimax-agent-invalid');
     await writePluginTree(

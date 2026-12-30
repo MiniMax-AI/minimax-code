@@ -17,12 +17,56 @@
  *      or final deny.
  */
 
-import { shellTokenize } from './shell-tokenize.js';
-import { consumeShellWrapperPrefix } from './bash-wrapper-unwrap.js';
+import {
+  hasUnclosedShellQuote,
+  shellTokenizeWithMetadata,
+  type ShellToken,
+} from './shell-tokenize.js';
+import { maskHeredocBodies } from './bash-split.js';
+import { consumeShellWrapperPrefix, locatePosixShellScriptOperand } from './bash-wrapper-unwrap.js';
 import type { BashCheckContext } from './bash-context.js';
 
 /** Shell facts that decide how Windows executable names resolve. */
 type FirstWordShell = Pick<BashCheckContext, 'platform' | 'shellFamily'>;
+
+const POSIX_SHELL_NAMES: ReadonlySet<string> = new Set(['bash', 'sh', 'zsh', 'dash']);
+
+function shellArgsHaveLocalScriptOperand(tokens: readonly (string | ShellToken)[]): boolean {
+  return Boolean(locatePosixShellScriptOperand(tokens));
+}
+
+/**
+ * Build a quote-normalized command surface so quoted/escaped subcommands or
+ * flags (`git 'clean' -fdx`, `git push '-f'`, `git c\lean -fdx`) match the
+ * same pattern rules as their bare spellings without splitting multi-word
+ * string literals (`git log --grep="reset --hard"`).
+ */
+export function canonicalUnquotedCommandSurface(command: string): string | undefined {
+  const joined = maskHeredocBodies(command).replace(/\\\r?\n/g, ' ');
+  if (hasUnclosedShellQuote(joined)) return undefined;
+  const trimmed = joined.trim();
+  const tokens = shellTokenizeWithMetadata(trimmed, true);
+  if (tokens.length === 0) return undefined;
+  return tokens
+    .map((tok) => {
+      const rawTok = trimmed.slice(tok.start, tok.end);
+      if (
+        tok.pathSyntax?.dynamic &&
+        (rawTok.includes('$(') ||
+          rawTok.includes('${') ||
+          rawTok.includes('`') ||
+          /\$[A-Za-z_0-9@*#?$!-]/.test(rawTok))
+      ) {
+        return rawTok;
+      }
+      if (tok.value.length === 0) return "''";
+      if (/[\s;|&<>()'"`\\]/.test(tok.value)) {
+        return `'${tok.value.replaceAll("'", "'\\''")}'`;
+      }
+      return tok.value;
+    })
+    .join(' ');
+}
 
 /**
  * Shells keep their `.exe` suffix: `bash.exe -c …` must not inherit the
@@ -118,8 +162,10 @@ function locateFirstWord(
   // backslash, mis-identifying `MAVIS_SESSION=x \↵ git push` as starting
   // with `\` instead of `git`. Apply BEFORE shellTokenize so all downstream
   // (env-var prefix skip, command-word extraction) sees the joined form.
-  const joined = command.replace(/\\\r?\n/g, ' ');
-  const tokens = shellTokenize(joined.trim());
+  const joined = maskHeredocBodies(command).replace(/\\\r?\n/g, ' ');
+  if (hasUnclosedShellQuote(joined)) return undefined;
+  const tokenMetas = shellTokenizeWithMetadata(joined.trim(), true);
+  const tokens = tokenMetas.map((token) => token.value);
   let i = 0;
   const assignedVars: string[] = [];
   while (i < tokens.length) {
@@ -173,8 +219,14 @@ function locateFirstWord(
     first[0] === '/' && !keepsWindowsAbsolutePath(first, shell)
       ? (first.split('/').pop() ?? first)
       : first;
+  const word = normalizeWindowsCommandName(exe.toLowerCase(), shell);
+  // POSIX shells stay in SAFE_BASH_FIRST_WORDS only for `bash ./local-script.sh`;
+  // bare shells (`bash`, `sh -s`) or inline command flags (`bash -lc ...`) must not fast-allow.
+  if (POSIX_SHELL_NAMES.has(word) && !shellArgsHaveLocalScriptOperand(tokenMetas.slice(i + 1))) {
+    return undefined;
+  }
   return {
-    word: normalizeWindowsCommandName(exe.toLowerCase(), shell),
+    word,
     tokens,
     index: i,
   };

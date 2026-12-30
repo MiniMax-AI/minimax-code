@@ -21,10 +21,17 @@ import {
   rawDigest,
   type AgentFiles,
 } from './agent-files.js';
+import { namesBothModelTiers, type AgentModelMode } from './agent-model-mode.js';
 import {
   AgentConfigError,
+  asPlainObject,
+  decodeCanonicalUtf8,
+  optionalModel,
+  optionalModelMode,
+  optionalPositiveInteger,
+  optionalText,
   parseBuiltinCanonicalAgentMarkdown,
-  parseBuiltinModelGroup,
+  parseCanonicalAgentMarkdownSource,
   readStableAgentMarkdown,
   serializeBuiltinCanonicalAgentConfig,
   validateAgentAvatar,
@@ -32,6 +39,62 @@ import {
 } from './canonical-agent-config.js';
 
 const SYSTEM_PROMPT_FILE = 'agent.md';
+
+/**
+ * The model group an unusable Builtin source still holds. Undefined when the
+ * bytes are not UTF-8 or the frontmatter does not parse as a YAML mapping;
+ * otherwise each value that passes the same check as the full read, and none
+ * that fails it.
+ *
+ * @internal Exported only for focused tests; production reads it here.
+ */
+export function parseBuiltinModelGroup(raw: Buffer):
+  | {
+      readonly model?: string;
+      readonly effort?: string;
+      readonly modelMode?: AgentModelMode;
+      readonly contextWindow?: number;
+      readonly maxOutputTokens?: number;
+    }
+  | undefined {
+  let source: Record<string, unknown>;
+  try {
+    source = parseCanonicalAgentMarkdownSource(decodeCanonicalUtf8(raw)).frontmatter;
+  } catch (error) {
+    if (error instanceof AgentConfigError) return undefined;
+    throw error;
+  }
+  return salvagedBuiltinModelGroup(source);
+}
+
+/** Each value of an unusable Builtin source that passes the same check as the full read. */
+function salvagedBuiltinModelGroup(source: Record<string, unknown>) {
+  const mavis = asPlainObject(source['x-mavis']) ?? {};
+  const model = validOrUndefined(() => optionalModel(source));
+  const modelMode = validOrUndefined(() => optionalModelMode(source));
+  // A source naming both tiers fails the full read, so salvaging either half
+  // would resurrect a contradictory group the canonical parser rejects.
+  if (namesBothModelTiers(model, modelMode)) return undefined;
+  const effort = validOrUndefined(() => optionalText(source, 'effort'));
+  const contextWindow = validOrUndefined(() => optionalPositiveInteger(mavis, 'contextWindow'));
+  const maxOutputTokens = validOrUndefined(() => optionalPositiveInteger(mavis, 'maxOutputTokens'));
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(modelMode ? { modelMode } : {}),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+  };
+}
+
+function validOrUndefined<T>(read: () => T | undefined): T | undefined {
+  try {
+    return read();
+  } catch (error) {
+    if (error instanceof AgentConfigError) return undefined;
+    throw error;
+  }
+}
 
 /**
  * Names the step that failed while repairing a corrupted Builtin source, so

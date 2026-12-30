@@ -30,6 +30,7 @@ function withOfflinePolicy(delegate) {
   // Offline acceptance after restoring managed capabilities: these requests return only local failure responses and never reach servers.
   // Keep attempted requests in a separate log; unknown addresses still fail tests.
   if (process.env.MCODE_TEST_MANAGED_OFFLINE === '1' && [
+    'code.minimax.cn', 'code.minimax.io',
     'agent.minimax.cn', 'agent.minimax.io', 'agent.minimaxi.com',
     'www.minimaxi.com', 'platform.minimax.io', 'models.dev',
     'data.hailuo.ai', 'data.hailuoai.com',

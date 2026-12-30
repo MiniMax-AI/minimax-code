@@ -1,4 +1,3 @@
-import { stableProcessNodeExecutable } from '../../src/update/homebrew-node-path.js';
 import { execFileSync } from 'node:child_process';
 import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,6 +10,7 @@ import type {
   ValidatedMcodeToolsResource,
 } from '@mavis/mcode-tools-host';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { stableProcessNodeExecutable } from '../../src/update/homebrew-node-path.js';
 
 import {
   activateTuiMcodeToolsHostEnvironment,

@@ -103,7 +103,9 @@ export function planCustomProviderResolution(input: {
   assertNotUnboundExtensionProvider(config, input.provider);
   if (!config || config.enabled === false) return undefined;
   const modelConfig = config.models?.[input.modelId];
-  if (!modelConfig) return undefined;
+  // byok-v2 §8: a model the user switched off is as unavailable as a removed one. Returning
+  // absent keeps credentials unread and lets the caller raise the configuration error.
+  if (!modelConfig || modelConfig.enabled === false) return undefined;
   const credentials = resolveCustomProviderCredentials(config, input);
   const configHeaders = mergeProviderHeaders(
     readStringRecord(config.options?.headers),

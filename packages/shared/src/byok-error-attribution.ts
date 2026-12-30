@@ -6,14 +6,16 @@
  *
  * Format: `BYOK upstream error: {json}`, whose `message` is
  * `BYOK provider <id> upstream error: <detail>`. Older Runtimes wrote only
- * that inner sentence, which still parses.
+ * that inner sentence, which still parses. A snapshot may retain only this
+ * sentence, so the verified MiniMax API route belongs to its prefix, outside
+ * both the user-chosen provider id and the upstream detail.
  */
 
 export const BYOK_UPSTREAM_ERROR_PREFIX = 'BYOK upstream error';
 export const BYOK_UPSTREAM_ERROR_SOURCE = 'byok_upstream';
 
 const LEGACY_BYOK_MESSAGE_RE =
-  /^BYOK provider (?<providerId>.+?) upstream error:\s*(?<detail>[\s\S]*)$/u;
+  /^BYOK provider (?<miniMax>\[MiniMax API\] )?(?<providerId>.+?) upstream error:\s*(?<detail>[\s\S]*)$/u;
 const ERROR_LINE_PREFIX_RE = /^\[Error\]\s*/iu;
 
 export interface ByokErrorAttribution {
@@ -22,6 +24,7 @@ export interface ByokErrorAttribution {
   readonly message: string;
   readonly errorDetail: string;
   readonly errorProviderId: string;
+  readonly viaMiniMaxApi?: true;
 }
 
 /** The attributed failure text for one provider error. */
@@ -29,10 +32,12 @@ export function formatByokErrorAttribution(input: {
   readonly errorCode: number;
   readonly providerId: string;
   readonly detail: string;
+  readonly viaMiniMaxApi?: boolean;
 }): string {
+  const route = input.viaMiniMaxApi ? '[MiniMax API] ' : '';
   return `${BYOK_UPSTREAM_ERROR_PREFIX}: ${JSON.stringify({
     errorCode: input.errorCode,
-    message: `BYOK provider ${input.providerId} upstream error: ${input.detail}`,
+    message: `BYOK provider ${route}${input.providerId} upstream error: ${input.detail}`,
     errorSource: BYOK_UPSTREAM_ERROR_SOURCE,
     errorDetail: input.detail,
     errorProviderId: input.providerId,
@@ -94,7 +99,12 @@ function parseLegacyMessage(raw: string): ByokErrorAttribution | undefined {
   const providerId = match?.groups?.providerId?.trim();
   const detail = match?.groups?.detail?.trim();
   return providerId && detail
-    ? { message: raw, errorDetail: detail, errorProviderId: providerId }
+    ? {
+        message: raw,
+        errorDetail: detail,
+        errorProviderId: providerId,
+        ...(match?.groups?.miniMax ? { viaMiniMaxApi: true } : {}),
+      }
     : undefined;
 }
 
@@ -111,6 +121,11 @@ function attributionFromPayload(
     message: message || `BYOK provider ${providerId} upstream error: ${detail}`,
     errorDetail: detail,
     errorProviderId: providerId,
+    ...(legacy?.viaMiniMaxApi &&
+    legacy.errorProviderId === providerId &&
+    legacy.errorDetail === detail
+      ? { viaMiniMaxApi: true }
+      : {}),
   };
 }
 

@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { applyPermissionUpdate, createToolPermissionContext } from '../../../src/context.js';
@@ -7,6 +8,7 @@ import { createPermissionExecutionPlan } from '../../../src/execution-plan.js';
 import { BashToolPermissionChecker } from '../../../src/tools/bash-checker.js';
 import { checkBashPermission } from '../../../src/tools/bash-permission.js';
 import { checkDangerousPatterns } from '../../../src/tools/bash-safety-scan.js';
+import { shellTokenize } from '../../../src/tools/shell-tokenize.js';
 import { readWindowsTrashExecution } from '../../../src/windows-trash-execution.js';
 import type { PermissionRule } from '../../../src/types.js';
 
@@ -45,7 +47,13 @@ describe('native delete permission policy', () => {
         rules: [{ toolName: 'read' }],
       }).nativeDelete,
     ).toBe(true);
-    expect(check('rm ./old.txt')?.rewrittenInput?.command).toContain('mavis-trash --rm-compatible ./old.txt');
+    const rewrittenCommand = check('rm ./old.txt')?.rewrittenInput?.command;
+    expect(typeof rewrittenCommand).toBe('string');
+    expect(shellTokenize(String(rewrittenCommand))).toEqual([
+      path.join('/data', 'bin', 'mavis-trash'),
+      '--rm-compatible',
+      './old.txt',
+    ]);
   });
 
   it.each(['default', 'auto', 'bypassPermissions'] as const)(

@@ -113,6 +113,14 @@ export const PTC_LIMITS = {
   maxConsoleBytes: 16 * 1024,
 } as const;
 
+/**
+ * When a completed program's own running time is worth telling the model
+ * about: it ran at least `minElapsedMs`, and it used at least `ratioOfLimit`
+ * of the timeout it was given. Anything quicker stays silent, so the common
+ * call adds no line to the result.
+ */
+export const PTC_SLOW_CALL_NOTICE = { minElapsedMs: 60_000, ratioOfLimit: 0.5 } as const;
+
 /** Host-enumerated guest error code for a call refused by the per-program call budget. */
 const PTC_TOOL_CALL_LIMIT_EXCEEDED = 'PTC_TOOL_CALL_LIMIT_EXCEEDED';
 
@@ -271,6 +279,12 @@ export interface PtcFailure {
   readonly message: string;
   readonly toolCallId?: string;
   readonly retryable?: boolean;
+  /**
+   * Set only when QuickJS could not compile the program itself, so no child
+   * call ran. A `SyntaxError` thrown while the program runs (JSON.parse)
+   * arrives as a rejected promise and stays an ordinary guest error.
+   */
+  readonly syntaxError?: boolean;
 }
 
 export interface PtcChildCallRecord {
@@ -278,6 +292,12 @@ export interface PtcChildCallRecord {
   readonly name: string;
   readonly state: 'accepted' | 'completed' | 'failed' | 'unknown';
   readonly retainedFacts: readonly unknown[];
+}
+
+/** Monotonic host start/completion order for child calls within one `run_code`. */
+export interface PtcChildCallLifecycle {
+  readonly startedSeq: number;
+  readonly completedSeq?: number;
 }
 
 export interface PtcMediaDelivery {
@@ -502,6 +522,12 @@ interface PtcGuestStartMessage {
    * one fails the way it did before the feature existed.
    */
   readonly storeIndex?: readonly PtcStoreIndexEntry[];
+  /**
+   * The program's `inputs` object, already validated and serialized by
+   * `serializePtcInputs`. Absent when the call carried none: the Worker then
+   * binds an empty frozen `{}`.
+   */
+  readonly inputsJson?: string;
   readonly limits: Pick<
     PtcLimits,
     'maxHeapBytes' | 'maxComputeMs' | 'maxToolCalls' | 'maxConsoleBytes' | 'maxBridgeMessageBytes'
@@ -683,6 +709,100 @@ export function serializePtcValue(value: unknown, maximumBytes: number): string 
     );
   }
   return json;
+}
+
+/**
+ * A `run_code` `inputs` payload the host refused before any program ran.
+ * Separate from {@link PtcSerializationError} because the rule differs: the
+ * bridge's own rule rejects `__proto__`, `constructor` and `prototype` as
+ * property names, while `inputs` is model-authored JSON data that legitimately
+ * carries JSON Schemas, ASTs or frontend configs with those keys.
+ */
+export class PtcInputsSerializationError extends Error {
+  constructor(
+    readonly code: 'invalid_inputs' | 'bridge_limit_exceeded',
+    message: string,
+    /** UTF-8 size of the serialized payload; set for bridge_limit_exceeded. */
+    readonly bytes?: number,
+  ) {
+    super(message);
+    this.name = 'PtcInputsSerializationError';
+  }
+}
+
+/**
+ * Validates and serializes the `inputs` object of one `run_code` call.
+ *
+ * An absent or empty object costs nothing and crosses no bridge: both return
+ * `{ keysCount: 0, bytes: 0 }`, and the Worker binds an empty frozen `{}`.
+ * Everything else must be plain JSON at most 100 levels deep; `__proto__`,
+ * `constructor` and `prototype` are allowed as own data keys, because the
+ * guest parses the text with the native `JSON.parse` (CreateDataProperty, no
+ * prototype setter). Over `maximumBytes` the call is refused before it can
+ * exhaust the guest heap.
+ */
+export function serializePtcInputs(
+  inputs: unknown,
+  maximumBytes: number = PTC_LIMITS.maxBridgeMessageBytes,
+): { readonly inputsJson?: string; readonly keysCount: number; readonly bytes: number } {
+  if (inputs === undefined) return { keysCount: 0, bytes: 0 };
+  if (!isPlainRecord(inputs)) {
+    throw new PtcInputsSerializationError(
+      'invalid_inputs',
+      'run_code inputs must be a JSON object.',
+    );
+  }
+  const keysCount = Object.keys(inputs).length;
+  if (keysCount === 0) return { keysCount: 0, bytes: 0 };
+  assertPtcInputsValue(inputs);
+  const json = JSON.stringify(inputs);
+  const bytes = utf8ByteLength(json);
+  if (bytes > maximumBytes) {
+    throw new PtcInputsSerializationError(
+      'bridge_limit_exceeded',
+      `Serialized run_code inputs exceed the ${maximumBytes}-byte PTC transport limit.`,
+      bytes,
+    );
+  }
+  return { inputsJson: json, keysCount, bytes };
+}
+
+function invalidPtcInputs(): PtcInputsSerializationError {
+  return new PtcInputsSerializationError(
+    'invalid_inputs',
+    'run_code inputs must be JSON-serializable up to 100 levels deep.',
+  );
+}
+
+/**
+ * The values one `inputs` node carries, or none when the node is a JSON leaf.
+ * Throws when the node is not JSON at all.
+ */
+function ptcInputsChildren(value: unknown): readonly unknown[] {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return [];
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) return [];
+    throw invalidPtcInputs();
+  }
+  if (Array.isArray(value)) return Array.from(value);
+  if (!isPlainRecord(value)) throw invalidPtcInputs();
+  // Descriptors, not `value[key]`: a getter is never invoked, and a
+  // `__proto__` own data property is read as data.
+  return Object.keys(value).map((key) => Object.getOwnPropertyDescriptor(value, key)?.value);
+}
+
+/**
+ * Walks every nested value of an `inputs` object. Iterative on purpose: a deep
+ * payload must not overflow the host's stack, and the 100-level limit below
+ * already bounds a cyclic one, so no seen-set is needed.
+ */
+function assertPtcInputsValue(root: Readonly<Record<string, unknown>>): void {
+  const stack: { readonly value: unknown; readonly depth: number }[] = [{ value: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop() as { readonly value: unknown; readonly depth: number };
+    if (depth > 100) throw invalidPtcInputs();
+    for (const child of ptcInputsChildren(value)) stack.push({ value: child, depth: depth + 1 });
+  }
 }
 
 export class PtcSerializationError extends Error {

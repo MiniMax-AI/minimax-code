@@ -1,4 +1,4 @@
-import type { RuntimeTool } from '@mavis/agent-core/tools';
+import { markToolRejection, type RuntimeTool } from '@mavis/agent-core/tools';
 
 import type {
   AgentExecutionSnapshot,
@@ -12,13 +12,49 @@ import {
 } from '../../assembly/payload/local-turn-payload-transform.js';
 import { createStateDeltaMessage, type StateDeltaMessage } from './state-delta-message.js';
 import { isHandoffHeader, splitTurnStateLayers } from './turn-layers.js';
-import { resolvePromptCacheTtlMs } from './prefix-freeze.js';
+import {
+  LONG_PROMPT_CACHE_TTL_MS,
+  markUnavailableFrozenTool,
+  resolvePromptCacheTtlMs,
+  unavailableFrozenToolMessage,
+  type FrozenPrefixResult,
+} from './prefix-freeze.js';
 import type { TurnStateLayerPort, TurnStateLayerPrepared } from './turn-state-port.js';
 
 export type { TurnStateLayerPort } from './turn-state-port.js';
 
+function createUnavailableExecuteImpl(toolName: string, message: string): RuntimeTool['impl'] {
+  return {
+    execute: async () =>
+      markToolRejection(
+        {
+          tool_name: toolName,
+          text: message,
+          content: [{ type: 'text' as const, text: message }],
+          isError: true,
+          details: { is_error: true, unavailableInCurrentTurn: true },
+        },
+        'business',
+      ),
+  };
+}
+
+function createUnavailableFrozenRuntimeTool<TTool extends Pick<RuntimeTool, 'def'>>(
+  frozenTool: TTool,
+): TTool {
+  const toolDef = frozenTool.def;
+  const toolName = toolDef.name;
+  const message = unavailableFrozenToolMessage(toolName);
+  return markUnavailableFrozenTool({
+    ...frozenTool,
+    def: toolDef,
+    impl: createUnavailableExecuteImpl(toolName, message),
+    toolCallProvenanceResolver: undefined,
+  });
+}
+
 interface PreparedTurnStateLayer<TTool> {
-  readonly deltaBlock: StateDeltaMessage;
+  readonly deltaBlock?: StateDeltaMessage;
   readonly systemPrompt: string;
   readonly contextUsagePromptRanges?: readonly ContextUsagePromptRange[];
   readonly tools: readonly TTool[];
@@ -33,6 +69,8 @@ interface LiveTurnPrefix<TTool> {
 /** The prefix a Turn is sent with, and the hidden messages before its user message. */
 export interface TurnPrefix<TTool> extends LiveTurnPrefix<TTool> {
   readonly deltaBlocks: readonly StateDeltaMessage[];
+  /** True whenever Bunny's main-conversation state layer governs this Turn (even when a <1h continuation skips injecting a new delta block). */
+  readonly stateLayerApplied: boolean;
 }
 
 /**
@@ -57,9 +95,13 @@ export async function resolveTurnPrefix<
     userText,
     segmentPrefixLength: options.segmentPrefixLength?.(input.lease.sessionId),
   });
-  if (!state) return { ...live, deltaBlocks: [] };
+  if (!state) return { ...live, deltaBlocks: [], stateLayerApplied: false };
   const { deltaBlock, ...prefix } = state;
-  return { ...prefix, deltaBlocks: [deltaBlock] };
+  return {
+    ...prefix,
+    deltaBlocks: deltaBlock ? [deltaBlock] : [],
+    stateLayerApplied: true,
+  };
 }
 
 /**
@@ -81,43 +123,120 @@ async function prepareTurnStateLayer<
   },
 ): Promise<PreparedTurnStateLayer<TTool> | undefined> {
   if (!port || !declaresAssignmentSnapshotReminder(input)) return undefined;
-  const state = await readState(input, port, options);
-  if (!state) return undefined;
   const sessionId = input.lease.sessionId;
   const cacheTtlMs = turnPromptCacheTtlMs(input.preparation.llm);
-  const frozen = port.prefixes.apply<TTool>({
+  const lastRequestAtMs = lastModelRequestAtMs(input.history.messages);
+  if (isShortGapContinuation(input, options.nowMs)) {
+    return freezeContinuationPrefixOnly(input, port, prefix, {
+      sessionId,
+      nowMs: options.nowMs,
+      cacheTtlMs,
+      lastRequestAtMs,
+      segmentPrefixLength: options.segmentPrefixLength,
+    });
+  }
+  const state = await readState(input, port, options);
+  if (!state) return undefined;
+  const frozen = applyAndReportPrefix(port, input, prefix, {
     sessionId,
     nowMs: options.nowMs,
     cacheTtlMs,
-    lastModelRequestAtMs: lastModelRequestAtMs(input.history.messages),
-    modelKey: `${input.preparation.llm.model.provider}/${input.preparation.llm.model.id}`,
-    ...prefix,
-    toolName: (tool) => tool.def.name,
-    freezeTool: (live, frozenTool) => ({ ...live, def: frozenTool.def }),
-    ...(state.withoutMemory === undefined ? {} : { memoryUnreadable: true }),
-  });
-  port.prefixApplied?.({
-    sessionId,
-    turnId: input.lease.turnId,
-    refreshed: frozen.refreshed,
-    systemPrompt: frozen.systemPrompt,
-    toolDefinitions: frozen.tools.map((tool) => tool.def),
-    historyMessages: input.history.messages.length,
-    layers: splitTurnStateLayers({
-      systemPrompt: frozen.systemPrompt,
-      promptRanges: frozen.contextUsagePromptRanges as
-        | readonly ContextUsagePromptRange[]
-        | undefined,
-      history: input.history.messages,
-      segmentPrefixLength: options.segmentPrefixLength,
-    }),
-    ...(cacheTtlMs === undefined ? {} : { cacheTtlMs }),
-    ...(frozen.memoryLeftOut ? { memoryLeftOut: true as const } : {}),
+    lastRequestAtMs,
+    segmentPrefixLength: options.segmentPrefixLength,
+    memoryUnreadable: state.withoutMemory !== undefined,
   });
   const content =
     frozen.memoryLeftOut && state.withoutMemory !== undefined ? state.withoutMemory : state.content;
   return {
     deltaBlock: createStateDeltaMessage(content, options.nowMs),
+    ...toPreparedPrefixFields(frozen),
+  };
+}
+
+function isShortGapContinuation<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+  nowMs: number,
+): boolean {
+  return (
+    input.request.executionMode === 'continuation' &&
+    !shouldAppendContinuationStateDelta(input, nowMs)
+  );
+}
+
+async function freezeContinuationPrefixOnly<
+  TAgent extends AgentExecutionSnapshot,
+  TTool extends Pick<RuntimeTool, 'def'>,
+>(
+  input: LocalTurnExecutionInput<TAgent>,
+  port: TurnStateLayerPort,
+  prefix: LiveTurnPrefix<TTool>,
+  timing: {
+    readonly sessionId: string;
+    readonly nowMs: number;
+    readonly cacheTtlMs: number | undefined;
+    readonly lastRequestAtMs: number | undefined;
+    readonly segmentPrefixLength: number | undefined;
+  },
+): Promise<PreparedTurnStateLayer<TTool> | undefined> {
+  let memoryUnreadable = false;
+  try {
+    const isMain = port.isMainConversation
+      ? await port.isMainConversation(timing.sessionId)
+      : !input.session.parentSessionId;
+    if (!isMain) return undefined;
+    memoryUnreadable = port.isMemoryUnreadable?.(timing.sessionId) === true;
+  } catch {
+    return undefined;
+  }
+  const frozen = applyAndReportPrefix(port, input, prefix, {
+    ...timing,
+    memoryUnreadable,
+  });
+  return toPreparedPrefixFields(frozen);
+}
+
+function applyAndReportPrefix<
+  TAgent extends AgentExecutionSnapshot,
+  TTool extends Pick<RuntimeTool, 'def'>,
+>(
+  port: TurnStateLayerPort,
+  input: LocalTurnExecutionInput<TAgent>,
+  prefix: LiveTurnPrefix<TTool>,
+  timing: {
+    readonly sessionId: string;
+    readonly nowMs: number;
+    readonly cacheTtlMs: number | undefined;
+    readonly lastRequestAtMs: number | undefined;
+    readonly segmentPrefixLength: number | undefined;
+    readonly memoryUnreadable: boolean;
+  },
+): FrozenPrefixResult<TTool> {
+  const frozen = port.prefixes.apply<TTool>({
+    sessionId: timing.sessionId,
+    nowMs: timing.nowMs,
+    cacheTtlMs: timing.cacheTtlMs,
+    lastModelRequestAtMs: timing.lastRequestAtMs,
+    modelKey: `${input.preparation.llm.model.provider}/${input.preparation.llm.model.id}`,
+    ...prefix,
+    toolName: (tool) => tool.def.name,
+    freezeTool: (live, frozenTool) => ({ ...live, def: frozenTool.def }),
+    unavailableTool: (frozenTool) => createUnavailableFrozenRuntimeTool(frozenTool),
+    ...(timing.memoryUnreadable ? { memoryUnreadable: true } : {}),
+  });
+  reportAppliedPrefix(port, input, frozen, {
+    sessionId: timing.sessionId,
+    cacheTtlMs: timing.cacheTtlMs,
+    segmentPrefixLength: timing.segmentPrefixLength,
+  });
+  return frozen;
+}
+
+function toPreparedPrefixFields<TTool extends Pick<RuntimeTool, 'def'>>(frozen: {
+  readonly systemPrompt: string;
+  readonly contextUsagePromptRanges?: readonly unknown[] | undefined;
+  readonly tools: readonly TTool[];
+}): Pick<PreparedTurnStateLayer<TTool>, 'systemPrompt' | 'contextUsagePromptRanges' | 'tools'> {
+  return {
     systemPrompt: frozen.systemPrompt,
     ...(frozen.contextUsagePromptRanges
       ? {
@@ -127,6 +246,79 @@ async function prepareTurnStateLayer<
       : {}),
     tools: frozen.tools,
   };
+}
+
+function reportAppliedPrefix<
+  TAgent extends AgentExecutionSnapshot,
+  TTool extends Pick<RuntimeTool, 'def'>,
+>(
+  port: TurnStateLayerPort,
+  input: LocalTurnExecutionInput<TAgent>,
+  frozen: FrozenPrefixResult<TTool>,
+  meta: {
+    readonly sessionId: string;
+    readonly cacheTtlMs: number | undefined;
+    readonly segmentPrefixLength: number | undefined;
+  },
+): void {
+  port.prefixApplied?.({
+    sessionId: meta.sessionId,
+    turnId: input.lease.turnId,
+    refreshed: frozen.refreshed,
+    systemPrompt: frozen.systemPrompt,
+    toolDefinitions: (frozen.tools as readonly TTool[]).map((tool) => tool.def),
+    historyMessages: input.history.messages.length,
+    layers: splitTurnStateLayers({
+      systemPrompt: frozen.systemPrompt,
+      promptRanges: frozen.contextUsagePromptRanges as
+        | readonly ContextUsagePromptRange[]
+        | undefined,
+      history: input.history.messages,
+      segmentPrefixLength: meta.segmentPrefixLength,
+    }),
+    ...(meta.cacheTtlMs === undefined ? {} : { cacheTtlMs: meta.cacheTtlMs }),
+    ...(frozen.memoryLeftOut ? { memoryLeftOut: true as const } : {}),
+  });
+}
+
+/**
+ * Multi-hour/day continuations (>= 1h, matching Bunny's offline return floor and
+ * LONG_PROMPT_CACHE_TTL_MS regardless of managed MFlashKV vs 5m BYOK route TTL)
+ * append a fresh state delta at the tail. Uses latestHistoryTimestampMs so a
+ * first-turn 429 with no assistant reply yet still measures from the stalled
+ * user/delta entry, while an immediate retry right after a fresh user+delta
+ * entry does not re-inject a duplicate block based on an older assistant reply.
+ */
+function shouldAppendContinuationStateDelta<TAgent extends AgentExecutionSnapshot>(
+  input: LocalTurnExecutionInput<TAgent>,
+  nowMs: number,
+): boolean {
+  const lastActivityAtMs = latestHistoryTimestampMs(
+    input.history.messages,
+    input.runnerHistory?.messages,
+  );
+  if (lastActivityAtMs === undefined) return false;
+  return nowMs - lastActivityAtMs >= LONG_PROMPT_CACHE_TTL_MS;
+}
+
+function latestHistoryTimestampMs(
+  primary: readonly unknown[],
+  secondary?: readonly unknown[],
+): number | undefined {
+  let latest: number | undefined;
+  const scan = (messages: readonly unknown[] | undefined) => {
+    if (!messages) return;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (!message || typeof message !== 'object') continue;
+      const timestamp: unknown = Reflect.get(message, 'timestamp');
+      if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) continue;
+      if (latest === undefined || timestamp > latest) latest = timestamp;
+    }
+  };
+  scan(primary);
+  scan(secondary);
+  return latest;
 }
 
 function turnPromptCacheTtlMs(
@@ -156,6 +348,13 @@ async function readState<TAgent extends AgentExecutionSnapshot>(
       wakeReasons: resolveTurnWakeReasons(input.request),
       userText: options.userText,
       origin: input.request.provenance.sourceContext?.['origin'],
+      source: input.request.provenance.source,
+      ...(input.request.provenance.sourceContext
+        ? { sourceContext: input.request.provenance.sourceContext }
+        : {}),
+      ...(input.request.executionMode === 'continuation'
+        ? { executionMode: 'continuation' as const }
+        : {}),
       frontContextMessageIds: input.history.identityVector ?? [],
       currentMessageIds: startingMessageIds(input.request),
       ...(lastRequestAtMs === undefined ? {} : { lastModelRequestAtMs: lastRequestAtMs }),

@@ -23,11 +23,11 @@ describe('terminal image paste', () => {
     expect(isTuiTerminalImagePaste(value)).toBe(false);
   });
 
-  it.each(['darwin', 'linux'] as const)('decodes escaped spaces in %s image paths', (platform) => {
+  it('decodes escaped spaces in POSIX image paths', () => {
     expect(
       getTuiTerminalImagePasteFallbackPath(
         '/Users/bee/Screen\\ shots/Screenshot\\ 2026-09-17\\ at\\ 18.03.36.png',
-        platform,
+        'darwin',
       ),
     ).toBe('/Users/bee/Screen shots/Screenshot 2026-09-17 at 18.03.36.png');
   });

@@ -1,4 +1,8 @@
-import type { ToolResult } from '@mavis/agent-core/tools';
+import {
+  PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS,
+  PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS,
+  type ToolResult,
+} from '@mavis/agent-core/tools';
 
 export const DEFAULT_FOREGROUND_BASH_TIMEOUT_SECONDS = 120;
 export const MAX_FOREGROUND_BASH_TIMEOUT_SECONDS = 300;
@@ -7,12 +11,25 @@ export const MAX_BASH_TIMEOUT_SECONDS = 2_147_483;
 /** Most seconds an explicit background command runs; a longer request is capped and stated. */
 export const MAX_EXPLICIT_BACKGROUND_BASH_TIMEOUT_SECONDS = 86_400;
 export const DEFAULT_FOREGROUND_BASH_SOFT_YIELD_MS = 60_000;
+/** Default foreground wait window for a PTC tools.bash call without explicit timeout_ms (10 min). */
+export const DEFAULT_PTC_FOREGROUND_BASH_TIMEOUT_SECONDS =
+  PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS / 1_000;
+/** Explicit short timeout threshold (<= 120s) that preserves hard SIGKILL for hang/deadlock probes. */
+export const PTC_HARD_KILL_SHORT_TIMEOUT_SECONDS = PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS / 1_000;
 
 export interface LocalBashTiming {
   commandTimeoutSeconds?: number;
   requestedTimeoutSeconds?: number;
   commandTimerStartedAt?: number;
   commandDeadlineAt?: number;
+}
+
+export function hasValidBashTimeout(timeout: number | undefined): timeout is number {
+  return timeout !== undefined && Number.isFinite(timeout) && timeout > 0;
+}
+
+export function formatInvalidBashTimeoutError(): string {
+  return `timeout_ms must be a finite positive number of milliseconds, at most ${MAX_BASH_TIMEOUT_SECONDS * 1000}.`;
 }
 
 /**
@@ -28,20 +45,15 @@ export function resolveLocalBashTiming(
   maxForegroundSeconds: number = MAX_FOREGROUND_BASH_TIMEOUT_SECONDS,
 ): LocalBashTiming {
   const normalizedTimeout =
-    mode === 'managed_foreground' &&
-    timeout !== undefined &&
-    (!Number.isFinite(timeout) || timeout <= 0)
+    mode === 'managed_foreground' && timeout !== undefined && !hasValidBashTimeout(timeout)
       ? undefined
       : timeout;
   if (
     normalizedTimeout !== undefined &&
-    (!Number.isFinite(normalizedTimeout) ||
-      normalizedTimeout <= 0 ||
+    (!hasValidBashTimeout(normalizedTimeout) ||
       (mode === 'direct_foreground' && normalizedTimeout > MAX_BASH_TIMEOUT_SECONDS))
   ) {
-    throw new Error(
-      `timeout_ms must be a finite positive number of milliseconds, at most ${MAX_BASH_TIMEOUT_SECONDS * 1000}.`,
-    );
+    throw new Error(formatInvalidBashTimeoutError());
   }
   const commandTimeoutSeconds =
     mode === 'explicit_background'

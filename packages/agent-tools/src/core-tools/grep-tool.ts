@@ -15,8 +15,6 @@
  * 后续用 read/edit 跟进）；`content` / `count` opt-in。`offset` 分页（P1-2）。
  */
 
-import { basename, dirname, resolve } from 'node:path';
-
 import {
   withProgrammaticResult,
   type ToolExecutionContext,
@@ -37,7 +35,11 @@ import {
 } from '../shared/grep-parse.js';
 import { withCompatibleGrepToolResponse } from '../plugin-hooks/vendor-tool-response.js';
 import { defaultScanExcludeArgs } from '../shared/rg-scan-policy.js';
-import { isSensitiveSearchRoot, sensitiveExcludeArgs } from '../desktop/local-sensitive.js';
+import {
+  isSensitiveSearchRoot,
+  privateRuntimeExcludeArgs,
+  sensitiveExcludeArgs,
+} from '../desktop/local-sensitive.js';
 import { withDesktopCompletenessReport } from '../desktop/ptc-result-projection.js';
 import {
   applyDesktopTextLimit,
@@ -48,7 +50,13 @@ import {
   withDesktopOutputContinuation,
 } from '../desktop/output-limit.js';
 import { LocalGrepToolDef, type LocalGrepToolInput } from './defs.js';
-import { type GrepTarget, resolveSearchRoot, textResult } from './paths.js';
+import {
+  type GrepTarget,
+  isConnectorAvailabilityError,
+  resolveSearchRoot,
+  textResult,
+  workspacePathImpl,
+} from './paths.js';
 import type { CoreRgOptions, CoreToolFs, CoreToolHost } from './ports.js';
 
 const DEFAULT_GREP_LIMIT = 100;
@@ -61,7 +69,10 @@ const MAX_GREP_ERROR_STDERR_BYTES = 4 * 1024;
 export type GrepArgsInput = Pick<
   LocalGrepToolInput,
   'pattern' | 'glob' | 'ignoreCase' | 'literal' | 'context' | 'output_mode' | 'offset'
->;
+> & {
+  /** Extra `--iglob=!…` excludes that prune private runtime directories. */
+  privateRuntimeExcludeArgs?: readonly string[];
+};
 
 export function buildGrepArgs(
   input: GrepArgsInput,
@@ -98,6 +109,9 @@ export function buildGrepArgs(
   // MUST come after any user glob: rg glob rules are last-match-wins, so the
   // deny-list only reliably excludes secrets when it is appended last.
   args.push(...sensitiveExcludeArgs());
+  // Private runtime directories stay last of all: nothing a caller passes may
+  // re-include them.
+  args.push(...(input.privateRuntimeExcludeArgs ?? []));
   args.push('--', input.pattern, searchPath);
   return args;
 }
@@ -117,7 +131,8 @@ export async function sortFilesByMtime(
   mode: 'mtime' | 'name' = process.env.NODE_ENV === 'test' ? 'name' : 'mtime',
 ): Promise<string[]> {
   if (mode === 'name') return [...files].sort((a, b) => a.localeCompare(b));
-  const stats = await Promise.allSettled(files.map((f) => statFn(resolve(root, f))));
+  const pathImpl = workspacePathImpl(root);
+  const stats = await Promise.allSettled(files.map((f) => statFn(pathImpl.resolve(root, f))));
   return files
     .map((file, i) => {
       const r = stats[i]!;
@@ -134,6 +149,11 @@ export async function sortFilesByMtime(
 export interface CoreSearchToolOptions {
   /** Runner overrides (byte cap / timeouts) — used by tests; production uses defaults. */
   readonly rgOptions?: Pick<CoreRgOptions, 'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'>;
+  /**
+   * Private runtime directories owned by a local host (e.g. `<home>/.minimax`
+   * and `dataDir`). Empty on cloud compute hosts, skipping all realpath probes.
+   */
+  readonly privateRuntimeRoots?: readonly string[];
 }
 
 export interface CoreGrepToolOptions extends CoreSearchToolOptions {
@@ -141,11 +161,12 @@ export interface CoreGrepToolOptions extends CoreSearchToolOptions {
   readonly sortMode?: 'mtime' | 'name';
 }
 
-export class CoreGrepTool<Ctx extends ToolExecutionContext = ToolExecutionContext>
-  implements ToolImpl<typeof LocalGrepToolDef.schema, Ctx>
-{
+export class CoreGrepTool<
+  Ctx extends ToolExecutionContext = ToolExecutionContext,
+> implements ToolImpl<typeof LocalGrepToolDef.schema, Ctx> {
   private readonly rgOptions: Pick<CoreRgOptions, 'maxStdoutBytes' | 'timeoutMs' | 'killGraceMs'>;
   private readonly sortMode: 'mtime' | 'name' | undefined;
+  private readonly privateRuntimeRoots: readonly string[];
 
   constructor(
     private readonly workspaceRoot: string,
@@ -154,13 +175,12 @@ export class CoreGrepTool<Ctx extends ToolExecutionContext = ToolExecutionContex
   ) {
     this.rgOptions = options.rgOptions ?? {};
     this.sortMode = options.sortMode;
+    this.privateRuntimeRoots = options.privateRuntimeRoots
+      ? [...new Set(options.privateRuntimeRoots)]
+      : [];
   }
 
-  async execute(
-    ctx: Ctx,
-    input: LocalGrepToolInput,
-    signal?: AbortSignal,
-  ): Promise<ToolResult> {
+  async execute(ctx: Ctx, input: LocalGrepToolInput, signal?: AbortSignal): Promise<ToolResult> {
     if (!input.pattern) throw new Error('grep pattern is required');
     const effectiveLimit = Math.max(1, Math.floor(input.limit ?? DEFAULT_GREP_LIMIT));
     const mode: GrepOutputMode = input.output_mode ?? DEFAULT_GREP_OUTPUT_MODE;
@@ -169,9 +189,10 @@ export class CoreGrepTool<Ctx extends ToolExecutionContext = ToolExecutionContex
     // a single file runs from its parent with just the basename. Throws a clear
     // "grep path does not exist" before spawn, so a missing path never surfaces
     // as a misleading "ripgrep binary not found" (CC stats in validateInput too).
+    const pathImpl = workspacePathImpl(this.workspaceRoot);
     const target = await resolveGrepTarget(this.workspaceRoot, input.path, this.host.fs);
     if (
-      await isSensitiveSearchRoot(resolve(target.cwd, target.searchPath), (path) =>
+      await isSensitiveSearchRoot(pathImpl.resolve(target.cwd, target.searchPath), (path) =>
         this.host.fs.realpath(path),
       )
     ) {
@@ -185,7 +206,18 @@ export class CoreGrepTool<Ctx extends ToolExecutionContext = ToolExecutionContex
         emptyGrepData(mode),
       );
     }
-    const args = buildGrepArgs(input, effectiveLimit, target.searchPath);
+    const args = buildGrepArgs(
+      {
+        ...input,
+        privateRuntimeExcludeArgs: await privateRuntimeExcludeArgs(
+          pathImpl.resolve(target.cwd, target.searchPath),
+          this.privateRuntimeRoots,
+          this.host.fs.realpath,
+        ),
+      },
+      effectiveLimit,
+      target.searchPath,
+    );
 
     const result = await this.host.runRg(args, target.cwd, {
       ...this.rgOptions,
@@ -552,7 +584,6 @@ function lastRipgrepErrorLine(stderr: string): string | undefined {
   return undefined;
 }
 
-
 /**
  * Resolve a grep target to an rg cwd + search path. A directory searches `.`
  * from within it; a single file runs rg from the file's parent with just the
@@ -569,10 +600,14 @@ async function resolveGrepTarget(
   let stats;
   try {
     stats = await fs.stat(resolvedPath);
-  } catch {
+  } catch (err) {
+    if (isConnectorAvailabilityError(err)) throw err;
     throw new Error(`grep path does not exist: ${resolvedPath}`);
   }
+  const pathImpl = workspacePathImpl(workspaceRoot);
   if (stats.isDirectory()) return { cwd: resolvedPath, searchPath: '.' };
-  if (stats.isFile()) return { cwd: dirname(resolvedPath), searchPath: basename(resolvedPath) };
+  if (stats.isFile()) {
+    return { cwd: pathImpl.dirname(resolvedPath), searchPath: pathImpl.basename(resolvedPath) };
+  }
   throw new Error(`grep path must be a file or directory: ${resolvedPath}`);
 }

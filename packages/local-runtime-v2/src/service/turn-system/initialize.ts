@@ -19,6 +19,7 @@ import { createTurnExecutionService } from './execution/turn-execution.service.j
 import { createSessionOperationGate } from './lifecycle/session-operation-gate.js';
 import { createSessionTurnDeletionService } from './lifecycle/session-turn-deletion.js';
 import {
+  createRecoveredQueueWake,
   createTurnReleasedSignal,
   type TurnReleasedSignal,
 } from './lifecycle/turn-released-signal.js';
@@ -69,6 +70,11 @@ function createTurnInspection(
     },
     latestTurnActivity: (sessionId) => repository.findLatestTurnActivity(sessionId),
     latestExecutionTurn: (sessionId) => repository.findLatestExecutionTurn(sessionId),
+    turnSafetyWithdrawal: (sessionId, turnId) =>
+      repository.findTurnSafetyWithdrawal?.(sessionId, turnId) ?? Promise.resolve(undefined),
+    turnIngressSource: (sessionId, turnId) =>
+      repository.findTurnIngressSource?.(sessionId, turnId) ?? Promise.resolve(undefined),
+    continuedFromTurnId: (sessionId, turnId) => repository.findTurnContinuedFrom(sessionId, turnId),
     previousTurnStartedAt: (sessionId, turnId) =>
       repository.findPreviousTurnStartedAt(sessionId, turnId),
   };
@@ -88,10 +94,12 @@ export async function initializeTurnSystem(
   options: InitializeTurnSystemOptions,
 ): Promise<TurnSystemOwner> {
   const coordinatorExtension = createCoordinatorExtensionSlot();
-  const repository = createRuntimeTurnRepository(options);
   const released = createTurnReleasedSignal();
+  const recoveredQueueWake = createRecoveredQueueWake(released);
+  const repository = createRuntimeTurnRepository(options, recoveredQueueWake.wake);
   const steeringRequeue = createRuntimeSteeringRequeue(options, released);
   const { controller, completions } = createQueuedTurnControl(options, repository, steeringRequeue);
+  recoveredQueueWake.bindController(controller);
   const prepareQueuedExecution = createQueuedExecutionPreparation(options, completions);
   const operations = createSessionOperationGate();
   // A Session lifecycle fence owns the in-process admission gate, but its archive commit still
@@ -113,13 +121,14 @@ export async function initializeTurnSystem(
   });
   const queue = options.sessions.queue.createDispatch(repository);
   const subagentSiblingWake = createSubagentSiblingWake(options.subagentConcurrency);
+  const onBeginSettlement = beginTurnSettlement(completions, options.onTurnSettling);
   const coordinator = createExecutionCoordinator({
     host,
     repository,
     controller,
     preparation: options.sessions.agentProjection.preparation,
     failures: options.sessions.agentProjection.failures,
-    onBeginSettlement: beginTurnSettlement(completions, options.onTurnSettling),
+    onBeginSettlement,
     released,
     ...(subagentSiblingWake.afterSettlement
       ? { afterSettlement: subagentSiblingWake.afterSettlement }
@@ -139,6 +148,7 @@ export async function initializeTurnSystem(
     preparation: options.sessions.agentProjection.preparation,
     failures: options.sessions.agentProjection.failures,
     operations,
+    onBeginSettlement,
     onInterruptSendReleased: (sessionId) => released.publish(sessionId),
     sessions: {
       has: (sessionId) => options.sessions.sessions.repository.has(sessionId),
@@ -187,6 +197,7 @@ export async function initializeTurnSystem(
     disposeRuntimeSession: options.disposeRuntimeSession,
   });
   const steer = createSteerSessionService({
+    supportsSteering: options.supportsSteering,
     turns: execution,
     activation: messageDelivery.activation,
     receipts: repository,
@@ -266,14 +277,19 @@ export async function initializeTurnSystem(
       unsubscribeQueueFacts();
       unsubscribeSubagentQueueFacts();
       completions.close();
-      // drain() must persist the aborted Turns' steering requeues before DB close.
-      closePromise = settleShutdown([
-        recovery.close(),
-        dispatcher.close(),
-        controller.close(),
-        steeringRequeue.drain(),
-        ...(readyPromise ? [readyPromise] : []),
-      ]);
+      // Quiesce active Turns within a bounded window so responsive Turns finish
+      // appending their in-flight toolResult before steering teardown appends user
+      // rows, while hung Turns that ignore abort persist their steering to the
+      // queue well within the utility process drain grace window.
+      closePromise = settleShutdown(
+        [
+          recovery.close(),
+          dispatcher.close(),
+          controller.close(),
+          ...(readyPromise ? [readyPromise] : []),
+        ],
+        steeringRequeue,
+      );
       return closePromise;
     },
   };
@@ -452,6 +468,7 @@ function turnExecutionOverrides(options: InitializeTurnSystemOptions) {
     ...(options.makeTurnId ? { makeTurnId: options.makeTurnId } : {}),
     ...(options.userStop ? { userStop: options.userStop } : {}),
     ...(options.contextReset ? { contextReset: options.contextReset } : {}),
+    ...(options.turnSettlement ? { turnSettlement: options.turnSettlement } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
   };
 }
@@ -514,8 +531,12 @@ function turnSubmissionOptions(options: InitializeTurnSystemOptions) {
   };
 }
 
-function createRuntimeTurnRepository(options: InitializeTurnSystemOptions): TurnRepository {
+function createRuntimeTurnRepository(
+  options: InitializeTurnSystemOptions,
+  onQueueWake: (sessionId: string) => void,
+): TurnRepository {
   return createTurnRepository({
+    onQueueWake,
     db: options.db,
     priorityFence: options.sessions.queue.priorityFence,
     sessionAdmission: options.sessions.sessions.deletion.turnAdmission,
@@ -723,7 +744,10 @@ function createTrustedEditSubmission(
         provenance: {
           source: 'conversation-mutation',
           routingFingerprint: `conversation-edit:${request.operationId}`,
-          sourceContext: { clientRequestId: request.operationId },
+          sourceContext: {
+            clientRequestId: request.operationId,
+            ...(request.remoteControl === true ? { remoteControl: true } : {}),
+          },
         },
         clientRequestId: request.operationId,
         userMessageId,
@@ -742,7 +766,11 @@ function createTrustedEditSubmission(
 function createQueuedTurnControl(
   options: Pick<
     InitializeTurnSystemOptions,
-    'logger' | 'onActiveTurnCountChanged' | 'onBackgroundTaskWaitChanged' | 'steeringObserver'
+    | 'logger'
+    | 'nowMs'
+    | 'onActiveTurnCountChanged'
+    | 'onBackgroundTaskWaitChanged'
+    | 'steeringObserver'
   >,
   repository: ReturnType<typeof createRuntimeTurnRepository>,
   steeringRequeue: ReturnType<typeof createRuntimeSteeringRequeue>,
@@ -751,6 +779,7 @@ function createQueuedTurnControl(
   const controller = createTurnController({
     renew: repository.renew,
     onBackgroundTaskWaitChanged: options.onBackgroundTaskWaitChanged,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     ...(options.onActiveTurnCountChanged
       ? { onActiveTurnCountChanged: options.onActiveTurnCountChanged }
       : {}),
@@ -908,8 +937,43 @@ function maintenanceLeaseKey(lease: SessionMaintenanceLease): string {
   return `${lease.sessionId}\0${lease.leaseId}`;
 }
 
-async function settleShutdown(operations: readonly Promise<void>[]): Promise<void> {
-  const results = await Promise.allSettled(operations);
+const SHUTDOWN_STEERING_QUIESCE_MS = 1_500;
+
+async function settleShutdown(
+  operations: readonly Promise<void>[],
+  steeringRequeue?: Pick<ReturnType<typeof createSteeringRequeue>, 'drain'>,
+): Promise<void> {
+  const settledPromise = Promise.allSettled(operations);
+  let quiescedInTime = false;
+  if (steeringRequeue) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const settledFlag = async (): Promise<true> => {
+        await settledPromise;
+        return true;
+      };
+      quiescedInTime = await Promise.race([
+        settledFlag(),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), SHUTDOWN_STEERING_QUIESCE_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!quiescedInTime) {
+      await Promise.allSettled([steeringRequeue.drain({ unreleasedRoute: 'requeue' })]);
+    }
+  }
+  const results = [...(await settledPromise)];
+  if (steeringRequeue) {
+    results.push(
+      ...(await Promise.allSettled([
+        steeringRequeue.drain(quiescedInTime ? undefined : { unreleasedRoute: 'requeue' }),
+      ])),
+    );
+  }
   const failure = results.find(
     (result): result is PromiseRejectedResult => result.status === 'rejected',
   );
@@ -920,6 +984,7 @@ function createProcessLifecycle(
   controller: ReturnType<typeof createTurnController>,
 ): TurnSystemOwner['processLifecycle'] {
   return {
+    counts: () => controller.counts(),
     beginDrain: () => controller.beginDrain(),
     tryBeginDrainIfIdle: () => controller.tryBeginDrainIfIdle(),
   };
@@ -932,13 +997,31 @@ function receiptReader(repository: TurnRepository): TurnSystemOwner['receipts'] 
   };
 }
 
-/** Settlement first closes admission cancellation, then tells the owner (Mini App turn holds). */
+const MAX_SETTLED_TURN_KEYS = 1024;
+
+/**
+ * Settlement first closes admission cancellation, then releases per-Turn holds
+ * (Mini App memory, Workspace prewarm). Guarded so a force-released Turn and a
+ * later late-unwinding Host promise cannot fire onTurnSettling twice.
+ */
 function beginTurnSettlement(
   completions: { beginSettlement(sessionId: string, turnId: string): void },
   onTurnSettling: InitializeTurnSystemOptions['onTurnSettling'],
 ): (sessionId: string, turnId: string) => void {
+  const settledKeys = new Set<string>();
   return (sessionId, turnId) => {
+    const key = `${sessionId}\u0000${turnId}`;
+    if (settledKeys.has(key)) return;
+    settledKeys.add(key);
+    if (settledKeys.size > MAX_SETTLED_TURN_KEYS) {
+      const oldest = settledKeys.values().next().value;
+      if (oldest !== undefined) settledKeys.delete(oldest);
+    }
     completions.beginSettlement(sessionId, turnId);
-    onTurnSettling?.({ sessionId, turnId });
+    try {
+      onTurnSettling?.({ sessionId, turnId });
+    } catch {
+      // onTurnSettling is non-throwing by contract; never block settlement.
+    }
   };
 }

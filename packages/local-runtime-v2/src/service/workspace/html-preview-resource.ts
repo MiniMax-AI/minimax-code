@@ -8,7 +8,7 @@ import type {
   ResolvedHtmlPreviewResource,
   WorkspaceHtmlPreviewResourceResult,
 } from './contracts.js';
-import { resolveWorkspacePath } from './operations/workspace-path.js';
+import { resolveWorkspacePath } from './operations/filesystem/workspace-path.js';
 
 // Stream HTML larger than 8 MiB to avoid buffering oversized documents for the selection bridge.
 const HTML_PREVIEW_INJECTABLE_MAX_BYTES = 8 * 1024 * 1024;

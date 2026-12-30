@@ -49,6 +49,12 @@ export type PtcRetainedFact =
       readonly kind: 'background_task';
       readonly child_tool_call_id: string;
       readonly task_id: string;
+      /**
+       * True when a foreground `tools.bash` hit its wait window and yielded to
+       * the background without finishing (`details.status === 'auto_promoted'`),
+       * as opposed to an explicit `run_in_background: true` start.
+       */
+      readonly auto_promoted?: boolean;
     }
   | {
       readonly kind: 'bash_exit';
@@ -195,6 +201,10 @@ export interface PtcToolExecutionRequest {
 export const PTC_DEFAULT_WALL_CLOCK_MS = 120_000;
 /** Largest `timeout_ms` a run_code program may use; larger requests are capped to it. */
 export const PTC_MAX_WALL_CLOCK_MS = 3_600_000;
+/** Default foreground wait window (ms) for a PTC `tools.bash` call when neither `run_code` nor `tools.bash` sets `timeout_ms`. */
+export const PTC_DEFAULT_FOREGROUND_BASH_TIMEOUT_MS = 600_000;
+/** Explicit short timeout threshold (ms, <= 120s) in PTC that preserves hard termination on expiry. */
+export const PTC_HARD_KILL_SHORT_BASH_TIMEOUT_MS = 120_000;
 
 /**
  * How a requested wall clock was resolved: `default` (not set), `requested`
@@ -259,6 +269,13 @@ export interface PtcChildDeadline {
   /** Unix ms; always the current batch deadline, including any extension and admission pause. */
   readonly atMs: number;
   /**
+   * Explicit `timeout_ms` (resolved in milliseconds) when the enclosing
+   * `run_code` call specified a valid `timeout_ms` (`source === 'requested'`
+   * or `'capped'`). Absent when `run_code` omitted `timeout_ms` (or gave an
+   * invalid value that fell back to the 120s default).
+   */
+  readonly explicitProgramTimeoutMs?: number;
+  /**
    * Called by a foreground Bash child with its own timeout in seconds (the
    * bash `timeout_ms` argument, converted at the tool entry). When
    * that is longer than the program has left, the batch deadline moves to fit
@@ -301,6 +318,12 @@ export interface PtcToolExecutionOutcome {
    * host metrics only; never exposed to the guest or persisted in history.
    */
   readonly rejectionReason?: ToolRejectionReason;
+  /**
+   * Host-authored `<system-reminder>...` blocks explicitly attached by a
+   * trusted service adapter (never parsed from arbitrary tool text); present
+   * only when the final result was not rewritten by an after-tool hook.
+   */
+  readonly trustedReminders?: readonly string[];
   readonly error?: PtcToolExecutionError;
   /**
    * The tool's own programmatic payload (data, completeness, raw error).
@@ -581,7 +604,11 @@ function isPtcRetainedFact(value: unknown): value is PtcRetainedFact {
         (value.continuation === undefined || isRecord(value.continuation))
       );
     case 'background_task':
-      return isNonEmptyString(value.child_tool_call_id) && isNonEmptyString(value.task_id);
+      return (
+        isNonEmptyString(value.child_tool_call_id) &&
+        isNonEmptyString(value.task_id) &&
+        (value.auto_promoted === undefined || typeof value.auto_promoted === 'boolean')
+      );
     case 'bash_exit':
       return (
         isNonEmptyString(value.child_tool_call_id) &&

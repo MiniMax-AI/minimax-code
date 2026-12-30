@@ -118,6 +118,12 @@ const BUILTIN_TOOL_DEFINITIONS: readonly TranscriptToolDefinition[] = [
     accentLabel: 'WebSearch',
   },
   {
+    names: ['show_widget'],
+    runningAction: 'Rendering visualization',
+    completedAction: 'Rendered visualization',
+    failedAction: 'Visualization failed',
+  },
+  {
     names: ['web_fetch'],
     runningAction: 'Using WebFetch',
     completedAction: 'Used WebFetch',

@@ -11,8 +11,6 @@ interface BunnyWriteReviewOptions {
   readonly review?: WriteReviewPort;
   /** Which entry point this gate reviews for; each Bunny write source has its own scene. */
   readonly scene?: SafetyScene;
-  /** Cap on the extra review calls spent locating a blocked substring. */
-  readonly maxProbes?: number;
   readonly warn?: (error: unknown) => void;
   readonly onLateRefusal?: (info: { readonly scene: SafetyScene; readonly length: number }) => void;
   readonly onDegraded?: (info: {
@@ -35,7 +33,6 @@ export function initializeBunnyWriteReview(options: BunnyWriteReviewOptions): Wr
   return createWriteReviewGate({
     ...(options.review ? { review: options.review } : {}),
     ...(options.scene === undefined ? {} : { scene: options.scene }),
-    ...(options.maxProbes === undefined ? {} : { maxProbes: options.maxProbes }),
     warn: options.warn ?? logReviewError,
     onDegraded: options.onDegraded ?? logDegradedWrite,
     onLateRefusal: options.onLateRefusal ?? logLateRefusal,
@@ -68,8 +65,8 @@ function logDegradedWrite(info: {
 }
 
 /**
- * A review port or the narrowing threw. The write still goes on (or stays refused) as the gate
- * decides, but the error itself must not vanish. Only its class name is logged: an error from
+ * A review port threw. The write still goes on (or stays refused) as the gate decides,
+ * but the error itself must not vanish. Only its class name is logged: an error from
  * a transport could in principle quote the request, and the request is the reviewed text.
  */
 function logReviewError(error: unknown): void {

@@ -15,17 +15,21 @@ const MANAGED_MATRIX_BASE_URLS: Record<
     dev: 'https://matrix-test.example.invalid',
     test: 'https://matrix-test.example.invalid',
     staging: 'https://matrix-pre.example.invalid',
-    prod: 'https://agent.minimax.cn',
+    prod: 'https://code.minimax.cn',
   },
   en: {
     dev: 'https://matrix-overseas-test.example.invalid',
     test: 'https://matrix-overseas-test.example.invalid',
     staging: 'https://matrix-overseas-pre.example.invalid',
-    prod: 'https://agent.minimax.io',
+    prod: 'https://code.minimax.io',
   },
 };
 
-const LEGACY_MANAGED_MATRIX_BASE_URLS = new Set(['https://agent.minimaxi.com']);
+const LEGACY_MANAGED_MATRIX_BASE_URLS = new Set([
+  'https://agent.minimaxi.com',
+  'https://agent.minimax.cn',
+  'https://agent.minimax.io',
+]);
 
 export function normalizeMatrixBaseUrl(value: string): string {
   const trimmed = value.trim();

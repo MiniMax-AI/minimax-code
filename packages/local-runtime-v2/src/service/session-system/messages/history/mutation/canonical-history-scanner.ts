@@ -3,18 +3,21 @@ import type { Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 import {
+  externalUserOccurrence,
   historyArtifactCodec,
   HistoryLineageError,
+  indexHistoryLineage,
   pointerNames,
-  resolveHistoryLineage,
   semanticHistoryRevision,
   storedHistoryGeneration,
+  type ExternalUserOccurrence,
   type HistoryArchive,
   type HistoryArchiveEntry,
-  type HistoryLineage,
   type HistoryLineageCodec,
   type HistoryLineageErrorCode,
   type HistoryParentPointer,
+  type IndexedHistoryLineage,
+  type ScannedHistoryArchive,
 } from '@mavis/harness';
 
 import {
@@ -26,6 +29,28 @@ import {
 import { createCanonicalHistoryFileAdapter } from '../../../sessions/representation/canonical-history.js';
 
 const SNAPSHOT_NAME = /^g(\d{12})--([A-Za-z0-9][A-Za-z0-9._-]*)\.jsonl$/u;
+const MAX_CACHED_SNAPSHOT_SCANS = 256;
+const EMPTY_HEAD_RECORDS: readonly CanonicalHistoryEnvelope[] = Object.freeze([]);
+
+interface CachedSnapshotScan {
+  readonly scanned: ScannedHistoryArchive;
+  readonly entries: readonly CanonicalHistoryRecordEntry[];
+  readonly byteLength: number;
+}
+
+const snapshotScanCache = new Map<string, CachedSnapshotScan>();
+
+/** @internal Exported only for focused cache lifecycle and memory retention tests. */
+export function clearSnapshotScanCacheForTests(): void {
+  snapshotScanCache.clear();
+}
+
+/** @internal Exported only for focused cache lifecycle and memory retention tests. */
+export function inspectCachedSnapshotHeadRecordsForTests(): readonly (readonly CanonicalHistoryEnvelope[])[] {
+  return [...snapshotScanCache.values()].map(
+    (entry) => entry.scanned.headRecords as readonly CanonicalHistoryEnvelope[],
+  );
+}
 
 type HistoryArtifactKind = 'snapshot' | 'active';
 
@@ -135,52 +160,50 @@ export class HistoryScannerError extends Error {
 
 export type HistoryScannerErrorCode = HistoryLineageErrorCode;
 
-/**
- * Lists `g<generation>--<compactionId>.jsonl` snapshots and resolves the chain the active
- * marker reaches with the shared History lineage rules. Each reachable snapshot is read in
- * one streaming pass that verifies its revision and collects its record entries, so a
- * mutation can locate a message in any generation without a second read.
- */
+export interface ScanCanonicalHistoryOptions {
+  readonly collectEntries?: boolean;
+  /** Already-validated active records read in the same serialized operation. */
+  readonly verifiedActive?: readonly CanonicalHistoryEnvelope[];
+}
+
 export async function scanCanonicalHistoryArtifacts(
   paths: CanonicalHistoryScannerPaths,
   files = createCanonicalHistoryFileAdapter(),
-  options: { readonly collectEntries?: boolean } = {},
+  options: ScanCanonicalHistoryOptions = {},
 ): Promise<CanonicalHistoryScannerResult> {
-  const activeBase = await readArtifact(files.readActiveStrict(paths.activePath), paths.activePath);
+  const activeBase = options.verifiedActive
+    ? await statVerifiedArtifact(options.verifiedActive, paths.activePath)
+    : await readArtifact(files.readActiveStrict(paths.activePath), paths.activePath);
   const names = await listSnapshotNames(paths.snapshotsPath);
   const collectEntries = options.collectEntries === true;
   const snapshotEntries = collectEntries
     ? new Map<string, readonly CanonicalHistoryRecordEntry[]>()
     : undefined;
-  const read = new Map<CanonicalSnapshotEntry, ReadArtifact>();
-  // Revisions the streaming pass already checked against the parent pointer, so the lineage
-  // rules do not hash the same records a second time.
-  const verified = new Map<CanonicalSnapshotEntry, string>();
+  const byteLengths = new Map<CanonicalSnapshotEntry, number>();
   const pointers = createParentPointerIndex(paths.snapshotsPath);
-  const lineage = await resolveSnapshotLineage(activeBase.records, names, pointers.codec, {
-    read: async (entry) => {
+  const lineage = await resolveIndexedSnapshotLineage(activeBase.records, names, pointers.codec, {
+    scan: async (entry) => {
       const revision = pointers.revisionOf(entry);
-      const scanned = await streamSnapshotArtifact({
+      const scanned = await scanSnapshotArtifactCached({
         path: entry.path,
         revision,
-        collectEntries,
       });
-      read.set(entry, { records: scanned.records, byteLength: scanned.byteLength });
-      if (revision !== undefined) verified.set(entry, revision);
-      if (snapshotEntries && scanned.entries) snapshotEntries.set(entry.fileName, scanned.entries);
-      return scanned.records;
+      byteLengths.set(entry, scanned.byteLength);
+      if (snapshotEntries) snapshotEntries.set(entry.fileName, scanned.entries);
+      return scanned.scanned;
     },
-    verifiedRevision: (entry) => verified.get(entry),
   });
-  const reachable: ScannedArtifact[] = lineage.chain.map(({ entry, revision }) => {
-    const artifact = read.get(entry);
-    if (!artifact) throw new HistoryScannerError('parent-snapshot-missing');
-    return scannedArtifact(artifact, {
+  const reachable: ScannedArtifact[] = lineage.chain.map(({ entry, revision, records }) => {
+    const byteLength = byteLengths.get(entry);
+    if (byteLength === undefined) throw new HistoryScannerError('parent-snapshot-missing');
+    return {
       generation: entry.generation,
       kind: 'snapshot',
       fileName: entry.fileName,
       revision,
-    });
+      byteLength,
+      messageCount: records.length,
+    };
   });
   const activeRevision = canonicalActiveHistoryRevision(activeBase.records);
   reachable.push(
@@ -204,17 +227,12 @@ export async function scanCanonicalHistoryArtifacts(
   };
 }
 
-/**
- * Compaction only builds on the active generation, so it verifies the one snapshot the
- * active marker points to. Walking the whole lineage here would hold every generation
- * ever compacted in memory, which grows without bound in long sessions.
- */
 export async function verifyCompactionParent(
   input: {
     readonly activeRecords: readonly CanonicalHistoryEnvelope[];
     readonly snapshotsPath: string;
   },
-  files = createCanonicalHistoryFileAdapter(),
+  files?: ReturnType<typeof createCanonicalHistoryFileAdapter>,
 ): Promise<void> {
   const codec = canonicalSnapshotCodec(input.snapshotsPath);
   try {
@@ -228,6 +246,10 @@ export async function verifyCompactionParent(
     const entry = names.find((candidate) => pointerNames(pointer, candidate));
     if (!entry) throw new HistoryLineageError('parent-snapshot-missing');
     if (!entry.regular) throw new HistoryLineageError('unsafe-artifact');
+    if (!files) {
+      await scanSnapshotArtifactCached({ path: entry.path, revision: pointer.revision });
+      return;
+    }
     const parent = await readArtifact(files.readStrict(entry.path), entry.path);
     if (
       pointer.revision !== undefined &&
@@ -241,11 +263,6 @@ export async function verifyCompactionParent(
   }
 }
 
-/**
- * A planned active history must name the newest kept snapshot as its parent, and the kept
- * snapshots must be generations 0..generation-1. The kept snapshots' own links were verified by
- * the scan that produced the plan; publication scans the whole lineage again.
- */
 export function assertPlannedLineage(
   generation: number,
   active: readonly CanonicalHistoryEnvelope[],
@@ -258,7 +275,6 @@ export function assertPlannedLineage(
   let pointer: HistoryParentPointer | undefined;
   try {
     if (storedHistoryGeneration(active) !== generation) throw unreachablePlan();
-    // The marker codec decodes the parent from the records, so no archive listing is needed.
     pointer = historyArtifactCodec.parentOf(active, generation, []);
   } catch (error) {
     throw unreachablePlan(error);
@@ -286,11 +302,6 @@ function unreachablePlan(cause?: unknown): Error {
   );
 }
 
-/**
- * `resolveHistoryLineage` hands `readArchive` only the listing entry, while a snapshot reader
- * must check the file against the revision its parent pointer stores. The codec records every
- * pointer it decodes against the entry that pointer names, so the reader can look it up.
- */
 function createParentPointerIndex(snapshotsPath: string): {
   readonly codec: HistoryLineageCodec<CanonicalSnapshotEntry>;
   readonly revisionOf: (entry: CanonicalSnapshotEntry) => string | undefined;
@@ -312,22 +323,21 @@ function createParentPointerIndex(snapshotsPath: string): {
   };
 }
 
-async function resolveSnapshotLineage(
+async function resolveIndexedSnapshotLineage(
   active: readonly CanonicalHistoryEnvelope[],
   names: readonly CanonicalSnapshotEntry[],
   codec: HistoryLineageCodec<CanonicalSnapshotEntry>,
   archives: {
-    readonly read: (entry: CanonicalSnapshotEntry) => Promise<readonly CanonicalHistoryEnvelope[]>;
-    readonly verifiedRevision: (entry: CanonicalSnapshotEntry) => string | undefined;
+    readonly scan: (entry: CanonicalSnapshotEntry) => Promise<ScannedHistoryArchive>;
   },
-): Promise<HistoryLineage<CanonicalSnapshotEntry>> {
+): Promise<IndexedHistoryLineage<CanonicalSnapshotEntry>> {
   try {
-    return await resolveHistoryLineage({
+    return await indexHistoryLineage({
       active,
       codec,
       listArchives: () => Promise.resolve(names),
-      readArchive: archives.read,
-      verifiedRevision: archives.verifiedRevision,
+      readArchive: () => Promise.reject(new Error('scanArchive owns snapshot reads')),
+      scanArchive: archives.scan,
     });
   } catch (error) {
     if (error instanceof HistoryLineageError) throw new HistoryScannerError(error.code, error);
@@ -335,36 +345,140 @@ async function resolveSnapshotLineage(
   }
 }
 
-/** One streaming pass over a snapshot file: its records and, if asked, their entries. */
-async function streamSnapshotArtifact(input: {
-  readonly path: string;
-  readonly revision: string | undefined;
-  readonly collectEntries: boolean;
-}): Promise<{
-  readonly records: readonly CanonicalHistoryEnvelope[];
-  readonly entries?: readonly CanonicalHistoryRecordEntry[];
-  readonly byteLength: number;
-}> {
-  const info = await lstat(input.path);
-  if (!info.isFile() || info.isSymbolicLink()) throw new HistoryScannerError('unsafe-artifact');
-  const records: CanonicalHistoryEnvelope[] = [];
-  const entries: CanonicalHistoryRecordEntry[] | undefined = input.collectEntries ? [] : undefined;
-  const visit = (envelope: CanonicalHistoryEnvelope): void => {
-    records.push(envelope);
-    entries?.push(canonicalHistoryRecordEntry(envelope));
-  };
-  try {
-    if (input.revision === undefined) {
-      await streamCanonicalHistoryFile(input.path, { sequence: 'settled', visit });
-    } else {
-      await verifyCanonicalHistorySnapshotFile(input.path, input.revision, visit);
+function readCachedSnapshotScan(
+  cacheKey: string,
+  expectedRevision: string | undefined,
+): CachedSnapshotScan | undefined {
+  const cached = snapshotScanCache.get(cacheKey);
+  if (!cached) return undefined;
+  snapshotScanCache.delete(cacheKey);
+  snapshotScanCache.set(cacheKey, cached);
+  if (expectedRevision !== undefined && cached.scanned.revision !== expectedRevision) {
+    throw new HistoryScannerError('artifact-revision-mismatch');
+  }
+  return cached;
+}
+
+function storeCachedSnapshotScan(cacheKey: string, result: CachedSnapshotScan): CachedSnapshotScan {
+  snapshotScanCache.set(cacheKey, result);
+  while (snapshotScanCache.size > MAX_CACHED_SNAPSHOT_SCANS) {
+    const oldestKey = snapshotScanCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    snapshotScanCache.delete(oldestKey);
+  }
+  return result;
+}
+
+function slimParentSnapshot(parent: unknown): unknown {
+  if (!isRecord(parent)) return parent;
+  const result: Record<string, unknown> = {};
+  if (parent.generation !== undefined) result.generation = parent.generation;
+  if (parent.compactionId !== undefined) result.compactionId = parent.compactionId;
+  if (parent.revision !== undefined) result.revision = parent.revision;
+  return result;
+}
+
+function slimInMessageCompactionMarker(marker: unknown): unknown {
+  if (!isRecord(marker)) return marker;
+  if (marker.schemaVersion === 1 && typeof marker.summary === 'string') {
+    return { schemaVersion: 1, summary: '' };
+  }
+  if (marker.schemaVersion === 2) {
+    const result: Record<string, unknown> = { schemaVersion: 2 };
+    if (marker.generation !== undefined) result.generation = marker.generation;
+    if (marker.parentSnapshot !== undefined) {
+      result.parentSnapshot = slimParentSnapshot(marker.parentSnapshot);
     }
+    return result;
+  }
+  if ('summary' in marker) {
+    const copy: Record<string, unknown> = { ...marker };
+    delete copy.summary;
+    return copy;
+  }
+  return marker;
+}
+
+function slimSnapshotHeadRecord(envelope: CanonicalHistoryEnvelope): CanonicalHistoryEnvelope {
+  const rawMarker = Reflect.get(envelope.message, 'archonCompaction');
+  const slimMessage: CanonicalHistoryEnvelope['message'] = {
+    role: envelope.message.role,
+    content: [],
+    timestamp: 0,
+    ...(rawMarker !== undefined
+      ? { archonCompaction: slimInMessageCompactionMarker(rawMarker) }
+      : {}),
+  } as CanonicalHistoryEnvelope['message'];
+  return {
+    message_id: envelope.message_id,
+    turn_id: envelope.turn_id,
+    ...(envelope.history_artifact !== undefined
+      ? { history_artifact: envelope.history_artifact }
+      : {}),
+    message: slimMessage,
+  };
+}
+
+/**
+ * Streams a snapshot file once, reusing `streamCanonicalHistoryFile` /
+ * `verifyCanonicalHistorySnapshotFile`'s single-pass semantic revision while computing
+ * external-user occurrences across all non-empty `msg-user-v1-*` records via `@mavis/harness`'s
+ * `withoutHistoryArtifact` + `semanticHistoryRevision` without running a second archive hasher.
+ */
+async function streamSnapshotToScanResult(
+  path: string,
+  revision: string | undefined,
+  byteLength: number,
+): Promise<CachedSnapshotScan> {
+  let firstHead: CanonicalHistoryEnvelope | undefined;
+  const recordIdentities: Array<{ readonly message_id: string; readonly turn_id: string }> = [];
+  const users: ExternalUserOccurrence[] = [];
+  const entries: CanonicalHistoryRecordEntry[] = [];
+  const visit = (envelope: CanonicalHistoryEnvelope): void => {
+    if (firstHead === undefined) firstHead = slimSnapshotHeadRecord(envelope);
+    recordIdentities.push({ message_id: envelope.message_id, turn_id: envelope.turn_id });
+    const occurrence = externalUserOccurrence(envelope);
+    if (occurrence) users.push(occurrence);
+    entries.push(canonicalHistoryRecordEntry(envelope));
+  };
+  let streamedRevision: string;
+  try {
+    const streamed =
+      revision === undefined
+        ? await streamCanonicalHistoryFile(path, { sequence: 'settled', visit })
+        : await verifyCanonicalHistorySnapshotFile(path, revision, visit);
+    streamedRevision = streamed.revision;
   } catch (error) {
     throw isRecord(error) && error.code === 'artifact-revision-mismatch'
       ? new HistoryScannerError('artifact-revision-mismatch', error)
       : classifyReadError(error);
   }
-  return { records, byteLength: info.size, ...(entries ? { entries } : {}) };
+  return {
+    scanned: {
+      revision: streamedRevision,
+      headRecords: firstHead ? Object.freeze([firstHead]) : EMPTY_HEAD_RECORDS,
+      records: Object.freeze(recordIdentities),
+      users: Object.freeze(users),
+    },
+    entries: Object.freeze(entries),
+    byteLength,
+  };
+}
+
+async function scanSnapshotArtifactCached(input: {
+  readonly path: string;
+  readonly revision: string | undefined;
+}): Promise<CachedSnapshotScan> {
+  const info = await lstat(input.path, { bigint: true });
+  if (!info.isFile() || info.isSymbolicLink()) throw new HistoryScannerError('unsafe-artifact');
+  const cacheKey = `${input.path}\0${String(info.dev)}:${String(info.ino)}:${String(info.size)}:${String(info.mtimeNs)}:${String(info.ctimeNs)}`;
+  return (
+    readCachedSnapshotScan(cacheKey, input.revision) ??
+    storeCachedSnapshotScan(
+      cacheKey,
+      await streamSnapshotToScanResult(input.path, input.revision, Number(info.size)),
+    )
+  );
 }
 
 type ScannedArtifact = HistoryCatalogArtifactV1;
@@ -388,6 +502,15 @@ function scannedArtifact(
   };
 }
 
+async function statVerifiedArtifact(
+  records: readonly CanonicalHistoryEnvelope[],
+  path: string,
+): Promise<ReadArtifact> {
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink()) throw new HistoryScannerError('unsafe-artifact');
+  return { records, byteLength: info.size };
+}
+
 async function readArtifact(
   promise: Promise<readonly CanonicalHistoryEnvelope[]>,
   path: string,
@@ -398,9 +521,7 @@ async function readArtifact(
   } catch (error) {
     throw classifyReadError(error);
   }
-  const info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink()) throw new HistoryScannerError('unsafe-artifact');
-  return { records, byteLength: info.size };
+  return statVerifiedArtifact(records, path);
 }
 
 function classifyReadError(error: unknown): HistoryScannerError {

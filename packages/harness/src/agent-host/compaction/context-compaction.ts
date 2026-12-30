@@ -51,6 +51,7 @@ import {
 import { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 import { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
 import {
+  compactionFailureCode,
   compactionFailureDisplay,
   logCompactionFailureBestEffort,
 } from './diagnostics/compaction-failure.js';
@@ -67,6 +68,7 @@ export { createCompactionTokenUsageAccumulator, readCompactionTokenUsage } from 
 export { recordCheckpointAttemptBestEffort } from './diagnostics/checkpoint-attempt.js';
 export { logCheckpointGeneratedBestEffort } from './diagnostics/checkpoint-generated.js';
 export {
+  compactionFailureCode,
   compactionFailureDisplay,
   logCompactionFailureBestEffort,
 } from './diagnostics/compaction-failure.js';
@@ -548,6 +550,7 @@ async function automaticCompactionFailure(input: {
     return { type: 'skip', reason: 'context_compaction_aborted_before_start' };
   }
   const timedOut = ranOutOfTime(input.deadline, input.signal);
+  const status = compactionFailureStatus(input.signal, attemptState.checkpoint);
   logCompactionFailureBestEffort(options.logger, {
     context,
     attemptId,
@@ -556,6 +559,7 @@ async function automaticCompactionFailure(input: {
     checkpoint: attemptState.checkpoint,
     model: input.model,
     error,
+    aborted: status === 'aborted',
   });
   const failure = compactionFailureDisplay(error, input.model);
   const lifecycle = await captureFailure(() =>
@@ -570,8 +574,9 @@ async function automaticCompactionFailure(input: {
   observeCompactionBestEffort(dependencies.observer, {
     context,
     attemptId,
-    status: compactionFailureStatus(input.signal, attemptState.checkpoint),
+    status,
     reason: describeUnknownError(error),
+    errorCode: compactionFailureCode(error, attemptState.checkpoint, status === 'aborted'),
     ...compactionTokenUsageMetadata(
       persistedCompactionTokenUsage(input.providerTokenUsage.snapshot()),
     ),

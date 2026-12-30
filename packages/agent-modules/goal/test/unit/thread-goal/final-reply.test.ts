@@ -56,12 +56,20 @@ describe('Goal final reply gate', () => {
     gate.observeToolResult(turn, run, acceptedComplete);
 
     expect(gate.refuseToolCall(run)).toEqual({ block: true, reason: GOAL_COMPLETION_TOOL_REFUSAL });
+    expect(gate.refuseToolCall({ messages: [] }, turn)).toEqual({
+      block: true,
+      reason: GOAL_COMPLETION_TOOL_REFUSAL,
+    });
     expect(GOAL_COMPLETION_TOOL_REFUSAL).toContain('Do not call another tool');
     expect(GOAL_COMPLETION_TOOL_REFUSAL).toContain('write the final reply');
     expect(gate.refuseToolCall({ messages: [] })).toBeUndefined();
+    expect(
+      gate.refuseToolCall({ messages: [] }, { sessionId: 'sess_1', turnId: 'turn_2' }),
+    ).toBeUndefined();
 
     gate.endTurn(turn);
     expect(gate.refuseToolCall(run)).toBeUndefined();
+    expect(gate.refuseToolCall({ messages: [] }, turn)).toBeUndefined();
   });
 
   it('retries one empty response after the proposal, then lets the Turn end', () => {

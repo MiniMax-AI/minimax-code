@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Agent, AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import { streamSimple, type CacheRetention, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { withContentReviewErrorShield } from './content-review.js';
+import { withStreamSimpleBodyAdmission } from './request-body-byte-admission.js';
 import { LLM_REQUEST_TIMEOUT_MS } from './defaults.js';
 import {
   resolveLLMStreamTimeouts,
@@ -28,7 +29,11 @@ export function composeStreamFn(resolved: LLMModelConfig, resume?: LLMStreamResu
     resolved.headers && Object.keys(resolved.headers).length > 0 ? resolved.headers : undefined;
   // 网关 content_error 的引导词只给模型看：紧贴 provider 换成中性文案，外层的重试、
   // 指标、超时、事件和历史都看不到它。
-  const shielded = withContentReviewErrorShield(resolved.streamFn);
+  const defaultBaseStream =
+    resolved.streamFn === undefined && resolved.maxSerializedInputBytes !== undefined
+      ? withStreamSimpleBodyAdmission(resolved.maxSerializedInputBytes)
+      : resolved.streamFn;
+  const shielded = withContentReviewErrorShield(defaultBaseStream);
   const hostClamped = withHostMaxOutputTokens(shielded, resolved);
   const cacheWrapped = withCacheRetention(hostClamped, resolved.cacheRetention);
   const maxTokensWrapped =
@@ -243,6 +248,7 @@ async function runBeforeLLM(
           ? {}
           : { maxSerializedInputBytes: turn.llm.maxSerializedInputBytes }),
         ...(turn.llm.cacheRetention ? { cacheRetention: turn.llm.cacheRetention } : {}),
+        ...(turn.llm.fetch ? { fetch: turn.llm.fetch } : {}),
         ...(turn.auxiliaryStreamFn ? { streamFn: turn.auxiliaryStreamFn } : {}),
         ...(turn.llm.payloadTransform ? { payloadTransform: turn.llm.payloadTransform } : {}),
         ...(turn.llm.auxiliaryPayloadTransform

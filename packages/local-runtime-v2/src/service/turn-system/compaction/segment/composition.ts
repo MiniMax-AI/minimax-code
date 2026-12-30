@@ -1,7 +1,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 
-import { SEGMENT_NONE } from '../../../coordinator-text/index.js';
-import type { MainRequestProjection } from '@mavis/harness/compaction';
+import { resolveSegmentNone } from '../../../coordinator-text/index.js';
+import type { ContextUsageAnchorState, MainRequestProjection } from '@mavis/harness/compaction';
 import { SegmentCompactionCoordinator } from './coordinator/coordinator.js';
 import { defaultSegmentRecordFacts } from './algorithm/transcript.js';
 import type {
@@ -24,7 +24,6 @@ import type {
   SegmentStatusViewPort,
   SegmentTraceSink,
 } from './ports.js';
-import { exceedsToolResultWatermark } from './segment-checks.js';
 
 /** Canonical history as the session system serves it (envelope field names). */
 interface CanonicalSegmentSource {
@@ -67,6 +66,8 @@ export interface CreateSegmentCompactionInput {
   readonly foregroundBudget: SegmentForegroundBudgetResolver;
   /** The main request's request-only projection (`createMainRequestProjection`). */
   readonly mainRequestMessages?: MainRequestProjection['project'];
+  /** Process-local Provider prompt token anchor shared with the committed history writer. */
+  readonly usageAnchor?: ContextUsageAnchorState;
   readonly mediaDescriptions?: SegmentMediaDescriptionStore;
   readonly getConfig?: () => SegmentContextConfig | undefined;
   /** Where the emergency rebuild keeps its limits and records (spec 3.5, 12.4); absent: in memory. */
@@ -75,6 +76,7 @@ export interface CreateSegmentCompactionInput {
   readonly emergencyFiles?: EmergencyFiles;
   /** Absent: no failure is recovered by an emergency rebuild (spec 2). */
   readonly classifyFailure?: EmergencyFailureClassifier;
+  readonly isUnrepairablePreparationFailure?: (error: unknown) => boolean;
   /** Absent: a corrupt history fails the Turn as it does today (spec 6). */
   readonly historyRepair?: HistoryRepairPort;
   /** Absent: a corrupt built-in configuration fails the Turn as it does today (spec 8). */
@@ -102,7 +104,7 @@ export function createSegmentCompactionCoordinator(
     ports,
     foregroundBudget: input.foregroundBudget,
     ...(input.mainRequestMessages ? { mainRequestMessages: input.mainRequestMessages } : {}),
-    exceedsToolResultWatermark,
+    ...(input.usageAnchor ? { usageAnchor: input.usageAnchor } : {}),
   });
 }
 
@@ -205,6 +207,9 @@ function recoveryPorts(
     ...(input.emergency ? { emergency: input.emergency } : {}),
     ...(input.emergencyFiles ? { emergencyFiles: input.emergencyFiles } : {}),
     ...(input.classifyFailure ? { classifyFailure: input.classifyFailure } : {}),
+    ...(input.isUnrepairablePreparationFailure
+      ? { isUnrepairablePreparationFailure: input.isUnrepairablePreparationFailure }
+      : {}),
     ...(input.historyRepair ? { historyRepair: input.historyRepair } : {}),
     ...(input.configRepair ? { configRepair: input.configRepair } : {}),
     ...(input.contextReset ? { contextReset: input.contextReset } : {}),
@@ -259,7 +264,7 @@ const EMPTY_LEDGER: SegmentLedgerPort = {
   markInHeader: async () => undefined,
   // The empty section, like the status and space stand-ins: the heading the
   // header puts above it already names what would be listed there.
-  renderHeader: async () => ({ text: SEGMENT_NONE, entryIds: [], truncated: 0 }),
+  renderHeader: async () => ({ text: resolveSegmentNone(), entryIds: [], truncated: 0 }),
 };
 
 /** The delta block test on the record alone, the same custom type. */

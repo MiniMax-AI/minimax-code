@@ -60,7 +60,7 @@ export function resolveCheckpointReferences(
 ): ResolvedCheckpointReferences {
   const byNumber = new Map(index.map((entry) => [entry.number, entry]));
   const ledger: ResolvedLedgerOperation[] = [];
-  let droppedLedger = 0;
+  let droppedLedger = parsed.droppedLedger ?? 0;
   for (const operation of parsed.ledger) {
     if (operation.source === undefined) {
       ledger.push(operation);
@@ -193,6 +193,7 @@ export function buildSegmentPrefix(input: {
     mediaDescriptions: new Map(input.media.map((item) => [item.assetId, item.description])),
     dropThinking: input.dropThinking,
     timestamp: input.timestamp,
+    formatTime: input.formatTime,
   });
   return {
     messages: [

@@ -7,6 +7,13 @@ interface AttachmentSourceRegistration {
     readonly sessionId: string;
     readonly filePath: string;
   }): { readonly filePath: string; readonly fileName: string } | undefined;
+  /**
+   * Names an asset another Session registered — how a SideChat cites what it inherited from
+   * Main. Not an authorization boundary: the permission gate already ran for this path.
+   */
+  resolveRegisteredSource?(input: {
+    readonly filePath: string;
+  }): { readonly filePath: string; readonly fileName: string } | undefined;
 }
 
 export function createRuntimeSourceReferenceExtension(
@@ -19,6 +26,8 @@ export function createRuntimeSourceReferenceExtension(
         filePath: path,
       });
       if (source) return { path: source.filePath, name: source.fileName };
+      const registered = attachmentRegistration.resolveRegisteredSource?.({ filePath: path });
+      if (registered) return { path: registered.filePath, name: registered.fileName };
       return resolveWorkspaceFileSource(path, turn.workspaceDir, origin === 'diff-result');
     },
   });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { McodeProviderModel, McodeProviderView } from '../../src/provider/contract.js';
+import type { McodeProviderModel, McodeProviderView, McodeRuntimeProviderView } from '../../src/provider/contract.js';
 import { McodeProviderApplication } from '../../src/provider/application.js';
 
 function createPort() {
@@ -16,7 +16,7 @@ function createPort() {
       providerId: 'openai-codex' as const,
       authUrl: 'https://auth.openai.example/authorize',
     })),
-    listUserModelProviders: vi.fn(async () => [
+    listUserModelProviders: vi.fn(async (): Promise<readonly McodeRuntimeProviderView[]> => [
       {
         providerId: 'custom_provider:openai',
         name: 'OpenAI',
@@ -125,6 +125,34 @@ describe('McodeProviderApplication', () => {
     expect(port.getCodexOAuthStatus).not.toHaveBeenCalled();
   });
 
+  it('carries several API keys masked and drops a single key list', async () => {
+    const port = createPort();
+    const keys = [
+      { id: 'k_a', name: 'Main', masked: 'sk-****1234', enabled: true, key: 'must-never-cross' },
+      { id: 'k_b', masked: 'sk-****5678', enabled: false, rest: { reason: 'rate', status: 429, until: 9 } },
+    ];
+    port.listUserModelProviders.mockResolvedValueOnce([
+      { providerId: 'custom_provider:relay', name: 'Relay', kind: 'custom', apiKeys: keys } as never,
+      {
+        providerId: 'custom_provider:solo',
+        name: 'Solo',
+        kind: 'custom',
+        apiKeys: keys.slice(0, 1),
+      } as never,
+    ]);
+
+    const snapshot = await new McodeProviderApplication(port).snapshot();
+    const relay = snapshot.providers.find((p) => p.providerId === 'custom_provider:relay');
+    const solo = snapshot.providers.find((p) => p.providerId === 'custom_provider:solo');
+
+    expect(relay?.apiKeys).toEqual([
+      { id: 'k_a', name: 'Main', masked: 'sk-****1234', enabled: true },
+      { id: 'k_b', masked: 'sk-****5678', enabled: false, rest: { reason: 'rate', until: 9 } },
+    ]);
+    expect(solo).not.toHaveProperty('apiKeys');
+    expect(JSON.stringify(snapshot)).not.toContain('must-never-cross');
+  });
+
   it('marks OAuth active when the MiniMax source is Token Plan', async () => {
     const port = createPort();
     port.getMiniMaxModelSource.mockResolvedValueOnce('token_plan');
@@ -216,6 +244,29 @@ describe('McodeProviderApplication', () => {
     expect(
       snapshot.providers.find((provider) => provider.providerId === 'custom_provider:responses'),
     ).toMatchObject({ apiFormat: 'openai-responses' });
+  });
+
+  it('preserves the Runtime-supported Google Gemini protocol', async () => {
+    const port = createPort();
+    port.listUserModelProviders.mockResolvedValueOnce([
+      {
+        providerId: 'custom_provider:gemini',
+        name: 'Google Gemini',
+        kind: 'custom',
+        enabled: true,
+        apiFormat: 'google-generative-ai',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        hasApiKey: true,
+        models: [{ modelId: 'gemini-2.5-pro' }],
+      },
+    ]);
+    const application = new McodeProviderApplication(port);
+
+    const snapshot = await application.snapshot();
+
+    expect(
+      snapshot.providers.find((provider) => provider.providerId === 'custom_provider:gemini'),
+    ).toMatchObject({ apiFormat: 'google-generative-ai' });
   });
 
   it('uses provider and model-specific connectivity tests', async () => {

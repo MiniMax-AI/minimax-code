@@ -40,6 +40,7 @@ export interface RewindEditRequest {
 export interface EditRequest extends RewindEditRequest {
   readonly content: string;
   readonly attachments?: readonly AgentHostInputAttachment[];
+  readonly remoteControl?: boolean;
 }
 
 export interface RewindResult {
@@ -590,6 +591,7 @@ async function submitEditedTurn(
       operationId: edit.clientRequestId,
       content: edit.content,
       attachments: edit.attachments ?? [],
+      ...(edit.remoteControl === true ? { remoteControl: true } : {}),
     });
     const result: EditResult = { ...rewind, admitted: true, ...admitted };
     await completeMutation(input, result);

@@ -34,7 +34,6 @@ export function createCompactionDependencies<TAgent extends AgentExecutionSnapsh
         writeImageArtifact: (input) => artifacts.writeImage(input),
         logger: observability?.logger,
       }),
-      promptSnapshots: agent.promptSnapshots,
       resolveEarlierFiles: artifacts.resolveEarlierFiles,
       getCompactionTriggerAt: state.compactionTriggerAt,
     }),
@@ -52,6 +51,11 @@ export function createCompactionDependencies<TAgent extends AgentExecutionSnapsh
     usageAnchor: state.usageAnchor,
     segments: host.segments,
     ...(host.llmRetry ? { llmRetry: host.llmRetry } : {}),
+    toolPreparation: {
+      cliProductPolicy: dependencies.policy.cliProductPolicy,
+      nativeDelete: dependencies.policy.nativeDelete,
+      prepareBashTools: scope.host.tools.prepareBashTools,
+    },
   };
 }
 

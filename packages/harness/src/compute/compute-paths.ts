@@ -4,9 +4,13 @@
  * （cloud-sandbox 为 AS 返回 COMPUTE_PATH_REJECTED）。
  */
 import { Buffer } from 'node:buffer';
-import { posix } from 'node:path';
+import { posix, win32 } from 'node:path';
 
 import type { ComputeEnvironment, ComputeFileSystem, ComputeProcess } from './contracts.js';
+
+function pathImplForRoot(root: string): typeof posix {
+  return !posix.isAbsolute(root) && win32.isAbsolute(root) ? win32 : posix;
+}
 
 /** 单次 readFile 的上限，与 cloud-sandbox 文件 RPC 一致。 */
 export const READ_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -14,8 +18,8 @@ export const READ_CHUNK_BYTES = 8 * 1024 * 1024;
 export const MAX_WHOLE_FILE_BYTES = 32 * 1024 * 1024;
 
 /** 相对路径以 `root` 为基准，结果为规范化的 POSIX 绝对路径。 */
-function resolveComputePath(root: string, input: string): string {
-  return posix.resolve(root, input);
+export function resolveComputePath(root: string, input: string): string {
+  return pathImplForRoot(root).resolve(root, input);
 }
 
 /** 带 errno 风格 `code` 的错误；pi 的 mutation queue 按 ENOENT / ENOTDIR 识别缺失路径。 */
@@ -44,13 +48,23 @@ export function createReservedPathGuard(
   root: string,
   reservedDirs: readonly string[] = [],
 ): ReservedPathGuard {
+  const pathImpl = pathImplForRoot(root);
+  const normalizedRoot = pathImpl.resolve(root);
   const reserved = reservedDirs
     .filter((dir) => dir.trim() !== '')
     .map((dir) => resolveComputePath(root, dir))
-    .filter((dir) => dir !== posix.resolve(root));
+    .filter((dir) => dir !== normalizedRoot);
+  const isWin32 = pathImpl === win32;
+  const reservedNormalized = isWin32 ? reserved.map((dir) => dir.toLowerCase()) : reserved;
   const isReserved = (absolutePath: string): boolean => {
-    const normalized = posix.resolve(absolutePath);
-    return reserved.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
+    const normalized = pathImpl.resolve(absolutePath);
+    if (isWin32) {
+      const lower = normalized.toLowerCase();
+      return reservedNormalized.some(
+        (dir) => lower === dir || lower.startsWith(`${dir}\\`) || lower.startsWith(`${dir}/`),
+      );
+    }
+    return reservedNormalized.some((dir) => normalized === dir || normalized.startsWith(`${dir}/`));
   };
   return {
     hasReserved: reserved.length > 0,

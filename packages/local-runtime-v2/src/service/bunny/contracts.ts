@@ -40,7 +40,13 @@ export interface BunnyViewState {
   readonly spaceId?: string;
   readonly reportedAtMs: number;
 }
+interface BunnyOpening {
+  greeting: string;
+  prompts: string[];
+}
+
 export interface BunnyState {
+  readonly greeting?: { status: 'ready'; attempt: number; result: BunnyOpening };
   readonly initializedAtMs?: number;
   readonly agentName: string;
   readonly mainSessionId: string;
@@ -52,6 +58,7 @@ export interface BunnyState {
   readonly modelPresets?: BunnyModelPreset[];
   readonly modelPresetId?: string;
   readonly taskModel?: BunnyTaskModel;
+  readonly assistantModel?: BunnyTaskModel;
 }
 
 /**
@@ -65,6 +72,8 @@ export interface BunnyResetDataOwner {
   snapshot(): unknown;
   /** Runs inside the Bunny-store cleanup transaction. */
   clear(tx: import('../../infra/db/bunny-store.js').BunnyTx): void;
+  /** Optional post-restore hook inside the Bunny-store restore transaction. */
+  afterRestore?(tx: import('../../infra/db/bunny-store.js').BunnyTx): void;
 }
 
 interface BunnyModelPreset {
@@ -76,12 +85,17 @@ interface BunnyModelPreset {
 }
 
 export interface BunnyOptions {
+  readonly isEnabled?: () => boolean;
+  readonly opening?: () => BunnyOpening | undefined;
   readonly modelPlans?: {
     view(
       sessionId: string,
-    ): Promise<Pick<BunnyState, 'modelPresets' | 'modelPresetId' | 'taskModel'>>;
+    ): Promise<Pick<BunnyState, 'modelPresets' | 'modelPresetId' | 'taskModel' | 'assistantModel'>>;
     activeTask(): Promise<{ task: BunnyTaskModel | null } | undefined>;
-    changeTask(model?: BunnyTaskModel): Promise<boolean>;
+    changeTask(
+      model: BunnyTaskModel | undefined,
+      savePreference: () => Promise<void>,
+    ): Promise<void>;
     apply(sessionId: string, presetId: string): Promise<void>;
   };
   readonly dataDir: string;
@@ -95,6 +109,18 @@ export interface BunnyOptions {
     /** Makes an existing Session of the Agent its root again; restore uses it for the backed-up main conversation. */
     adoptRoot(agentName: string, sessionId: string): Promise<{ readonly sessionId: string }>;
   };
+  /**
+   * Live global permission mode from runtime config (`default` = 主动询问). While Bunny has no
+   * permission mode of its own, `default` makes Bunny read as `auto` (智能授权) and every other
+   * mode as `follow`.
+   */
+  readonly globalPermissionMode?: () => string | undefined;
+  /**
+   * Whether the signed-in account is on hold, answered from memory. On hold Bunny never derives
+   * `auto`, because switching the global mode to `auto` is refused then. Synchronous on purpose:
+   * every permission check reads it.
+   */
+  readonly accountOnHold?: () => boolean;
   /** Bunny settings rows in the Bunny database (`bunny_settings`), never the shared preferences table. */
   readonly preferences: {
     get(key: string): Promise<unknown>;
@@ -120,6 +146,7 @@ export interface BunnyOptions {
     }>;
     history(sessionId: string): Promise<unknown>;
     stopSession(sessionId: string): Promise<void>;
+    stopRemoteTasks?(): Promise<void>;
     archiveSession(sessionId: string): Promise<void>;
     deleteRoutines(): Promise<void>;
     /**

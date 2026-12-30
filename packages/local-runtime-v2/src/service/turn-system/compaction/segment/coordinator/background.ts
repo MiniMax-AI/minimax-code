@@ -1,7 +1,5 @@
 import { randomUUID } from 'node:crypto';
 
-import type { AgentMessage } from '@earendil-works/pi-agent-core';
-
 import type { SegmentCompactionRoute } from '@mavis/harness';
 import type { SegmentRecord } from '../algorithm/contracts.js';
 import {
@@ -64,9 +62,6 @@ export class SegmentBackgroundCompaction {
   private async afterTurn(input: TurnEnd): Promise<void> {
     if (!this.core.profileEnabled(input.sessionId)) return;
     const state = this.core.state(input.sessionId);
-    // The first Turn on a new coordinator model recomputes its lines (2.6).
-    const switched =
-      state.lastRoute !== undefined && state.lastRoute.model.id !== input.route.model.id;
     state.lastRoute = input.route;
     state.lastTurnEndedAtMs = this.core.now();
     state.turnsInSegment += 1;
@@ -74,13 +69,13 @@ export class SegmentBackgroundCompaction {
     this.core.refreshSegment(state, current.segmentId);
     const messages = current.records.map((record) => record.message);
     const snapshot = this.core.prefixes.get(input.sessionId);
-    const tokens = this.core.measure(input.route.model, messages, snapshot);
+    const tokens = this.core.measure(input.route.model, messages, snapshot, input.sessionId);
     const budget = this.core.budget(input.route, snapshot);
     scheduleIdleTrace(this.core.ports.trace, input.sessionId, state, {
       growth: this.core.segmentGrowth(input.route.model, state, messages),
       thresholdMs: this.core.options.idleTraceMs ?? IDLE_TRACE_MS,
     });
-    const trigger = this.backgroundTrigger(tokens > budget.softLine, switched, messages);
+    const trigger = this.backgroundTrigger(tokens >= budget.softLine);
     if (trigger) {
       this.startBackground(input.sessionId, {
         turnId: input.turnId,
@@ -90,16 +85,10 @@ export class SegmentBackgroundCompaction {
     }
   }
 
-  /** 11.1: the soft line, or old tool results over the watermark, start a background compaction. */
-  private backgroundTrigger(
-    overSoftLine: boolean,
-    switched: boolean,
-    messages: readonly AgentMessage[],
-  ): SegmentCompactionTrigger | undefined {
-    if (overSoftLine) return switched ? 'model_switch' : 'soft_line';
-    return this.core.options.exceedsToolResultWatermark?.(messages)
-      ? 'tool_result_watermark'
-      : undefined;
+  /** 11.1: reaching or crossing the token soft line starts a background compaction. */
+  private backgroundTrigger(atOrOverSoftLine: boolean): SegmentCompactionTrigger | undefined {
+    if (atOrOverSoftLine) return 'soft_line';
+    return undefined;
   }
 
   /**

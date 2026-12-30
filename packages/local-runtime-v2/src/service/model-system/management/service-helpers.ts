@@ -174,9 +174,30 @@ async function ignoreMutationOutcome(value: Promise<unknown>): Promise<void> {
 }
 
 export function customProviderViewOptions(
-  deps: Pick<LocalModelProviderServiceDeps, 'byokKeyPool'>,
+  deps: Pick<LocalModelProviderServiceDeps, 'modelAccess' | 'byokKeyPool'>,
 ): CustomProviderViewOptions {
+  const bindings = deps.modelAccess?.bindings;
   return {
     ...(deps.byokKeyPool ? { byokKeyPool: deps.byokKeyPool } : {}),
+    ...(bindings
+      ? { modelAccessBinding: (providerKey: string) => bindings.peek(providerKey) }
+      : {}),
   };
+}
+
+/** Owned by an extension, but its binding is gone: never fall back to legacy credentials. */
+export function modelAccessBindingMissingError(): LocalModelProviderError {
+  return new LocalModelProviderError(
+    409,
+    'Extension provider has no current binding; sign in again or remove it',
+    'MODEL_ACCESS_BINDING_MISSING',
+  );
+}
+
+export function modelAccessProviderReadOnlyError(): LocalModelProviderError {
+  return new LocalModelProviderError(
+    400,
+    'Extension provider credentials, base_url and api format cannot be edited',
+    'MODEL_ACCESS_READ_ONLY',
+  );
 }

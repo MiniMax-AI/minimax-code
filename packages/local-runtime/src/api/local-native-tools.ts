@@ -139,6 +139,10 @@ export function buildLocalNativeRuntimeTools(input: {
   const nativeTools = [
     ...buildLocalToolRegistry({
       workspaceRoot: input.workspaceRoot,
+      // grep / glob prune the profile's private directory from any search root
+      // that contains it, so a home-directory workspace stays searchable
+      // without exposing runtime state.
+      dataDir: input.dataDir,
       skillReader: {
         readSkill: async (name, agentName) => {
           if (name === CU_DESKTOP_SKILL_NAME && input.cuModeActive !== true) {

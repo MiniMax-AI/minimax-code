@@ -25,6 +25,7 @@ export {
 } from '../desktop/local-mavis-commands.js';
 export { PTC_CHILD_FULL_OUTPUT_MAX_BYTES } from '../desktop/output-limit.js';
 export { normalizeMavisCommand } from '../shared/mavis-operation-classifier.js';
+export { formatPtcFileToolList } from '../shared/ptc-file-tools.js';
 /**
  * A Host with its own mavis split builds each run_code tool with
  * createPtcMavisChildTool, which registers the mavis call run_code runs it as.
@@ -33,3 +34,5 @@ export { normalizeMavisCommand } from '../shared/mavis-operation-classifier.js';
  */
 export { createPtcMavisChildTool } from '../shared/ptc-mavis-child.js';
 export { SPACE_TOOL_NAMES } from '../space/tool-names.js';
+export { readPtcBashSdkDescriptions } from '../core-tools/defs.js';
+export { TERMINAL_TASK_STATUSES } from '@mavis/background-task';

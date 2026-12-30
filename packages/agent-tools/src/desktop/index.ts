@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { buildLocalCronTools } from './local-cron-tools.js';
+import { buildLocalImNotifyTools, type LocalImNotifyAdapter } from './local-im-notify-tools.js';
 import { buildLocalAssignmentTools } from './local-assignment-tools.js';
+import { buildLocalTaskFileTools, type LocalTaskFileAdapter } from './local-task-file-tools.js';
 import { buildLocalSessionCreateTool } from './local-session-create-tool.js';
 import { buildLocalSidebarSectionTools } from './local-section-tools.js';
 import { buildLocalSidebarTools } from './local-sidebar-tools.js';
@@ -13,6 +16,7 @@ import {
 } from './local-session-manage-tools.js';
 import { buildLocalAppUiTools, buildLocalPluginTools } from './local-app-manage-tools.js';
 import { buildLocalPanelTools } from './local-panel-tools.js';
+import { buildLocalDesktopNotifyTool } from './local-desktop-notify-tool.js';
 import { toRuntimeTool } from '@mavis/agent-core/tools';
 import type { LocalBashEnvPolicySource } from './permission-execution.js';
 
@@ -46,11 +50,16 @@ import { LocalTodoWriteTool } from './local-todowrite.js';
 import { LocalWebFetchTool } from './local-webfetch.js';
 import { LocalWebSearchTool } from './local-web-search.js';
 import { LocalWebsiteDeployTool } from './local-website-deploy.js';
+import { buildLocalWebsiteManageTools } from './local-website-manage-tools.js';
+import { buildLocalGenUiTools } from './local-gen-ui.js';
 import {
   buildSpaceTools,
+  nodeFsSpaceLocalFileAccess,
   sharedSpaceSkillGate,
+  SpaceError,
   trackSpaceSkillLoads,
   type SpaceDriveBackend,
+  type SpaceLocalFileAccess,
 } from '../space/index.js';
 import { resolveDesktopSpaceLocalPath } from './space-drive-backend.js';
 import type {
@@ -66,6 +75,7 @@ import type {
   LocalWebFetchAdapter,
   LocalWebSearchAdapter,
   LocalWebsiteDeployAdapter,
+  LocalWebsiteManagementAdapter,
   LocalMemoryAdapter,
   LocalCodeReviewAdapter,
   LocalMavisAgentAdapter,
@@ -90,6 +100,11 @@ export * from './local-pi-tools.js';
 export * from './desktop-tool-result.js';
 export * from './ptc-result-projection.js';
 export * from './local-bash-result.js';
+export {
+  formatManagedBashFailureOutput,
+  formatManagedBashFullOutputReceipt,
+  stripManagedBashLogTrailers,
+} from '../core-tools/managed-bash-log-trailers.js';
 export * from './local-bash-timing.js';
 export * from './local-bash-input.js';
 export * from './local-bash-contract.js';
@@ -120,6 +135,8 @@ export * from './local-mavis-ptc.js';
 export * from './local-mavis-namespaced-tools.js';
 export * from './local-bunny-space-tools.js';
 export * from './local-mavis-cron-adapter.js';
+export * from './local-im-notify-tools.js';
+export * from './local-desktop-notify-tool.js';
 export * from './local-memory.js';
 export * from './local-code-review.js';
 export * from './local-task-control.js';
@@ -135,6 +152,8 @@ export * from './local-todowrite.js';
 export * from './local-webfetch.js';
 export * from './local-web-search.js';
 export * from './local-website-deploy.js';
+export * from './local-gen-ui.js';
+export * from '../account-hold.js';
 export * from './matrix-client.js';
 export * from './managed-routing.js';
 export * from './matrix-env.js';
@@ -155,6 +174,13 @@ export { isSensitiveSearchPath, isSensitiveSearchRoot } from './local-sensitive.
 
 export interface LocalToolRegistryDeps {
   workspaceRoot: string;
+  /**
+   * The active profile's `dataDir`. grep / glob prune it (and `<home>/.minimax`)
+   * from any search root that contains it, so a home-directory workspace can be
+   * searched without exposing private runtime state. Absent → only
+   * `<home>/.minimax` is pruned.
+   */
+  dataDir?: string;
   /**
    * Observes every desktop write's overwrite check (see
    * {@link WriteGuardCheckObserver}). Absent → the write path is unchanged.
@@ -180,11 +206,23 @@ export interface LocalToolRegistryDeps {
   taskAppendAdapter?: LocalTaskAppendAdapter;
   taskControlAdapter?: LocalTaskControlAdapter;
   websiteDeployAdapter?: LocalWebsiteDeployAdapter;
+  /** The website management gateway; adds website_read / domain / traffic / lifecycle. */
+  websiteManagementAdapter?: LocalWebsiteManagementAdapter;
+  /** 新版 GenUI（show_widget）；只有桌面应用自己的 Runtime、且功能开关打开时提供。 */
+  genUiAvailable?: boolean;
   /**
    * Drive of the signed-in user; adds the on-demand space_* tools. fetchImpl carries the
    * pre-signed object storage transfers (default global fetch).
    */
-  space?: { backend: SpaceDriveBackend; fetchImpl?: typeof fetch };
+  space?: {
+    backend: SpaceDriveBackend;
+    fetchImpl?: typeof fetch;
+    assertLocalWriteAllowed?: (
+      absolutePath: string,
+      signal?: AbortSignal,
+      toolContext?: LocalRuntimeToolContext,
+    ) => void | Promise<void>;
+  };
   memoryAdapter?: LocalMemoryAdapter;
   codeReviewAdapter?: LocalCodeReviewAdapter;
   mavisAgentAdapter?: LocalMavisAgentAdapter;
@@ -208,6 +246,23 @@ export interface LocalToolRegistryDeps {
    * The product default is off and lives in `@mavis/config`.
    */
   bunnyVerdictGate?: boolean;
+  /** True only when sshAssignmentEnabled holds; absent/false keeps tool surface byte-identical. */
+  bunnySshAssignmentEnabled?: boolean;
+  /** Read-only task workspace file adapter; mounted only when bunnySshAssignmentEnabled is true. */
+  taskFileAdapter?: LocalTaskFileAdapter;
+  /**
+   * Proactive IM notification capability. Absent on every host without a bound
+   * IM subsystem (cloud, CLI without IM), where `listIMBots` / `sendIMMsg` are
+   * not registered at all.
+   */
+  imNotifyAdapter?: LocalImNotifyAdapter;
+}
+
+/** grep / glob prune the profile's private directory from any search root containing it. */
+function privateRuntimeSearchOptions(deps: Pick<LocalToolRegistryDeps, 'dataDir'>): {
+  privateRuntimeRoots?: readonly string[];
+} {
+  return deps.dataDir ? { privateRuntimeRoots: [deps.dataDir] } : {};
 }
 
 export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string, LocalRuntimeTool> {
@@ -224,8 +279,8 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
         deps.sandboxOperationsFactory,
       ),
     ),
-    toRuntimeTool(new LocalGrepTool(deps.workspaceRoot)),
-    toRuntimeTool(new LocalGlobTool(deps.workspaceRoot)),
+    toRuntimeTool(new LocalGrepTool(deps.workspaceRoot, privateRuntimeSearchOptions(deps))),
+    toRuntimeTool(new LocalGlobTool(deps.workspaceRoot, privateRuntimeSearchOptions(deps))),
     toRuntimeTool(new LocalTodoWriteTool(deps.todoEventSink)),
   ];
   if (deps.skillReader) {
@@ -258,8 +313,12 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
       ...buildLocalAssignmentTools({
         sessionAdapter: deps.mavisSessionAdapter,
         ...(deps.bunnyVerdictGate === true ? { verdictGate: true } : {}),
+        ...(deps.bunnySshAssignmentEnabled === true ? { sshAssignmentEnabled: true } : {}),
       }),
     );
+  if (deps.bunnySshAssignmentEnabled === true && deps.taskFileAdapter) {
+    tools.push(...buildLocalTaskFileTools(deps.taskFileAdapter));
+  }
   if (deps.mavisAgentAdapter && deps.mavisSessionAdapter) {
     tools.push(
       buildLocalSessionCreateTool({
@@ -281,6 +340,11 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
   if (deps.mavisAgentAdapter && deps.appManageAdapter) {
     tools.push(...buildLocalPluginTools(deps.appManageAdapter));
   }
+  // Only a host with a desktop window can raise a system notification, so the
+  // UI-request adapter alone gates it; cloud and UI-less CLI hosts never see it.
+  if (deps.uiRequestAdapter) {
+    tools.push(buildLocalDesktopNotifyTool(deps.uiRequestAdapter));
+  }
   if (deps.mavisAgentAdapter && deps.uiRequestAdapter) {
     tools.push(buildLocalSessionOpenTool(deps.uiRequestAdapter));
     tools.push(...buildLocalSidebarUiTools(deps.uiRequestAdapter));
@@ -293,6 +357,14 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
         agentAdapter: deps.mavisAgentAdapter,
         cronAdapter: deps.mavisCronAdapter,
         sessionAdapter: deps.mavisSessionAdapter,
+        workspaceRoot: deps.workspaceRoot,
+      }),
+    );
+  }
+  if (deps.imNotifyAdapter) {
+    tools.push(
+      ...buildLocalImNotifyTools({
+        adapter: deps.imNotifyAdapter,
         workspaceRoot: deps.workspaceRoot,
       }),
     );
@@ -325,17 +397,38 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
       toRuntimeTool(new LocalWebsiteDeployTool(deps.websiteDeployAdapter, deps.workspaceRoot)),
     );
   }
+  if (deps.websiteManagementAdapter) {
+    tools.push(...buildLocalWebsiteManageTools(deps.websiteManagementAdapter));
+  }
+  if (deps.genUiAvailable === true) {
+    tools.push(...buildLocalGenUiTools());
+  }
   if (deps.space) {
-    tools.push(
-      ...buildSpaceTools<LocalRuntimeToolContext>({
-        backend: deps.space.backend,
-        ...(deps.space.fetchImpl ? { fetchImpl: deps.space.fetchImpl } : {}),
-        resolveLocalPath: (input) => resolveDesktopSpaceLocalPath(input, deps.workspaceRoot),
-        // Only with a `skill` tool registered: a gated tool the model cannot ungate would be
-        // blocked forever.
-        ...(deps.skillReader ? { skillGate: sharedSpaceSkillGate } : {}),
-      }),
-    );
+    const spaceToolContext = new AsyncLocalStorage<LocalRuntimeToolContext>();
+    const spaceTools = buildSpaceTools<LocalRuntimeToolContext>({
+      backend: deps.space.backend,
+      ...(deps.space.fetchImpl ? { fetchImpl: deps.space.fetchImpl } : {}),
+      ...(deps.space.assertLocalWriteAllowed
+        ? {
+            localFiles: createGuardedSpaceLocalFiles(
+              deps.space.assertLocalWriteAllowed,
+              spaceToolContext,
+            ),
+          }
+        : {}),
+      resolveLocalPath: (input) => resolveDesktopSpaceLocalPath(input, deps.workspaceRoot),
+      // Only with a `skill` tool registered: a gated tool the model cannot ungate would be
+      // blocked forever.
+      ...(deps.skillReader ? { skillGate: sharedSpaceSkillGate } : {}),
+    }).map((spaceTool) => ({
+      ...spaceTool,
+      impl: {
+        ...spaceTool.impl,
+        execute: (ctx: LocalRuntimeToolContext, args: unknown, signal?: AbortSignal) =>
+          spaceToolContext.run(ctx, () => spaceTool.impl.execute(ctx, args as never, signal)),
+      },
+    }));
+    tools.push(...spaceTools);
   }
 
   const map = new Map<string, LocalRuntimeTool>();
@@ -350,6 +443,37 @@ export function buildLocalToolRegistry(deps: LocalToolRegistryDeps): Map<string,
   return map;
 }
 
+function createGuardedSpaceLocalFiles(
+  assertLocalWriteAllowed: (
+    absolutePath: string,
+    signal?: AbortSignal,
+    toolContext?: LocalRuntimeToolContext,
+  ) => void | Promise<void>,
+  spaceToolContext: AsyncLocalStorage<LocalRuntimeToolContext>,
+): SpaceLocalFileAccess {
+  const guard = async (target: string, signal?: AbortSignal): Promise<void> => {
+    try {
+      await assertLocalWriteAllowed(target, signal, spaceToolContext.getStore());
+    } catch (error) {
+      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        throw error;
+      }
+      throw new SpaceError('NOT_ALLOWED', error instanceof Error ? error.message : String(error));
+    }
+  };
+  return {
+    ...nodeFsSpaceLocalFileAccess,
+    async mkdirp(absolutePath, signal) {
+      await guard(absolutePath, signal);
+      await nodeFsSpaceLocalFileAccess.mkdirp(absolutePath, signal);
+    },
+    async receive(input) {
+      await guard(input.destination, input.signal);
+      return nodeFsSpaceLocalFileAccess.receive(input);
+    },
+  };
+}
+
 export {
   CloudSessionReader,
   CloudSessionReadError,
@@ -359,7 +483,16 @@ export {
   type RemoteMessageResult,
 } from './cloud-session-reader.js';
 export { RcSessionReader, type RcControlledDevice } from './rc-session-reader.js';
+export { buildCanvasPluginTools } from './canvas-plugin-tool.js';
 export { buildLocalCronTools } from './local-cron-tools.js';
+export {
+  buildLocalTaskFileTools,
+  TASK_FILE_READ_CHUNK_LIMIT_BYTES,
+  TASK_FILE_TOOL_NAMES,
+  type LocalTaskFileAdapter,
+  type LocalTaskFileReadResult,
+  type LocalTaskFileSearchResult,
+} from './local-task-file-tools.js';
 export {
   buildLocalSidebarSectionTools,
   sidebarSectionToolDefinitions,
@@ -385,3 +518,14 @@ export {
 } from './output-limit.js';
 
 export * from './background-task-runtime.js';
+
+export {
+  callMatrixTool,
+  callMatrixToolRaw,
+  MATRIX_TOOL_PATHS,
+  MATRIX_TOOL_TIMEOUTS,
+  MATRIX_WEB_FETCH_TOOL_NAME,
+  readMatrixAuthRequiredReason,
+  type MatrixToolContext,
+  type MatrixToolLogger,
+} from '../cloud/matrix-tools/index.js';

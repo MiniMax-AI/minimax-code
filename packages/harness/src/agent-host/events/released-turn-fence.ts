@@ -131,9 +131,11 @@ function fenceEvents(
     // through the frames below, which the fence still drops for a released Turn.
     observesTurnContent: async (sessionId) =>
       (await events.observesTurnContent?.(sessionId)) ?? false,
-    handleRuntimeEvent: async (context, event, signal, content) => {
+    handleRuntimeEvent: async (context, event, signal, attachment) => {
       if (!isForceReleased(context.sessionId, context.turnId)) {
-        return events.handleRuntimeEvent(context, event, signal, content);
+        return attachment !== undefined
+          ? events.handleRuntimeEvent(context, event, signal, attachment)
+          : events.handleRuntimeEvent(context, event, signal);
       }
       // The Turn already ended as stopped; its own terminal changes nothing.
       return event.type === RuntimeEventType.TURN_TERMINAL

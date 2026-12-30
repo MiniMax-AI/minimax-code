@@ -11,6 +11,7 @@
  * hand-copied version of it. The block is written only when a dispatch names `reviewOf`; a
  * dispatch without one renders exactly the first message it renders today.
  */
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { escapeAssignmentData } from '../coordinator-text/index.js';
 import { criterionText } from './review-checks/done-checks.js';
 
@@ -79,56 +80,110 @@ const safe = escapeAssignmentData;
 /** The materials line when the named round could not be located. */
 const UNLOCATED_MATERIALS_LINE =
   '回传内容：不可用（未能定位该 report_key 对应的轮次；未注入任何其他轮次的回复或文件）';
+const UNLOCATED_MATERIALS_LINE_EN =
+  'Reported materials: unavailable (could not locate the round for this report_key; no reply or files from any other round were injected)';
 
 /** The materials line when the round was found but its reply was refused by the write review. */
 const WITHHELD_MATERIALS_LINE =
   '回传内容：部分不可用（最终回复没有通过写入前内容审核，未转交给你；目标、完成标准和交付的文件照常给出）';
+const WITHHELD_MATERIALS_LINE_EN =
+  'Reported materials: partially unavailable (the final reply did not pass pre-write content review and was not forwarded to you; the goal, completion criteria, and delivered files are provided as usual)';
 
 /** What the reviewer reads in place of a reply the write review refused. */
 const WITHHELD_REPLY_LINE =
   '最终回复：没有转交给你，写入前内容审核未通过。原文只在被核对任务的会话里，你打不开。' +
   '请只依据目标、完成标准和交付的文件核对；凭这些判断不了的部分，结论给 partial 并写明原因，' +
   '不要猜测回复内容。';
+const WITHHELD_REPLY_LINE_EN =
+  'Final reply: not forwarded to you because pre-write content review did not pass. The original text exists only in the checked task session, which you cannot open. ' +
+  'Verify strictly based on the goal, completion criteria, and delivered files; for anything that cannot be judged from those alone, return partial with the reason and do not guess the reply content.';
 
 /**
  * The block as the review task's first message carries it, or `''` for a target with nothing
  * recorded — a dispatch that names `reviewOf` always names a Session, so the ID is always there.
  */
+const REVIEW_TARGET_LABELS_ZH = {
+  sep: '：',
+  blockSep: '：',
+  sessionId: '会话 ID',
+  reportKey: '回传 report_key',
+  roundTurnId: '核对轮次 turn_id',
+  withheldMaterials: WITHHELD_MATERIALS_LINE,
+  unlocatedMaterials: UNLOCATED_MATERIALS_LINE,
+  goal: '目标',
+  criteria: '完成标准',
+  finalReply: '最终回复',
+  withheldReply: WITHHELD_REPLY_LINE,
+  deliveredFiles: '交付的文件',
+  deliverables: '交付物',
+  evidence: '证据',
+  unlabelledRole: '未标角色',
+  selectionRefs: '用户引用与选区（user_selection_refs）',
+} as const;
+
+const REVIEW_TARGET_LABELS_EN = {
+  sep: ': ',
+  blockSep: ':',
+  sessionId: 'Session ID',
+  reportKey: 'Report report_key',
+  roundTurnId: 'Reviewed round turn_id',
+  withheldMaterials: WITHHELD_MATERIALS_LINE_EN,
+  unlocatedMaterials: UNLOCATED_MATERIALS_LINE_EN,
+  goal: 'Goal',
+  criteria: 'Completion criteria',
+  finalReply: 'Final reply',
+  withheldReply: WITHHELD_REPLY_LINE_EN,
+  deliveredFiles: 'Delivered files',
+  deliverables: 'Deliverables',
+  evidence: 'Evidence',
+  unlabelledRole: 'Unlabelled role',
+  selectionRefs: 'User references and selections (user_selection_refs)',
+} as const;
+
 export function renderReviewTarget(target: ReviewTarget): string {
-  const lines: string[] = [REVIEW_TARGET_OPEN, `会话 ID：${safe(target.sessionId)}`];
-  appendScalar(lines, '回传 report_key', target.reportKey);
-  appendScalar(lines, '核对轮次 turn_id', target.roundTurnId);
-  if (target.materialsUnavailable)
-    lines.push(target.replyWithheld ? WITHHELD_MATERIALS_LINE : UNLOCATED_MATERIALS_LINE);
-  appendScalar(lines, '目标', target.goal);
-  appendBlock(lines, '完成标准', criteriaLines(target.doneWhen));
-  appendBlock(lines, '最终回复', replyLines(target.finalReply));
-  if (target.replyWithheld) lines.push(WITHHELD_REPLY_LINE);
-  if (target.deliverables === undefined && target.evidence === undefined) {
-    appendBlock(lines, '交付的文件', fileLines(target.files));
-  } else {
-    appendBlock(lines, '交付物', fileLines(target.deliverables));
-    appendBlock(lines, '证据', fileLines(target.evidence));
-    appendBlock(lines, '未标角色', fileLines(target.files));
+  const en = isBunnyEnglishLocale();
+  const L = en ? REVIEW_TARGET_LABELS_EN : REVIEW_TARGET_LABELS_ZH;
+  const lines: string[] = [REVIEW_TARGET_OPEN, `${L.sessionId}${L.sep}${safe(target.sessionId)}`];
+  appendScalar(lines, L.reportKey, target.reportKey, L.sep);
+  appendScalar(lines, L.roundTurnId, target.roundTurnId, L.sep);
+  if (target.materialsUnavailable) {
+    lines.push(target.replyWithheld ? L.withheldMaterials : L.unlocatedMaterials);
   }
-  appendBlock(
-    lines,
-    '用户引用与选区（user_selection_refs）',
-    selectionRefLines(target.userSelectionRefs),
-  );
+  appendScalar(lines, L.goal, target.goal, L.sep);
+  appendBlock(lines, L.criteria, criteriaLines(target.doneWhen), L.blockSep);
+  appendBlock(lines, L.finalReply, replyLines(target.finalReply), L.blockSep);
+  if (target.replyWithheld) lines.push(L.withheldReply);
+  if (target.deliverables === undefined && target.evidence === undefined) {
+    appendBlock(lines, L.deliveredFiles, fileLines(target.files), L.blockSep);
+  } else {
+    appendBlock(lines, L.deliverables, fileLines(target.deliverables), L.blockSep);
+    appendBlock(lines, L.evidence, fileLines(target.evidence), L.blockSep);
+    appendBlock(lines, L.unlabelledRole, fileLines(target.files), L.blockSep);
+  }
+  appendBlock(lines, L.selectionRefs, selectionRefLines(target.userSelectionRefs, en), L.blockSep);
   lines.push(REVIEW_TARGET_CLOSE);
   return lines.join('\n');
 }
 
 /** One `label：value` line, or nothing when the field was never recorded. */
-function appendScalar(lines: string[], label: string, value: string | undefined): void {
-  if (value) lines.push(`${label}：${safe(value)}`);
+function appendScalar(
+  lines: string[],
+  label: string,
+  value: string | undefined,
+  sep: string,
+): void {
+  if (value) lines.push(`${label}${sep}${safe(value)}`);
 }
 
 /** A labelled block, or nothing at all when it would carry no line. */
-function appendBlock(lines: string[], label: string, rendered: readonly string[]): void {
+function appendBlock(
+  lines: string[],
+  label: string,
+  rendered: readonly string[],
+  blockSep: string,
+): void {
   if (!rendered.length) return;
-  lines.push(`${label}：`);
+  lines.push(`${label}${blockSep}`);
   for (const line of rendered) lines.push(line);
 }
 
@@ -151,18 +206,21 @@ function fileLines(files: readonly string[] | undefined): readonly string[] {
 }
 
 /** References that carry at least one part; one that carries none is not a reference. */
-function selectionRefLines(refs: readonly ReviewSelectionRef[] | undefined): readonly string[] {
+function selectionRefLines(
+  refs: readonly ReviewSelectionRef[] | undefined,
+  en: boolean,
+): readonly string[] {
   return (refs ?? [])
     .filter((ref) => ref.messageId || ref.summary || ref.surface)
-    .map((ref) => `- ${renderSelectionRef(ref)}`);
+    .map((ref) => `- ${renderSelectionRef(ref, en)}`);
 }
 
 /** One reference line; every part it has, in a fixed order, so a reader can parse it back. */
-function renderSelectionRef(ref: ReviewSelectionRef): string {
+function renderSelectionRef(ref: ReviewSelectionRef, en: boolean): string {
   const parts: string[] = [];
   if (ref.messageId) parts.push(`message_id=${safe(ref.messageId)}`);
   if (ref.surface) parts.push(`surface=${safe(ref.surface)}`);
-  if (ref.summary) parts.push(`摘要=${safe(ref.summary)}`);
+  if (ref.summary) parts.push(`${en ? 'summary' : '摘要'}=${safe(ref.summary)}`);
   return parts.join(' ');
 }
 
@@ -214,11 +272,32 @@ const REVIEW_VERDICT_CONTRACT = [
  * own, so a review task told to produce a verdict would be writing for a reader that does not
  * exist. Off, this returns byte for byte what it returned before the contract existed.
  */
+const REVIEW_VERDICT_CONTRACT_EN = [
+  'Verification verdict output format (authoritative basis for closing this round; must be followed):',
+  'At the very end of your reply for this round, output your verification verdict in a ```json code block with the fields below. The runtime reads your verdict only from this JSON;',
+  'if it cannot parse it, the verdict is recorded as partial and marked "non-structured verdict", and every piece of evidence you listed is lost as if nothing was verified.',
+  '{',
+  '  "outcome": "pass | fail | partial",',
+  '  "summary": "One-sentence verdict",',
+  '  "evidence": [',
+  '    {',
+  '      "kind": "file | command | output | url | other",',
+  '      "ref": "path:line, command you ran, URL, or output location",',
+  '      "detail": "What you observed there"',
+  '    }',
+  '  ]',
+  '}',
+  'Meaning of outcome: pass=meets completion criteria; fail=falls short, naming specifically what is missing or wrong; partial=insufficient materials or only partially verified, unable to judge.',
+  'Include at least one evidence entry that you actually opened and inspected, with its location; a pass without evidence does not count as passing verification.',
+  'This JSON decides whether the checked task can close, so record only what you genuinely verified — do not claim to have inspected anything you did not actually inspect.',
+].join('\n');
+
 export function reviewTargetSection(
   target: ReviewTarget | undefined,
   verdictGate: boolean,
 ): string {
   if (!target) return '';
   const rendered = renderReviewTarget(target);
-  return verdictGate ? `\n\n${rendered}\n\n${REVIEW_VERDICT_CONTRACT}` : `\n\n${rendered}`;
+  const contract = isBunnyEnglishLocale() ? REVIEW_VERDICT_CONTRACT_EN : REVIEW_VERDICT_CONTRACT;
+  return verdictGate ? `\n\n${rendered}\n\n${contract}` : `\n\n${rendered}`;
 }

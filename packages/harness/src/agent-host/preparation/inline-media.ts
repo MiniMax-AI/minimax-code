@@ -1,6 +1,7 @@
 import {
   findDegenerateImageReason,
   findProviderVideoProblem,
+  hasExternalRequestMediaRefs,
   type UserMessageInput,
 } from '@mavis/agent-core/pi-turn-runner';
 import {
@@ -17,7 +18,53 @@ import {
 
 import type { ComputeFileSystem } from '../../compute/contracts.js';
 
-export type LocalMultimodalAttachmentCapabilities = MultimodalAttachmentCapabilities;
+export interface LocalMultimodalAttachmentCapabilities extends MultimodalAttachmentCapabilities {
+  /**
+   * True when the active model route externalizes inline media blocks into
+   * short file references (`mm_file://`) on the wire, so cumulative raw base64
+   * request-body demotion does not apply at ingress (single-file caps remain).
+   */
+  readonly externalizesRequestMedia?: boolean;
+}
+
+function effectiveInlineRequestBodyBytes(
+  capabilityLimit: unknown,
+  resolvedHostLimit: number | undefined,
+): unknown {
+  if (typeof resolvedHostLimit !== 'number' || resolvedHostLimit <= 0) return capabilityLimit;
+  let parsed = Number.NaN;
+  if (typeof capabilityLimit === 'number') {
+    parsed = capabilityLimit;
+  } else if (typeof capabilityLimit === 'string' && capabilityLimit.trim()) {
+    parsed = Number(capabilityLimit);
+  }
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return Math.min(parsed, resolvedHostLimit);
+  }
+  return resolvedHostLimit;
+}
+
+export function resolveInlineMediaCapabilities(
+  capabilities: LocalMultimodalAttachmentCapabilities | undefined,
+  llm:
+    | {
+        readonly model: Parameters<typeof hasExternalRequestMediaRefs>[0];
+        readonly maxRequestBodyBytes?: number;
+      }
+    | undefined,
+): LocalMultimodalAttachmentCapabilities | undefined {
+  if (!capabilities) return undefined;
+  if (hasExternalRequestMediaRefs(llm?.model)) {
+    return { ...capabilities, externalizesRequestMedia: true };
+  }
+  const maxBody = effectiveInlineRequestBodyBytes(
+    capabilities.max_request_body_bytes,
+    llm?.maxRequestBodyBytes,
+  );
+  return maxBody === capabilities.max_request_body_bytes
+    ? capabilities
+    : { ...capabilities, max_request_body_bytes: maxBody };
+}
 export type LocalAttachmentImageEncoding = AttachmentImageEncoding;
 
 export interface LocalInlineMediaCandidate {
@@ -93,10 +140,14 @@ export async function prepareLocalInlineMedia(
     readonly attachment: NonNullable<UserMessageInput['attachments']>[number];
   }[];
 }> {
-  const encoded = await encodeInlineImages(candidates, capabilities, encoding, fs);
+  const effectiveCapabilities =
+    capabilities?.externalizesRequestMedia === true
+      ? { ...capabilities, max_request_body_bytes: undefined }
+      : capabilities;
+  const encoded = await encodeInlineImages(candidates, effectiveCapabilities, encoding, fs);
   const selected = selectMultimodalAttachments(
     encoded.filter((candidate) => candidate.rejectedReason === undefined),
-    capabilities,
+    effectiveCapabilities,
   );
   // A video is checked only once selected, so a file over the size limits is
   // never read; a rejected one still counts toward the count and body limits

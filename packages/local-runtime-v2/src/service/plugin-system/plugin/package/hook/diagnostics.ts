@@ -7,7 +7,8 @@ export function projectPluginHookDiagnostics(
 ): PluginReaderDiagnostic[] {
   return diagnostics.map((diagnostic) => ({
     code: diagnostic.code,
-    capability: 'HOOK',
+    capability: diagnostic.code === 'HOOK_MODULES_INVALID' ? 'EXTENSION' : 'HOOK',
     name: diagnostic.event ?? diagnostic.sourcePath,
+    ...(diagnostic.fix ? { fix: diagnostic.fix } : {}),
   }));
 }

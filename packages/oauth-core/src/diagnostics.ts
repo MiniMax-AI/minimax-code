@@ -26,6 +26,12 @@ export interface AuthDiagnostic extends AuthPersistenceContext {
   syscall?: string;
   errorName?: string;
   httpStatus?: number;
+  /**
+   * Allowlisted native transport/system code such as `ERR_EMPTY_RESPONSE` or
+   * `ECONNRESET`; `unknown` when a non-HTTP error carries no recognizable code.
+   * Never derived from or replaced by a free-form message.
+   */
+  nativeErrorCode?: string;
 }
 
 export type AuthDiagnosticObserver = (event: AuthDiagnostic) => void;
@@ -61,6 +67,7 @@ export function reportAuthDiagnostic(
     outcome,
     retryCount,
     ...safeErrorFields(error),
+    ...nativeErrorCodeField(error),
   };
   try {
     observer?.(diagnostic);
@@ -98,6 +105,64 @@ export async function persistAuth<T>(
       throw new AuthCredentialSaveError(diagnostic, cause);
     }
   });
+}
+
+// Chromium reports network failures only inside Error.message, e.g.
+// `net::ERR_EMPTY_RESPONSE`. Only the strict token is kept; the message is not.
+const ELECTRON_NET_ERROR_PATTERN = /\bnet::(ERR_[A-Z0-9_]{1,64})\b/u;
+// Node system errors (ECONNRESET), Node internals (ERR_*), undici (UND_ERR_*).
+const NATIVE_ERROR_CODE_PATTERN =
+  /^(?:E[A-Z0-9]{2,31}|ERR_[A-Z0-9_]{1,60}|UND_ERR_[A-Z0-9_]{1,56})$/u;
+const MAX_NATIVE_ERROR_MESSAGE_SCAN = 2_048;
+const MAX_NATIVE_ERROR_CAUSE_DEPTH = 3;
+
+/**
+ * Extract a bounded native error code without retaining the error or its
+ * message. Reading hostile getters is isolated; unrecognized errors are
+ * reported as `unknown`, never as their free-form message.
+ */
+export function extractNativeErrorCode(error: unknown): string {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < MAX_NATIVE_ERROR_CAUSE_DEPTH && current && typeof current === 'object';
+    depth += 1
+  ) {
+    const found = readNativeErrorCode(current);
+    if (found) return found;
+    current = readErrorProperty(current, 'cause');
+  }
+  return 'unknown';
+}
+
+function nativeErrorCodeField(error: unknown): Pick<AuthDiagnostic, 'nativeErrorCode'> {
+  try {
+    if (error === undefined || error === null) return {};
+    // OAuth protocol errors already carry the received HTTP status and code.
+    if (typeof readErrorProperty(error, 'httpStatus') === 'number') return {};
+    return { nativeErrorCode: extractNativeErrorCode(error) };
+  } catch {
+    return {};
+  }
+}
+
+function readNativeErrorCode(value: object): string | undefined {
+  const message = readErrorProperty(value, 'message');
+  if (typeof message === 'string') {
+    const match = ELECTRON_NET_ERROR_PATTERN.exec(message.slice(0, MAX_NATIVE_ERROR_MESSAGE_SCAN));
+    if (match?.[1]) return match[1];
+  }
+  const code = readErrorProperty(value, 'code');
+  return typeof code === 'string' && NATIVE_ERROR_CODE_PATTERN.test(code) ? code : undefined;
+}
+
+function readErrorProperty(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object') return undefined;
+  try {
+    return (value as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
 }
 
 function safeErrorFields(

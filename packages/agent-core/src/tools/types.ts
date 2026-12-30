@@ -87,6 +87,8 @@ export interface ToolDefinition<S extends TSchema = TSchema> {
    * whole group's definitions when the model loads it. Builtin tools only.
    */
   readonly namespace?: string;
+  /** Host-bound plugin atoms described by these Skills share compact discovery entries. */
+  readonly discoverySkills?: readonly string[];
   readonly promptGuidelines?: readonly string[];
   readonly prepareArguments?: (args: unknown) => Static<S>;
   readonly executionMode?: ToolExecutionMode;
@@ -255,6 +257,12 @@ export interface RuntimeTool<
   readonly def: ToolDefinition<S>;
   readonly impl: ToolImpl<S, TCtx>;
   readonly source?: RuntimeToolSource;
+  /**
+   * The Host answers a name this Turn does not offer: `execute` returns an error result saying
+   * the call did not run, and nothing else happens. A call to such a tool reaches no approval,
+   * because there is nothing to approve; the permission gate reads this flag.
+   */
+  readonly answersWithoutRunning?: true;
   /** Turn-local display attribution; never affects execution or permission semantics. */
   readonly toolCallProvenanceResolver?: ToolCallProvenanceResolver;
 }

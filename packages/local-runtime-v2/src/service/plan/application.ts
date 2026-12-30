@@ -126,6 +126,7 @@ type PreparePlanEntry = (
 
 interface ApprovedPlanSource {
   readonly markdown: string;
+  readonly remoteControl?: boolean;
 }
 
 export function createPlanApplication(options: PlanApplicationOptions): PlanApplication {
@@ -416,7 +417,10 @@ async function resolveApprovedPlanSource(
       'Persisted Plan review path does not match the Session Plan document',
     );
   }
-  return { markdown };
+  return {
+    markdown,
+    ...(input.remoteControl === true ? { remoteControl: true } : {}),
+  };
 }
 
 async function ensureApprovedPlanImplementation(
@@ -570,6 +574,7 @@ function approvedPlanImplementationMessage(
     attachments: [],
     hideUserMessage: false,
     displayContent: translateRuntimeText(locale, 'plan.implementation.display'),
+    ...(source.remoteControl === true ? { remoteControl: true } : {}),
   };
 }
 

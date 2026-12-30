@@ -1,7 +1,4 @@
-export {
-  CHECKPOINT_SYSTEM_PROMPT,
-  CHECKPOINT_SYSTEM_PROMPT_KEY,
-} from '../algorithm/checkpoint-protocol.js';
+export { CHECKPOINT_SYSTEM_PROMPT } from '../algorithm/checkpoint-protocol.js';
 
 const CHECKPOINT_CONTROL =
   'Checkpoint control: summarize the preceding conversation now. Return only the eight checkpoint sections required by the system prompt.';

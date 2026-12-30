@@ -107,8 +107,12 @@ interface SessionStreamState {
   /** Last emitted terminal identity survives frame eviction and cursor filtering. */
   lastTerminalTurnId?: string;
   reservationCount: number;
+  lastActiveAtMs: number;
   deleted: boolean;
 }
+
+const IDLE_SESSION_RING_TTL_MS = 10 * 60_000;
+const MAX_IDLE_SESSION_RINGS = 8;
 
 type SessionRingEntry = RingEntry<RetainedSessionFrame>;
 type SessionResyncReason = 'evicted' | 'invalid-cursor' | 'missing-message-anchor';
@@ -130,13 +134,16 @@ export class SessionStreamService implements SessionStreamWriter {
   }
 
   write(input: SessionFrameInput): SessionFrameWriteResult {
+    const now = this.nowMs();
+    this.evictIdleStates(now);
     const state = this.state(input.sessionId);
+    state.lastActiveAtMs = now;
     const value: UnsequencedSessionFrame = {
       identity: input.identity,
       sessionId: input.sessionId,
       kind: input.kind,
       data: input.data,
-      createdAtMs: input.createdAtMs ?? this.nowMs(),
+      createdAtMs: input.createdAtMs ?? now,
       ...(input.turnId ? { turnId: input.turnId } : {}),
       ...(input.sessionEventType ? { sessionEventType: input.sessionEventType } : {}),
       ...(input.messageActionDeltas ? { messageActionDeltas: input.messageActionDeltas } : {}),
@@ -221,11 +228,35 @@ export class SessionStreamService implements SessionStreamWriter {
     this.states.clear();
   }
 
+  private evictIdleStates(now: number): void {
+    const idleRings: Array<{ state: SessionStreamState; lastActiveAtMs: number }> = [];
+    for (const st of this.states.values()) {
+      if (st.reservationCount > 0 || st.subscribers.size > 0 || st.ring.retainedByteSize === 0) {
+        continue;
+      }
+      if (now - st.lastActiveAtMs >= IDLE_SESSION_RING_TTL_MS) {
+        st.ring.evictAll();
+      } else {
+        idleRings.push({ state: st, lastActiveAtMs: st.lastActiveAtMs });
+      }
+    }
+    if (idleRings.length > MAX_IDLE_SESSION_RINGS) {
+      idleRings.sort((a, b) => a.lastActiveAtMs - b.lastActiveAtMs);
+      const excessCount = idleRings.length - MAX_IDLE_SESSION_RINGS;
+      for (const item of idleRings.slice(0, excessCount)) {
+        item.state.ring.evictAll();
+      }
+    }
+  }
+
   private state(sessionId: string): SessionStreamState {
     const existing = this.states.get(sessionId);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastActiveAtMs = this.nowMs();
+      return existing;
+    }
     const retention = new SessionFrameRetention();
-    const created = {
+    const created: SessionStreamState = {
       ring: new BoundedRing<RetainedSessionFrame>(
         {
           ...sessionRingOptions(this.options.ring),
@@ -240,6 +271,7 @@ export class SessionStreamService implements SessionStreamWriter {
       measure: this.options.ring?.measure ?? measureValue,
       hasFrames: false,
       reservationCount: 0,
+      lastActiveAtMs: this.nowMs(),
       deleted: false,
     };
     this.states.set(sessionId, created);

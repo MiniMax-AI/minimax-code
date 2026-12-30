@@ -38,6 +38,7 @@ import {
   recoverPendingSettlementInTransaction,
   releaseOrPromoteDeletionFence,
   samePendingSettlement,
+  settlePriorityFenceInTransaction,
   type PendingSettlement,
 } from './pending-settlement-recovery.js';
 import { createPluginHookSessionPersistence } from './plugin-hook-session.repository.js';
@@ -45,9 +46,13 @@ import {
   findClientRequestBindings,
   findLatestExecutionTurn,
   findLatestTurnActivity,
+  findTurnContinuedFrom,
+  findTurnIngressSource,
+  findTurnSafetyWithdrawal,
   insertReceiptAliases,
   persistedTurnConsumesQueuePause,
   publishQueueFacts,
+  recordTurnSafetyWithdrawal,
 } from './turn-ingress-persistence.js';
 
 const DEFAULT_LEASE_MS = 30 * 60 * 1_000;
@@ -136,36 +141,7 @@ export function createTurnRepository(options: TurnRepositoryOptions): TurnReposi
         .run();
       return updated.changes === 1;
     },
-    settle: async (input) => {
-      const pending = pendingSettlementOf(input);
-      try {
-        const committed = options.db.transaction(
-          (tx) => {
-            const completedAtMs = nowMs();
-            const result = settleInTransaction(tx, input, completedAtMs);
-            const facts =
-              result.status === 'settled'
-                ? options.priorityFence.settledInTransaction(tx, {
-                    sessionId: input.sessionId,
-                    triggerTurnId: input.turnId,
-                    ...(input.queuePauseCause ? { cause: input.queuePauseCause } : {}),
-                    pausedAtMs: completedAtMs,
-                  })
-                : [];
-            return { result, facts };
-          },
-          { behavior: 'immediate' },
-        );
-        if (samePendingSettlement(pendingSettlements.get(input.sessionId), pending)) {
-          pendingSettlements.delete(input.sessionId);
-        }
-        publishQueueFacts(options, committed.facts);
-        return committed.result;
-      } catch (error) {
-        pendingSettlements.set(input.sessionId, pending);
-        throw error;
-      }
-    },
+    settle: (input) => settleRepositoryTurn(options, pendingSettlements, nowMs, input),
     recoverExpired: async (sessionId) =>
       options.db.transaction((tx) => recoverExpiredInTransaction(tx, sessionId, nowMs()), {
         behavior: 'immediate',
@@ -219,6 +195,16 @@ export function createTurnRepository(options: TurnRepositoryOptions): TurnReposi
       ),
     findLatestTurnActivity: async (sessionId) => findLatestTurnActivity(options.db, sessionId),
     findLatestExecutionTurn: async (sessionId) => findLatestExecutionTurn(options.db, sessionId),
+    recordTurnSafetyWithdrawal: async (input) =>
+      options.db.transaction((tx) => recordTurnSafetyWithdrawal(tx, input), {
+        behavior: 'immediate',
+      }),
+    findTurnSafetyWithdrawal: async (sessionId, turnId) =>
+      findTurnSafetyWithdrawal(options.db, sessionId, turnId),
+    findTurnIngressSource: async (sessionId, turnId) =>
+      findTurnIngressSource(options.db, sessionId, turnId),
+    findTurnContinuedFrom: async (sessionId, turnId) =>
+      findTurnContinuedFrom(options.db, sessionId, turnId),
     findPreviousTurnStartedAt: async (sessionId, turnId) =>
       findPreviousTurnStartedAt(options.db, sessionId, turnId),
     ...pluginHookSessionPersistence,
@@ -241,6 +227,43 @@ export function createTurnRepository(options: TurnRepositoryOptions): TurnReposi
   };
 }
 
+async function settleRepositoryTurn(
+  options: TurnRepositoryOptions,
+  pendingSettlements: Map<string, PendingSettlement>,
+  nowMs: () => number,
+  input: Parameters<TurnRepository['settle']>[0],
+): ReturnType<TurnRepository['settle']> {
+  const pending = pendingSettlementOf(input);
+  try {
+    const committed = options.db.transaction(
+      (tx) => {
+        const completedAtMs = nowMs();
+        const result = settleInTransaction(tx, input, completedAtMs);
+        if (result.status !== 'settled') return { result, facts: [] };
+        const fence = settlePriorityFenceInTransaction(
+          tx,
+          options.priorityFence,
+          input,
+          completedAtMs,
+        );
+        return {
+          result: fence.wakeQueue ? { ...result, wakeQueue: true as const } : result,
+          facts: fence.facts,
+        };
+      },
+      { behavior: 'immediate' },
+    );
+    if (samePendingSettlement(pendingSettlements.get(input.sessionId), pending)) {
+      pendingSettlements.delete(input.sessionId);
+    }
+    publishQueueFacts(options, committed.facts);
+    return committed.result;
+  } catch (error) {
+    pendingSettlements.set(input.sessionId, pending);
+    throw error;
+  }
+}
+
 async function admitRepositoryTurn(
   options: TurnRepositoryOptions,
   input: AdmitTurnInput,
@@ -256,14 +279,18 @@ async function admitRepositoryTurn(
     (tx) => {
       // Recovery runs even when this candidate is rejected; its facts still commit.
       const recoveryQueueFacts: QueueCommittedFact[] = [];
+      const recoveryWake = { wakeQueue: false };
       const result = admitTurnInTransaction(tx, options, input, {
         pending,
         nowMs: dependencies.nowMs(),
         makeLeaseId: dependencies.makeLeaseId,
         leaseMs: dependencies.leaseMs,
         recoveryQueueFacts,
+        recoveryWake,
       });
-      if (result.status !== 'accepted') return { result, facts: recoveryQueueFacts };
+      if (result.status !== 'accepted') {
+        return { result, facts: recoveryQueueFacts, wakeQueue: recoveryWake.wakeQueue };
+      }
       const effect = options.priorityFence.acceptedInTransaction(tx, {
         sessionId: input.sessionId,
         consumeQueuePause: input.consumeQueuePause === true,
@@ -278,6 +305,7 @@ async function admitRepositoryTurn(
               }
             : result,
         facts: [...recoveryQueueFacts, ...effect.facts],
+        wakeQueue: false,
       };
     },
     { behavior: 'immediate' },
@@ -286,6 +314,9 @@ async function admitRepositoryTurn(
     dependencies.pendingSettlements.delete(input.sessionId);
   }
   publishQueueFacts(options, committed.facts);
+  // The recovered Turn would have woken post-stop work had its own settlement committed;
+  // an accepted candidate wakes the Queue when it settles, a rejected one never will.
+  if (committed.wakeQueue) options.onQueueWake?.(input.sessionId);
   return committed.result;
 }
 
@@ -716,13 +747,17 @@ function recoverAdmissionTerminalFacts(
     readonly pending: PendingSettlement | undefined;
     readonly nowMs: number;
     readonly recoveryQueueFacts: QueueCommittedFact[];
+    readonly recoveryWake: { wakeQueue: boolean };
   },
 ): readonly TurnRecoveryTerminalFact[] {
   const { pending, nowMs } = context;
   const pendingRecovery = pending
     ? recoverAdmissionPendingSettlementInTransaction(tx, options.priorityFence, pending, nowMs)
     : undefined;
-  if (pendingRecovery) context.recoveryQueueFacts.push(...pendingRecovery.queueFacts);
+  if (pendingRecovery) {
+    context.recoveryQueueFacts.push(...pendingRecovery.queueFacts);
+    if (pendingRecovery.wakeQueue) context.recoveryWake.wakeQueue = true;
+  }
   const expiredRecovery = recoverExpiredInTransaction(tx, input.sessionId, nowMs);
   const legacyRecovery = recoverDeadLegacyOwnerInTransaction(tx, input.sessionId, nowMs);
   return [
@@ -742,6 +777,7 @@ function admitTurnInTransaction(
     readonly makeLeaseId: () => string;
     readonly leaseMs: number;
     readonly recoveryQueueFacts: QueueCommittedFact[];
+    readonly recoveryWake: { wakeQueue: boolean };
   },
 ): AdmitTurnResult {
   const sessionRejection = options.sessionAdmission.rejectionInTransaction(tx, {
@@ -1033,7 +1069,10 @@ function settleInTransaction(tx: Transaction, input: SettleTurnInput, completedA
   }
   const updated = tx
     .update(turnIngress)
-    .set({ status: input.outcome, completedAtMs })
+    .set({
+      status: input.outcome,
+      completedAtMs,
+    })
     .where(
       and(
         eq(turnIngress.turnId, input.turnId),

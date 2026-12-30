@@ -29,6 +29,7 @@ export interface V1ConversationComposition {
   readonly lifecycle: V1ConversationCompatibilityOptions['sessions']['lifecycle'];
   readonly deletion: { deleteSessionById(sessionId: string): Promise<unknown> };
   readonly root: V1ConversationCompatibilityOptions['sessions']['root'];
+  readonly taskOccupancy?: V1ConversationCompatibilityOptions['taskOccupancy'];
   readonly onQueueWakeFailure?: V1ConversationCompatibilityOptions['onQueueWakeFailure'];
 }
 
@@ -59,12 +60,14 @@ export function composeV1Conversation(input: V1ConversationComposition): Runtime
         deleteSession: (sessionId) => input.deletion.deleteSessionById(sessionId),
       },
       root: input.root,
+      sideChats: input.sessions.sideChats,
     },
     submission,
     attachmentMaterializer,
     turns: input.turns,
     rootAgents: input.rootAgents,
     resolveAgentWriteTarget: input.resolveAgentWriteTarget,
+    ...(input.taskOccupancy ? { taskOccupancy: input.taskOccupancy } : {}),
     ...(input.onQueueWakeFailure ? { onQueueWakeFailure: input.onQueueWakeFailure } : {}),
   });
 }

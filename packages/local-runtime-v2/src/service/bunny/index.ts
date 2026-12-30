@@ -6,7 +6,12 @@ export {
   isBunnyPermissionMode,
 } from './contracts.js';
 export { BunnyWorklineService, readBunnyWorklines } from './orchestration/workline.service.js';
-export { renderScheduleSpaceLabel } from './orchestration/schedule-space-label.js';
+export {
+  matchScheduleSpaceMarker,
+  normalizeScheduleSpaceMarkerPrompt,
+  renderScheduleSpaceLabel,
+  scheduleSpaceId,
+} from './orchestration/schedule-space-label.js';
 export { createBunnyScheduleOriginStore } from './schedule-origins.js';
 export {
   BunnyMessageReactionError,
@@ -33,8 +38,12 @@ export type {
 export { BunnyService } from './orchestration/bunny.service.js';
 export { bindBunnyMemoryTriggers } from './memory/triggers.js';
 export { BunnySpaceTidyService, type SpaceTidySpaces } from './space-tidy.service.js';
+export {
+  BunnySpaceBriefRefresherService,
+  type SpaceBriefRefresherModel,
+} from './orchestration/space-brief-refresher.service.js';
 export { BunnyMemoryService } from './memory/memory.service.js';
-export { memoryFailure, memoryModelFailure } from './memory/validation.js';
+export { memoryFailure, memoryModelFailure, upkeepModelFailure } from './memory/validation.js';
 export { BunnyMemoryFileStore, bunnyMemoryRoot, memoryRelativePath } from './memory/file-store.js';
 export { BunnyMemorySessionSource } from './memory/session-source.js';
 export { createBunnyRememberTool } from './memory/remember.tool.js';
@@ -48,6 +57,7 @@ export {
   renderOnboarding,
   type OnboardingSection,
 } from './orchestration/onboarding.js';
+export { BunnyDebugError, BunnyDebugResetService } from './reset/debug-reset.service.js';
 export { createBunnyFeedbackReport, type BunnyFeedbackReport } from './feedback-report.js';
 export { BunnyConversationSearch } from './conversation-search/conversation-search.service.js';
 export {
@@ -80,3 +90,10 @@ export {
   type BunnyRoundBudgetOptions,
   type BunnyRoundBudgetTurnSummary,
 } from './round-budget.js';
+
+export {
+  createSqliteBunnyAlertActionStore,
+  type BunnyAlertActionRecord,
+  type BunnyAlertActionStore,
+} from '../../infra/db/bunny-store.js';
+export * from './proactive/index.js';

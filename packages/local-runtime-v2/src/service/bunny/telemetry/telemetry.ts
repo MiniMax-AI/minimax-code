@@ -1,3 +1,4 @@
+import { DESKTOP_STREAM_OUTLET, IM_FINAL_REPLY_OUTLET } from '../../bunny-outbox/index.js';
 import {
   BUNNY_TRACE_EVENTS,
   METRIC_DEFINITIONS,
@@ -27,18 +28,29 @@ export type BunnyConversationTool = RegisteredMetricLabels<'bunny_conversation_t
 
 type BunnyPrimaryWake = RegisteredMetricLabels<'bunny_turn_total'>['primary_wake'];
 
+/** The outbox's outlets by name (event-driven spec 6.3); any other is `other`. */
+const DISPATCH_OUTLETS: ReadonlyMap<
+  string,
+  RegisteredMetricLabels<'bunny_dispatch_failure_total'>['outlet']
+> = new Map([
+  [IM_FINAL_REPLY_OUTLET, 'im_final_reply'],
+  [DESKTOP_STREAM_OUTLET, 'desktop_stream'],
+]);
+
 /** Trace event labels the registry lists; any other event is `other`. */
 const TRACE_EVENTS: ReadonlySet<string> = new Set(BUNNY_TRACE_EVENTS);
 
 /** Wake reasons in the order the primary one is picked: what the user did comes first. */
-const WAKE_PRIORITY: readonly TurnWakeReason[] = [
+const WAKE_PRIORITY: readonly (TurnWakeReason & BunnyPrimaryWake)[] = [
   'user',
   'user_answer',
   'task_report',
+  'attention',
   'cron',
   'self_reminder',
   'background_task',
   'peer',
+  'brief',
 ];
 /** Compaction outcomes that end an attempt; `skipped` counts only when the failure limit is hit. */
 const TERMINAL_COMPACTIONS: ReadonlySet<string> = new Set([
@@ -67,7 +79,27 @@ interface TraceSink {
 }
 
 /** The Bunny modules a failure is reported for (`bunny_failure_total.scope`). */
-type BunnyFailureScope = 'memory' | 'ledger' | 'search' | 'delivery_baseline' | 'first_use';
+type BunnyFailureScope =
+  | 'memory'
+  /** Background upkeep: space brief refresh, space tidy, proactive scan and proactive brief. */
+  | 'upkeep'
+  | 'ledger'
+  | 'search'
+  | 'delivery_baseline'
+  | 'first_use'
+  | 'inbox'
+  | 'outbox'
+  | 'dispatch'
+  | 'user_input';
+
+/** An inbox event at its terminal state, as its trace and metrics read it (no payload). */
+export interface BunnyInboxEventEnd {
+  readonly seq: number;
+  readonly type: string;
+  readonly targetSessionId: string;
+  readonly status: string;
+  readonly attempts: number;
+}
 
 /** What a memory write did (`bunny_memory_write_total.op`). */
 type BunnyMemoryWriteOp = 'add' | 'update' | 'forget' | 'edit' | 'capture' | 'lint';
@@ -110,6 +142,14 @@ export interface BunnyMemoryWrite {
  * only at boundaries — a Turn's end, a compaction's result, a write, a failure — never from a
  * streaming loop, and nothing it does can fail the caller.
  */
+/** The failure scopes spec 8.2 gives a closed error code, shared with their metrics. */
+const CLOSED_CODE_SCOPES: ReadonlySet<string> = new Set([
+  'inbox',
+  'outbox',
+  'dispatch',
+  'user_input',
+]);
+
 export class BunnyTelemetry {
   readonly stateTrace: BunnyStateTrace;
   private readonly logger: Logger;
@@ -206,7 +246,15 @@ export class BunnyTelemetry {
    */
   failure(input: BunnyFailure): void {
     this.guard(() => {
-      this.logFailure(input, failureCode(input.error));
+      // The scopes spec 8.2 names log a closed code, the same one the metric counts; the raw code,
+      // which tells an extended SQLite failure from its primary one, is kept beside it. A scope
+      // that names its own domain code (memory, search, ...) keeps logging it, as it always has.
+      const closed = CLOSED_CODE_SCOPES.has(input.scope);
+      this.logFailure(
+        input,
+        closed ? failureMetricCode(input.error) : failureCode(input.error),
+        closed ? failureCode(input.error) : undefined,
+      );
       incrementMetric(this.options.metrics, 'bunny_failure_total', 1, {
         scope: input.scope,
         code: failureMetricCode(input.error),
@@ -222,6 +270,100 @@ export class BunnyTelemetry {
     incrementMetric(this.options.metrics, 'bunny_memory_write_total', 1, {
       op: input.op,
       outcome: input.outcome,
+    });
+  }
+
+  /**
+   * An inbox event reached its terminal state (event-driven spec 8.2): counted and timed by type
+   * and outcome, and one `bunny.inbox_event` trace event with its sequence, attempts and wait;
+   * never its payload. A type or outcome the registry does not list is not counted.
+   */
+  inboxSettled(event: BunnyInboxEventEnd, waitedMs: number): void {
+    this.guard(() => {
+      const labels = METRIC_DEFINITIONS.bunny_inbox_event_total.labels;
+      const type = registeredValue(labels.type, event.type);
+      const outcome = registeredValue(labels.outcome, event.status);
+      if (type && outcome) {
+        incrementMetric(this.options.metrics, 'bunny_inbox_event_total', 1, { type, outcome });
+        observeMetric(this.options.metrics, 'bunny_inbox_event_ms', waitedMs, { type, outcome });
+      }
+    });
+    this.traceSink().reportRuntimeEvent(event.targetSessionId, {
+      eventType: 'bunny.inbox_event',
+      payload: {
+        seq: event.seq,
+        type: event.type,
+        outcome: event.status,
+        attempts: event.attempts,
+        waited_ms: waitedMs,
+      },
+    });
+  }
+
+  /** A delivery of an inbox event failed and is tried again. */
+  inboxRetried(type: string): void {
+    this.guard(() => {
+      const known = registeredValue(METRIC_DEFINITIONS.bunny_inbox_retry_total.labels.type, type);
+      if (known)
+        incrementMetric(this.options.metrics, 'bunny_inbox_retry_total', 1, { type: known });
+    });
+  }
+
+  /** How the wait for the Worker ended on one of the user's inputs, and how long it lasted. */
+  userInputTaken(
+    kind: string,
+    take: RegisteredMetricLabels<'bunny_user_input_take_total'>['take'],
+    waitedMs: number,
+  ): void {
+    this.guard(() => {
+      const known = registeredValue(
+        METRIC_DEFINITIONS.bunny_user_input_take_total.labels.kind,
+        kind,
+      );
+      if (!known) return;
+      incrementMetric(this.options.metrics, 'bunny_user_input_take_total', 1, {
+        kind: known,
+        take,
+      });
+      observeMetric(this.options.metrics, 'bunny_user_input_wait_ms', waitedMs, {
+        kind: known,
+        take,
+      });
+    });
+  }
+
+  /**
+   * From an entry receiving the user's input to the first word of the Turn it started, or was
+   * queued to run as, handed to the desktop.
+   */
+  userInputFirstWord(ms: number): void {
+    observeMetric(this.options.metrics, 'bunny_user_input_first_word_ms', Math.max(0, ms), {});
+  }
+
+  /** An outbox record was written. */
+  outboxRecorded(kind: string): void {
+    this.guard(() => {
+      const known = registeredValue(METRIC_DEFINITIONS.bunny_outbox_record_total.labels.kind, kind);
+      if (known)
+        incrementMetric(this.options.metrics, 'bunny_outbox_record_total', 1, { kind: known });
+    });
+  }
+
+  /** An outbox write gave up after its retries; its frame or event went on without it. */
+  outboxFallback(op: 'append' | 'update', kind: string | undefined): void {
+    this.guard(() => {
+      const labels = METRIC_DEFINITIONS.bunny_outbox_fallback_total.labels;
+      incrementMetric(this.options.metrics, 'bunny_outbox_fallback_total', 1, {
+        op,
+        kind: registeredValue(labels.kind, kind) ?? 'unknown',
+      });
+    });
+  }
+
+  /** An outlet of the outbox failed to hand a record over. */
+  dispatchFailed(outlet: string): void {
+    incrementMetric(this.options.metrics, 'bunny_dispatch_failure_total', 1, {
+      outlet: DISPATCH_OUTLETS.get(outlet) ?? 'other',
     });
   }
 
@@ -270,12 +412,14 @@ export class BunnyTelemetry {
   private logFailure(
     input: Omit<BunnyFailure, 'scope'> & { readonly scope: string },
     code: string,
+    rawCode?: string,
   ) {
     this.guard(() =>
       this.logger.warn?.(
         {
           scope: input.scope,
           code,
+          ...(rawCode !== undefined && rawCode !== code ? { code_raw: rawCode } : {}),
           ...(input.sessionId ? { session_id: input.sessionId } : {}),
           ...(input.turnId ? { turn_id: input.turnId } : {}),
           ...(input.taskId ? { task_id: input.taskId } : {}),

@@ -7,12 +7,9 @@ import {
 import type { LegacyIdentityDetachEvent } from './application/_migration-legacy-identity-detach.js';
 import type { BuiltinAgentConfigRepairReporter } from './application/config/builtin-canonical-files.js';
 import type { AgentSystemFactCallbacks } from './contracts.js';
-import { LocalPromptFileReader } from '../prompt-config/index.js';
 
 export interface AgentRuntimeOwner {
   readonly service: LocalAgentService;
-  /** Shared encrypted-template cache; PromptConfigService reuses this instance. */
-  readonly promptFileReader: LocalPromptFileReader;
   close(): void;
 }
 
@@ -29,7 +26,6 @@ export function createAgentRuntimeOwner(input: {
   ) => void;
   readonly reportBuiltinConfigRepair?: BuiltinAgentConfigRepairReporter;
 }): AgentRuntimeOwner {
-  const promptFileReader = new LocalPromptFileReader();
   const repository = new DrizzleAgentRepository({
     db: input.database,
     dataDir: input.dataDir,
@@ -37,7 +33,6 @@ export function createAgentRuntimeOwner(input: {
   });
   const service = new LocalAgentService({
     repository,
-    promptFileReader,
     ...(input.promptMode
       ? { promptMode: input.promptMode, promptVersion: input.promptVersion }
       : {}),
@@ -54,7 +49,6 @@ export function createAgentRuntimeOwner(input: {
   let closed = false;
   return {
     service,
-    promptFileReader,
     close: () => {
       if (closed) return;
       closed = true;

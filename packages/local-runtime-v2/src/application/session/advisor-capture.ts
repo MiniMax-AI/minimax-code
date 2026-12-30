@@ -1,3 +1,8 @@
+import {
+  isAdvisorReviewMarker,
+  isAdvisorReviewUserContent,
+  readAdvisorReviewLag,
+} from '@mavis/shared/advisor-call';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { Api, AssistantMessage, Message, Model } from '@earendil-works/pi-ai';
 import {
@@ -19,17 +24,18 @@ const ASK_USER_TOOL_NAME = 'ask_user';
  * so seeded and custom prompts carry it too, and it comes and goes with the tool.
  */
 const ADVISOR_SYSTEM_PROMPT_GUIDANCE = `<advisor>
-The advisor tool is on in this session. Calling it hands your whole conversation so far to a stronger reviewer model and returns its advice. It takes no parameters; to ask about something specific, write the question in your reply right before the call.
+The advisor tool is on in this session. For a new feature, bug fix, multi-step edit or other substantive task, the FIRST tool to call for this user request is advisor. If you already read files or started work without it, call advisor NOW before any further tool or reply. Reviews from earlier requests, including those in a compaction summary, do not count.
 
-Call advisor BEFORE substantive work: before writing, before committing to an interpretation, before building on an assumption. If the task needs orientation first (finding files, reading code), do that, then call advisor. Orientation is not substantive work; writing, editing and declaring an answer are.
+Call advisor BEFORE substantive work, including follow-up changes. Use the top-level advisor tool directly, never inside run_code. Call with {} or a focused question such as {"question":"What could go wrong with this change?"}. Wait for the advice before acting.
 
-Also call advisor:
-- When you believe the task is complete. Before this call, make your deliverable durable: write the file, save the result.
+This built-in reviewer receives the conversation. It is not a subagent or connector. Do not call it if the user or project forbids consultation or sharing the conversation with another model. Skip simple lookups, trivial edits and short reactive replies unless the user explicitly asks for the advisor.
+
+For substantive tasks, also call advisor:
+- When you believe the task is complete. Save and verify the result, then call advisor before delivery. The earlier review of the plan did not see the finished work.
   If the user will look at the result, look at it yourself first, the way the user will: the first screen at a desktop size and at any other screen size the request names, the rest of the page, and for anything that moves, two moments and the response to input. Use the screenshot or browser tools you have, and read the images in a step before the advisor call, because images read in the same step do not reach the advisor. If you cannot capture the result, say so in your reply.
-- When stuck: errors recurring, approach not converging.
-- When considering a change of approach.
+- When errors recur, progress stalls, or you are about to change approach.
 
-On short reactive tasks where the next action is dictated by tool output you just read, you do not need to call it.
+Do not repeat a review of unchanged work.
 
 Give the advice serious weight. If a step fails empirically, or you have primary-source evidence that contradicts a specific claim, adapt. If your evidence points one way and the advisor points another, do not silently switch: state the conflict in your reply and call advisor once more.
 </advisor>`;
@@ -39,6 +45,13 @@ export interface AdvisorCallMaterial {
   readonly systemPrompt: string;
   /** Provider-visible messages, ending with the assistant message that called `advisor`. */
   readonly messages: readonly Message[];
+  /**
+   * Projected message indices before which earlier proactive reviews' snapshots actually ended.
+   * For synchronous step-boundary reviews this is the review's own index; for asynchronous timed
+   * reviews inserted after a running step finished, it points back to the snapshot's last message
+   * so content-block cache breakpoints stay aligned across consultations.
+   */
+  readonly snapshotEndsBeforeIndices?: ReadonlySet<number>;
   /** Whether the main request offered `ask_user`. */
   readonly canAskUser?: boolean;
   /**
@@ -67,15 +80,38 @@ export function buildAdvisorMaterial(input: {
   readonly binding: ResolvedAdvisorModel;
   readonly userInput?: string;
 }): AdvisorCallMaterial {
+  const projected = projectAgentMessagesForModel(input.messages, input.model).messages;
+  const snapshotEndsBeforeIndices = resolveSnapshotBreakpoints(input.messages, projected);
   return {
     systemPrompt: input.systemPrompt,
-    messages: projectAgentMessagesForModel(input.messages, input.model).messages,
+    messages: projected,
+    ...(snapshotEndsBeforeIndices ? { snapshotEndsBeforeIndices } : {}),
     canAskUser: input.tools.some((tool) => tool.name === ASK_USER_TOOL_NAME),
     // The test the projection above uses, so a video-only model counts as reading no images.
     imagesKept: resolveRequestMediaSupport(input.model).image,
     binding: input.binding,
     ...(input.userInput === undefined ? {} : { userInput: input.userInput }),
   };
+}
+
+function resolveSnapshotBreakpoints(
+  source: readonly AgentMessage[],
+  projected: readonly Message[],
+): ReadonlySet<number> | undefined {
+  const lags = source.filter(isAdvisorReviewMarker).map(readAdvisorReviewLag);
+  if (lags.length === 0) return undefined;
+  const projectedReviewIndices: number[] = [];
+  projected.forEach((message, index) => {
+    if (message.role === 'user' && isAdvisorReviewUserContent(message.content)) {
+      projectedReviewIndices.push(index);
+    }
+  });
+  if (projectedReviewIndices.length !== lags.length) return undefined;
+  const indices = new Set<number>();
+  projectedReviewIndices.forEach((projIdx, cursor) => {
+    indices.add(Math.max(0, projIdx - (lags[cursor] ?? 0)));
+  });
+  return indices.size > 0 ? indices : undefined;
 }
 
 interface PreparedRequestView {

@@ -1,4 +1,5 @@
-import { existsSync, renameSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { BUNNY_DATABASE_RELATIVE_PATH } from '@mavis/shared/local-runtime-paths';
@@ -11,16 +12,25 @@ import { incrementMetric, type MetricsClient } from '../logging/metrics.js';
 import {
   BUNNY_INITIALIZED_AT_KEY,
   BUNNY_STORE_CREATED_AT_KEY,
+  BUNNY_STORE_MIN_COMPATIBLE_VERSION_KEY,
+  BUNNY_STORE_SCHEMA_VERSION_KEY,
   readBunnySetting,
   writeBunnySetting,
   type BunnyDb,
   type BunnyStore,
+  type BunnyStoreUnavailableKind,
 } from './bunny-store.js';
 import {
   BUNNY_STORE_MIGRATION_HISTORY_TABLE,
   BUNNY_STORE_MIGRATIONS,
+  BUNNY_STORE_MIN_COMPATIBLE_VERSION,
+  BUNNY_STORE_SCHEMA_VERSION,
 } from './bunny-store-migrations.js';
-import { BUNNY_STORE_TABLE_METADATA } from './schema/bunny-store.js';
+import {
+  BUNNY_ASSIGNMENT_TASK_TABLE_NAME,
+  BUNNY_SETTINGS_TABLE_NAME,
+  BUNNY_STORE_TABLE_METADATA,
+} from './schema/bunny-store.js';
 
 export interface OpenBunnyStoreOptions {
   readonly dataDir: string;
@@ -41,6 +51,40 @@ export interface BunnyStoreClient extends BunnyStore {
 export interface LazyBunnyStoreClient extends BunnyStoreClient {
   /** 库打开后（含打不开、换成内存空库）调用一次 `listener`；已经打开就立即调用。 */
   whenOpened(listener: (store: BunnyStoreClient) => void): void;
+}
+
+type BunnyStoreIncompatibleReason = 'newer_schema' | 'ssh_unsupported';
+
+class BunnyStoreIncompatibleVersionError extends Error {
+  readonly reason: BunnyStoreIncompatibleReason;
+  readonly supportedVersion: number;
+  readonly storeSchemaVersion?: number;
+  readonly storeMinCompatibleVersion?: number;
+
+  constructor(options: {
+    readonly reason: BunnyStoreIncompatibleReason;
+    readonly supportedVersion: number;
+    readonly storeSchemaVersion?: number;
+    readonly storeMinCompatibleVersion?: number;
+    readonly message: string;
+  }) {
+    super(options.message);
+    this.name = 'BunnyStoreIncompatibleVersionError';
+    this.reason = options.reason;
+    this.supportedVersion = options.supportedVersion;
+    this.storeSchemaVersion = options.storeSchemaVersion;
+    this.storeMinCompatibleVersion = options.storeMinCompatibleVersion;
+  }
+}
+
+class BunnyStoreSchemaMismatchError extends Error {
+  readonly mismatch: string;
+
+  constructor(mismatch: string) {
+    super(`BunnyStoreSchemaMismatchError: Bunny store schema mismatch (${mismatch})`);
+    this.name = 'BunnyStoreSchemaMismatchError';
+    this.mismatch = mismatch;
+  }
 }
 
 type BunnyStoreRebuildReason = 'integrity_check_failed' | 'schema_mismatch';
@@ -97,6 +141,9 @@ export function openBunnyStoreLazily(options: OpenBunnyStoreOptions): LazyBunnyS
     },
     get unavailable() {
       return store?.unavailable;
+    },
+    get unavailableKind() {
+      return store?.unavailableKind;
     },
     get rebuiltFrom() {
       return store?.rebuiltFrom;
@@ -157,6 +204,12 @@ function lazyConnection(connect: () => BunnyDb): BunnyDb {
   });
 }
 
+function classifyUnavailableKind(error: unknown): BunnyStoreUnavailableKind {
+  if (error instanceof BunnyStoreIncompatibleVersionError) return 'schema_incompatible';
+  if (error instanceof BunnyStoreSchemaMismatchError) return 'schema_mismatch';
+  return 'open_error';
+}
+
 /**
  * 打开 Bunny 库；打不开时（目录不可写、文件被占用、迁移失败等，损坏和结构不符
  * 已在 openBunnyStore 里改名重建）记 error，返回一个标了 `unavailable` 的内存空库。
@@ -170,17 +223,19 @@ export function openBunnyStoreOrUnavailable(options: OpenBunnyStoreOptions): Bun
     return openBunnyStore(options);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
+    const unavailableKind = classifyUnavailableKind(error);
     logger.error(
-      { dataDir: options.dataDir, reason },
+      { dataDir: options.dataDir, reason, unavailableKind },
       'Bunny store could not be opened; Bunny is off for this run and the rest of the runtime starts',
     );
-    return openUnavailableBunnyStore(options, reason);
+    return openUnavailableBunnyStore(options, reason, unavailableKind);
   }
 }
 
 function openUnavailableBunnyStore(
   options: OpenBunnyStoreOptions,
   reason: string,
+  unavailableKind: BunnyStoreUnavailableKind,
 ): BunnyStoreClient {
   const Database = loadSqlite3Constructor(options.sqlite3ModulePath);
   const sqlite = new Database(':memory:');
@@ -189,7 +244,10 @@ function openUnavailableBunnyStore(
     sqlite.exec('PRAGMA foreign_keys = ON;');
     runMigrations(sqlite, BUNNY_STORE_MIGRATIONS, {
       historyTable: BUNNY_STORE_MIGRATION_HISTORY_TABLE,
+      onMigrationApplied: (_database, migration) =>
+        syncSchemaVersionSettings(sqlite, migration.version, migration.minCompatibleVersion ?? 0),
     });
+    syncSchemaVersionSettings(sqlite);
     const appDb: AppDb = drizzle({ client: sqlite as never });
     const db = appDb as BunnyDb;
     seedSettings(db, (options.nowMs ?? Date.now)());
@@ -197,6 +255,7 @@ function openUnavailableBunnyStore(
       db,
       path: ':memory:',
       unavailable: reason,
+      unavailableKind,
       backup: () => Promise.reject(new Error(`Bunny store is unavailable: ${reason}`)),
       hasData: () => true,
       open: () => undefined,
@@ -211,9 +270,9 @@ function openUnavailableBunnyStore(
 /**
  * 打开 `<dataDir>/bunny/data/bunny.sqlite` 并跑完 Bunny 库迁移。
  *
- * 不套用大库的备份、隔离和严格通道：文件损坏或表结构对不上时，把它改名为
- * `bunny.sqlite.corrupt-<ms>` 再建一个空库，并打 error 日志。迁移可以重复执行。
- * 其余打开失败照常抛出。
+ * 仅在确认物理损坏或非 SQLite 文件时改名为 `bunny.sqlite.corrupt-<ms>` 并新建空库；
+ * 迁移完成后仍缺表/缺列（`schema_mismatch`）或遇到权限、锁忙等非损坏错误时，严禁改名或覆写原库，
+ * 直接抛出错误并由 `openBunnyStoreOrUnavailable` 无损降级为内存空库。
  *
  * @internal 运行时经 openBunnyStoreLazily 打开；导出只给需要真实 Bunny 库的测试用。
  */
@@ -224,26 +283,24 @@ export function openBunnyStore(options: OpenBunnyStoreOptions): BunnyStoreClient
     relativePath: BUNNY_DATABASE_RELATIVE_PATH,
     ...(options.sqlite3ModulePath ? { sqlite3ModulePath: options.sqlite3ModulePath } : {}),
   };
-  let client = new DatabaseClient(clientOptions);
-  const path = client.databasePath;
+  const path = join(options.dataDir, BUNNY_DATABASE_RELATIVE_PATH);
   let rebuild: { from: string; reason: BunnyStoreRebuildReason } | undefined;
 
-  if (existsSync(path) && !hasIntegrity(client, path)) {
-    // The check uses its own read-only connection; drop any handle before moving the files.
-    client.close();
-    rebuild = quarantine(path, nowMs(), 'integrity_check_failed');
-    client = new DatabaseClient(clientOptions);
+  if (existsSync(path)) {
+    const inspected = inspectExistingStore(options.sqlite3ModulePath, path);
+    if (inspected.status === 'corrupt') {
+      rebuild = quarantine(path, nowMs(), 'integrity_check_failed');
+    } else if (inspected.status === 'schema_mismatch') {
+      throw new BunnyStoreSchemaMismatchError(inspected.mismatch);
+    }
   }
+
+  const client = new DatabaseClient(clientOptions);
   try {
-    migrate(client);
-    const mismatch = schemaMismatch(client);
+    migrate(client.rawDb);
+    const mismatch = schemaMismatchRaw(client.rawDb);
     if (mismatch) {
-      client.close();
-      rebuild = quarantine(path, nowMs(), 'schema_mismatch', mismatch);
-      client = new DatabaseClient(clientOptions);
-      migrate(client);
-      const again = schemaMismatch(client);
-      if (again) throw new Error(`Bunny store schema mismatch after rebuild: ${again}`);
+      throw new BunnyStoreSchemaMismatchError(mismatch);
     }
     seedSettings(client.db as BunnyDb, nowMs());
   } catch (error) {
@@ -269,26 +326,268 @@ export function openBunnyStore(options: OpenBunnyStoreOptions): BunnyStoreClient
   };
 }
 
-function migrate(client: DatabaseClient): void {
-  runMigrations(client.rawDb, BUNNY_STORE_MIGRATIONS, {
-    historyTable: BUNNY_STORE_MIGRATION_HISTORY_TABLE,
-  });
+function tableExistsRaw(db: SqliteProbeDb, name: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
 }
 
-function hasIntegrity(client: DatabaseClient, path: string): boolean {
+function readPositiveIntBunnySettingRaw(db: SqliteProbeDb, key: string): number | undefined {
+  if (!tableExistsRaw(db, BUNNY_SETTINGS_TABLE_NAME)) return undefined;
+  const row = db
+    .prepare(`SELECT value_json AS valueJson FROM ${BUNNY_SETTINGS_TABLE_NAME} WHERE key = ?`)
+    .get(key) as { valueJson?: unknown } | undefined;
+  if (!row || typeof row.valueJson !== 'string') return undefined;
   try {
-    return client.hasValidIntegrity(path);
+    const parsed: unknown = JSON.parse(row.valueJson);
+    if (typeof parsed === 'number' && Number.isInteger(parsed) && parsed > 0) return parsed;
+    return undefined;
   } catch {
-    // "file is not a database" and similar open failures count as corruption.
-    return false;
+    return undefined;
+  }
+}
+
+function writeBunnySettingRaw(db: SqliteProbeDb, key: string, value: number): void {
+  db.prepare(
+    `INSERT INTO ${BUNNY_SETTINGS_TABLE_NAME} (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+  ).run(key, JSON.stringify(value));
+}
+
+function readMaxMigrationVersionRaw(db: SqliteProbeDb): number | undefined {
+  const history = BUNNY_STORE_MIGRATION_HISTORY_TABLE;
+  if (!tableExistsRaw(db, history)) return undefined;
+  const row = db.prepare(`SELECT MAX(version) AS maxVersion FROM ${history}`).get() as
+    | { maxVersion?: unknown }
+    | undefined;
+  if (
+    typeof row?.maxVersion === 'number' &&
+    Number.isInteger(row.maxVersion) &&
+    row.maxVersion > 0
+  ) {
+    return row.maxVersion;
+  }
+  return undefined;
+}
+
+/**
+ * 写入或单调抬高 Bunny 独立库的双水位版本元数据（`schema_version` 与 `min_compatible_version`）。
+ * 旧版兼容代码打开更高版本的纯增量库时不会降级或覆写已有水位。
+ */
+function syncSchemaVersionSettings(
+  db: SqliteProbeDb,
+  schemaVersion = BUNNY_STORE_SCHEMA_VERSION,
+  minCompatibleVersion = BUNNY_STORE_MIN_COMPATIBLE_VERSION,
+): void {
+  if (!tableExistsRaw(db, BUNNY_SETTINGS_TABLE_NAME)) return;
+  const existingSchema = readPositiveIntBunnySettingRaw(db, BUNNY_STORE_SCHEMA_VERSION_KEY);
+  const existingMinCompat = readPositiveIntBunnySettingRaw(
+    db,
+    BUNNY_STORE_MIN_COMPATIBLE_VERSION_KEY,
+  );
+  const nextSchema = Math.max(existingSchema ?? 0, schemaVersion);
+  const nextMinCompat = Math.max(existingMinCompat ?? 0, minCompatibleVersion);
+  if (existingSchema !== nextSchema) {
+    writeBunnySettingRaw(db, BUNNY_STORE_SCHEMA_VERSION_KEY, nextSchema);
+  }
+  if (existingMinCompat !== nextMinCompat) {
+    writeBunnySettingRaw(db, BUNNY_STORE_MIN_COMPATIBLE_VERSION_KEY, nextMinCompat);
+  }
+}
+
+function readEffectiveStoreWatermarks(db: SqliteProbeDb): {
+  readonly storeSchemaVersion?: number;
+  readonly storeMinCompatibleVersion?: number;
+} {
+  const storedSchemaVersion = readPositiveIntBunnySettingRaw(db, BUNNY_STORE_SCHEMA_VERSION_KEY);
+  const storedMinCompatibleVersion = readPositiveIntBunnySettingRaw(
+    db,
+    BUNNY_STORE_MIN_COMPATIBLE_VERSION_KEY,
+  );
+  const maxHistoryVersion = readMaxMigrationVersionRaw(db);
+  const storeSchemaVersion =
+    storedSchemaVersion === undefined
+      ? maxHistoryVersion
+      : Math.max(storedSchemaVersion, maxHistoryVersion ?? 0);
+  // 若已提交的迁移历史高于设置表记录的 schema_version，说明上次升级中断或由未同步水位的构建写入，按最大历史版本保守拒开。
+  const historyAheadOfWatermark =
+    maxHistoryVersion !== undefined &&
+    (storedSchemaVersion === undefined || maxHistoryVersion > storedSchemaVersion);
+  const storeMinCompatibleVersion = historyAheadOfWatermark
+    ? Math.max(storedMinCompatibleVersion ?? 0, maxHistoryVersion)
+    : (storedMinCompatibleVersion ?? storeSchemaVersion);
+  return {
+    ...(storeSchemaVersion !== undefined ? { storeSchemaVersion } : {}),
+    ...(storeMinCompatibleVersion !== undefined ? { storeMinCompatibleVersion } : {}),
+  };
+}
+
+function hasSshBunnyTablesRaw(db: SqliteProbeDb): boolean {
+  return Boolean(
+    db
+      .prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?')
+      .get(BUNNY_ASSIGNMENT_TASK_TABLE_NAME, 'executor_runtime_id') ||
+    db
+      .prepare(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN (
+            'assignment_peer_cursors', 'assignment_peer_seen', 'assignment_peer_meta',
+            'assignment_executor_tasks', 'assignment_executor_outbox'
+          ) LIMIT 1`,
+      )
+      .get(),
+  );
+}
+
+/**
+ * 双水位兼容校验：
+ * - 优先读取 Bunny 设置表中的 `min_compatible_version`，仅当该水位大于当前代码支持的
+ *   最高版本 `supported` 时拒开；纯增量高版本库（`schema_version > supported` 但
+ *   `min_compatible_version <= supported`）安全放行。
+ * - 若库中缺少 `min_compatible_version` 或迁移历史超前于 `schema_version`（存量老库、
+ *   中断升级或无双水位元数据的未来库），回退使用 `storeSchemaVersion` / `MAX(bunny_schema_migrations.version)`
+ *   作为有效最低兼容版本（默认 fail-closed）。
+ * - 回移到不支持 SSH 的构建时传 `supportsSsh=false`；历史 SSH v19/22/23 与本机库版本重叠，
+ *   在迁移和启动清扫前拒开，避免把没有本机会话的远端任务误删。
+ * @internal
+ */
+export function assertBunnyStoreCompatibility(
+  db: SqliteProbeDb,
+  supported: number,
+  supportsSsh: boolean,
+): void {
+  const watermarks = readEffectiveStoreWatermarks(db);
+  const { storeSchemaVersion, storeMinCompatibleVersion } = watermarks;
+
+  if (storeMinCompatibleVersion !== undefined && storeMinCompatibleVersion > supported) {
+    const reportedSchema = storeSchemaVersion ?? storeMinCompatibleVersion;
+    throw new BunnyStoreIncompatibleVersionError({
+      reason: 'newer_schema',
+      supportedVersion: supported,
+      ...watermarks,
+      message: `newer Bunny store (schema v${reportedSchema}, min compatible v${storeMinCompatibleVersion}), supported through v${supported}`,
+    });
+  }
+  if (!supportsSsh && hasSshBunnyTablesRaw(db)) {
+    throw new BunnyStoreIncompatibleVersionError({
+      reason: 'ssh_unsupported',
+      supportedVersion: supported,
+      ...watermarks,
+      message: 'SSH Bunny store is not supported by this build',
+    });
+  }
+}
+
+function syncSchemaVersionSettingsAtomic(db: SqliteProbeDb, supportsSsh: boolean): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    assertBunnyStoreCompatibility(db, BUNNY_STORE_SCHEMA_VERSION, supportsSsh);
+    syncSchemaVersionSettings(db);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Keep original error if SQLite already aborted the transaction.
+    }
+    throw error;
+  }
+}
+
+function migrate(db: SqliteProbeDb): void {
+  const supportsSsh = BUNNY_STORE_TABLE_METADATA.some(
+    (table) =>
+      table.name === BUNNY_ASSIGNMENT_TASK_TABLE_NAME &&
+      table.columns.some((column) => column === 'executor_runtime_id'),
+  );
+  assertBunnyStoreCompatibility(db, BUNNY_STORE_SCHEMA_VERSION, supportsSsh);
+  runMigrations(db, BUNNY_STORE_MIGRATIONS, {
+    historyTable: BUNNY_STORE_MIGRATION_HISTORY_TABLE,
+    onMigrationApplied: (_database, migration) =>
+      syncSchemaVersionSettings(db, migration.version, migration.minCompatibleVersion ?? 0),
+  });
+  syncSchemaVersionSettingsAtomic(db, supportsSsh);
+}
+
+function isPhysicalCorruptionError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code ?? '')
+      : '';
+  if (code.startsWith('SQLITE_CORRUPT') || code.startsWith('SQLITE_NOTADB')) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /file is not a database|database disk image is malformed/iu.test(message);
+}
+
+type ExistingStoreInspection =
+  | { readonly status: 'ok' }
+  | { readonly status: 'corrupt' }
+  | { readonly status: 'schema_mismatch'; readonly mismatch: string };
+
+type SqliteProbeDb = DatabaseClient['rawDb'];
+
+function isIntegrityCheckOk(rows: readonly unknown[]): boolean {
+  if (rows.length !== 1 || typeof rows[0] !== 'object' || rows[0] === null) return false;
+  return Object.values(rows[0] as Record<string, unknown>)[0] === 'ok';
+}
+
+function inspectCopiedProbeDb(probeDb: SqliteProbeDb): ExistingStoreInspection {
+  probeDb.exec('PRAGMA cache_size = -32768');
+  if (!isIntegrityCheckOk(probeDb.prepare('PRAGMA integrity_check').all())) {
+    return { status: 'corrupt' };
+  }
+  migrate(probeDb);
+  const mismatch = schemaMismatchRaw(probeDb);
+  return mismatch ? { status: 'schema_mismatch', mismatch } : { status: 'ok' };
+}
+
+/**
+ * Dry-runs physical integrity, pending idempotent migrations, and post-migration schema verification
+ * on an isolated temporary copy of `bunny.sqlite` (and `-wal` when present) before opening any
+ * SQLite handle on the live path. When a store has a schema mismatch (even on an older migration
+ * version or with live `-wal`/`-shm` sidecars), the live `bunny.sqlite`, `-wal`, and `-shm` files
+ * are never opened or touched by SQLite and keep their exact bytes.
+ */
+function inspectExistingStore(
+  sqlite3ModulePath: string | undefined,
+  databasePath: string,
+): ExistingStoreInspection {
+  const probeDir = mkdtempSync(join(tmpdir(), 'bunny-store-probe-'));
+  const probePath = join(probeDir, 'bunny.sqlite');
+  let probeDb: SqliteProbeDb | undefined;
+  try {
+    copyFileSync(databasePath, probePath);
+    if (existsSync(`${databasePath}-wal`)) {
+      copyFileSync(`${databasePath}-wal`, `${probePath}-wal`);
+    }
+    const Database = loadSqlite3Constructor(sqlite3ModulePath);
+    try {
+      probeDb = new Database(probePath, { fileMustExist: true });
+    } catch (error) {
+      if (isPhysicalCorruptionError(error)) return { status: 'corrupt' };
+      throw error;
+    }
+    try {
+      return inspectCopiedProbeDb(probeDb);
+    } catch (error) {
+      if (isPhysicalCorruptionError(error)) return { status: 'corrupt' };
+      throw error;
+    }
+  } finally {
+    try {
+      probeDb?.close();
+    } catch {
+      // Ignore probe cleanup close error.
+    }
+    rmSync(probeDir, { recursive: true, force: true });
   }
 }
 
 /** 返回第一处结构不符的描述；结构正确时返回 undefined。 */
-function schemaMismatch(client: DatabaseClient): string | undefined {
+function schemaMismatchRaw(rawDb: {
+  prepare(sql: string): { all(...params: unknown[]): unknown[] };
+}): string | undefined {
   for (const table of BUNNY_STORE_TABLE_METADATA) {
     const columns = new Set(
-      client.rawDb
+      rawDb
         .prepare(`PRAGMA table_info(${table.name})`)
         .all()
         .map((row) => (row as { name: string }).name),

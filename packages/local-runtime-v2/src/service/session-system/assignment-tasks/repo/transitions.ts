@@ -2,11 +2,13 @@ import type {
   AssignmentClosure,
   AssignmentFinishReviewInput,
   AssignmentIdentity,
-  AssignmentReview,
+  AssignmentRestartRetries,
+  AssignmentRecordReportInput,
   AssignmentReviewError,
   AssignmentReviewTask,
   SessionAssignment,
 } from './contract.js';
+import { isRemoteAssignment } from './contract.js';
 import type { AssignmentVerdict } from './verdict.js';
 
 /** The transition left the task untouched; nothing is written. */
@@ -21,6 +23,16 @@ type Skip = typeof SKIP;
 export type AssignmentTransition = (
   current: SessionAssignment | undefined,
 ) => SessionAssignment | undefined | Skip;
+
+function canReopen(current: SessionAssignment, startedAt: number, turnId?: string) {
+  const completion = current.completion;
+  if (!completion) return Boolean(current.review || current.reviewError);
+  if (completion.state !== 'completed') return false;
+  if (!isRemoteAssignment(current)) return completion.at <= startedAt;
+  // 老账本没有执行端边界，仍由拉取端在同一台执行机的事件和快照之间校验轮次。
+  const previous = completion.executorTurn;
+  return !previous || (startedAt > previous.at && (!turnId || turnId !== previous.id));
+}
 
 export const assignmentTransitions = {
   open:
@@ -49,7 +61,10 @@ export const assignmentTransitions = {
     (completion: AssignmentClosure): AssignmentTransition =>
     (current) => {
       if (!current) throw new Error('Session has no assignment');
-      return { ...withoutKeys(current, ['pendingStart', 'reviewError']), completion };
+      return {
+        ...withoutKeys(current, ['pendingStart', 'reviewError', 'steeredReviewRetries']),
+        completion,
+      };
     },
   /**
    * A cancelled or taken-over task is over for good: no later turn reopens it.
@@ -62,29 +77,68 @@ export const assignmentTransitions = {
    * release outliving the round it belonged to would only mislead the next reader.
    */
   reopen:
-    (startedAt: number): AssignmentTransition =>
+    (startedAt: number, turnId?: string): AssignmentTransition =>
     (current) => {
-      const completion = current?.completion;
-      if (
-        !current ||
-        (!completion && !current.review && !current.reviewError) ||
-        (completion !== undefined &&
-          (completion.at > startedAt || completion.state !== 'completed'))
-      )
-        return SKIP;
-      return withoutKeys(current, ['completion', 'review', 'reviewError', 'verdictGateReleased']);
+      if (!current || !canReopen(current, startedAt, turnId)) return SKIP;
+      const reopened = withoutKeys(current, [
+        'completion',
+        'review',
+        'reviewError',
+        'steeredReviewRetries',
+        'verdictGateReleased',
+      ]);
+      return current.dispatchState === 'close_pending'
+        ? { ...reopened, dispatchState: 'dispatched' }
+        : reopened;
     },
   clearPendingStart: (): AssignmentTransition => (current) =>
     current ? withoutKeys(current, ['pendingStart']) : SKIP,
-  recordReport:
+  recordRestartRetry:
     (
       expected: AssignmentIdentity,
-      input: { readonly reportKey: string; readonly review?: AssignmentReview },
+      input: {
+        readonly restartRetries: AssignmentRestartRetries;
+        readonly pendingStart?: SessionAssignment['pendingStart'];
+      },
     ): AssignmentTransition =>
     (current) => {
-      if (!current || !sameIdentity(current, expected)) return SKIP;
+      if (
+        !current ||
+        !sameIdentity(current, expected) ||
+        current.completion ||
+        current.pendingStart
+      )
+        return SKIP;
       return {
-        ...withoutKeys(current, ['reviewError']),
+        ...current,
+        restartRetries: input.restartRetries,
+        ...(input.pendingStart ? { pendingStart: input.pendingStart } : {}),
+      };
+    },
+  recordReport:
+    (expected: AssignmentIdentity, input: AssignmentRecordReportInput): AssignmentTransition =>
+    (current) => {
+      if (!current || !sameIdentity(current, expected)) return SKIP;
+      if (input.unverifiedDelivery && !current.completion) {
+        return {
+          ...withoutKeys(current, [
+            'review',
+            'reviewRetries',
+            'steeredReviewRetries',
+            'reviewTask',
+            'verdict',
+            'verdictClaim',
+          ]),
+          lastReportedKey: input.reportKey,
+          reviewError: { ...input.unverifiedDelivery, deliveryUnverified: true },
+        };
+      }
+      const keepSteered = current.steeredReviewRetries?.reportKey === input.reportKey;
+      return {
+        ...withoutKeys(current, [
+          'reviewError',
+          ...(keepSteered ? [] : (['steeredReviewRetries'] as const)),
+        ]),
         lastReportedKey: input.reportKey,
         ...(input.review && !current.completion ? { review: input.review } : {}),
       };
@@ -106,7 +160,7 @@ export const assignmentTransitions = {
   startVerdictReview:
     (reviewTask: AssignmentReviewTask): AssignmentTransition =>
     (current) => {
-      if (!current || current.completion) return SKIP;
+      if (!current || current.completion || current.reviewError?.deliveryUnverified) return SKIP;
       if (
         current.reviewTask?.sessionId === reviewTask.sessionId &&
         current.reviewTask?.reportKey === reviewTask.reportKey
@@ -195,20 +249,53 @@ export const assignmentTransitions = {
     (input: AssignmentFinishReviewInput): AssignmentTransition =>
     (current) => {
       if (!current) return SKIP;
+      const ordinary = nextOrdinaryRetries(current, input);
+      const steered = nextSteeredRetries(current, input);
       const next = withoutKeys(current, [
         'review',
         'reviewRetries',
+        'steeredReviewRetries',
         'reviewError',
         ...(input.clearReportedKey ? (['lastReportedKey'] as const) : []),
       ]);
       return {
         ...next,
-        ...(input.reviewRetries ? { reviewRetries: input.reviewRetries } : {}),
+        ...(ordinary ? { reviewRetries: ordinary } : {}),
+        ...(steered ? { steeredReviewRetries: steered } : {}),
         ...(input.completion ? { completion: input.completion } : {}),
         ...(input.reviewError ? { reviewError: input.reviewError } : {}),
       };
     },
 };
+
+function nextOrdinaryRetries(
+  current: SessionAssignment,
+  input: AssignmentFinishReviewInput,
+): SessionAssignment['reviewRetries'] {
+  if (input.reviewRetries) return input.reviewRetries;
+  const keepOnSteeredDeferral =
+    Boolean(input.steeredReviewRetries) &&
+    input.clearReportedKey &&
+    !input.completion &&
+    !input.reviewError;
+  return keepOnSteeredDeferral &&
+    current.reviewRetries?.reportKey === input.steeredReviewRetries?.reportKey
+    ? current.reviewRetries
+    : undefined;
+}
+
+function nextSteeredRetries(
+  current: SessionAssignment,
+  input: AssignmentFinishReviewInput,
+): SessionAssignment['steeredReviewRetries'] {
+  if (input.steeredReviewRetries) return input.steeredReviewRetries;
+  const keepOnOrdinaryRetry =
+    input.clearReportedKey && !input.completion && !input.reviewError && Boolean(current.review);
+  return keepOnOrdinaryRetry &&
+    current.steeredReviewRetries?.reportKey === current.review?.reportKey
+    ? current.steeredReviewRetries
+    : undefined;
+}
 
 function sameIdentity(current: SessionAssignment, expected: AssignmentIdentity): boolean {
   return (
@@ -223,6 +310,7 @@ type OptionalFact =
   | 'review'
   | 'pendingStart'
   | 'reviewRetries'
+  | 'steeredReviewRetries'
   | 'reviewError'
   | 'lastReportedKey'
   | 'reviewTask'

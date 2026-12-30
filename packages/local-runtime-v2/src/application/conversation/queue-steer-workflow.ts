@@ -17,6 +17,18 @@ import type {
 import { queueClaimDeliveryInput } from '../../service/turn-system/index.js';
 import { ApplicationError } from './errors.js';
 import { queueServiceApplicationError } from './queue-service-error.js';
+import {
+  activatedSteer,
+  createTaskChildResumePreDelivery,
+  isUserProvenanceSource,
+  isUserTaskChildResumeSource,
+  settleTaskChildRound,
+  subagentConcurrencyLimitError,
+  taskChildConcurrencyRejectionFor,
+  taskChildResumeRequestedTurnId,
+  type TaskChildResumeBindingPort,
+  type TaskChildResumePort,
+} from './task-child-resume-port.js';
 
 export interface QueueSteerInput {
   readonly sessionId: string;
@@ -30,6 +42,15 @@ export interface QueueSteerResult {
 
 const QUEUE_IMMEDIATE_SEND_PRODUCER = 'queue-immediate-send';
 
+/** Everything one claimed send-now carries from its claim through its delivery. */
+interface QueueSteerClaimContext {
+  readonly claim: QueueDispatchClaim;
+  readonly delivery: ReturnType<typeof queueClaimDeliveryInput>;
+  readonly reservation: SessionStreamReservation;
+  readonly state: { consumed: boolean };
+  readonly binding: TaskChildResumeBindingPort | undefined;
+}
+
 export interface QueueSteerWorkflowOptions {
   readonly queue: Pick<
     CommittedQueueCapability,
@@ -41,6 +62,12 @@ export interface QueueSteerWorkflowOptions {
   readonly activation: {
     prepareForUserActivation(sessionId: string): Promise<unknown>;
   };
+  readonly workspaceGate?: { prepareForSessionStart(sessionId: string): Promise<unknown> };
+  /**
+   * Binds a send-now in a finished task child Session to its owner. Absent
+   * means no such round is ever opened from the queue panel.
+   */
+  readonly taskChildResume?: TaskChildResumePort;
 }
 
 /** Application workflow steering the claimed Queue head into the active Turn. */
@@ -51,17 +78,67 @@ export class QueueSteerWorkflow {
     await this.invokeQueue(() => this.options.queue.requireMutableSession(input.sessionId));
     const selected = await this.requireQueuedItem(input);
     const claim = await this.claimSelected(input.sessionId, selected.itemId);
+    // Projected once: a redelivery mints a fresh Turn id per projection, so the
+    // resume decision and the steer request have to read the same one.
+    const delivery = queueClaimDeliveryInput(claim);
+    const binding = await this.prepareTaskChildRound(claim, delivery);
     const reservation = this.options.stream.reserve(input.sessionId);
-    const state = { consumed: false };
+    const context: QueueSteerClaimContext = {
+      claim,
+      delivery,
+      reservation,
+      state: { consumed: false },
+      binding,
+    };
     try {
-      const result = await this.steerClaim(claim, reservation, state);
+      const result = await this.steerClaim(context);
+      await settleTaskChildRound(binding, {
+        activated: activatedSteer(result),
+        instead: result.mode,
+      });
       if (claim.message.clientIntent !== 'cloud-handoff') await this.endQueuePause(input.sessionId);
-      if (!state.consumed) await this.consumeClaim(claim, result);
+      if (!context.state.consumed) await this.consumeClaim(claim, result);
       if (result.mode === 'activated') await waitForTurnVisibility(reservation.source);
       return { queueItemId: claim.item.itemId, turnId: result.turnId };
+    } catch (error) {
+      await binding?.fail(error);
+      throw error;
     } finally {
       reservation.close();
     }
+  }
+
+  /**
+   * The same decision the composer and queue-dispatch entries make, taken while
+   * the claim is still held. Only the user's own queued message may open a round
+   * of its own; every other producer keeps today's behavior, where its round
+   * belongs to no task.
+   *
+   * A rejected round releases the claim so the message stays queued for the next
+   * wake, and answers the client with the same 409 the other entries surface.
+   */
+  private async prepareTaskChildRound(
+    claim: QueueDispatchClaim,
+    delivery: ReturnType<typeof queueClaimDeliveryInput>,
+  ): Promise<TaskChildResumeBindingPort | undefined> {
+    const port = this.options.taskChildResume;
+    if (
+      !port ||
+      !isUserTaskChildResumeSource({
+        source: delivery.ingress.provenance.source,
+        batch: claim.item.immediateSendBatch,
+      })
+    ) {
+      return undefined;
+    }
+    const resume = await port.prepare({
+      childSessionId: claim.sessionId,
+      ...(delivery.requestedTurnId ? { requestedTurnId: delivery.requestedTurnId } : {}),
+    });
+    if (resume.kind === 'resume') return resume.binding;
+    if (resume.kind === 'skip') return undefined;
+    await this.options.control.release(claim);
+    throw subagentConcurrencyLimitError(resume.limit);
   }
 
   /**
@@ -93,11 +170,10 @@ export class QueueSteerWorkflow {
   }
 
   private async steerClaim(
-    claim: QueueDispatchClaim,
-    reservation: SessionStreamReservation,
-    state: { consumed: boolean },
+    context: QueueSteerClaimContext,
   ): Promise<Extract<SteerSessionResult, { readonly delivered: true }>> {
-    const request = this.steerRequest(claim, reservation, state);
+    const { claim } = context;
+    const request = this.steerRequest(context);
     let result: SteerSessionResult;
     try {
       result = await this.options.turn.steer(request);
@@ -107,21 +183,25 @@ export class QueueSteerWorkflow {
     }
     if (!result.delivered) {
       await this.options.control.release(claim);
+      // Read before the claim is released above is not possible here; the cap is
+      // still what the user has to act on, so it is read from the owner now.
+      const concurrency = await taskChildConcurrencyRejectionFor(
+        this.options.taskChildResume,
+        claim.sessionId,
+        result.reason,
+      );
+      if (concurrency) throw subagentConcurrencyLimitError(concurrency.limit);
       throw new ApplicationError(
         409,
-        'local_queue_dispatch_rejected',
+        queueSteerRejectionKey(result.reason),
         `Queue item could not start (${result.reason}): ${claim.sessionId}/${claim.item.itemId}`,
       );
     }
     return result;
   }
 
-  private steerRequest(
-    claim: QueueDispatchClaim,
-    reservation: SessionStreamReservation,
-    state: { consumed: boolean },
-  ): Parameters<TurnService['steer']>[0] {
-    const delivery = queueClaimDeliveryInput(claim);
+  private steerRequest(context: QueueSteerClaimContext): Parameters<TurnService['steer']>[0] {
+    const { claim, delivery, reservation, binding } = context;
     return {
       sessionId: claim.sessionId,
       input: delivery.input,
@@ -136,33 +216,40 @@ export class QueueSteerWorkflow {
       // delivery instead of replaying the old receipt as a duplicate that
       // consumes the item without any Turn reading it.
       idempotencyKey: claim.claimId,
+      // The item's own request id becomes a receipt of the Turn this delivers
+      // into, so a repeated request for that item finds it instead of
+      // delivering the same message again.
+      ...(claim.clientRequestId ? { receiptAliases: [claim.clientRequestId] } : {}),
       modelSelectionScope: 'activation-only',
       admissionPriority: { kind: 'selected-queue-item', queueClaimId: claim.claimId },
-      ...(delivery.ingress.provenance.source === 'api' ||
-      delivery.ingress.provenance.source === 'code_review'
+      // The queue item's own source, and only that: this receipt is what makes a
+      // repeated request for the item find the Turn that already consumed it, so
+      // it must not narrow when a batch happens to carry a machine message. The
+      // batch members decide whether the round is taken over as a resumed task
+      // (`prepareTaskChildRound`), which is a different question.
+      ...(isUserProvenanceSource(delivery.ingress.provenance.source)
         ? { sourceMessageId: claim.item.itemId }
         : {}),
       ...(delivery.inputSafetyDecision
         ? { inputSafetyDecision: delivery.inputSafetyDecision }
         : {}),
       ...(delivery.userMessageId ? { userMessageId: delivery.userMessageId } : {}),
-      ...(delivery.requestedTurnId ? { requestedTurnId: delivery.requestedTurnId } : {}),
+      ...taskChildResumeRequestedTurnId(binding, delivery.requestedTurnId),
       ...(delivery.clientIntent ? { clientIntent: delivery.clientIntent } : {}),
-      delivery: this.steerDeliveryOptions(claim, delivery, state),
-      preDelivery: {
-        accept: async ({ mode, turnId }) => {
-          if (mode !== 'activated') return;
-          reservation.bindTurn(turnId);
-        },
-      },
+      delivery: this.steerDeliveryOptions(context),
+      preDelivery: createTaskChildResumePreDelivery({
+        binding,
+        reservation,
+        sessionId: claim.sessionId,
+        workspaceGate: this.options.workspaceGate,
+      }),
     };
   }
 
   private steerDeliveryOptions(
-    claim: QueueDispatchClaim,
-    delivery: ReturnType<typeof queueClaimDeliveryInput>,
-    state: { consumed: boolean },
+    context: QueueSteerClaimContext,
   ): Parameters<TurnService['steer']>[0]['delivery'] {
+    const { claim, delivery, state } = context;
     let accepted: Parameters<QueueSteerControl['observe']>[1] | undefined;
     return {
       propagateDeliveryFailure: true,
@@ -284,4 +371,10 @@ function queueItemClaimed(sessionId: string, queueItemId: string): ApplicationEr
     'local_queue_item_claimed',
     `Queue item is already being dispatched: ${sessionId}/${queueItemId}`,
   );
+}
+
+function queueSteerRejectionKey(reason: string): string {
+  if (reason === 'computer-use-requires-new-turn') return 'local_computer_use_requires_new_turn';
+  if (reason === 'plan-mode-requires-new-turn') return 'local_plan_mode_requires_new_turn';
+  return 'local_queue_dispatch_rejected';
 }

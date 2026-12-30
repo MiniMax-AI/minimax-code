@@ -42,7 +42,10 @@ import {
 import { classifyLocalResourceError } from '@mavis/shared/local-resource-errors';
 import type { TurnTerminationReason } from '../event-bridge/types.js';
 import {
+  classifyStructuredCommandErrorKind,
+  readToolErrorKind,
   readToolRejectionReason,
+  type ToolErrorKind,
   type RuntimeTool,
   type ToolOperationClassifier,
   type ToolRejectionReason,
@@ -51,6 +54,7 @@ import { parseContentReviewError } from './content-review.js';
 import { isLLMCallPreempted } from './llm-preemption.js';
 import { readLLMStreamFailureKind } from './llm-stream-failure.js';
 import {
+  LLM_RETRY_BEFORE_REQUEST,
   LLMRequestStoppedError,
   type LLMCallSettledEvent,
   type LLMRetryEvent,
@@ -820,11 +824,22 @@ export class TurnMetricsRecorder {
       // A preempted call settles as aborted while its Turn goes on; it is not a failure.
       const recordsFailure = (): boolean =>
         recordFailureByDefault && !isLLMCallPreempted(options?.signal);
-      // The latest provider error of this logical call, for its system error code only.
+      // The latest provider error of this logical call, cleared at each physical attempt.
       let providerError: unknown;
       const callerOnProviderError = options?.onProviderError;
+      const callerBeforeRequest = (
+        options as
+          | (Parameters<StreamFn>[2] & {
+              [LLM_RETRY_BEFORE_REQUEST]?: (requestAttempt: number) => void;
+            })
+          | undefined
+      )?.[LLM_RETRY_BEFORE_REQUEST];
       const observedOptions = {
         ...options,
+        [LLM_RETRY_BEFORE_REQUEST](requestAttempt: number): void {
+          providerError = undefined;
+          callerBeforeRequest?.(requestAttempt);
+        },
         onProviderError(error: unknown, observedModel: typeof model): void {
           providerError = error;
           swallow(() => callerOnProviderError?.(error, observedModel));
@@ -1385,14 +1400,15 @@ export class TurnMetricsRecorder {
     }
   }
 
+  private readonly normalizeMetricToolName = (toolName: string): string =>
+    this.metricToolName(toolName);
+
   private recordToolContextResidency(
     model: LLMModelConfig['model'],
     messages: readonly AgentMessage[],
   ): void {
     // 驻留量只记 bytes：不传估算器，避免每次 provider 请求都对整段历史重新估算 token。
-    const breakdown = measureToolContext(messages, undefined, (toolName) =>
-      this.metricToolName(toolName),
-    );
+    const breakdown = measureToolContext(messages, undefined, this.normalizeMetricToolName);
     const labels = {
       provider: String(model.provider),
       model: String(model.id),
@@ -1567,8 +1583,11 @@ function observeLLMFailure(
     return undefined;
   }
   const normalized = normalizeLLMError({
-    ...(thrown !== undefined ? { raw: thrown } : {}),
-    ...(providerError !== undefined ? { providerError } : {}),
+    ...(thrown !== undefined
+      ? { raw: thrown }
+      : providerError !== undefined
+        ? { raw: { message: final?.errorMessage, cause: providerError }, providerError }
+        : {}),
     finishReason: final?.stopReason,
     errorMessage: final?.errorMessage,
     explicitAbort: final?.stopReason === 'aborted',
@@ -1642,7 +1661,22 @@ function isHookSkippedToolResult(result: unknown): boolean {
   return firstToolResultText(result) === HOOK_SKIPPED_TOOL_TEXT;
 }
 
-function toolErrorKind(result: unknown): 'abort' | 'timeout' | 'error' {
+function structuredToolErrorKind(result: unknown): ToolErrorKind | undefined {
+  if (result === null || typeof result !== 'object') return undefined;
+  const details = (result as { details?: unknown }).details;
+  if (details === null || typeof details !== 'object') return undefined;
+  const output = (details as { output?: unknown }).output;
+  if (output === null || typeof output !== 'object' || Array.isArray(output)) return undefined;
+  const outObj = output as { ok?: unknown; error?: unknown };
+  if (outObj.ok !== false) return undefined;
+  return classifyStructuredCommandErrorKind(outObj.error);
+}
+
+export function toolErrorKind(result: unknown): ToolErrorKind {
+  const explicit = readToolErrorKind(result);
+  if (explicit !== undefined) return explicit;
+  const structured = structuredToolErrorKind(result);
+  if (structured !== undefined) return structured;
   const text = firstToolResultText(result);
   if (/\babort/i.test(text)) return 'abort';
   if (/\btimed?\s*out\b/i.test(text)) return 'timeout';

@@ -7,6 +7,7 @@ import {
 
 import type { SegmentCompactionRoute, SegmentCompactionTurnPort } from '@mavis/harness';
 import {
+  ContextUsageAnchorState,
   resolveCheckpointSharedPrefix,
   type MainRequestProjection,
   checkpointMaxOutputTokens,
@@ -40,6 +41,13 @@ import type { RequestFingerprint } from '../request-fingerprint.js';
  */
 const BACKGROUND_RETRY_DELAYS_MS: readonly number[] = [60_000, 300_000, 900_000];
 
+export interface ActiveSegmentFootprint {
+  /** Possibly Provider-anchored trigger / size-check footprint (`Math.max(local, anchored)`). */
+  readonly trigger: { readonly inputTokens: number; readonly serializedBytes: number };
+  /** Unanchored local estimate paired against post-rebuild `after` for completion metrics. */
+  readonly local: { readonly inputTokens: number; readonly serializedBytes: number };
+}
+
 export interface SegmentCompactionCoordinatorOptions {
   readonly ports: SegmentCompactionPorts;
   readonly foregroundBudget: SegmentForegroundBudgetResolver;
@@ -48,8 +56,7 @@ export interface SegmentCompactionCoordinatorOptions {
    * repeats it so it reads the prompt cache the main request wrote.
    */
   readonly mainRequestMessages?: MainRequestProjection['project'];
-  /** Tool result text in the active history is past the byte watermark (10.2). */
-  readonly exceedsToolResultWatermark?: (messages: readonly AgentMessage[]) => boolean;
+  readonly usageAnchor?: ContextUsageAnchorState;
   readonly timeoutMs?: number;
   readonly foregroundWaitMs?: number;
   readonly foregroundLimitMs?: number;
@@ -267,40 +274,92 @@ export class SegmentCoordinatorCore {
   }
 
   /**
-   * The segment profile's footprint: the LOCAL ESTIMATE ONLY. It deliberately passes no
-   * `usageAnchor`, so a Provider usage measurement never reaches this path.
+   * Active-segment footprint: anchored to the Provider's measured prompt tokens when a valid
+   * current-epoch anchor exists for `sessionId`, floored by the local estimate so scripted
+   * test doubles with synthetic low usage or gateways omitting cache-read tokens never
+   * under-report a large plain-text history.
    *
-   * Three consequences, all intentional:
-   *
-   * - The soft and hard lines are compared against a local estimate, not against the next
-   *   request's measured prompt. The segment ladder is a separate product decision from the
-   *   main automatic trigger and must not inherit its calibration.
-   * - A user `contextManagement.compactionTriggerAt` does not move it. Only the main
-   *   automatic compactor reads that setting (createCompactionTriggerAtGetter in
-   *   execution/production-context-compactors.ts); the segment profile ignores it.
-   * - Wiring an anchor in here would silently change WHEN background compaction starts.
-   *   That is a product behaviour change, not a refactor, so it needs its own decision.
-   *
-   * It does share the visual token pricer with the trigger, through the same measurer: a
-   * screenshot costs its real dimensions on both paths. Only the token SOURCE differs.
+   * Rebuilt candidate messages, empty fixed-prefix probes (`[]`), and `segmentGrowth` slices
+   * omit `sessionId` so retained tail replies carrying pre-rebuild Provider `usage` never
+   * inflate post-rebuild size checks. `contextManagement.compactionTriggerAt` remains unused.
    */
+  bindUsageAnchor(
+    sessionId: string,
+    model: SegmentCompactionRoute['model'],
+    snapshot: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'> | undefined,
+  ): ReturnType<ContextUsageAnchorState['bind']> | undefined {
+    const anchor = this.options.usageAnchor;
+    if (!anchor) return undefined;
+    const effective = snapshot ?? this.prefixes.get(sessionId);
+    return anchor.bind({
+      scope: sessionId,
+      provider: model.provider,
+      api: model.api,
+      model: model.id,
+      ...(effective ? { systemPrompt: effective.systemPrompt, tools: effective.tools } : {}),
+    });
+  }
+
+  invalidateUsageAnchor(sessionId: string): void {
+    try {
+      this.options.usageAnchor?.invalidate(sessionId);
+    } catch {
+      // Process-local usage hints never fail snapshot cleanup.
+    }
+  }
+
+  activeFootprint(
+    model: SegmentCompactionRoute['model'],
+    messages: readonly AgentMessage[],
+    snapshot: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'> | undefined,
+    sessionId?: string,
+  ): ActiveSegmentFootprint {
+    const effective =
+      snapshot ?? (sessionId === undefined ? undefined : this.prefixes.get(sessionId));
+    const baseOptions = {
+      model,
+      ...(effective ? { systemPrompt: effective.systemPrompt, tools: effective.tools } : {}),
+    };
+    const local = createLocalContextFootprintMeasurer(baseOptions).measure(messages);
+    if (sessionId === undefined || !this.options.usageAnchor) {
+      return { trigger: local, local };
+    }
+    const usageAnchor = this.bindUsageAnchor(sessionId, model, effective);
+    const anchored = createLocalContextFootprintMeasurer({
+      ...baseOptions,
+      ...(usageAnchor ? { usageAnchor } : {}),
+    }).measureDetailed(messages);
+    if (anchored.source !== 'provider_anchor') {
+      return {
+        trigger: { inputTokens: anchored.inputTokens, serializedBytes: anchored.serializedBytes },
+        local,
+      };
+    }
+    return {
+      trigger: {
+        inputTokens: Math.max(local.inputTokens, anchored.inputTokens),
+        serializedBytes: anchored.serializedBytes,
+      },
+      local,
+    };
+  }
+
   footprint(
     model: SegmentCompactionRoute['model'],
     messages: readonly AgentMessage[],
     snapshot: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'> | undefined,
+    sessionId?: string,
   ) {
-    return createLocalContextFootprintMeasurer({
-      model,
-      ...(snapshot ? { systemPrompt: snapshot.systemPrompt, tools: snapshot.tools } : {}),
-    }).measure(messages);
+    return this.activeFootprint(model, messages, snapshot, sessionId).trigger;
   }
 
   measure(
     model: SegmentCompactionRoute['model'],
     messages: readonly AgentMessage[],
     snapshot: Pick<SegmentMainRequestSnapshot, 'systemPrompt' | 'tools'> | undefined,
+    sessionId?: string,
   ): number {
-    return this.footprint(model, messages, snapshot).inputTokens;
+    return this.footprint(model, messages, snapshot, sessionId).inputTokens;
   }
 
   /** The segment's own conversation: everything after the checkpoint's header and retained text. */

@@ -23,14 +23,16 @@ import { readTurnRequestPhase, type TurnRequestPhase } from './turn-timing.js';
  */
 export type LLMCallPreemptionResult = 'preempted' | 'not-streaming';
 
+export type LLMCallPreemptionSource = 'user' | 'assignment';
+
 export interface LLMCallPreemptionTarget {
-  preempt(): LLMCallPreemptionResult;
+  preempt(source?: LLMCallPreemptionSource): LLMCallPreemptionResult;
 }
 
 /** Created by the host, handed to `RunTurnInput.llmPreemption`, bound by the runner. */
 export interface LLMCallPreemption {
   /** Host side. Throws only when the runner side failed; the host then keeps its queue. */
-  request(): LLMCallPreemptionResult;
+  request(source?: LLMCallPreemptionSource): LLMCallPreemptionResult;
   /** Runner side. Returns the unbind function. */
   bind(target: LLMCallPreemptionTarget): () => void;
   /** Host side. Removes what was already streamed of a discarded response from display. */
@@ -46,10 +48,7 @@ export interface LLMCallPreemption {
 export function createLLMCallPreemption(
   options?: Pick<
     LLMCallPreemption,
-    | 'onResponseDiscarded'
-    | 'onResendFallback'
-    | 'wakeReasons'
-    | 'deliversOnToolStart'
+    'onResponseDiscarded' | 'onResendFallback' | 'wakeReasons' | 'deliversOnToolStart'
   >,
 ): LLMCallPreemption {
   let target: LLMCallPreemptionTarget | undefined;
@@ -58,7 +57,7 @@ export function createLLMCallPreemption(
     ...(options?.onResendFallback ? { onResendFallback: options.onResendFallback } : {}),
     ...(options?.wakeReasons ? { wakeReasons: options.wakeReasons } : {}),
     ...(options?.deliversOnToolStart ? { deliversOnToolStart: options.deliversOnToolStart } : {}),
-    request: () => target?.preempt() ?? 'not-streaming',
+    request: (source) => target?.preempt(source) ?? 'not-streaming',
     bind(next) {
       target = next;
       return () => {
@@ -88,6 +87,7 @@ const MAX_SUMMARY_CHARS = 2400;
 /** The work a non-user wake reason stands for; an unknown reason is shown as it is. */
 const INTERRUPTED_WORK: Readonly<Record<string, string>> = {
   task_report: 'a task report',
+  brief: 'a proactive briefing',
   cron: 'a scheduled run',
   self_reminder: 'a reminder you set',
   background_task: 'a finished background task',
@@ -96,19 +96,35 @@ const INTERRUPTED_WORK: Readonly<Record<string, string>> = {
 
 export interface LLMCallPreemptedNoticeInput {
   readonly timestamp: number;
+  readonly preemptedBy?: LLMCallPreemptionSource;
   /** What the discarded response was generating; see {@link summarizeDiscardedResponse}. */
   readonly discardedSummary?: string;
   /** What the Turn had been woken by when the discarded call started. */
   readonly wakeReasons?: readonly string[];
   /** Part of the discarded response had already been shown to the user. */
   readonly delivered?: boolean;
+  /** Earlier user messages in this Turn already received a user-visible reply before this call started. */
+  readonly priorReplyDelivered?: boolean;
 }
 
 export function llmCallPreemptedNotice(
   input: LLMCallPreemptedNoticeInput,
 ): PiBeforeLlmCallAppendMessage {
+  if (input.preemptedBy === 'assignment') {
+    return {
+      role: 'custom',
+      customType: LLM_CALL_PREEMPTED_CUSTOM_TYPE,
+      content:
+        'A follow-up from the agent that assigned this task interrupted your previous response. ' +
+        'The unfinished draft was discarded. Its pending tool calls did not run. ' +
+        'Earlier tool results still apply. Continue the task using the updated instructions.',
+      display: false,
+      timestamp: input.timestamp,
+    } as PiBeforeLlmCallAppendMessage;
+  }
   if (
     !input.delivered &&
+    !input.priorReplyDelivered &&
     input.wakeReasons?.length &&
     input.wakeReasons.every((reason) => reason === 'user' || reason === 'user_answer')
   ) {
@@ -117,8 +133,8 @@ export function llmCallPreemptedNotice(
       customType: LLM_CALL_PREEMPTED_CUSTOM_TYPE,
       content: [
         LLM_CALL_PREEMPTED_NOTICE,
-        // The steered user message carries the host's own "respond first" reminder.
-        'Read the new user message and continue.',
+        // Drop the unfinished draft, but remind the model that the earlier user message was never answered.
+        owedToUser({ wakeReasons: input.wakeReasons, timestamp: input.timestamp }),
       ].join('\n\n'),
       display: false,
       timestamp: input.timestamp,
@@ -162,6 +178,16 @@ function owedToUser(input: LLMCallPreemptedNoticeInput): string {
       'something they still need, tell them first, then answer the new message.'
     );
   }
+  const hasUnansweredUserMessage =
+    !input.priorReplyDelivered &&
+    (input.wakeReasons ?? []).some((reason) => reason === 'user' || reason === 'user_answer');
+  if (hasUnansweredUserMessage) {
+    return (
+      'The earlier user message in this turn has not received a reply yet. If the new user ' +
+      'message adds to it or asks a separate question, address both. Skip the earlier message ' +
+      'only if the new message explicitly cancels, replaces, or corrects it.'
+    );
+  }
   return 'Read the new user message and continue.';
 }
 
@@ -195,11 +221,13 @@ function clipTo(text: string, max: number): string {
 /** Per-Turn runner state shared by the stream wrapper and the event handlers. */
 export interface LLMCallPreemptionState {
   /** The provider call currently streaming, if any. */
-  active?: { preempt(): boolean };
+  active?: { preempt(source?: LLMCallPreemptionSource): boolean };
   /** Final message object of the preempted call; discarded at its message_end. */
   discardMessage?: AgentMessage;
   /** The current call's output was shown to the user; such a call is not preempted. */
   deliveredInCall?: true;
+  /** Set once the Turn delivered a user-visible reply since the latest user input was admitted. */
+  priorReplyDelivered?: true;
   /** What the resend notice says about the preempted call. */
   discarded?: Omit<LLMCallPreemptedNoticeInput, 'timestamp'>;
   /** Set once that message was discarded; the next steering poll resends. */
@@ -237,20 +265,20 @@ export function withLLMCallPreemption(
     const wakeReasons = readWakeReasons?.();
     let partial: AssistantMessage | undefined;
     let finished = false;
-    let preempted = false;
+    let preemptedBy: LLMCallPreemptionSource | undefined;
     let resolvePreempted!: (value: typeof PREEMPTED) => void;
     const preemptedSignal = new Promise<typeof PREEMPTED>((resolve) => {
       resolvePreempted = resolve;
     });
     const call = {
-      preempt: (): boolean => {
+      preempt: (source: LLMCallPreemptionSource = 'user'): boolean => {
         // Text the user already read is never retracted: steering waits for the next call.
-        if (finished || preempted || controller.signal.aborted || state.deliveredInCall) {
+        if (finished || preemptedBy || controller.signal.aborted || state.deliveredInCall) {
           return false;
         }
-        preempted = true;
+        preemptedBy = source;
         resolvePreempted(PREEMPTED);
-        controller.abort(new LLMCallPreemptedError());
+        controller.abort(new LLMCallPreemptedError(source));
         return true;
       },
     };
@@ -281,11 +309,14 @@ export function withLLMCallPreemption(
       state.discardMessage = message;
       const phase = readTurnRequestPhase(options);
       if (phase) state.resendPhase = phase;
-      const discardedSummary = summarizeDiscardedResponse(partial);
+      const discardedSummary =
+        preemptedBy === 'user' ? summarizeDiscardedResponse(partial) : undefined;
       state.discarded = {
+        preemptedBy,
         ...(discardedSummary ? { discardedSummary } : {}),
         ...(wakeReasons ? { wakeReasons } : {}),
         ...(state.deliveredInCall ? { delivered: true } : {}),
+        ...(state.priorReplyDelivered ? { priorReplyDelivered: true } : {}),
       };
       return message;
     };
@@ -321,7 +352,7 @@ export function withLLMCallPreemption(
         );
       }
     } catch (error) {
-      if (preempted) return preemptedStream();
+      if (preemptedBy) return preemptedStream();
       finish();
       throw error;
     }
@@ -382,8 +413,12 @@ export function isLLMCallPreempted(signal: AbortSignal | undefined): boolean {
 
 export class LLMCallPreemptedError extends Error {
   override readonly name = 'AbortError';
-  constructor() {
-    super('LLM call preempted by new user input');
+  constructor(source: LLMCallPreemptionSource = 'user') {
+    super(
+      source === 'assignment'
+        ? 'LLM call preempted by assignment follow-up'
+        : 'LLM call preempted by new user input',
+    );
   }
 }
 

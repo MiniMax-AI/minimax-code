@@ -22,6 +22,8 @@
  * Transient failures receive bounded backoff; all fallbacks stay local.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { estimateMessagesTokens, estimateSystemPromptAndToolTokens } from './token-estimator.js';
 import {
   RemoteTokenCounterFailures,
@@ -49,6 +51,20 @@ export type {
 
 const DEFAULT_TIMEOUT_MS = 3_000;
 const BODY_PREVIEW_LIMIT = 500;
+const AUXILIARY_TOKEN_COUNT_FETCH_SCOPE = new AsyncLocalStorage<true>();
+
+/**
+ * True while `HttpRemoteTokenCounter` is executing an outbound token-count
+ * `fetch`. Capture wrappers check this scope instead of matching provider URL
+ * suffixes so future counter adapters stay isolated from primary call capture.
+ */
+export function isAuxiliaryTokenCountFetchActive(): boolean {
+  return AUXILIARY_TOKEN_COUNT_FETCH_SCOPE.getStore() === true;
+}
+
+export function runInAuxiliaryTokenCountFetchScope<T>(fn: () => T): T {
+  return AUXILIARY_TOKEN_COUNT_FETCH_SCOPE.run(true, fn);
+}
 
 export interface HttpRemoteTokenCounterOptions {
   timeoutMs?: number;
@@ -64,7 +80,6 @@ interface ResolvedCounterRequest extends RemoteTokenCounterHttpRequest {
 
 export class HttpRemoteTokenCounter implements RemoteTokenCounter {
   private readonly timeoutMs: number;
-  private readonly customFetchFn: typeof fetch | undefined;
   private readonly fetchFn: typeof fetch;
   private readonly adapters: readonly RemoteTokenCounterAdapter[];
   private readonly failures: RemoteTokenCounterFailures;
@@ -72,7 +87,6 @@ export class HttpRemoteTokenCounter implements RemoteTokenCounter {
 
   constructor(opts: HttpRemoteTokenCounterOptions = {}) {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.customFetchFn = opts.fetchFn;
     this.fetchFn = opts.fetchFn ?? fetch;
     this.adapters = opts.adapters ?? DEFAULT_REMOTE_TOKEN_COUNTER_ADAPTERS;
     this.failures = new RemoteTokenCounterFailures(opts.nowMs);
@@ -115,21 +129,24 @@ export class HttpRemoteTokenCounter implements RemoteTokenCounter {
         signal,
       );
       if (!builtRequest) return estimate('counter_unavailable');
-      request = { ...builtRequest, adapter };
-      scope = this.failures.scope(ctx, adapter.id, request.url);
+      const resolvedRequest: ResolvedCounterRequest = { ...builtRequest, adapter };
+      request = resolvedRequest;
+      scope = this.failures.scope(ctx, adapter.id, resolvedRequest.url);
       this.resolvedFailureScopes.set(input.scope.credential, scope);
       const fallbackReason = this.failures.fallbackReason(scope);
       if (fallbackReason) return estimate(fallbackReason);
-      const effectiveFetch = this.customFetchFn ?? ctx.fetchFn ?? this.fetchFn;
-      const response = await effectiveFetch(request.url, {
-        method: 'POST',
-        headers: request.headers,
-        body: JSON.stringify(request.body),
-        signal,
-      });
+      const effectiveFetch = ctx.fetchFn ?? this.fetchFn;
+      const response = await runInAuxiliaryTokenCountFetchScope(() =>
+        effectiveFetch(resolvedRequest.url, {
+          method: 'POST',
+          headers: resolvedRequest.headers,
+          body: JSON.stringify(resolvedRequest.body),
+          signal,
+        }),
+      );
       const result = await parseRemoteResponse({
         response,
-        request,
+        request: resolvedRequest,
         estimate,
       });
       if (!ctx.signal?.aborted) this.recordResponse(scope, result, response);

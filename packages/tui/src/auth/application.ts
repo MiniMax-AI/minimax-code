@@ -6,6 +6,7 @@ import {
   type LoginOptions,
   type LoginResult,
   type LogoutResult,
+  type MCodeOAuthCore,
 } from '@mavis/oauth-core';
 
 import type {
@@ -15,6 +16,7 @@ import type {
   McodeLoginSource,
 } from '../analytics/business-telemetry.js';
 import { resolveMcodeAuthEnvironment } from './environment.js';
+import { readLoginAccountHoldNotice } from './account-hold-notice.js';
 import { buildMcodeLogoutUrl } from './logout-url.js';
 
 export type McodeAuthProgress = {
@@ -36,7 +38,7 @@ export interface McodeAuthPort {
   logout(): Promise<McodeAuthResult>;
 }
 
-export interface McodeSharedAuthCore {
+export interface McodeSharedAuthCore extends Pick<MCodeOAuthCore, 'getAccessToken'> {
   getStatus(): Promise<AuthStatusSnapshot>;
   login(options?: LoginOptions): Promise<LoginResult>;
   logout(options: { revoke: boolean }): Promise<LogoutResult>;
@@ -60,9 +62,7 @@ export class McodeAuthApplication implements McodeAuthPort {
   private readonly scope: { region: MavisRegion; buildEnv: MavisBuildEnv };
 
   constructor(private readonly options: McodeAuthApplicationOptions) {
-    const environment = resolveMcodeAuthEnvironment({
-      runtimeRegion: process.env.MAVIS_REGION === 'en' ? 'en' : 'cn',
-    });
+    const environment = resolveMcodeAuthEnvironment();
     this.scope = {
       region: options.region ?? environment.region,
       buildEnv: options.buildEnv ?? environment.buildEnv,
@@ -113,6 +113,10 @@ export class McodeAuthApplication implements McodeAuthPort {
       this.trackLoginResult('2', classifyLoginFailure(error));
       throw error;
     }
+  }
+
+  readAccountHoldNotice(lane?: string): Promise<string | undefined> {
+    return readLoginAccountHoldNotice(this.options.sharedAuthCore, this.scope, lane);
   }
 
   async logout(): Promise<McodeAuthResult> {

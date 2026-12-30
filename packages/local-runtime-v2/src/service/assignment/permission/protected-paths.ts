@@ -9,10 +9,10 @@ import {
 } from '../../session-system/index.js';
 import { isCoordinatorAgent } from '@mavis/shared/agent-coordination';
 import {
-  PERMISSION_RUNTIME_DIRECTORY,
-  PERMISSION_SPACE_CONTEXT_ARCHIVE,
-  PERMISSION_SPACE_CONTEXT_FILE,
-  PERMISSION_TASK_SPACE_FILES,
+  resolvePermissionRuntimeDirectory,
+  resolvePermissionSpaceContextArchive,
+  resolvePermissionSpaceContextFile,
+  resolvePermissionTaskSpaceFiles,
 } from '../../coordinator-text/index.js';
 
 /** Directories only their owners write: the memory pipeline, the runtime and, for spaces, the coordinator. */
@@ -50,7 +50,9 @@ export function assignmentProtectedRoots(
     },
     ...(roots.runtime ?? []).map((directory) => ({
       directory,
-      reason: PERMISSION_RUNTIME_DIRECTORY,
+      get reason(): string {
+        return resolvePermissionRuntimeDirectory();
+      },
     })),
     ...(roots.spaces
       ? [
@@ -59,17 +61,23 @@ export function assignmentProtectedRoots(
             protects: protectsSpaceFiles,
             exempts: (session: SessionRecord | undefined) =>
               isCoordinatorAgent(roster.coordinationOf(session?.agentName)),
-            reason: PERMISSION_TASK_SPACE_FILES,
+            get reason(): string {
+              return resolvePermissionTaskSpaceFiles();
+            },
           },
           {
             directory: roots.spaces,
             protects: protectsSpaceFile('context.md'),
-            reason: PERMISSION_SPACE_CONTEXT_FILE,
+            get reason(): string {
+              return resolvePermissionSpaceContextFile();
+            },
           },
           {
             directory: roots.spaces,
             protects: protectsSpaceFile(SPACE_CONTEXT_ARCHIVE_FILE),
-            reason: PERMISSION_SPACE_CONTEXT_ARCHIVE,
+            get reason(): string {
+              return resolvePermissionSpaceContextArchive();
+            },
           },
         ]
       : []),

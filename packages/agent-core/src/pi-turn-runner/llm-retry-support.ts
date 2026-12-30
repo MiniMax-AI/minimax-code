@@ -15,6 +15,7 @@ import {
   isLLMDeterministicRequestRejection,
   isLLMDeterministicStreamRefusal,
   isLLMRecoverableStreamInterruption,
+  isLLMTerminalProtocolErrorCode,
   isLLMTransportRetryReason,
   normalizeLLMError,
   toLLMFailureErrorKind,
@@ -32,20 +33,25 @@ import {
   type AbandonedStreamAttempt,
 } from '../protocol/stream-reset.js';
 
-import type {
-  CallSettlementContext,
-  LLMCallErrorKind,
-  LLMCallOutcome,
-  LLMCallSettledEvent,
-  LLMCallUsage,
-  LLMConnectivityVerdict,
-  LLMExpectedToolIdentity,
-  LLMNetworkRecovery,
-  LLMRequestSettledEvent,
-  LLMRetryError,
-  LLMRetryEvent,
-  LLMRetryOptions,
-  LLMRetryPolicy,
+import {
+  DEFAULT_LLM_REPLY_GUARD_POLICY,
+  DEFAULT_LLM_RETRY_POLICY,
+  type CallSettlementContext,
+  type LLMCallErrorKind,
+  type LLMCallOutcome,
+  type LLMCallScope,
+  type LLMCallSettledEvent,
+  type LLMCallUsage,
+  type LLMConnectivityVerdict,
+  type LLMExpectedToolIdentity,
+  type LLMNetworkRecovery,
+  type LLMReplyGuardPolicy,
+  type LLMRequestSettledEvent,
+  type LLMRetryError,
+  type LLMRetryEvent,
+  type LLMRetryOptions,
+  type LLMRetryPolicy,
+  type RetryFailure,
 } from './llm-retry.js';
 import { readLLMStreamFailureKind } from './llm-stream-failure.js';
 
@@ -127,8 +133,11 @@ export function classifyCallOutcome(
     return { outcome: 'success', errorKind: 'none', metricKind: 'none' };
   }
   const normalized = normalizeLLMError({
-    ...(thrown !== undefined ? { raw: thrown } : {}),
-    ...(providerError !== undefined ? { providerError } : {}),
+    ...(thrown !== undefined
+      ? { raw: thrown }
+      : providerError !== undefined
+        ? { raw: { message: final?.errorMessage, cause: providerError }, providerError }
+        : {}),
     ...(final?.stopReason ? { finishReason: final.stopReason } : {}),
     ...(final?.errorMessage ? { errorMessage: final.errorMessage } : {}),
     explicitAbort: explicitAbort || final?.stopReason === 'aborted',
@@ -467,18 +476,37 @@ export function throwingReplayStream(
 }
 
 export function commitsOutput(event: AssistantMessageEvent, holdReasoning = false): boolean {
-  if (event.type === 'text_delta' || event.type === 'toolcall_delta') return event.delta.length > 0;
-  if (event.type === 'thinking_delta') return !holdReasoning && event.delta.length > 0;
-  if (event.type === 'text_end') return event.content.length > 0;
-  if (event.type === 'thinking_end') return !holdReasoning && event.content.length > 0;
+  if (event.type === 'text_delta' || event.type === 'toolcall_delta') {
+    return typeof event.delta === 'string' && event.delta.length > 0;
+  }
+  if (event.type === 'thinking_delta') {
+    return !holdReasoning && typeof event.delta === 'string' && event.delta.length > 0;
+  }
+  if (event.type === 'text_end') {
+    return typeof event.content === 'string'
+      ? event.content.length > 0
+      : 'partial' in event && hasCommittedContent(event.partial, holdReasoning);
+  }
+  if (event.type === 'thinking_end') {
+    if (holdReasoning) return false;
+    return typeof event.content === 'string'
+      ? event.content.length > 0
+      : 'partial' in event && hasCommittedContent(event.partial, holdReasoning);
+  }
   if (event.type === 'toolcall_end') return true;
   return 'partial' in event && hasCommittedContent(event.partial, holdReasoning);
 }
 
-function hasCommittedContent(message: AssistantMessage, holdReasoning: boolean): boolean {
+function hasCommittedContent(
+  message: AssistantMessage | undefined,
+  holdReasoning: boolean,
+): boolean {
+  if (!message || !Array.isArray(message.content)) return false;
   return message.content.some((block) => {
-    if (block.type === 'text') return block.text.length > 0;
-    if (block.type === 'thinking') return !holdReasoning && block.thinking.length > 0;
+    if (block.type === 'text') return typeof block.text === 'string' && block.text.length > 0;
+    if (block.type === 'thinking') {
+      return !holdReasoning && typeof block.thinking === 'string' && block.thinking.length > 0;
+    }
     return block.type === 'toolCall';
   });
 }
@@ -513,6 +541,30 @@ export function retryDelayMs(
   }
   const exponential = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** (retryAttempt - 1));
   return Math.floor(exponential / 2 + (clampRandom(random()) * exponential) / 2);
+}
+
+/**
+ * Cap reported `maxRetries` when retrying a stream-watchdog timeout whose own
+ * per-attempt bound prevents all `policy.maxRetries` attempts from fitting
+ * inside the remaining `maxRetryElapsedMs` window (so a 300 s timeout under a
+ * 300 s window reports `1/1` rather than `1/10`).
+ */
+export function resolveEffectiveMaxRetries(
+  policy: LLMRetryPolicy,
+  retriesUsed: number,
+  remainingWindowMs: number,
+  streamTimeoutMs: number | undefined,
+): number {
+  if (streamTimeoutMs === undefined || streamTimeoutMs <= 0) return policy.maxRetries;
+  let max = retriesUsed;
+  let budgetMs = Math.max(0, remainingWindowMs);
+  while (max < policy.maxRetries) {
+    const minNextDelayMs = retryDelayMs(undefined, max + 1, policy, () => 0);
+    if (streamTimeoutMs + minNextDelayMs > budgetMs) break;
+    budgetMs -= streamTimeoutMs + minNextDelayMs;
+    max += 1;
+  }
+  return max;
 }
 
 function clampRandom(value: number): number {
@@ -754,14 +806,23 @@ export async function checkDeviceConnectivity(
   baseUrl: string,
   retryReason: LLMMetricErrorKind,
   signal: AbortSignal | undefined,
+  options?: { readonly byokProvider?: boolean },
 ): Promise<LLMConnectivityVerdict> {
   if (!isLLMTransportRetryReason(retryReason)) return 'online';
   if (signal?.aborted) return 'online';
   try {
     if (recovery.classifyConnectivity) {
-      return await recovery.classifyConnectivity(baseUrl, signal);
+      return options
+        ? await recovery.classifyConnectivity(baseUrl, signal, options)
+        : await recovery.classifyConnectivity(baseUrl, signal);
     }
-    return (await recovery.isOffline(baseUrl, signal)) ? 'offline' : 'online';
+    return (
+      options
+        ? await recovery.isOffline(baseUrl, signal, options)
+        : await recovery.isOffline(baseUrl, signal)
+    )
+      ? 'offline'
+      : 'online';
   } catch {
     return 'online';
   }
@@ -1088,8 +1149,13 @@ export function streamInterruptionFailure(
     readonly physical?: AssistantMessage;
     readonly canRetryEmpty: boolean;
     readonly canRetryLoop: boolean;
+    readonly everSpokeVisibleOutput?: boolean;
+    readonly recoverVisibleOutput?: boolean;
   },
 ): StreamInterruptionVerdict | undefined {
+  if (drained.kind === 'ended') return undefined;
+  const spokeVisible = drained.spokeVisibleOutput || thinkingGuard?.everSpokeVisibleOutput === true;
+  if (spokeVisible && thinkingGuard?.recoverVisibleOutput === false) return undefined;
   if (drained.kind === 'done') {
     const physical = thinkingGuard?.physical;
     if (!physical || drained.spokeVisibleOutput || !thinkingGuard.canRetryEmpty) return undefined;
@@ -1143,6 +1209,17 @@ export function streamInterruptionFailure(
     : isLLMRecoverableStreamInterruption(normalized) ||
       (classified.retryable && !isLLMDeterministicStreamRefusal(normalized));
   if (!recoverable) return undefined;
+  const shouldRetryHeader = parseShouldRetryHeader(facts.response?.headers, [
+    facts.providerError,
+    drained.kind === 'thrown' ? drained.error : undefined,
+  ]);
+  if (
+    shouldRetryHeader === false &&
+    classified.reason !== 'overloaded' &&
+    !isLLMTransportRetryReason(classified.reason)
+  ) {
+    return undefined;
+  }
   const metricReason = toLLMMetricErrorKind(normalized.facts);
   const retryReason: LLMMetricErrorKind = classified.retryable ? classified.reason : 'network';
   const rateLimited = retryReason === 'rate_limited' || retryReason === 'tpm_rate_limited';
@@ -1258,7 +1335,8 @@ export function decideAttemptRetry(input: {
   const classifiedDecision = toLLMRetryDecision(normalized);
   const terminalDecision =
     !classifiedDecision.retryable &&
-    (classifiedDecision.reason === 'abort' ||
+    (isLLMTerminalProtocolErrorCode(normalized.facts.existingProtocolCode) ||
+      classifiedDecision.reason === 'abort' ||
       classifiedDecision.reason === 'auth' ||
       classifiedDecision.reason === 'usage_limit' ||
       classifiedDecision.reason === 'credits_exhausted' ||
@@ -1288,4 +1366,63 @@ export function decideAttemptRetry(input: {
     return { retryable: true, reason: 'network' };
   }
   return classifiedDecision;
+}
+
+export function isAbortFailure(failure: RetryFailure): boolean {
+  return failure.normalized.facts.explicitAbort;
+}
+
+export async function discardAttempt(failure: RetryFailure): Promise<void> {
+  if (!failure.iterator?.return) return;
+  await failure.iterator.return();
+}
+
+export function terminalFailure(failure: RetryFailure): AssistantMessageEventStream {
+  if (failure.streamFailure) return failure.streamFailure.handover();
+  if (!failure.stream) throw asError(failure.thrown);
+  if (failure.thrown !== undefined) {
+    return throwingReplayStream(failure.buffered, failure.thrown);
+  }
+  if (!failure.iterator) throw new Error('LLM failure stream iterator is unavailable');
+  return replayStream(failure.stream, failure.iterator, failure.buffered);
+}
+
+export function observeTerminalFailure(
+  failure: RetryFailure,
+  context: CallSettlementContext,
+): AssistantMessageEventStream {
+  try {
+    return observeCallSettlement(terminalFailure(failure), context);
+  } catch (error) {
+    notifyCallSettled(context, error);
+    throw error;
+  }
+}
+
+export function resolvePolicy(policy: Partial<LLMRetryPolicy> | undefined): LLMRetryPolicy {
+  return { ...DEFAULT_LLM_RETRY_POLICY, ...(policy ?? {}) };
+}
+
+export function resolveReplyGuardPolicy(
+  policy: Partial<LLMReplyGuardPolicy> | undefined,
+  scope: LLMCallScope,
+): LLMReplyGuardPolicy {
+  const defaultHold = scope === 'agent' ? DEFAULT_LLM_REPLY_GUARD_POLICY.holdReasoning : true;
+  const merged = {
+    ...DEFAULT_LLM_REPLY_GUARD_POLICY,
+    holdReasoning: defaultHold,
+    ...(policy ?? {}),
+  };
+  const count = (value: number, fallback: number) =>
+    Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+  const d = DEFAULT_LLM_REPLY_GUARD_POLICY;
+  return {
+    emptyRetries: count(merged.emptyRetries, d.emptyRetries),
+    holdReasoning: merged.holdReasoning === true,
+    holdReasoningMaxMs: count(merged.holdReasoningMaxMs, d.holdReasoningMaxMs),
+    holdReasoningMaxEvents: count(merged.holdReasoningMaxEvents, d.holdReasoningMaxEvents),
+    holdReasoningMaxChars: count(merged.holdReasoningMaxChars, d.holdReasoningMaxChars),
+    loopGuard: merged.loopGuard !== false,
+    loopRetries: count(merged.loopRetries, d.loopRetries),
+  };
 }

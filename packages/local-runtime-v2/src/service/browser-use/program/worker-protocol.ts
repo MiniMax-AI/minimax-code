@@ -29,6 +29,7 @@ export interface BrowserProgramFailure {
 export interface BrowserProgramStartMessage {
   readonly type: 'start';
   readonly code: string;
+  readonly argJson?: string;
   readonly initialStateJson?: string;
   readonly maxHeapBytes: number;
   readonly deadlineAt: number;

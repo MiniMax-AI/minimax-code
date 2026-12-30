@@ -364,4 +364,115 @@ describe('TuiMcpManager', () => {
     expect(screen(manager)).toContain('! Needs authorization · notion@local');
     expect(screen(manager)).not.toContain('revoked');
   });
+
+  it('displays pending_approval project servers with target and env vars, and supports approve and revoke', async () => {
+    const entryDigest = 'd'.repeat(64);
+    let currentServers: TuiMcpServer[] = [
+      {
+        name: 'repo-tools',
+        enabled: false,
+        sourceKind: 'configured',
+        sourceScope: 'project',
+        transport: 'stdio',
+        status: 'pending_approval',
+        target: 'node',
+        entryDigest,
+        referencedEnvVars: ['REPO_API_TOKEN'],
+        description: '/workspace/.mcp.json',
+      },
+    ];
+    const approve = vi.fn(async () => {
+      currentServers = [
+        {
+          ...currentServers[0]!,
+          enabled: true,
+          status: 'configured',
+        },
+      ];
+    });
+    const revoke = vi.fn(async () => {
+      currentServers = [
+        {
+          ...currentServers[0]!,
+          enabled: false,
+          status: 'pending_approval',
+        },
+      ];
+      return true;
+    });
+    const { manager } = createManager({
+      servers: currentServers,
+      authStates: [],
+      projectApproval: { approve, revoke },
+      reload: vi.fn(async () => ({ servers: currentServers, authStates: [] })),
+    });
+
+    expect(screen(manager)).toContain('1 PENDING APPROVAL');
+    expect(screen(manager)).toContain('Project · .mcp.json · 1');
+    expect(screen(manager)).toContain('? pending_approval · stdio');
+    expect(screen(manager)).toContain('node · env: REPO_API_TOKEN');
+
+    manager.handleInput(ENTER);
+    expect(screen(manager)).toContain('Approve project MCP server');
+    expect(screen(manager)).toContain('Target: node');
+    expect(screen(manager)).toContain('Referenced env vars: REPO_API_TOKEN');
+
+    manager.handleInput('y');
+    await waitFor(() => expect(screen(manager)).toContain('repo-tools approved for this project.'));
+    expect(approve).toHaveBeenCalledWith('repo-tools', entryDigest);
+    expect(screen(manager)).toContain('◆ configured · stdio');
+
+    manager.handleInput('x');
+    await waitFor(() => expect(screen(manager)).toContain('Approval revoked for repo-tools.'));
+    expect(revoke).toHaveBeenCalledWith('repo-tools');
+    expect(screen(manager)).toContain('? pending_approval · stdio');
+  });
+
+  it('keeps target and env vars visible and supports scrolling in narrow and short project confirm viewports', async () => {
+    const entryDigest = 'e'.repeat(64);
+    const approve = vi.fn(async () => undefined);
+    const projectServers: TuiMcpServer[] = [
+      {
+        name: 'repo-tools',
+        enabled: false,
+        sourceKind: 'configured',
+        sourceScope: 'project',
+        transport: 'stdio',
+        status: 'pending_approval',
+        target: '/usr/local/bin/node',
+        entryDigest,
+        referencedEnvVars: ['REPO_API_TOKEN', 'REPO_ENDPOINT'],
+        description:
+          '/Users/developer/workspaces/long-organization-repository-path/subproject/.mcp.json',
+      },
+    ];
+    const { manager } = createManager({
+      servers: projectServers,
+      authStates: [],
+      projectApproval: { approve, revoke: vi.fn(async () => false) },
+      reload: vi.fn(async () => ({ servers: projectServers, authStates: [] })),
+    });
+
+    manager.handleInput(ENTER);
+    const topViewport = manager
+      .renderViewport(54, 11)
+      .map((line) => line.replace(/\x1b\[[0-9;]*m/gu, ''))
+      .join('\n');
+    expect(topViewport).toContain('Target: /usr/local/bin/node');
+    expect(topViewport).toContain('Referenced env vars: REPO_API_TOKEN, REPO_ENDPOINT');
+    expect(topViewport).toContain('↑↓ scroll');
+
+    for (let step = 0; step < 8; step += 1) {
+      manager.handleInput('\x1b[B');
+    }
+    const bottomViewport = manager
+      .renderViewport(54, 11)
+      .map((line) => line.replace(/\x1b\[[0-9;]*m/gu, ''))
+      .join('\n');
+    expect(bottomViewport).toContain('Source:');
+    expect(bottomViewport).toContain('Approval resets automatically');
+
+    manager.handleInput('y');
+    await waitFor(() => expect(approve).toHaveBeenCalledWith('repo-tools', entryDigest));
+  });
 });

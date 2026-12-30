@@ -2,6 +2,12 @@ import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } 
 import { getKeybindings } from '../keybindings.js';
 import { decodePrintableKey, matchesKey } from '../keys.js';
 import { KillRing } from '../kill-ring.js';
+import {
+  BRACKETED_PASTE_START,
+  BracketedPasteAccumulator,
+  type BracketedPasteConsumeResult,
+  dispatchBracketedPasteResult,
+} from '../stdin-buffer.js';
 import { type Component, CURSOR_MARKER, type Focusable, type TUI } from '../tui.js';
 import { UndoStack } from '../undo-stack.js';
 import {
@@ -10,6 +16,7 @@ import {
   getWordSegmenter,
   isWhitespaceChar,
   sliceByColumn,
+  truncateToWidth,
   visibleWidth,
 } from '../utils.js';
 import { findWordBackward, findWordForward } from '../word-navigation.js';
@@ -174,22 +181,26 @@ export function wordWrapLine(
 
     if (gWidth > maxWidth) {
       // Single atomic segment wider than maxWidth (e.g. paste marker
-      // in a narrow terminal). Re-wrap it at grapheme granularity.
-
-      // The segment remains logically atomic for cursor
-      // movement / editing — the split is purely visual for word-wrap layout.
-      const subChunks = wordWrapLine(grapheme, maxWidth);
-      for (let j = 0; j < subChunks.length - 1; j++) {
-        const sc = subChunks[j]!;
-        chunks.push({
-          text: sc.text,
-          startIndex: charIndex + sc.startIndex,
-          endIndex: charIndex + sc.endIndex,
-        });
+      // in a narrow terminal). Re-wrap it at grapheme granularity only when
+      // splitting yields multiple graphemes; a single wide grapheme (e.g. CJK/emoji
+      // at width 1 or tab at width <= 2) cannot split further and clamps to maxWidth.
+      const subSegments = [...graphemeSegmenter.segment(grapheme)];
+      if (subSegments.length > 1) {
+        const subChunks = wordWrapLine(grapheme, maxWidth, subSegments);
+        for (let j = 0; j < subChunks.length - 1; j++) {
+          const sc = subChunks[j]!;
+          chunks.push({
+            text: sc.text,
+            startIndex: charIndex + sc.startIndex,
+            endIndex: charIndex + sc.endIndex,
+          });
+        }
+        const last = subChunks[subChunks.length - 1]!;
+        chunkStart = charIndex + last.startIndex;
+        currentWidth = Math.min(maxWidth, visibleWidth(last.text));
+      } else {
+        currentWidth = maxWidth;
       }
-      const last = subChunks[subChunks.length - 1]!;
-      chunkStart = charIndex + last.startIndex;
-      currentWidth = visibleWidth(last.text);
       wrapOppIndex = -1;
       continue;
     }
@@ -302,6 +313,22 @@ function identity(text: string): string {
   return text;
 }
 
+function clampRenderedEditorLine(
+  line: string,
+  width: number,
+  hasCursor = false,
+  emitCursorMarker = false,
+): string {
+  if (visibleWidth(line) <= width) return line;
+  const marker = emitCursorMarker && line.includes(CURSOR_MARKER) ? CURSOR_MARKER : '';
+  const withoutMarker = marker ? line.replaceAll(CURSOR_MARKER, '') : line;
+  if (hasCursor) {
+    const prefix = width > 1 ? truncateToWidth(withoutMarker, width - 1, '', true) : '';
+    return `${prefix}${marker}\x1b[7m \x1b[0m`;
+  }
+  return truncateToWidth(withoutMarker, width, '', true);
+}
+
 export class Editor implements Component, Focusable {
   private state: EditorState = {
     lines: [''],
@@ -349,8 +376,7 @@ export class Editor implements Component, Focusable {
   private pasteCounter: number = 0;
 
   // Bracketed paste mode buffering
-  private pasteBuffer: string = '';
-  private isInPaste: boolean = false;
+  private readonly paste = new BracketedPasteAccumulator();
 
   // Prompt history for up/down navigation
   private history: string[] = [];
@@ -589,6 +615,7 @@ export class Editor implements Component, Focusable {
 
   /** Override the display-only placeholder for this frame without changing Editor state. */
   render(width: number, placeholder = this.placeholder): string[] {
+    if (width <= 0) return [];
     const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
     const paddingX = Math.min(this.paddingX, maxPadding);
     const contentWidth = Math.max(1, width - paddingX * 2);
@@ -689,7 +716,14 @@ export class Editor implements Component, Focusable {
       const lineRightPadding = cursorInPadding ? rightPadding.slice(1) : rightPadding;
 
       // Render the line (no side borders, just horizontal lines above and below)
-      result.push(`${leftPadding}${displayText}${padding}${lineRightPadding}`);
+      result.push(
+        clampRenderedEditorLine(
+          `${leftPadding}${displayText}${padding}${lineRightPadding}`,
+          width,
+          layoutLine.hasCursor,
+          emitCursorMarker,
+        ),
+      );
     }
 
     // Render bottom border (with scroll indicator if more content below)
@@ -707,16 +741,34 @@ export class Editor implements Component, Focusable {
       for (const line of autocompleteResult) {
         const lineWidth = visibleWidth(line);
         const linePadding = ' '.repeat(Math.max(0, contentWidth - lineWidth));
-        result.push(`${leftPadding}${line}${linePadding}${rightPadding}`);
+        result.push(
+          clampRenderedEditorLine(`${leftPadding}${line}${linePadding}${rightPadding}`, width),
+        );
       }
     }
 
     return result;
   }
 
+  private consumePasteResult(result: BracketedPasteConsumeResult): void {
+    dispatchBracketedPasteResult(
+      result,
+      (content) => {
+        if (content.length > 0) this.handlePaste(content);
+      },
+      (sequence) => this.handleInput(sequence),
+      (remaining) => this.handleInput(remaining),
+    );
+  }
+
   handleInput(inputData: string): void {
-    let data = inputData;
+    const data = inputData;
     const kb = getKeybindings();
+
+    if (this.paste.isActive()) {
+      this.consumePasteResult(this.paste.append(data));
+      return;
+    }
 
     // Handle character jump mode (awaiting next character to jump to)
     if (this.jumpMode !== null) {
@@ -730,7 +782,7 @@ export class Editor implements Component, Focusable {
       }
 
       const printable = decodePrintableKey(data) ?? (data.charCodeAt(0) >= 32 ? data : undefined);
-      if (printable !== undefined) {
+      if (printable !== undefined && !data.includes(BRACKETED_PASTE_START)) {
         // Printable character - perform the jump
         const direction = this.jumpMode;
         this.jumpMode = null;
@@ -743,28 +795,14 @@ export class Editor implements Component, Focusable {
     }
 
     // Handle bracketed paste mode
-    if (data.includes('\x1b[200~')) {
-      this.isInPaste = true;
-      this.pasteBuffer = '';
-      data = data.replace('\x1b[200~', '');
-    }
-
-    if (this.isInPaste) {
-      this.pasteBuffer += data;
-      const endIndex = this.pasteBuffer.indexOf('\x1b[201~');
-      if (endIndex !== -1) {
-        const pasteContent = this.pasteBuffer.substring(0, endIndex);
-        if (pasteContent.length > 0) {
-          this.handlePaste(pasteContent);
-        }
-        this.isInPaste = false;
-        const remaining = this.pasteBuffer.substring(endIndex + 6);
-        this.pasteBuffer = '';
-        if (remaining.length > 0) {
-          this.handleInput(remaining);
-        }
-        return;
+    const pasteStart = data.indexOf(BRACKETED_PASTE_START);
+    if (pasteStart !== -1) {
+      if (pasteStart > 0) {
+        this.handleInput(data.slice(0, pasteStart));
       }
+      this.consumePasteResult(
+        this.paste.start(data.slice(pasteStart + BRACKETED_PASTE_START.length)),
+      );
       return;
     }
 
@@ -1370,6 +1408,11 @@ export class Editor implements Component, Focusable {
     } else {
       this.updateAutocomplete();
     }
+  }
+
+  pasteText(pastedText: string): void {
+    this.jumpMode = null;
+    this.handlePaste(pastedText);
   }
 
   private handlePaste(pastedText: string): void {

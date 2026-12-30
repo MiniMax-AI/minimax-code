@@ -22,6 +22,7 @@ interface TurnActivation {
 }
 
 interface SteerSessionServiceOptions {
+  readonly supportsSteering?: (sessionId: string) => boolean;
   readonly turns: Pick<TurnExecutionService, 'activeTurnId' | 'steerActiveTurn'>;
   readonly activation: TurnActivation;
   readonly receipts: Pick<
@@ -146,6 +147,12 @@ async function deliverToActive(
   const turns = options.turns;
   const activeTurnId = observedTurnId ?? turns.activeTurnId(input.sessionId);
   if (!activeTurnId) return undefined;
+  // 在登记回执前拒绝插话，沿用调用方已有的排队和未送达处理。
+  if (options.supportsSteering?.(input.sessionId) === false)
+    return { delivered: false, reason: 'delivery-closed' };
+  if (input.clientIntent === 'plan-entry' || input.clientIntent === 'plan-exit') {
+    return { delivered: false, reason: 'plan-mode-requires-new-turn' };
+  }
   if (hasModelOverride(input.input.model) && input.modelSelectionScope !== 'activation-only') {
     return { delivered: false, reason: 'active-model-override-unsupported' };
   }
@@ -442,8 +449,22 @@ function bufferedSteeringMessage(input: SteerSessionInput): AgentHostSteeringMes
               ...(member.message.quotedMessage
                 ? { quotedMessage: member.message.quotedMessage }
                 : {}),
+              ...(member.message.genUi
+                ? {
+                    genUi: structuredClone(
+                      member.message.genUi,
+                    ) as SteerSessionInput['input']['genUi'],
+                  }
+                : {}),
             },
-            genuineUserQueryText: member.message.displayContent ?? member.message.content,
+            genuineUserQueryText: resolveGenuineUserQueryText({
+              input: { text: member.message.content },
+              provenance: member.provenance,
+              delivery: {
+                hideUserMessage: member.message.hideUserMessage,
+                displayContent: member.message.displayContent,
+              },
+            }),
             provenance: member.provenance,
             delivery: {
               hideUserMessage: member.message.hideUserMessage,

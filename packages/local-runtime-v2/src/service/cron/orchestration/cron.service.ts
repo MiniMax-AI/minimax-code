@@ -1,7 +1,10 @@
+import { publishBestEffort, type GlobalEventPublisher } from '@mavis/shared/global-events';
+import { isSelfReminderId } from '@mavis/shared/cron-purpose';
 import { decodeCronModel, encodeCronModel } from '@mavis/shared/cron-model';
 import type {
   CreateCronDefinitionCommand,
   CronDefinitionView,
+  CronHandedOffDelivery,
   CronManualTriggerMetricContext,
   CronMetricTask,
   CronMetrics,
@@ -12,12 +15,15 @@ import type {
   CronRunViewStatus,
   CronRunViewTriggerSource,
   CronService,
+  CronSessionWake,
   CronDefinitionRecord,
   CronDefinitionRepository,
   CronRun,
   CronRunRepository,
+  CronScheduleOriginStore,
   CronSessionCreationPort,
   DeleteCronDefinitionCommand,
+  RecordCronScheduleOriginCommand,
   ListCronDefinitionsQuery,
   ListCronRunsQuery,
   UpdateCronDefinitionCommand,
@@ -26,10 +32,14 @@ import type { ScheduledJob, SchedulerClient } from '../../../infra/scheduler/ind
 import { CronRepositoryError } from '../errors.js';
 import type { CronExecutor } from './executor.js';
 import type { CronDataLifecycle } from './lifecycle.js';
+import { createSelfReminderService } from './self-reminder.js';
+import { assertCronContentSafe } from './content-safety.js';
+import type { ContentSafetyReviewPort } from '@mavis/shared/local-runtime-safety';
 import { toCronSchedule } from './schedule.js';
 
 const DEFAULT_PAGE_LIMIT = 50;
 const MAX_PAGE_LIMIT = 200;
+const RECONCILIATION_DRAIN_TIMEOUT_MS = 5_000;
 
 async function settleBestEffort(operation: () => Promise<unknown> | undefined): Promise<void> {
   try {
@@ -40,29 +50,48 @@ async function settleBestEffort(operation: () => Promise<unknown> | undefined): 
 }
 
 export interface CronServiceDependencies {
+  readonly publishGlobalEvent?: GlobalEventPublisher;
+  readonly reviewContent?: ContentSafetyReviewPort;
   readonly lifecycle: CronDataLifecycle;
   readonly scheduler: SchedulerClient;
   readonly definitions: CronDefinitionRepository;
   readonly runs: CronRunRepository;
-  readonly executor: Pick<CronExecutor, 'prepareManual'>;
+  readonly executor: Pick<CronExecutor, 'prepareManual' | 'isTargetArchived' | 'deliverHandedOff'>;
   readonly sessionCreation: CronSessionCreationPort;
   readonly nowMs: () => number;
   readonly metrics: CronMetrics;
   readonly modelSelection: CronModelSelectionPort;
+  /** IM chat addresses of main-conversation schedules; without it none is recorded. */
+  readonly scheduleOrigins?: CronScheduleOriginStore;
+  readonly onSelfReminderCancelled?: (event: {
+    readonly sessionId: string;
+    readonly reminderIds: readonly string[];
+  }) => void;
 }
 
 /**
- * Public Cron business implementation. Composes data lifecycle, repositories, and generic Scheduler
- * capabilities, exposing only stable contracts without CAS details.
+ * Cron 的公开业务实现。它组合数据生命周期、仓储和通用 Scheduler 能力，
+ * 只暴露不含 CAS 细节的稳定契约。
  */
-export function createCronService(deps: CronServiceDependencies): CronService {
+export function createCronService(
+  deps: CronServiceDependencies,
+): CronService & { close(): Promise<void> } {
   return new SchedulerBackedCronService(deps);
 }
 
 class SchedulerBackedCronService implements CronService {
-  private readonly detachedReconciliations: Promise<void>[] = [];
+  private readonly detachedReconciliations = new Set<Promise<void>>();
+  private readonly closeController = new AbortController();
+  private closePromise: Promise<void> | undefined;
 
-  constructor(private readonly deps: CronServiceDependencies) {}
+  readonly selfReminders: NonNullable<CronService['selfReminders']>;
+
+  constructor(private readonly deps: CronServiceDependencies) {
+    this.selfReminders = createSelfReminderService({
+      ...deps,
+      resolveModel: (model) => resolveDefinitionModel(model, deps.modelSelection),
+    });
+  }
 
   listDefinitions(query: ListCronDefinitionsQuery): CronPage<CronDefinitionView> {
     const limit = clampLimit(query.limit);
@@ -77,18 +106,46 @@ class SchedulerBackedCronService implements CronService {
     };
   }
 
+  targetsMainConversation(agentName: string): boolean {
+    return this.deps.lifecycle.targetsMainConversation(agentName);
+  }
+
+  deliverHandedOffRun(runId: string): Promise<CronHandedOffDelivery> {
+    return this.deps.executor.deliverHandedOff(runId);
+  }
+
+  recordScheduleOrigin(command: RecordCronScheduleOriginCommand): boolean {
+    const store = this.deps.scheduleOrigins;
+    if (!store) return false;
+    const definition = this.deps.definitions.get(command.cronId);
+    if (!definition || definition.agentName !== command.agentName) return false;
+    if (!this.deps.lifecycle.targetsMainConversation(command.agentName)) return false;
+    return store.record(command.cronId, command.originChannel);
+  }
+
   getDefinition(cronId: string): CronDefinitionView | undefined {
     const definition = this.deps.definitions.get(cronId, true);
     if (!definition) return undefined;
     return this.toDefinitionView(definition);
   }
 
+  private notifyDefinitionChange(
+    type: 'cron.created' | 'cron.updated' | 'cron.deleted',
+    { cronId, agentName }: CronDefinitionRecord,
+  ): void {
+    if (!this.deps.publishGlobalEvent || isSelfReminderId(cronId)) return;
+    publishBestEffort(this.deps.publishGlobalEvent, { type, payload: { cronId, agentName } });
+  }
+
   async createDefinition(
     command: CreateCronDefinitionCommand,
     context: CronMutationMetricContext = { mutationSource: 'http_api' },
   ): Promise<CronDefinitionView> {
+    this.assertOpen();
     const nowMs = this.deps.nowMs();
     const model = resolveDefinitionModel(command.model, this.deps.modelSelection);
+    await assertCronContentSafe(this.deps.reviewContent, command);
+    this.assertOpen();
     const created = this.deps.lifecycle.create({
       agentName: command.agentName,
       name: command.name,
@@ -101,8 +158,11 @@ class SchedulerBackedCronService implements CronService {
       nowMs,
     });
     if (created.sessionTarget.mode === 'sessionId' && created.sessionTarget.sessionId) {
-      this.trackDetached(syncSingleSessionTitle(this.deps.sessionCreation, created));
+      this.trackDetached((signal) =>
+        syncSingleSessionTitle(this.deps.sessionCreation, created, signal),
+      );
     }
+    this.notifyDefinitionChange('cron.created', created);
     const view = this.toDefinitionView(created);
     this.deps.metrics.taskCreated(view, context.mutationSource);
     return view;
@@ -112,8 +172,12 @@ class SchedulerBackedCronService implements CronService {
     command: UpdateCronDefinitionCommand,
     context: CronMutationMetricContext = { mutationSource: 'http_api' },
   ): Promise<CronDefinitionView> {
+    this.assertOpen();
     const nowMs = this.deps.nowMs();
     const model = resolveDefinitionModel(command.model, this.deps.modelSelection);
+    await assertCronContentSafe(this.deps.reviewContent, command);
+    this.assertOpen();
+    const ownedBefore = this.ownedSessionId(this.deps.definitions.get(command.cronId));
     const updated = this.deps.lifecycle.update({
       cronId: command.cronId,
       ...(command.name === undefined ? {} : { name: command.name }),
@@ -125,9 +189,13 @@ class SchedulerBackedCronService implements CronService {
       ...(command.project === undefined ? {} : { project: command.project }),
       nowMs,
     });
-    if (command.name !== undefined) {
-      this.trackDetached(syncSingleSessionTitle(this.deps.sessionCreation, updated));
+    if (command.name !== undefined || command.sessionTarget !== undefined) {
+      this.trackDetached((signal) =>
+        syncSingleSessionTitle(this.deps.sessionCreation, updated, signal),
+      );
     }
+    this.releaseOwner(ownedBefore, this.ownedSessionId(updated));
+    this.notifyDefinitionChange('cron.updated', updated);
     const view = this.toDefinitionView(updated);
     this.deps.metrics.taskUpdated(view, context.mutationSource);
     return view;
@@ -137,8 +205,10 @@ class SchedulerBackedCronService implements CronService {
     command: DeleteCronDefinitionCommand,
     context: CronMutationMetricContext = { mutationSource: 'http_api' },
   ): Promise<void> {
+    this.assertOpen();
     const definition = this.deps.definitions.get(command.cronId);
     const metricTask = definition ? this.toMetricTask(definition) : undefined;
+    const ownedBefore = this.ownedSessionId(definition);
     // Product deletion is retention-safe: tombstone the definition, cancel its
     // Scheduler job, and keep every Cron Run and conversation for history.
     this.deps.lifecycle.delete({
@@ -146,18 +216,38 @@ class SchedulerBackedCronService implements CronService {
       nowMs: this.deps.nowMs(),
       deleteRuns: false,
     });
+    this.releaseOwner(ownedBefore, undefined);
+    if (
+      definition &&
+      isSelfReminderId(definition.cronId) &&
+      definition.sessionTarget.mode === 'sessionId' &&
+      definition.sessionTarget.sessionId
+    ) {
+      try {
+        this.deps.onSelfReminderCancelled?.({
+          sessionId: definition.sessionTarget.sessionId,
+          reminderIds: [definition.cronId],
+        });
+      } catch {
+        // Best-effort observer notification.
+      }
+    }
+    if (definition) this.notifyDefinitionChange('cron.deleted', definition);
     if (metricTask) this.deps.metrics.taskDeleted(metricTask, context.mutationSource);
-    return (
-      this.deps.sessionCreation.detach?.(
-        command.cronId,
-        definition?.sessionTarget.mode === 'sessionId'
-          ? definition.sessionTarget.sessionId
-          : undefined,
-      ) ?? Promise.resolve()
+    return this.trackReconciliation(
+      (signal) =>
+        this.deps.sessionCreation.detach?.(
+          command.cronId,
+          definition?.sessionTarget.mode === 'sessionId'
+            ? definition.sessionTarget.sessionId
+            : undefined,
+          signal,
+        ) ?? Promise.resolve(),
     );
   }
 
   deleteDefinitionsByAgent(agentName: string): void {
+    this.assertOpen();
     const definitions: CronDefinitionRecord[] = [];
     let before: { createdAtMs: number; cronId: string } | undefined;
     do {
@@ -176,19 +266,23 @@ class SchedulerBackedCronService implements CronService {
 
     for (const definition of definitions) {
       const metricTask = this.toMetricTask(definition);
+      const ownedBefore = this.ownedSessionId(definition);
       this.deps.lifecycle.delete({
         cronId: definition.cronId,
         nowMs: this.deps.nowMs(),
         deleteRuns: false,
       });
-      this.trackDetached(() =>
+      this.releaseOwner(ownedBefore, undefined);
+      this.trackDetached((signal) =>
         this.deps.sessionCreation.detach?.(
           definition.cronId,
           definition.sessionTarget.mode === 'sessionId'
             ? definition.sessionTarget.sessionId
             : undefined,
+          signal,
         ),
       );
+      this.notifyDefinitionChange('cron.deleted', definition);
       if (metricTask) this.deps.metrics.taskDeleted(metricTask, 'system');
     }
   }
@@ -197,9 +291,23 @@ class SchedulerBackedCronService implements CronService {
     cronId: string,
     context: CronManualTriggerMetricContext = { triggerSource: 'http_api' },
   ): Promise<CronRunView> {
+    this.assertOpen();
+    const requestId = context.requestId;
+    if (requestId !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/.test(requestId)) {
+      throw new CronRepositoryError(
+        'CRON_INVALID',
+        'requestId must be 1-128 ASCII identifier characters',
+      );
+    }
     const definition = this.deps.definitions.get(cronId);
     if (!definition) {
       throw new CronRepositoryError('CRON_NOT_FOUND', 'Cron definition not found');
+    }
+    if (await this.deps.executor.isTargetArchived(definition)) {
+      throw new CronRepositoryError(
+        'CRON_SESSION_TARGET_ARCHIVED',
+        'Cron target session is archived',
+      );
     }
     const metricTask = this.toMetricTask(definition);
     const prepared = await this.deps.executor.prepareManual({
@@ -220,6 +328,31 @@ class SchedulerBackedCronService implements CronService {
       hasMore: page.hasMore,
       ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
     };
+  }
+
+  listSessionWakes(sessionId: string): readonly CronSessionWake[] {
+    const wakes: CronSessionWake[] = [];
+    let before: { createdAtMs: number; cronId: string } | undefined;
+    do {
+      const page = this.deps.definitions.listPage({ sessionId, before, take: 100 });
+      for (const definition of page) {
+        // Scheduler triggers persist their pending Run synchronously (acceptScheduledTrigger),
+        // so a pending Run row is the complete "owed delivery" fact.
+        if (this.deps.runs.hasPendingForCronId(definition.cronId)) {
+          wakes.push({ cronId: definition.cronId, kind: 'run' });
+        }
+        const job = this.deps.scheduler.inspect(definition.schedulerId);
+        if (job?.state === 'active' && job.nextRunAtMs !== undefined) {
+          wakes.push({ cronId: definition.cronId, kind: 'schedule', nextRunAtMs: job.nextRunAtMs });
+        }
+      }
+      const last = page.at(-1);
+      before =
+        page.length === 100 && last
+          ? { createdAtMs: last.createdAtMs, cronId: last.cronId }
+          : undefined;
+    } while (before);
+    return wakes;
   }
 
   private toDefinitionView(definition: CronDefinitionRecord): CronDefinitionView {
@@ -243,6 +376,29 @@ class SchedulerBackedCronService implements CronService {
       ...(job.nextRunAtMs === undefined ? {} : { nextRunAtMs: job.nextRunAtMs }),
       ...(definition.deletedAtMs === undefined ? {} : { deletedAtMs: definition.deletedAtMs }),
     };
+  }
+
+  /**
+   * The Session an enabled definition owns as its automation owner — the same
+   * rule as `hasActiveCronSessionOwner`, which gates Goal continuations.
+   */
+  private ownedSessionId(definition: CronDefinitionRecord | undefined): string | undefined {
+    if (!definition || isSelfReminderId(definition.cronId)) return undefined;
+    if (definition.sessionTarget.mode !== 'sessionId') return undefined;
+    try {
+      return this.deps.scheduler.inspect(definition.schedulerId)?.state === 'active'
+        ? definition.sessionTarget.sessionId
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A blocked Goal starts once its owner conflict clears (spec §6), not on the next unrelated wake. */
+  private releaseOwner(before: string | undefined, after: string | undefined): void {
+    if (!before || before === after) return;
+    // Best-effort: the committed Cron mutation stands; a later wake re-checks.
+    this.trackDetached(() => this.deps.sessionCreation.ownerReleased?.(before));
   }
 
   private toMetricTask(definition: CronDefinitionRecord): CronMetricTask | undefined {
@@ -280,10 +436,63 @@ class SchedulerBackedCronService implements CronService {
     });
   }
 
-  private trackDetached(operation: (() => Promise<unknown> | undefined) | Promise<void>): void {
-    this.detachedReconciliations.push(
-      typeof operation === 'function' ? settleBestEffort(operation) : operation,
-    );
+  private trackDetached(operation: (signal: AbortSignal) => Promise<unknown> | undefined): void {
+    if (this.closeController.signal.aborted) return;
+    this.trackSettlement(this.startReconciliation(operation));
+  }
+
+  private trackReconciliation<T>(operation: (signal: AbortSignal) => Promise<T> | T): Promise<T> {
+    const pending = this.startReconciliation(operation);
+    this.trackSettlement(pending);
+    return pending;
+  }
+
+  private async startReconciliation<T>(
+    operation: (signal: AbortSignal) => Promise<T> | T,
+  ): Promise<T> {
+    await Promise.resolve();
+    this.closeController.signal.throwIfAborted();
+    return operation(this.closeController.signal);
+  }
+
+  private trackSettlement(pending: Promise<unknown>): void {
+    // Observe failures for shutdown without hiding a required detach failure
+    // from its request caller. Only unsettled work stays retained by the owner.
+    const observe = async (): Promise<void> => {
+      await settleBestEffort(() => pending);
+      this.detachedReconciliations.delete(observed);
+    };
+    const observed = observe();
+    this.detachedReconciliations.add(observed);
+  }
+
+  private assertOpen(): void {
+    if (this.closeController.signal.aborted)
+      throw new CronRepositoryError('CRON_INVALID_STATE', 'Cron service is closed');
+  }
+
+  close(): Promise<void> {
+    this.closeController.abort();
+    this.closePromise ??= this.drainReconciliations();
+    return this.closePromise;
+  }
+
+  private async drainReconciliations(): Promise<void> {
+    if (this.detachedReconciliations.size === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...this.detachedReconciliations]),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Cron reconciliation drain timed out')),
+            RECONCILIATION_DRAIN_TIMEOUT_MS,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 
@@ -292,6 +501,7 @@ function resolveDefinitionModel(
   selection: CronModelSelectionPort,
 ): string | null | undefined {
   if (model === undefined || model === null) return model;
+  if (!model.trim()) return null;
   let decoded: ReturnType<typeof decodeCronModel>;
   try {
     decoded = decodeCronModel(model);
@@ -323,14 +533,17 @@ function resolveDefinitionModel(
 function syncSingleSessionTitle(
   sessionCreation: CronSessionCreationPort,
   definition: CronDefinitionRecord,
+  signal: AbortSignal,
 ): Promise<void> {
-  if (definition.sessionTarget.mode !== 'sessionId') return Promise.resolve();
+  if (isSelfReminderId(definition.cronId) || definition.sessionTarget.mode !== 'sessionId') {
+    return Promise.resolve();
+  }
   const sessionId = definition.sessionTarget.sessionId;
   if (!sessionId) return Promise.resolve();
   // The task definition is already durable. Session metadata is a separate
   // boundary, so title convergence follows the same best-effort rule as
   // task-owned session cleanup.
-  return settleBestEffort(() => sessionCreation.rename?.(sessionId, definition.name));
+  return settleBestEffort(() => sessionCreation.rename?.(sessionId, definition.name, signal));
 }
 
 interface DefinitionCursorRow {

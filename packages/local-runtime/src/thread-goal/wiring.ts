@@ -61,7 +61,7 @@ export function publishThreadGoalEvent(
         timeUsedSeconds: event.goal.timeUsedSeconds,
         tokenBudget: event.goal.tokenBudget,
         statusReason: event.goal.statusReason,
-        executionWait: event.goal.executionWait,
+        executionWait: event.goal.executionWait as any,
         ...(event.goal.lastVerification !== undefined
           ? {
               lastVerification: {

@@ -51,25 +51,17 @@ export function createLogRetentionPolicy(dataDir: string): AgeRetentionPolicy {
  * Post-ready retention for fixed diagnostic log roots and retired context debug.
  * Business temporary directories and workspaces are never discovered or traversed.
  */
-export async function pruneTransientStorage(options: {
+async function pruneTransientStorage(options: {
   readonly dataDir: string;
-  readonly cutoffMs?: number;
-  readonly nowMs?: () => number;
-  readonly maxEntries?: number;
-  readonly consumeEntry?: () => boolean;
+  readonly cutoffMs: number;
+  readonly consumeEntry: () => boolean;
   /** Truncate diagnostics in place so an active append-only writer keeps its file handle. */
   readonly truncateFiles?: boolean;
 }): Promise<TransientStorageRetentionResult> {
   if (!(await isPlainDirectory(options.dataDir))) return NOTHING_DELETED;
-  let remaining = options.maxEntries ?? 2_000;
-  const cutoffMs = options.cutoffMs ?? ((options.nowMs ?? Date.now)() - DEFAULT_LOG_RETENTION_DAYS * DAY_MS);
+  const cutoffMs = options.cutoffMs;
   if (!Number.isSafeInteger(cutoffMs) || cutoffMs < 0) return NOTHING_DELETED;
-  const consumeEntry = options.consumeEntry ?? (() => {
-    if (remaining <= 0) return false;
-    remaining -= 1;
-    return true;
-  });
-  const budget = createEntryBudget(consumeEntry);
+  const budget = createEntryBudget(options.consumeEntry);
   const retiredContextDebugDeleted = await removeRetiredContextDebug(options.dataDir);
   const context: PruneContext = {
     cutoffMs,

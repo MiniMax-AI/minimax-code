@@ -13,8 +13,8 @@ import {
   FORGOTTEN_MEMORY_ERROR,
   MAIN_MEMORY_ERROR,
   MEMORY_FILE_ERROR,
-  MEMORY_INJECTION_TAIL,
   memoryFormatError,
+  resolveMemoryInjectionTail,
   memoryInjectionGroup,
   memoryInjectionLine,
 } from '../../coordinator-text/index.js';
@@ -382,5 +382,5 @@ function renderInjection(entries: readonly MemoryEntry[]): string {
       .sort()
       .at(-1)
       ?.replace(/[^\d-]/gu, '') ?? '';
-  return bunnyMemoryBlock(updated, [content, MEMORY_INJECTION_TAIL]);
+  return bunnyMemoryBlock(updated, [content, resolveMemoryInjectionTail()]);
 }

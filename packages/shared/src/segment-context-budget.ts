@@ -1,15 +1,14 @@
 /**
- * Foreground budget of a main conversation on the segment context profile (spec 7.2), in
- * tokens. Pure so the Desktop settings and the runtime compute the same segment growth room G.
+ * Foreground budget of a main conversation on the segment context profile, in tokens.
+ * Pure so the Desktop settings and the runtime compute the same segment growth room G.
  */
 
-/** Share of S and absolute cap for the rebuilt content B (handoff header + kept text). */
+/** Share of S for the rebuilt content B (handoff header + kept text): B = floor(0.2 * S) = floor(0.12 * E). */
 const SEGMENT_REBUILD_SOFT_LINE_RATIO = 0.2;
-export const SEGMENT_REBUILD_BUDGET_CAP_TOKENS = 25_000;
 const SEGMENT_SOFT_LINE_WINDOW_RATIO = 0.6;
 /** Estimate of layer ① (system prompt and tool definitions) where the real size is unknown. */
 export const SEGMENT_SYSTEM_LAYER_ESTIMATE_TOKENS = 20_000;
-/** Layer ②: the rendered MEMORY.md is capped at about 2.5k tokens. */
+/** Layer ②: the rendered memory summary is capped at about 2.5k tokens. */
 export const SEGMENT_MEMORY_LAYER_TOKENS = 2_500;
 /** Below this growth room a model makes a poor coordinator (spec 3.10, 7.4). */
 export const COORDINATOR_MIN_GROWTH_TOKENS = 24_000;
@@ -17,9 +16,9 @@ export const COORDINATOR_MIN_GROWTH_TOKENS = 24_000;
 export interface SegmentContextBudget {
   /** E: the window minus the output reserve. */
   readonly effectiveWindow: number;
-  /** S: background compaction starts past this input size. */
+  /** S: background compaction starts at or past this input size. */
   readonly softLine: number;
-  /** B: the budget of a rebuilt segment's header and kept text. */
+  /** B: the dynamic budget of a rebuilt segment's header and kept text (floor(0.2 * S)). */
   readonly rebuildBudget: number;
   /** G = S − ① − ② − B: room a segment has to grow before the soft line; may be negative. */
   readonly segmentGrowth: number;
@@ -40,12 +39,9 @@ export function resolveSegmentContextBudget(input: {
       ? Math.min(input.maxOutputTokens, quarter)
       : quarter;
   const effectiveWindow = window - outputReserve;
-  // No absolute cap: S scales with E, and 0.6 E stays below the hard line (about 0.95 E).
+  // Both S = floor(0.6 E) and B = floor(0.2 S) = floor(0.12 E) scale dynamically with E.
   const softLine = Math.floor(SEGMENT_SOFT_LINE_WINDOW_RATIO * effectiveWindow);
-  const rebuildBudget = Math.min(
-    Math.floor(SEGMENT_REBUILD_SOFT_LINE_RATIO * softLine),
-    SEGMENT_REBUILD_BUDGET_CAP_TOKENS,
-  );
+  const rebuildBudget = Math.floor(SEGMENT_REBUILD_SOFT_LINE_RATIO * softLine);
   const segmentGrowth =
     softLine -
     (input.systemTokens ?? SEGMENT_SYSTEM_LAYER_ESTIMATE_TOKENS) -

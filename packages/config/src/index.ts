@@ -1,99 +1,11 @@
-export {
-  isBackgroundNetworkDisabled,
-  isTelemetryChannelEnabled,
-  type TelemetryChannel,
-} from './telemetry-policy.js';
 export { isLocalSourceProvenanceEnabled } from './source-provenance.js';
 export { isPtcTurnEnabled, type PtcTurnFacts } from './ptc-turn.js';
-export { resolveEffectivePtc, type PtcConfigView } from './effective-ptc.js';
-export {
-  describePtcDefaultFieldIssues,
-  describePtcDefaultRawValue,
-  describePtcDefaultValueType,
-  isPtcDefaultConfigured,
-  isPtcDefaultObject,
-  isPtcRemoteApply,
-  matchPtcDefaultUser,
-  parseExplicitPtc,
-  parsePtcDefaultConfig,
-  PTC_REMOTE_APPLY_VALUES,
-  resolvePtcToolCallMode,
-  type PtcConfigFields,
-  type PtcDefaultConfig,
-  type PtcDefaultFieldIssue,
-  type PtcRemoteApply,
-  type PtcSource,
-  type PtcUserCohort,
-} from './ptc-default-config.js';
-export {
-  ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
-  ADVISOR_REVIEW_MAX_EVERY_STEPS,
-  isAdvisorContextWindow,
-  isAdvisorMode,
-  isAdvisorReviewEverySteps,
-  parseAdvisorRemotePolicy,
-  resolveAdvisorJoin,
-  resolveAdvisorReviewEverySteps,
-  type AdvisorJoin,
-  type AdvisorMode,
-  type AdvisorRemotePolicy,
-  isModelKey,
-  parseAdvisorConfigFields,
-  parseDefaultAdvisorConfig,
-  resolveAdvisorDefaultEnabled,
-  resolveAdvisorEnabled,
-  type AdvisorConfig,
-  type AdvisorConfigFields,
-  type AdvisorSwitchConfigView,
-  type DefaultAdvisorConfig,
-} from './advisor-config.js';
-export {
-  isAdvisorReleasedInConfig,
-  resolveAdvisorSwitch,
-  withEffectiveAdvisor,
-  type AdvisorSwitchConfig,
-} from './advisor-switch.js';
-export {
-  readEnvSwitch,
-  resolveBrowserPtcAutoScreenshot,
-  resolveBrowserReadV2,
-} from './browser-beta-flags.js';
-export {
-  configIssuesLostFile,
-  configIssuesLostKinds,
-  describeConfigIssue,
-  describeConfigNotice,
-  type ConfigIssueLanguage,
-} from './config-issue-copy.js';
-export { acknowledgeConfigReset, readProfileConfigNotice } from './config-issue-notice.js';
-export { configIssuesFingerprint, setConfigIssueReporter } from './config-file-state.js';
-export {
-  CARRIED_CONFIG_STATE_FILES,
-  CONFIG_RESET_PENDING_FILE,
-  CONFIG_STATE_FILE,
-  isConfigStateEntry,
-} from './config-state-paths.js';
-export { normalizePluginName, parsePluginsConfig } from './config-section-parsers.js';
-export {
-  isPluginRecommendationPluginName,
-  parsePluginRecommendationConfig,
-  PLUGIN_RECOMMENDATION_DISMISSED_MAX,
-  type PluginRecommendationConfig,
-} from './plugin-recommendation-config.js';
-export {
-  parseStorageRetentionConfig,
-  type StorageRetentionConfig,
-} from './storage-retention-config.js';
-export {
-  DEFAULT_WORKTREE_KEEP_COUNT,
-  isWorktreeKeepCount,
-  parseWorktreeConfig,
-  parseWorktreeKeepCount,
-  type WorktreeConfig,
-} from './worktree-config.js';
 export { writeTuiStatusLineSetting } from './tui-status-line-write.js';
+export { codeHostLogin, isPendingCodeHostLogin } from './code-host-login.js';
 export { parseRunawayGuardOverride, resolveRunawayGuardConfig } from './runaway-guard-config.js';
 export type { RunawayGuardSettings, RunawayGuardOverride } from './runaway-guard-config.js';
+export { parseAccountHoldOverride } from './account-hold-config.js';
+export type { AccountHoldOverride } from './account-hold-config.js';
 export {
   parsePromptSuggestionRemotePolicy,
   resolveNextStepBoxEnabled,
@@ -101,11 +13,44 @@ export {
   withEffectivePromptSuggestion,
 } from './prompt-suggestion-config.js';
 export type { PromptSuggestionRemotePolicy } from './prompt-suggestion-config.js';
+export { withEffectiveMiniAppSuggestion } from './miniapp-suggestion-config.js';
+export type {
+  MiniAppSuggestionAccountPreference,
+  MiniAppSuggestionPreferenceStore,
+} from './miniapp-suggestion-config.js';
+export type { PtcRemoteApply, PtcSource, PtcUserCohort } from './ptc-default-config.js';
+export { resolveEffectivePtc } from './effective-ptc.js';
+export type { PtcConfigView } from './effective-ptc.js';
+export {
+  BUNNY_FORCE_DISABLED_EXEMPT_FIELD,
+  getBunnyBuildDefault,
+  getBunnyMissingPolicy,
+  bunnyPromptSwitchesInConfig,
+  getBunnyReleaseBuildDefault,
+  isBunnyEnabledInConfig,
+  isBunnyForceDisabledExempt,
+  isBunnyHelperAgentsEnabledInConfig,
+  isBunnyMemoryEnabledInConfig,
+  isBunnyRolloutTarget,
+  isBunnyVerdictGateEnabledInConfig,
+  parseBunnyRemotePolicy,
+  resolveBunnyEnabled,
+  resolveBunnyEnabledState,
+  withEffectiveBunny,
+} from './bunny-config.js';
+export type {
+  BunnyEnabledSource,
+  BunnyEnabledState,
+  BunnyPolicyWarn,
+  BunnyPromptSwitches,
+  BunnyRemoteModelDefault,
+  BunnyRemotePolicy,
+  BunnyResolutionContext,
+} from './bunny-config.js';
 export {
   BRAND,
   DEFAULT_PORT,
   getConfig,
-  resolvePromptConfig,
   resetConfig,
   setLegacyByokProviderMigrationEnabled,
   setManagedPresetBaseUrlSyncEnabled,
@@ -132,7 +77,28 @@ export {
   DEFAULT_MODEL_PRESETS,
   isProposalEligibleAgent,
 } from './config.js';
+export { MERGE_REQUESTS_DEFAULTS, type MergeRequestsConfig } from './merge-requests-config.js';
+export { resolveBrowserPtcAutoScreenshot, resolveBrowserReadV2 } from './browser-beta-flags.js';
+export {
+  isPluginRecommendationPluginName,
+  PLUGIN_RECOMMENDATION_DISMISSED_MAX,
+  type PluginRecommendationConfig,
+} from './plugin-recommendation-config.js';
+export { isDevelopmentBuild } from './development-build.js';
+export {
+  isGenUiEnabledInConfig,
+  parseGenUiRemotePolicy,
+  resolveGenUiEnabled,
+  withEffectiveGenUi,
+  type GenUiConfig,
+  type GenUiRemotePolicy,
+} from './gen-ui-config.js';
 export { minimaxApiModels } from './byok-config.js';
+export {
+  DATA_CONTRIBUTION_CONFIG_DEFAULTS,
+  parseDataContributionConfig,
+  readDataContributionEnabled,
+} from './data-contribution-config.js';
 export {
   CONVERSATION_STOP_CONFIG_DEFAULTS,
   parseConversationStopConfig,
@@ -144,6 +110,13 @@ export type {
   ConversationStopReadFailure,
   ConversationStopValueSource,
 } from './conversation-config.js';
+export { SUBAGENT_CONFIG_DEFAULTS, parseSubagentConfig } from './subagent-config.js';
+export {
+  DEFAULT_WORKTREE_KEEP_COUNT,
+  isWorktreeKeepCount,
+  parseWorktreeKeepCount,
+} from './worktree-config.js';
+export type { SubagentConfig } from './subagent-config.js';
 export {
   GOAL_CONFIG_DEFAULTS,
   GOAL_CONFIG_LIMITS,
@@ -165,11 +138,11 @@ export {
   CUSTOM_PROVIDER_ID_PREFIX,
   MANAGED_MINIMAX_PROVIDER_ID,
   MINIMAX_API_PROVIDER_ID,
+  deliveredDefaultModelId,
   isFirstPartyMinimaxMessagesRoute,
   isOfficialCatalogRoute,
-  readProviderDefaultFlashModel,
-  deliveredDefaultModelId,
   listRouteModelIds,
+  readProviderDefaultFlashModel,
   resolveModelAvailability,
   resolveModelCallRoute,
   resolveModelReplacement,
@@ -206,18 +179,63 @@ export {
   credentialEnvReferenceName,
   probeProviderCredential,
   resolveProviderCredential,
-  type ProviderCredentialInput,
-  type ProviderCredentialProbe,
-  type ProviderCredentialSource,
 } from './credential-reference.js';
+export type {
+  ProviderCredentialInput,
+  ProviderCredentialProbe,
+  ProviderCredentialSource,
+} from './credential-reference.js';
+export { acknowledgeConfigReset, readProfileConfigNotice } from './config-issue-notice.js';
+export { configIssuesFingerprint, setConfigIssueReporter } from './config-file-state.js';
+export { normalizePluginName } from './config-section-parsers.js';
+export {
+  configIssuesLostFile,
+  configIssuesLostKinds,
+  describeConfigIssue,
+  describeConfigNotice,
+  type ConfigIssueLanguage,
+} from './config-issue-copy.js';
+export {
+  parseConfigText,
+  serializeConfigPreservingComments,
+} from './comment-preserving-config-write.js';
+export {
+  ADVISOR_CALL_TIMEOUT_MS,
+  ADVISOR_MAX_DURATION_MS,
+  ADVISOR_REVIEW_DEFAULT_EVERY_STEPS,
+  ADVISOR_REVIEW_DEFAULT_INTERVAL_MS,
+  ADVISOR_REVIEW_DEFAULT_SCHEDULE,
+  ADVISOR_REVIEW_MAX_EVERY_STEPS,
+  ADVISOR_SETTINGS_MAX_SECONDS,
+  isAdvisorCallTimeoutMs,
+  isAdvisorContextWindow,
+  isAdvisorMode,
+  isAdvisorReviewEverySteps,
+  isAdvisorReviewIntervalMs,
+  isAdvisorReviewSchedule,
+  isAdvisorSettingsSeconds,
+  parseAdvisorRemotePolicy,
+  resolveAdvisorJoin,
+  resolveAdvisorReviewEverySteps,
+  resolveAdvisorReviewIntervalMs,
+  resolveAdvisorTimeoutMs,
+  type AdvisorJoin,
+  type AdvisorMode,
+  type AdvisorRemotePolicy,
+  type AdvisorReviewSchedule,
+  type RawAdvisorJoinView,
+} from './advisor-config.js';
+export {
+  isAdvisorReleasedInConfig,
+  resolveAdvisorSwitch,
+  withEffectiveAdvisor,
+} from './advisor-switch.js';
 export {
   compareAndSetLocalModelContext,
   removeLocalProviderConfig,
   replaceLocalManagedMinimaxProvider,
   updateLocalAdvisorSelection,
   updateLocalByokConfig,
-  LocalModelProviderConfigValidationError,
-  updateLocalCompactionModel,
   updateLocalModelSelection,
 } from './local-model-provider-write.js';
 export type {
@@ -252,14 +270,6 @@ export type { LocalRuntimeAuthContextSnapshot } from './local-runtime-auth-conte
 export { pickTestPort, TEST_PORT_ROLE_OFFSET, TEST_PORT_ROLE_FLOOR } from './test-port/index.js';
 export type { TestPortRole, PickTestPortOptions } from './test-port/index.js';
 export {
-  DEFAULT_CU_BACKEND,
-  parseCuBackend,
-  getCuBackend,
-  setCuBackend,
-  assertCuBackendSupported,
-} from './cu-backend-io.js';
-export type { CuBackend } from './cu-backend.js';
-export {
   DEFAULT_SKILLS_CONFIG,
   parseSkillsConfig,
   EXTERNAL_SOURCE_KIND_LIST,
@@ -277,13 +287,27 @@ export {
   parseAgentRuntimeFramework,
 } from './agent-runtime-config.js';
 export type { AgentRuntimeConfig, AgentRuntimeFramework } from './agent-runtime-config.js';
-export { BROWSER_CONFIG_DEFAULTS, parseBrowserConfig, resolveBrowserCompactInspect } from './browser-config.js';
+export {
+  BROWSER_CONFIG_DEFAULTS,
+  parseBrowserConfig,
+  resolveBrowserCompactInspect,
+} from './browser-config.js';
 export type { BrowserConfig } from './browser-config.js';
 export {
   TOOL_RESULT_COMPACTION_DEFAULTS,
   parseToolResultCompactionConfig,
 } from './tool-result-compaction-config.js';
 export type { ToolResultCompactionSettings } from './tool-result-compaction-config.js';
+export { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig } from './compaction-config.js';
+export {
+  LocalModelProviderConfigValidationError,
+  updateLocalCompactionModel,
+} from './local-model-provider-write.js';
+export type {
+  CompactionConfig,
+  CompactionModelMode,
+  CompactionRequestShape,
+} from './compaction-config.js';
 export { REQUEST_MEDIA_DEFAULTS, parseRequestMediaConfig } from './request-media-config.js';
 export type { RequestImageSettings, RequestMediaSettings } from './request-media-config.js';
 export {
@@ -317,12 +341,11 @@ export type {
   AgentsConfig,
   ResolvedAgentCapabilities,
 } from './agent-capabilities.js';
+export type { BunnyConfig } from './bunny-local-config.js';
 export type {
   Config,
   ConfigIssue,
   ConfigIssueKind,
-  PluginsConfig,
-  TelemetryConfig,
   EffortLevel,
   ThinkingConfig,
   ModelThinkingConfig,
@@ -337,6 +360,11 @@ export type {
   AsrConfig,
   AsrProviderName,
   AskUserConfig,
+  AskUserContextPolicy,
+  AskUserPolicy,
+  AskUserPolicyContext,
+  AskUserResponseMode,
+  DataContributionConfig,
   SessionTitleConfig,
   ContextManagementConfig,
   OpenCodeAdapterConfig,
@@ -352,7 +380,12 @@ export type {
   ModelModalities,
   ModelConfigurationSource,
   ModelContextWindowOptionHint,
+  ModelContextWindowOptionBadge,
+  ModelContextWindowOptionBadgeStyle,
   ModelConfig,
+  MemoryConfig,
+  MemoryReasoningEffort,
+  MemoryV2Config,
   ProviderOptions,
   ProviderConfig,
   ModelsConfig,
@@ -364,16 +397,23 @@ export type {
   MavisRegion,
   MavisBuildEnv,
   PresetKey,
-  PromptConfig,
+  PluginsConfig,
+  TelemetryConfig,
   TuiCustomStatusLineConfig,
 } from './config.js';
 export {
   ConfigFileError,
+  isBackgroundTelemetryDisabled,
+  isTelemetryOptedOutByEnvironment,
   loadConfigFromFile,
   readExplicitBetaFeatureFromFile,
   resolveTuiTelemetryPolicy,
 } from './file-loader.js';
-export type { ConfigFileErrorCode, LoadConfigFromFileOptions } from './file-loader.js';
+export type {
+  ConfigFileErrorCode,
+  LoadConfigFromFileOptions,
+  TuiTelemetryPolicy,
+} from './file-loader.js';
 export type {
   PermissionConfig,
   PermissionPolicyOwner,
@@ -386,40 +426,7 @@ export type {
   ResolvedProviderAuthMode,
 } from './provider-auth-mode.js';
 
-export {
-  BUNNY_FORCE_DISABLED_EXEMPT_FIELD,
-  getBunnyBuildDefault,
-  getBunnyMissingPolicy,
-  bunnyPromptSwitchesInConfig,
-  getBunnyReleaseBuildDefault,
-  isBunnyEnabledInConfig,
-  isBunnyForceDisabledExempt,
-  isBunnyHelperAgentsEnabledInConfig,
-  isBunnyMemoryEnabledInConfig,
-  isBunnyRolloutTarget,
-  isBunnyVerdictGateEnabledInConfig,
-  parseBunnyRemotePolicy,
-  resolveBunnyEnabled,
-  resolveBunnyEnabledState,
-  withEffectiveBunny,
-} from './bunny-config.js';
-export type {
-  BunnyEnabledSource,
-  BunnyEnabledState,
-  BunnyPolicyWarn,
-  BunnyPromptSwitches,
-  BunnyRemoteModelDefault,
-  BunnyRemotePolicy,
-  BunnyResolutionContext,
-} from './bunny-config.js';
-export type { BunnyConfig } from './bunny-local-config.js';
-export { COMPACTION_CONFIG_DEFAULTS, parseCompactionConfig } from './compaction-config.js';
-export type {
-  CompactionConfig,
-  CompactionModelMode,
-  CompactionRequestShape,
-} from './compaction-config.js';
-export { SUBAGENT_CONFIG_DEFAULTS, parseSubagentConfig, type SubagentConfig } from './subagent-config.js';
+export { MEMORY_V2_DEFAULTS } from './config.js';
 
 export {
   ASK_USER_CONFIG_DEFAULTS,
@@ -430,19 +437,11 @@ export {
   resolveAskUserResponseMode,
   resolveEffectiveAskUserPolicy,
 } from './ask-user-config.js';
-export type {
-  AskUserContextPolicy,
-  AskUserPolicy,
-  AskUserPolicyContext,
-  AskUserResponseMode,
-} from './ask-user-config.js';
 
 export {
   isLegacyMemoryRecallEnabled,
   isMemoryV2Enabled,
-  MEMORY_V2_DEFAULTS,
   memoryV2OffConfigUpdates,
-  type MemoryConfig,
-  type MemoryReasoningEffort,
-  type MemoryV2Config,
 } from './memory-config.js';
+
+export { isBackgroundNetworkDisabled, isTelemetryChannelEnabled, type TelemetryChannel } from './telemetry-policy.js';

@@ -1,4 +1,4 @@
-import type { DatabaseLike } from '@mavis/local-runtime';
+import type { DatabaseLike } from '../../src/infra/legacy-db/database-contracts.js';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 
 import type { AppDb } from '../../src/infra/db/client.js';

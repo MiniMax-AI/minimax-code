@@ -2,15 +2,12 @@ import { describe, expect, it } from 'vitest';
 
 import { parseRequestMediaConfig, REQUEST_MEDIA_DEFAULTS } from '../src/index.js';
 
-const DEFAULT_IMAGE = { max_width: 2_000, max_height: 2_000, max_base64_bytes: 4.5 * 1024 * 1024 };
+const DEFAULT_IMAGE = { max_width: 2_000, max_height: 2_000, max_base64_bytes: 3.5 * 1024 * 1024 };
 
 describe('parseRequestMediaConfig', () => {
-  it('reads a recovery divisor above 1 and falls back to 2 otherwise', () => {
-    expect(REQUEST_MEDIA_DEFAULTS.recoveryDivisor).toBe(2);
-    expect(parseRequestMediaConfig({ recoveryDivisor: 3 }).recoveryDivisor).toBe(3);
-    expect(parseRequestMediaConfig({ recoveryDivisor: 1.5 }).recoveryDivisor).toBe(1.5);
-    for (const raw of [undefined, null, [], {}, { recoveryDivisor: 1 }, { recoveryDivisor: '3' }]) {
-      expect(parseRequestMediaConfig(raw)).toEqual({ recoveryDivisor: 2, image: DEFAULT_IMAGE });
+  it('falls back to the default image limits for a missing or malformed block', () => {
+    for (const raw of [undefined, null, [], {}, { image: 'big' }]) {
+      expect(parseRequestMediaConfig(raw)).toEqual({ image: DEFAULT_IMAGE });
     }
   });
 

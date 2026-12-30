@@ -13,7 +13,7 @@ import {
   failureEvidence,
   type FailureEvidence,
   type GenericFailure,
-} from './failure-rules.js';
+} from '../failover/failure-rules.js';
 import { parseByokErrorStatus } from '../resolution/byok-error-attribution.js';
 import type { ApiKeyRestReason, ByokKeyPool } from './key-pool.js';
 

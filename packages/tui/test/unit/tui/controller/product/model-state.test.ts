@@ -2,7 +2,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { TuiModel } from '../../../../../src/runtime/port.js';
 import { TuiModelState } from '../../../../../src/tui/controller/product/model-state.js';
+import { waitFor } from '../../../../helpers/wait-for.js';
 
+// Controller work settles within a few microtasks; poll tightly instead of
+// the default 50ms interval so each wait does not cost a full polling tick.
 function model(modelId: string, selected = false): TuiModel {
   return {
     providerId: 'minimax',
@@ -73,7 +76,7 @@ describe('TuiModelState', () => {
     });
 
     const hydration = state.refresh('session-a');
-    await vi.waitFor(() => expect(resolveHydration).toBeTypeOf('function'));
+    await waitFor(() => expect(resolveHydration).toBeTypeOf('function'));
     await expect(state.select(model('MiniMax-M3'), 'session-a')).resolves.toMatchObject({
       status: 'selected',
     });
@@ -106,9 +109,9 @@ describe('TuiModelState', () => {
 
     const first = state.select(model('MiniMax-M2.7'), 'session-a');
     const second = state.select(model('MiniMax-M3'), 'session-a');
-    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    await waitFor(() => expect(releases).toHaveLength(1));
     releases[0]?.();
-    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    await waitFor(() => expect(releases).toHaveLength(2));
     releases[1]?.();
     await Promise.all([first, second]);
 

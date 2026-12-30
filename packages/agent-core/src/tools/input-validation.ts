@@ -1,4 +1,4 @@
-import { Kind, type TSchema } from '@sinclair/typebox';
+import { Kind, TypeRegistry, type TSchema } from '@sinclair/typebox';
 import { Value, ValueErrorType } from '@sinclair/typebox/value';
 import { Compile, type Validator } from 'typebox/compile';
 import type { TLocalizedValidationError } from 'typebox/error';
@@ -118,8 +118,8 @@ export function validateRuntimeToolInput(
         paths: [undefined],
       };
     }
-    if (Schema.IsSchemaObject(schema) && Kind in schema) {
-      const errors = [...Value.Errors(schema as TSchema, value)].slice(0, 8);
+    if (usesNativeTypeBoxValidator(schema)) {
+      const errors = [...Value.Errors(schema, value)].slice(0, 8);
       return {
         valid: false,
         reason: 'invalid',
@@ -344,10 +344,72 @@ type InputVerdict = 'valid' | 'invalid' | 'unsupported';
  * Same verdict as {@link validateRuntimeToolInput} without enumerating issues,
  * which can be exponential for recursive unions.
  */
+const unsafeSchemaNodes = new WeakMap<object, boolean>();
+const COMPILABLE_TYPEBOX_KINDS = new Set([
+  'Any',
+  'Array',
+  'Boolean',
+  'Integer',
+  'Intersect',
+  'Literal',
+  'Never',
+  'Not',
+  'Null',
+  'Number',
+  'Object',
+  'Record',
+  'Ref',
+  'String',
+  'TemplateLiteral',
+  'Tuple',
+  'Union',
+  'Unknown',
+  'Unsafe',
+]);
+
+/**
+ * `Type.Unsafe(rawJsonSchema)` tags raw JSON Schema objects with `[Kind]: 'Unsafe'`,
+ * which `@sinclair/typebox/value` rejects as an unknown native kind unless `'Unsafe'`
+ * was explicitly registered in `TypeRegistry`. Schemas containing unregistered
+ * `Unsafe` nodes validate through the JSON Schema compiler instead.
+ */
+function usesNativeTypeBoxValidator(schema: unknown): schema is TSchema {
+  if (!Schema.IsSchemaObject(schema) || !(Kind in schema)) return false;
+  return TypeRegistry.Has('Unsafe') || !containsTypeBoxUnsafeNode(schema);
+}
+
+function containsTypeBoxUnsafeNode(root: object): boolean {
+  const cached = unsafeSchemaNodes.get(root);
+  if (cached !== undefined) return cached;
+  const visited = new WeakSet<object>();
+  const pending: unknown[] = [root];
+  let found = false;
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!isPlainRecord(current) || visited.has(current)) continue;
+    visited.add(current);
+    if ((current as Record<symbol, unknown>)[Kind] === 'Unsafe') {
+      found = true;
+      break;
+    }
+    for (const defsKey of ['$defs', 'definitions'] as const) {
+      const defs = current[defsKey];
+      if (isPlainRecord(defs)) for (const child of Object.values(defs)) pending.push(child);
+    }
+    forEachAppliedSchema(current, (child) => pending.push(child));
+  }
+  unsafeSchemaNodes.set(root, found);
+  return found;
+}
+
+function isCompilableTypeBoxKind(kind: unknown): boolean {
+  return typeof kind === 'string' && COMPILABLE_TYPEBOX_KINDS.has(kind) && !TypeRegistry.Has(kind);
+}
+
 function checkRuntimeToolInput(schema: unknown, value: unknown): InputVerdict {
   try {
-    if (Schema.IsSchemaObject(schema) && Kind in schema) {
-      return Value.Check(schema as TSchema, value) ? 'valid' : 'invalid';
+    if (usesNativeTypeBoxValidator(schema)) {
+      return Value.Check(schema, value) ? 'valid' : 'invalid';
     }
     const validator = compiledValidator(schema);
     if (!validator) return 'unsupported';
@@ -1309,6 +1371,9 @@ function isCompilableSchema(root: Schema.XSchema): boolean {
     if (typeof schema === 'boolean') return true;
     if (visited.has(schema)) return true;
     visited.add(schema);
+    if (Kind in schema && !isCompilableTypeBoxKind((schema as Record<symbol, unknown>)[Kind])) {
+      return false;
+    }
     const resolutionBase = Schema.IsId(schema) ? schema : base;
     for (const [keyword, value] of Object.entries(schema)) {
       const guard = Object.hasOwn(KEYWORD_GUARDS, keyword) ? KEYWORD_GUARDS[keyword] : undefined;

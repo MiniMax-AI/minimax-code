@@ -69,6 +69,7 @@ export function rowToThreadGoalState(
     // banner never displays an absurd `0 / 0` denominator.
     tokenBudget: positiveOrNull(row.token_budget),
     replyFingerprint: typeof row.reply_fingerprint === 'string' ? row.reply_fingerprint : null,
+    usageRecoveryAtMs: null,
     noProgressStreak: numericOrZero(row.no_progress_streak),
     noToolStreak: numericOrZero(row.no_tool_streak),
     lastVerification: readLastVerification(row.last_verification, row.goal_id),

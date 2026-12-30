@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync, statSync } from "node:fs";
 import { access as fsAccess, stat as fsStat } from "node:fs/promises";
+import { win32 } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { spawn } from "child_process";
@@ -20,6 +21,7 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
+import { armWindowsJobObject, prewarmWindowsJobHost } from "../../utils/windows-job-object.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import { OutputAccumulator, type OutputAccumulatorOptions } from "./output-accumulator.ts";
 import { applyShellEncodingDefaults, decodeShellOutput, prepareWindowsAnsiCodePageEncoding } from "./shell-encoding.ts";
@@ -121,11 +123,36 @@ export interface BashOperations {
 const GUARDED_SHELL_LAUNCHER_SOURCE = String.raw`
 import { spawn } from "node:child_process";
 
+const safeDisconnectIpc = () => {
+  if (process.connected && typeof process.disconnect === "function") {
+    try {
+      process.disconnect();
+    } catch {}
+  }
+};
+
+const sendParentEvent = (event, disconnectAfter = false) => {
+  if (!process.connected || typeof process.send !== "function") {
+    if (disconnectAfter) safeDisconnectIpc();
+    return false;
+  }
+  try {
+    process.send(event, () => {
+      if (disconnectAfter) safeDisconnectIpc();
+    });
+    return true;
+  } catch {
+    if (disconnectAfter) safeDisconnectIpc();
+    return false;
+  }
+};
+
 let serialized = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => { serialized += chunk; });
 process.stdin.once("end", () => {
   if (!serialized) {
+    safeDisconnectIpc();
     process.exitCode = 125;
     return;
   }
@@ -133,28 +160,51 @@ process.stdin.once("end", () => {
   try {
     payload = JSON.parse(serialized);
   } catch (error) {
+    safeDisconnectIpc();
     process.stderr.write("Failed to decode guarded shell command: " + String(error) + "\n");
     process.exitCode = 125;
     return;
   }
   let settled = false;
-  const child = spawn(payload.shell, [...payload.args, payload.command], {
-    stdio: [typeof payload.stdin === "string" ? "pipe" : "ignore", "inherit", "inherit"],
-    windowsHide: true,
-    env: payload.env,
-  });
-  child.stdin?.on("error", () => undefined);
-  if (child.stdin && typeof payload.stdin === "string") child.stdin.end(payload.stdin);
-  child.once("error", (error) => {
+  const handleSpawnError = (error) => {
     if (settled) return;
     settled = true;
-    process.stderr.write("Failed to launch guarded shell: " + String(error) + "\n");
     process.exitCode = 126;
+    const errObj = error && typeof error === "object" ? error : {};
+    const proxied = sendParentEvent({
+      type: "spawn_error",
+      message: error instanceof Error ? error.message : String(error),
+      code: typeof errObj.code === "string" ? errObj.code : undefined,
+      errno: typeof errObj.errno === "number" ? errObj.errno : undefined,
+      syscall: typeof errObj.syscall === "string" ? errObj.syscall : undefined,
+      path: typeof errObj.path === "string" ? errObj.path : undefined,
+    }, true);
+    if (!proxied) {
+      process.stderr.write("Failed to launch guarded shell: " + String(error) + "\n");
+    }
+  };
+  let child;
+  try {
+    child = spawn(payload.shell, [...payload.args, payload.command], {
+      stdio: [typeof payload.stdin === "string" ? "pipe" : "ignore", "inherit", "inherit"],
+      windowsHide: true,
+      env: payload.env,
+    });
+  } catch (syncError) {
+    handleSpawnError(syncError);
+    return;
+  }
+  child.stdin?.on("error", () => undefined);
+  if (child.stdin && typeof payload.stdin === "string") child.stdin.end(payload.stdin);
+  child.once("spawn", () => {
+    sendParentEvent({ type: "spawned" }, false);
   });
+  child.once("error", handleSpawnError);
   child.once("exit", (code) => {
     if (settled) return;
     settled = true;
     process.exitCode = code ?? 1;
+    safeDisconnectIpc();
   });
 });
 process.stdin.resume();
@@ -226,6 +276,55 @@ async function getWindowsPowerShellLanguageMode(
 	return mode;
 }
 
+function isExistingRegularExecutableFile(candidatePath: string): boolean {
+	try {
+		return existsSync(candidatePath) && statSync(candidatePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export function canResolveWindowsShellExecutable(
+	shell: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	isRegularFile: (candidatePath: string) => boolean = isExistingRegularExecutableFile,
+): boolean {
+	const trimmed = shell.trim();
+	if (!trimmed) return false;
+
+	const pathExtKey = Object.keys(env).find((key) => key.toLowerCase() === "pathext");
+	const rawExts = (pathExtKey ? env[pathExtKey] : undefined) || ".COM;.EXE;.BAT;.CMD";
+	const exts = rawExts
+		.split(";")
+		.map((ext) => ext.trim())
+		.filter((ext) => ext.length > 0)
+		.map((ext) => (ext.startsWith(".") ? ext : `.${ext}`));
+	const hasExplicitExtension = win32.extname(trimmed).length > 0;
+	const candidateSuffixes = hasExplicitExtension ? [""] : ["", ...exts];
+
+	const matchesAnySuffix = (basePath: string): boolean =>
+		candidateSuffixes.some((suffix) => isRegularFile(`${basePath}${suffix}`));
+
+	// Absolute or explicit relative path containing directory separators resolves against `cwd` using Win32 semantics.
+	if (win32.isAbsolute(trimmed) || trimmed.includes("\\") || trimmed.includes("/")) {
+		const resolvedBase = win32.isAbsolute(trimmed) ? trimmed : win32.resolve(cwd, trimmed);
+		return matchesAnySuffix(resolvedBase);
+	}
+
+	// Bare command name: search `cwd` and each entry of `env.PATH` (case-insensitive key).
+	if (matchesAnySuffix(win32.resolve(cwd, trimmed))) return true;
+	const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
+	const rawPath = pathKey ? env[pathKey] : undefined;
+	if (!rawPath) return false;
+	for (const rawDir of rawPath.split(";")) {
+		const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+		if (!dir) continue;
+		if (matchesAnySuffix(win32.join(dir, trimmed))) return true;
+	}
+	return false;
+}
+
 /**
  * Create bash operations using pi's built-in local shell execution backend.
  *
@@ -284,6 +383,7 @@ export function createLocalBashOperations(options?: {
 			// already-constrained session instead.
 			let effectiveCommand = command;
 			let stdinCommand: string | undefined;
+			let isConstrainedWindowsPowerShell = false;
 			if (shellConfig.type === "powershell" || (process.platform === "win32" && shellConfig.type === "pwsh")) {
 				const languageMode = await getWindowsPowerShellLanguageMode(shell, args, cwd, shellEnv);
 				if (signal?.aborted) throw new Error("aborted");
@@ -291,6 +391,7 @@ export function createLocalBashOperations(options?: {
 					const transport = wrapConstrainedWindowsPowerShellCommand();
 					effectiveCommand = transport.launcher;
 					shellEnv[transport.environmentVariable] = command;
+					isConstrainedWindowsPowerShell = process.platform === "win32";
 				} else {
 					effectiveCommand = wrapWindowsPowerShellStdinCommand();
 					stdinCommand = command;
@@ -304,21 +405,38 @@ export function createLocalBashOperations(options?: {
 				stdinCommand = command;
 			}
 			const guardRequired = options?.parentDeathGuard === true;
+			// Gate ConstrainedLanguage PowerShell and any resolvable direct-argv Windows shell
+			// executable through the lightweight stdin launcher so user commands never start before
+			// `await windowsJobFence.ready` assigns the launcher process to the Job Object.
+			// Missing explicit paths and bare/relative names that cannot be resolved on `shellEnv`
+			// `PATH` + `PATHEXT` fall through to direct `spawn` so native `ENOENT` + `spawn_failed`
+			// diagnostics remain unchanged.
+			const canGateDirectArgvShellOnWindows =
+				process.platform === "win32" &&
+				stdinCommand === undefined &&
+				(isConstrainedWindowsPowerShell || canResolveWindowsShellExecutable(shell, cwd, shellEnv));
+			const useWindowsStdinLauncher =
+				process.platform === "win32" && (guardRequired || canGateDirectArgvShellOnWindows);
+			if (process.platform === "win32") {
+				await prewarmWindowsJobHost();
+			}
 			if (signal?.aborted) throw new Error("aborted");
-			const child = guardRequired
-				? process.platform === "win32"
-					? spawn(process.execPath, ["--input-type=module", "--eval", GUARDED_SHELL_LAUNCHER_SOURCE], {
-							cwd,
-							detached: false,
-							env: {
-								...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-								...(process.env.windir ? { windir: process.env.windir } : {}),
-								...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
-							},
-							stdio: ["pipe", "pipe", "pipe"],
-							windowsHide: true,
-						})
-					: spawn(
+			const proxyInnerShellEvents = useWindowsStdinLauncher && !guardRequired;
+			let proxiedShellSpawnError: NodeJS.ErrnoException | undefined;
+			const child = useWindowsStdinLauncher
+				? spawn(process.execPath, ["--input-type=module", "--eval", GUARDED_SHELL_LAUNCHER_SOURCE], {
+						cwd,
+						detached: false,
+						env: {
+							...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+							...(process.env.windir ? { windir: process.env.windir } : {}),
+							...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+						},
+						stdio: proxyInnerShellEvents ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
+						windowsHide: true,
+					})
+				: guardRequired
+					? spawn(
 							GUARDED_UNIX_SHELL_LAUNCHER,
 							[
 								"-c",
@@ -336,24 +454,57 @@ export function createLocalBashOperations(options?: {
 								windowsHide: true,
 							},
 						)
-				: spawn(shell, [...args, effectiveCommand], {
-						cwd,
-						detached: process.platform !== "win32",
-						env: shellEnv,
-						stdio: [stdinCommand !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-						windowsHide: true,
-					});
-			child.once("spawn", () => observe("spawned"));
+					: spawn(shell, [...args, effectiveCommand], {
+							cwd,
+							detached: process.platform !== "win32",
+							env: shellEnv,
+							stdio: [stdinCommand !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+							windowsHide: true,
+						});
+			if (proxyInnerShellEvents) {
+				child.on("message", (msg: unknown) => {
+					if (!msg || typeof msg !== "object") return;
+					const eventType = Reflect.get(msg, "type");
+					if (eventType === "spawned") {
+						observe("spawned");
+					} else if (eventType === "spawn_error") {
+						const errMsg =
+							typeof Reflect.get(msg, "message") === "string"
+								? String(Reflect.get(msg, "message"))
+								: `Failed to spawn ${shell}`;
+						const code = Reflect.get(msg, "code");
+						const errno = Reflect.get(msg, "errno");
+						const syscall = Reflect.get(msg, "syscall");
+						const errPath = Reflect.get(msg, "path");
+						proxiedShellSpawnError = Object.assign(new Error(errMsg), {
+							...(typeof code === "string" ? { code } : {}),
+							...(typeof errno === "number" ? { errno } : {}),
+							...(typeof syscall === "string" ? { syscall } : {}),
+							...(typeof errPath === "string" ? { path: errPath } : {}),
+						});
+						observe("spawn_failed");
+					}
+				});
+			} else {
+				child.once("spawn", () => observe("spawned"));
+			}
 			child.once("error", () => observe("spawn_failed"));
 			if (child.pid) trackDetachedChildPid(child.pid);
-			const parentDeathGuard = options?.parentDeathGuard && child.pid ? armParentDeathGuard(child.pid) : undefined;
+			const windowsJobFence =
+				process.platform === "win32" && child.pid
+					? armWindowsJobObject(child.pid, { killOnParentDeath: guardRequired })
+					: undefined;
+			const parentDeathGuard =
+				options?.parentDeathGuard && child.pid ? armParentDeathGuard(child.pid) : undefined;
 			// Attach streams and spawn/exit listeners before awaiting the guardian
 			// ACK. The guarded child is only a launcher at this point: it cannot run
 			// the user command until the registered parent writes the payload.
 			child.stdout?.on("data", (data: Buffer) => onData(data, "stdout"));
 			child.stderr?.on("data", (data: Buffer) => onData(data, "stderr"));
 			child.stdin?.on("error", () => undefined);
-			if (!guardRequired && stdinCommand !== undefined) child.stdin?.end(stdinCommand);
+			if (!guardRequired && !windowsJobFence && stdinCommand !== undefined) {
+				child.stdin?.end(stdinCommand);
+			}
 			const childCompletion = waitForChildProcessExit(child);
 			let stoppedBy: "abort" | "timeout" | undefined;
 			let timeoutHandle: NodeJS.Timeout | undefined;
@@ -392,7 +543,12 @@ export function createLocalBashOperations(options?: {
 					await childCompletion.catch(() => undefined);
 					throw error;
 				}
-				if (guardRequired) {
+				// Ensure Windows Job Object assignment finishes in the NT kernel before writing
+				// the user command payload to `child.stdin`, closing the pre-ASSIGN grandchild race.
+				if (windowsJobFence) {
+					await windowsJobFence.ready;
+				}
+				if (useWindowsStdinLauncher) {
 					if (signal?.aborted) {
 						// Closing stdin without a payload retires the launcher without
 						// ever spawning the user shell. This makes cancel-vs-ACK atomic
@@ -400,11 +556,22 @@ export function createLocalBashOperations(options?: {
 						child.stdin?.end();
 					} else {
 						child.stdin?.end(
-							process.platform === "win32"
-								? JSON.stringify({ shell, args, command: effectiveCommand, stdin: stdinCommand, env: shellEnv })
-								: "ready\n",
+							JSON.stringify({ shell, args, command: effectiveCommand, stdin: stdinCommand, env: shellEnv }),
 						);
+						if (guardRequired) observe("command_dispatched");
+					}
+				} else if (guardRequired) {
+					if (signal?.aborted) {
+						child.stdin?.end();
+					} else {
+						child.stdin?.end("ready\n");
 						observe("command_dispatched");
+					}
+				} else if (windowsJobFence && stdinCommand !== undefined) {
+					if (signal?.aborted) {
+						child.stdin?.end();
+					} else {
+						child.stdin?.end(stdinCommand);
 					}
 				}
 				// Set timeout if provided.
@@ -421,6 +588,9 @@ export function createLocalBashOperations(options?: {
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants.
 				const termination = await childCompletion;
+				if (proxiedShellSpawnError) {
+					throw proxiedShellSpawnError;
+				}
 				if (stoppedBy === "abort") {
 					throw new BashExecutionError("aborted", {
 						execution: {
@@ -478,6 +648,13 @@ export function createLocalBashOperations(options?: {
 					}
 				}
 				await parentDeathGuard?.disarm();
+				if (windowsJobFence) {
+					if (stoppedBy === "abort" || stoppedBy === "timeout") {
+						await windowsJobFence.terminate();
+					} else {
+						await windowsJobFence.release();
+					}
+				}
 				if (child.pid) untrackDetachedChildPid(child.pid);
 			}
 		},

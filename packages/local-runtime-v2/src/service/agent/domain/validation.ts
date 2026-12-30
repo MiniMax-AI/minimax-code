@@ -3,6 +3,7 @@ import {
   resolveCanonicalSubagentRole,
 } from '@mavis/agent-tools/desktop/subagent-roles';
 import type { ResolvedAgentCapabilities } from '@mavis/config';
+import { resolveRuntimeProcessLocale } from '@mavis/shared/runtime-i18n';
 
 import type {
   AgentProfileRequest,
@@ -115,12 +116,7 @@ export function stableTelemetryValue(value: unknown): string {
 }
 
 export function resolveLocale(): string {
-  return (
-    process.env.MAVIS_ELECTRON_LOCALE?.trim() ||
-    Intl.DateTimeFormat().resolvedOptions().locale ||
-    process.env.LANG?.split('.')[0]?.replace('_', '-') ||
-    'en'
-  );
+  return resolveRuntimeProcessLocale();
 }
 
 /**

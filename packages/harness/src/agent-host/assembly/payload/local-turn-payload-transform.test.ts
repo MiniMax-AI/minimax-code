@@ -5,6 +5,10 @@ import {
   type Context,
   type Model,
 } from '@earendil-works/pi-ai';
+import {
+  createRequestBodyByteLimitFetch,
+  withStreamSimpleBodyAdmission,
+} from '@mavis/agent-core/pi-turn-runner';
 import { isRequestMediaRejection } from '@mavis/context-manager';
 import { ThinkingLevel, ThinkingMode } from '@mavis/protocol';
 import { describe, expect, it, vi } from 'vitest';
@@ -1216,6 +1220,170 @@ describe('final Provider payload byte admission', () => {
   });
 });
 
+describe('single-pass fetch byte admission', () => {
+  it.each([
+    'anthropic-messages',
+    'openai-completions',
+    'openai-responses',
+    'google-generative-ai',
+  ] as const)(
+    'serializes the outbound JSON body once at the fetch boundary and preserves overflow contract for %s',
+    async (api) => {
+      const model = customModel(api);
+      const marker = `你好😀-single-pass-${api}`;
+      const context: Context = {
+        messages: [
+          {
+            role: 'user',
+            timestamp: 1,
+            content: [{ type: 'text', text: marker }],
+          },
+        ],
+      };
+
+      const originalStringify = JSON.stringify;
+      let payloadStringifyCalls = 0;
+      const stringifySpy = vi.spyOn(JSON, 'stringify').mockImplementation(((
+        value: unknown,
+        replacer?: unknown,
+        space?: unknown,
+      ) => {
+        const serialized = originalStringify(
+          value,
+          replacer as Parameters<typeof JSON.stringify>[1],
+          space as Parameters<typeof JSON.stringify>[2],
+        );
+        if (
+          typeof serialized === 'string' &&
+          serialized.includes(marker) &&
+          value !== null &&
+          typeof value === 'object' &&
+          ('messages' in value || 'input' in value || 'contents' in value)
+        ) {
+          payloadStringifyCalls += 1;
+        }
+        return serialized;
+      }) as typeof JSON.stringify);
+
+      try {
+        let observedWireBytes = 0;
+        const probeTransport = vi.fn<typeof fetch>(async (_url, init) => {
+          observedWireBytes = Buffer.byteLength(String(init?.body), 'utf8');
+          throw new PayloadCaptured();
+        });
+
+        const makeTransform = (maxRequestBodyBytes: number) =>
+          buildLocalRequestPayloadTransform(
+            {
+              agentConfig: { model: {} },
+              llm: {
+                model,
+                maxRequestBodyBytes,
+                thinkingRequestPatch: { metadata: { note: 'single-pass' } },
+              },
+              sessionId: 'single-stringify',
+              signal: new AbortController().signal,
+            },
+            {},
+          );
+
+        // Measure exact wire byte length and verify JSON.stringify ran only once (SDK only, not onPayload)
+        await (
+          await withStreamSimpleBodyAdmission(1_000_000)(model, context, {
+            apiKey: 'fake-key',
+            onPayload: makeTransform(1_000_000),
+            fetch: probeTransport,
+            maxRetries: 0,
+          })
+        ).result();
+        expect(probeTransport).toHaveBeenCalledOnce();
+        expect(payloadStringifyCalls).toBe(1);
+        expect(observedWireBytes).toBeGreaterThan(0);
+
+        // Exact byte budget passes with single serialization
+        payloadStringifyCalls = 0;
+        const acceptedTransport = vi.fn<typeof fetch>(async () => {
+          throw new PayloadCaptured();
+        });
+        await (
+          await withStreamSimpleBodyAdmission(observedWireBytes)(model, context, {
+            apiKey: 'fake-key',
+            onPayload: makeTransform(observedWireBytes),
+            fetch: acceptedTransport,
+            maxRetries: 0,
+          })
+        ).result();
+        expect(acceptedTransport).toHaveBeenCalledOnce();
+        expect(payloadStringifyCalls).toBe(1);
+
+        // One byte below budget stops at fetch boundary before transport, with 1 serialization and overflow classification
+        payloadStringifyCalls = 0;
+        const rejectedTransport = vi.fn<typeof fetch>(async () => {
+          throw new Error('must not dispatch oversized body');
+        });
+        const rejected = await (
+          await withStreamSimpleBodyAdmission(observedWireBytes - 1)(model, context, {
+            apiKey: 'fake-key',
+            onPayload: makeTransform(observedWireBytes - 1),
+            fetch: rejectedTransport,
+            maxRetries: 0,
+          })
+        ).result();
+        expect(rejectedTransport).not.toHaveBeenCalled();
+        expect(payloadStringifyCalls).toBe(1);
+        expect(rejected.stopReason).toBe('error');
+        expect(rejected.errorMessage).toContain('Request body too large (request_too_large)');
+        expect(isContextOverflow(rejected)).toBe(true);
+        expect(isRequestMediaRejection(rejected)).toBe(true);
+      } finally {
+        stringifySpy.mockRestore();
+      }
+    },
+  );
+
+  it('enforces the byte cap on Request-object bodies and ReadableStream fallback payloads without leaving an unguarded window', async () => {
+    const baseFetch = vi.fn<typeof fetch>(async () => new Response('{"ok":true}', { status: 200 }));
+    const requestPayload = JSON.stringify({
+      messages: [{ role: 'user', content: 'x'.repeat(256) }],
+    });
+    const guardedRequestFetch = createRequestBodyByteLimitFetch(baseFetch, 128);
+    expect(guardedRequestFetch).toBeDefined();
+    if (!guardedRequestFetch) return;
+
+    // 1. Body carried inside a Request instance without init.body
+    const reqResponse = await guardedRequestFetch(
+      new Request('https://example.test/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: requestPayload,
+      }),
+    );
+    expect(reqResponse.status).toBe(413);
+    expect(await reqResponse.text()).toContain('REQUEST_BODY_TOO_LARGE');
+    expect(baseFetch).not.toHaveBeenCalled();
+
+    // 2. Non-buffer ReadableStream init.body falls back to admitted payload size
+    const fallbackObj = { messages: [{ role: 'user', content: 'y'.repeat(256) }] };
+    const guardedStreamFetch = createRequestBodyByteLimitFetch(baseFetch, 128, () => fallbackObj);
+    expect(guardedStreamFetch).toBeDefined();
+    if (!guardedStreamFetch) return;
+    const streamBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.from(JSON.stringify(fallbackObj), 'utf8'));
+        controller.close();
+      },
+    });
+    const streamResponse = await guardedStreamFetch('https://example.test/v1/messages', {
+      method: 'POST',
+      body: streamBody,
+      duplex: 'half',
+    } as RequestInit);
+    expect(streamResponse.status).toBe(413);
+    expect(await streamResponse.text()).toContain('REQUEST_BODY_TOO_LARGE');
+    expect(baseFetch).not.toHaveBeenCalled();
+  });
+});
+
 describe('prompt suggestion thinking policy', () => {
   // The suggestion follows whatever thinking the user selected for the main
   // Turn: same transform, only the main Turn's output contract is dropped.
@@ -1332,5 +1500,71 @@ describe('resolveCoordinatorGenuineUserQueryText', () => {
     expect(resolve('bunny', answer)).toBe('');
     expect(resolve('bunny')).toBe('<questionnaire-response/>');
     expect(resolve('mavis', answer)).toBe('<questionnaire-response/>');
+  });
+});
+
+describe('buildLocalRequestPayloadTransform File API default TTL', () => {
+  it('uses the default TTL when the model omits files_api_file_id_ttl_sec', async () => {
+    const managedFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ file: { file_id: 7 }, base_resp: { status_code: 0 } }), {
+          status: 200,
+        }),
+    );
+    const storeSet = vi.fn();
+    const model = {
+      ...customModel(MESSAGES_API),
+      baseUrl: `https://gateway.example/mavis/api/v1/llm/${MESSAGES_SUFFIX}`,
+    };
+    const transform = buildLocalRequestPayloadTransform(
+      {
+        agentConfig: {
+          model: {
+            capabilities: {
+              support_files_api: true,
+              files_api_upload_endpoint: '/v1/files/upload',
+            },
+          },
+        },
+        llm: {
+          model,
+          apiKey: 'sk-xxx',
+          maxTokens: model.maxTokens,
+          managedProvider: true,
+          fetch: managedFetch as unknown as typeof fetch,
+          fileApiGatewayAuth: {
+            gatewayHeaders: { Authorization: 'Bearer managed-token-v1' },
+            callerIdentityHash: 'caller-user-1',
+          },
+        },
+        sessionId: 'session-default-file-api-ttl',
+        signal: new AbortController().signal,
+      },
+      {
+        fileApi: {
+          uploadStores: { forSession: () => ({ get: () => undefined, set: storeSet }) },
+        },
+      },
+    );
+    const payload = {
+      messages: [
+        {
+          content: [
+            {
+              type: 'image',
+              source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' },
+            },
+          ],
+        },
+      ],
+    };
+
+    await expect(transform(payload, model)).resolves.toBe(payload);
+    expect(managedFetch).toHaveBeenCalledOnce();
+    expect(storeSet).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(Object),
+      expect.objectContaining({ ttlSec: 601_200 }),
+    );
   });
 });

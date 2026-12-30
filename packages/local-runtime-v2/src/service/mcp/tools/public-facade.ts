@@ -8,8 +8,12 @@ import type {
 import type {
   LocalMcpPublicServerCapability,
   LocalMcpPublicServerStatus,
-  LocalMcpSessionServer,
   LocalMcpRuntimeContext,
+  LocalMcpSessionServer,
+  ProjectMcpApprovalInput,
+  ProjectMcpPreview,
+  ProjectMcpRevokeResult,
+  ProjectMcpServerPreview,
 } from '../contracts.js';
 
 type LocalMcpInspectionOwner = Pick<
@@ -20,7 +24,8 @@ type LocalMcpInspectionOwner = Pick<
   | 'clearSessionServers'
   | 'inspectProjectMcp'
   | 'getSessionMcpServers'
->;
+> &
+  Partial<Pick<LocalMcpService, 'approveProjectMcpServer' | 'revokeProjectMcpServer'>>;
 
 export interface ListMcpCapabilitiesReq {
   context?: LocalMcpRuntimeContext;
@@ -61,11 +66,19 @@ export class LocalMcpPublicFacade {
       managed: false,
       transport:
         server.transport === 'streamable-http' ? 'http' : publicTransport(server.transport),
-      enabled: server.status !== 'disabled' && server.status !== 'error',
+      enabled:
+        server.status !== 'disabled' &&
+        server.status !== 'error' &&
+        server.status !== 'pending_approval',
       status: server.status,
       available: server.status === 'available',
       tools: [],
       description: project?.path,
+      ...(server.target ? { target: server.target } : {}),
+      ...(server.entryDigest ? { entryDigest: server.entryDigest } : {}),
+      ...(server.referencedEnvVars?.length
+        ? { referencedEnvVars: [...server.referencedEnvVars] }
+        : {}),
       ...(server.error ? { error: server.error } : {}),
     }));
     const client: LocalMcpPublicServerCapability[] = Object.entries(session ?? {}).map(
@@ -95,9 +108,28 @@ export class LocalMcpPublicFacade {
     };
   }
 
-  inspectProjectMcp(context: LocalMcpRuntimeContext) {
+  inspectProjectMcp(context: LocalMcpRuntimeContext): Promise<ProjectMcpPreview> {
     return this.owner.inspectProjectMcp(context);
   }
+
+  inspectProjectMcpWorkspace(workspaceRoot: string): Promise<ProjectMcpPreview> {
+    return this.owner.inspectProjectMcp({ workspaceRoot });
+  }
+
+  approveProjectMcpServer(input: ProjectMcpApprovalInput): Promise<ProjectMcpServerPreview> {
+    if (!this.owner.approveProjectMcpServer) {
+      throw new Error('Project MCP approval is unavailable in this runtime.');
+    }
+    return this.owner.approveProjectMcpServer(input);
+  }
+
+  revokeProjectMcpServer(input: ProjectMcpApprovalInput): Promise<ProjectMcpRevokeResult> {
+    if (!this.owner.revokeProjectMcpServer) {
+      throw new Error('Project MCP approval revocation is unavailable in this runtime.');
+    }
+    return this.owner.revokeProjectMcpServer(input);
+  }
+
   configureSessionServers(input: {
     sessionId: string;
     servers: readonly LocalMcpSessionServer[];

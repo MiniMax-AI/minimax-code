@@ -1,6 +1,6 @@
 import { SaxesParser } from 'saxes';
 
-import { sanitizeTerminalText } from '../tui/rendering/terminal-text.js';
+import { sanitizeTerminalText } from '../terminal-text.js';
 
 export type TuiReviewOutcome = 'pass' | 'needs_changes' | 'failed';
 export type TuiReviewPriority = 'P0' | 'P1' | 'P2' | 'P3';

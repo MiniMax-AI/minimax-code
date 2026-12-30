@@ -1,3 +1,10 @@
+import { abortError } from '../operations/git-process.js';
+import {
+  addGitObservation,
+  measureGitRead,
+  gitWatcherErrorCode,
+  type GitReadTrace,
+} from '../git-read-observation.js';
 import { randomUUID } from 'node:crypto';
 import {
   clearWorkspaceEntries,
@@ -14,6 +21,9 @@ import {
   WorkspaceGitSnapshotManagerClosedError,
   WorkspaceGitSnapshotReleasedError,
   type GitChangesMode,
+  type InFlightCompute,
+  type InFlightComputeState,
+  type InFlightOutcome,
   type VersionedValue,
   type WorkspaceEntry,
   type WorkspaceGitChangedEvent,
@@ -21,6 +31,61 @@ import {
   type WorkspaceGitSnapshot,
   type WorkspaceGitSnapshotManagerOptions,
 } from './snapshot-support.js';
+
+const DEFAULT_MAX_CHANGES_ATTEMPTS = 3;
+const DEFAULT_MAX_WORKSPACES = 32;
+
+type AcquiredCompute<T> =
+  | { cached: VersionedValue<T>; compute?: undefined }
+  | { cached?: undefined; compute: InFlightCompute<T> };
+
+interface ChangesAttemptOutcome<T> {
+  result?: WorkspaceGitSnapshot<T>;
+  mutationRetry: boolean;
+}
+
+async function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) throw abortError();
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function awaitInFlightOutcome<T>(
+  compute: InFlightCompute<T>,
+  signal?: AbortSignal,
+): Promise<VersionedValue<T>> {
+  const outcome = await raceWithSignal(compute.outcome, signal);
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
+function createInFlightCompute<T>(params: {
+  snapshotId: string;
+  startMutationSequence: number;
+  controller: AbortController;
+  pinned: boolean;
+  start: (state: InFlightComputeState) => Promise<InFlightOutcome<T>>;
+}): InFlightCompute<T> {
+  const state: InFlightComputeState = {
+    snapshotId: params.snapshotId,
+    startMutationSequence: params.startMutationSequence,
+    controller: params.controller,
+    consumers: 1,
+    pinned: params.pinned,
+    settled: false,
+  };
+  const outcome = params.start(state);
+  return Object.assign(state, { outcome });
+}
 
 export type {
   GitChangesMode,
@@ -44,6 +109,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
   private readonly entries = new Map<string, WorkspaceEntry<TBase, TFull, TMetadata>>();
   private readonly instanceId: string;
   private readonly maxWorkspaces: number;
+  private readonly maxChangesAttempts: number;
   private readonly reuseCompletedResults: boolean;
   private readonly changeNotificationWindowMs: number;
   private snapshotSequence = 0;
@@ -54,64 +120,247 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
     private readonly options: WorkspaceGitSnapshotManagerOptions<TBase, TFull, TMetadata>,
   ) {
     this.instanceId = options.instanceId ?? randomUUID();
-    this.maxWorkspaces = Math.max(1, options.maxWorkspaces ?? 8);
+    this.maxWorkspaces = Math.max(1, options.maxWorkspaces ?? DEFAULT_MAX_WORKSPACES);
+    this.maxChangesAttempts = Math.max(
+      1,
+      Math.trunc(options.maxChangesAttempts ?? DEFAULT_MAX_CHANGES_ATTEMPTS),
+    );
     this.reuseCompletedResults = options.reuseCompletedResults !== false;
     this.changeNotificationWindowMs = Math.max(0, options.changeNotificationWindowMs ?? 0);
   }
 
-  getChanges(workspace: string, mode: 'fast'): Promise<WorkspaceGitSnapshot<TBase>>;
-  getChanges(workspace: string, mode: 'full'): Promise<WorkspaceGitSnapshot<TFull>>;
+  getChanges(
+    workspace: string,
+    mode: 'fast',
+    trace?: GitReadTrace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceGitSnapshot<TBase>>;
+  getChanges(
+    workspace: string,
+    mode: 'full',
+    trace?: GitReadTrace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceGitSnapshot<TFull>>;
   async getChanges(
     workspace: string,
     mode: GitChangesMode,
+    trace?: GitReadTrace,
+    signal?: AbortSignal,
   ): Promise<WorkspaceGitSnapshot<TBase | TFull>> {
+    let watcherRetries = 0;
     for (;;) {
+      if (signal?.aborted) throw abortError();
       const entry = this.getOrCreateEntry(workspace);
       entry.activeReaders += 1;
+      const finalAttempt = watcherRetries >= this.maxChangesAttempts - 1;
+      let mutationRetry = false;
       try {
-        const result = await this.readChangesAttempt(entry, mode);
-        if (result) return result;
+        addGitObservation(trace, 'attempts');
+        if (trace) {
+          trace.workspace_key = entry.observationKey;
+          trace.start_snapshot ??= entry.snapshotId;
+        }
+        const outcome = await this.readChangesAttempt({
+          entry,
+          mode,
+          trace,
+          signal,
+          finalAttempt,
+        });
+        if (outcome.result) return outcome.result;
+        mutationRetry = outcome.mutationRetry;
       } finally {
+        if (trace) {
+          trace.end_snapshot = entry.snapshotId;
+          trace.watcher_healthy = entry.watcherHealthy;
+          trace.watcher_error = entry.watcherErrorCode ?? 'none';
+          trace.invalidation_reason = entry.lastInvalidationReason ?? 'none';
+        }
         this.finishRead(entry);
       }
+      if (!mutationRetry) watcherRetries += 1;
     }
   }
 
-  private async readChangesAttempt(
-    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
-    mode: GitChangesMode,
-  ): Promise<WorkspaceGitSnapshot<TBase | TFull> | undefined> {
-    await this.ensureWatcher(entry);
-    await this.waitForReadBarrier(entry);
+  private async readChangesAttempt(params: {
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>;
+    mode: GitChangesMode;
+    trace: GitReadTrace | undefined;
+    signal: AbortSignal | undefined;
+    finalAttempt: boolean;
+  }): Promise<ChangesAttemptOutcome<TBase | TFull>> {
+    const { entry, mode, trace, signal, finalAttempt } = params;
+    await raceWithSignal(
+      measureGitRead(trace, 'watcher_setup_ms', () => this.ensureWatcher(entry)),
+      signal,
+    );
+    await this.waitForReadBarrier(entry, trace, signal);
     this.beginReadGeneration(entry);
     const requestSnapshotId = entry.snapshotId;
-    const request = mode === 'fast' ? this.getBase(entry) : this.getFull(entry);
+    const startMutationSequence = entry.mutationSequence;
+    const acquired = this.acquireChangesCompute(entry, mode, trace, finalAttempt);
     try {
-      const result = await request;
-      await this.waitForPathClassification(entry);
-      if (this.isStableResult(entry, result.snapshotId)) return result;
-      if (entry.disposed) throw new WorkspaceGitSnapshotReleasedError();
-      await this.waitForReadBarrier(entry);
-      return undefined;
+      const result = await this.awaitChangesCompute(acquired, mode, trace, signal);
+      await raceWithSignal(
+        measureGitRead(trace, 'classification_wait_ms', () =>
+          this.waitForPathClassification(entry),
+        ),
+        signal,
+      );
+      return await this.settleChangesAttempt({
+        entry,
+        result,
+        finalAttempt,
+        startMutationSequence,
+        trace,
+        signal,
+      });
     } catch (error) {
-      return this.handleChangesFailure(entry, requestSnapshotId, error);
+      return this.handleChangesFailure({
+        entry,
+        requestSnapshotId,
+        startMutationSequence,
+        finalAttempt,
+        error,
+        trace,
+        signal,
+      });
+    } finally {
+      this.releaseChangesCompute(entry, mode, acquired);
     }
   }
 
-  private async handleChangesFailure(
+  private acquireChangesCompute(
     entry: WorkspaceEntry<TBase, TFull, TMetadata>,
-    requestSnapshotId: string,
-    error: unknown,
-  ): Promise<undefined> {
-    await this.waitForReadBarrier(entry);
+    mode: GitChangesMode,
+    trace: GitReadTrace | undefined,
+    finalAttempt: boolean,
+  ): AcquiredCompute<TBase> | AcquiredCompute<TFull> {
+    return mode === 'fast'
+      ? this.acquireBase(entry, trace, finalAttempt)
+      : this.acquireFull(entry, trace, finalAttempt);
+  }
+
+  private async awaitChangesCompute(
+    acquired: AcquiredCompute<TBase> | AcquiredCompute<TFull>,
+    mode: GitChangesMode,
+    trace: GitReadTrace | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<VersionedValue<TBase | TFull>> {
+    const result = await measureGitRead<VersionedValue<TBase | TFull>>(
+      trace,
+      mode === 'fast' ? 'base_wait_ms' : 'full_wait_ms',
+      async () => {
+        if (acquired.cached) return acquired.cached;
+        const outcome: Promise<InFlightOutcome<TBase | TFull>> = acquired.compute.outcome;
+        const settled = await raceWithSignal(outcome, signal);
+        if (!settled.ok) throw settled.error;
+        return settled.value;
+      },
+    );
+    if (signal?.aborted) throw abortError();
+    return result;
+  }
+
+  private releaseChangesCompute(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    mode: GitChangesMode,
+    acquired: AcquiredCompute<TBase> | AcquiredCompute<TFull>,
+  ): void {
+    if (!acquired.compute) return;
+    if (mode === 'fast') {
+      this.releaseBaseConsumer(entry, acquired.compute as InFlightCompute<TBase>);
+    } else {
+      this.releaseFullConsumer(entry, acquired.compute as InFlightCompute<TFull>);
+    }
+  }
+
+  private async settleChangesAttempt(params: {
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>;
+    result: VersionedValue<TBase | TFull>;
+    finalAttempt: boolean;
+    startMutationSequence: number;
+    trace: GitReadTrace | undefined;
+    signal: AbortSignal | undefined;
+  }): Promise<ChangesAttemptOutcome<TBase | TFull>> {
+    const { entry, result, finalAttempt, startMutationSequence, trace, signal } = params;
+    if (this.isStableResult(entry, result.snapshotId)) {
+      return { result, mutationRetry: false };
+    }
+    if (entry.disposed) throw new WorkspaceGitSnapshotReleasedError();
+    if (this.canReturnFinalAttempt(entry, finalAttempt, startMutationSequence)) {
+      return { result: { ...result, stale: true }, mutationRetry: false };
+    }
+    const mutationRetry = this.isMutationRetry(entry, startMutationSequence);
+    await this.waitForReadBarrier(entry, trace, signal);
+    return { mutationRetry };
+  }
+
+  private canReturnFinalAttempt(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    finalAttempt: boolean,
+    startMutationSequence: number,
+  ): boolean {
+    return (
+      finalAttempt &&
+      this.isCurrentEntry(entry) &&
+      !entry.mutating &&
+      entry.mutationSequence === startMutationSequence &&
+      !this.closed
+    );
+  }
+
+  private isMutationRetry(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    startMutationSequence: number,
+  ): boolean {
+    return entry.mutating || entry.mutationSequence !== startMutationSequence;
+  }
+
+  private async handleChangesFailure(params: {
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>;
+    requestSnapshotId: string;
+    startMutationSequence: number;
+    finalAttempt: boolean;
+    error: unknown;
+    trace: GitReadTrace | undefined;
+    signal: AbortSignal | undefined;
+  }): Promise<ChangesAttemptOutcome<TBase | TFull>> {
+    const { entry, requestSnapshotId, startMutationSequence, finalAttempt, error, trace, signal } =
+      params;
+    if (signal?.aborted) throw abortError();
+    await this.waitForReadBarrier(entry, trace, signal);
+    if (signal?.aborted) throw abortError();
     if (this.closed) throw new WorkspaceGitSnapshotManagerClosedError();
     if (error instanceof WorkspaceGitSnapshotReleasedError || entry.disposed) {
       throw new WorkspaceGitSnapshotReleasedError();
     }
-    if (error instanceof StaleWorkspaceGitSnapshotError) return undefined;
-    if (!this.isCurrentEntry(entry)) return undefined;
-    if (entry.snapshotId !== requestSnapshotId || entry.mutating) return undefined;
+    const mutationRetry = this.isMutationRetry(entry, startMutationSequence);
+    if (
+      this.shouldRetryChangesFailure({
+        entry,
+        requestSnapshotId,
+        error,
+        finalAttempt,
+        mutationRetry,
+      })
+    ) {
+      return { mutationRetry };
+    }
     throw error;
+  }
+
+  private shouldRetryChangesFailure(params: {
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>;
+    requestSnapshotId: string;
+    error: unknown;
+    finalAttempt: boolean;
+    mutationRetry: boolean;
+  }): boolean {
+    const { entry, requestSnapshotId, error, finalAttempt, mutationRetry } = params;
+    if (finalAttempt && !mutationRetry) return false;
+    if (error instanceof StaleWorkspaceGitSnapshotError) return true;
+    return !this.isCurrentEntry(entry) || entry.snapshotId !== requestSnapshotId || entry.mutating;
   }
 
   async getMetadata(workspace: string): Promise<WorkspaceGitSnapshot<TMetadata>> {
@@ -239,7 +488,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
   ): string {
     const entry = this.getOrCreateEntry(workspace);
     const kind = options.kind ?? 'repository';
-    this.advanceSnapshot(entry, kind);
+    this.advanceSnapshot(entry, kind, options.reason ?? 'manual');
     if (options.notify !== false) {
       this.publishChanged(entry, kind, options.reason ?? 'manual');
     }
@@ -266,6 +515,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
       }
 
       entry.mutating = true;
+      entry.mutationSequence += 1;
       entry.mutationObservedKind = undefined;
       this.resolvePendingValidation(entry);
       this.advanceSnapshot(entry, kind);
@@ -275,6 +525,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
         const finalKind = this.mergeChangeKind(entry.mutationObservedKind, kind);
         entry.mutationObservedKind = undefined;
         entry.mutating = false;
+        entry.mutationSequence += 1;
         this.advanceSnapshot(entry, finalKind);
         try {
           this.publishChanged(entry, finalKind, 'mutation');
@@ -303,7 +554,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
 
   invalidateAll(reason: WorkspaceGitChangedEvent['reason'] = 'manual'): void {
     for (const entry of this.entries.values()) {
-      this.advanceSnapshot(entry, 'repository');
+      this.advanceSnapshot(entry, 'repository', reason);
       this.publishChanged(entry, 'repository', reason);
     }
   }
@@ -328,11 +579,16 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
     }
 
     this.evictIfNeeded();
+    const observationKey = this.nextSnapshotId();
     const entry = {
       workspace,
+      observationKey,
+      activeBaseLoads: 0,
+      activeFullLoads: 0,
       aliases: new Set<string>(),
-      snapshotId: this.nextSnapshotId(),
+      snapshotId: observationKey,
       metadataRevision: 0,
+      activeComputeControllers: new Set<AbortController>(),
       watcherHealthy: this.options.startWatcher === undefined,
       watcherSetup: Promise.resolve(),
       watcherSetupAttempts: 0,
@@ -340,6 +596,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
       watcherErrorReported: false,
       mutationTail: Promise.resolve(),
       mutating: false,
+      mutationSequence: 0,
       mutationObservedKind: undefined,
       mutationReservations: 0,
       activeReaders: 0,
@@ -415,8 +672,9 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
         return;
       }
       entry.watcher = watcher;
-      if (recovering) this.advanceSnapshot(entry, 'repository');
+      if (recovering) this.advanceSnapshot(entry, 'repository', 'recovery');
       entry.watcherHealthy = true;
+      entry.watcherErrorCode = undefined;
       entry.watcherErrorReported = false;
     } catch (error) {
       if (!setupFailed) this.onWatcherError(entry, error);
@@ -446,12 +704,12 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
       this.resolvePendingValidation(entry);
       return;
     }
-    this.advanceSnapshot(entry, kind);
+    this.advanceSnapshot(entry, kind, 'watcher');
     this.resolvePendingValidation(entry);
     this.publishChanged(entry, kind, 'watcher');
   }
 
-  private onWatcherError(entry: WorkspaceEntry<TBase, TFull, TMetadata>, _error: unknown): void {
+  private onWatcherError(entry: WorkspaceEntry<TBase, TFull, TMetadata>, error: unknown): void {
     if (!this.isCurrentEntry(entry)) return;
     const shouldPublish = !entry.watcherErrorReported;
     entry.watcherErrorReported = true;
@@ -459,66 +717,204 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
     entry.watcher?.close();
     entry.watcher = undefined;
     entry.watcherHealthy = false;
-    this.advanceSnapshot(entry, 'repository');
+    entry.watcherErrorCode = gitWatcherErrorCode(error);
+    this.advanceSnapshot(entry, 'repository', 'watcher-error');
     this.resolvePendingValidation(entry);
     if (shouldPublish) this.publishChanged(entry, 'repository', 'watcher-error');
   }
 
-  private getBase(entry: WorkspaceEntry<TBase, TFull, TMetadata>): Promise<VersionedValue<TBase>> {
+  private acquireBase(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    trace: GitReadTrace | undefined,
+    pinned: boolean,
+  ): AcquiredCompute<TBase> {
+    if (trace) trace.base_compute_id = `${entry.snapshotId}:base`;
     if (entry.base?.snapshotId === entry.snapshotId) {
-      return Promise.resolve(entry.base);
+      addGitObservation(trace, 'base_cache_hits');
+      return { cached: entry.base };
     }
-    if (entry.baseRequest) return entry.baseRequest;
+    if (entry.baseRequest && !entry.baseRequest.controller.signal.aborted) {
+      addGitObservation(trace, 'base_inflight_joins');
+      entry.baseRequest.consumers += 1;
+      if (pinned) entry.baseRequest.pinned = true;
+      return { compute: entry.baseRequest };
+    }
 
     const snapshotId = entry.snapshotId;
-    const request = this.loadBaseRequestAndClear(entry, snapshotId);
-    entry.baseRequest = request;
-    return request;
+    const controller = new AbortController();
+    entry.activeComputeControllers.add(controller);
+    const compute = createInFlightCompute<TBase>({
+      snapshotId,
+      startMutationSequence: entry.mutationSequence,
+      controller,
+      pinned,
+      start: (handle) => this.loadBaseRequestAndClear(entry, handle, trace),
+    });
+    entry.baseRequest = compute;
+    return { compute };
+  }
+
+  private releaseBaseConsumer(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    compute: InFlightCompute<TBase>,
+  ): void {
+    compute.consumers -= 1;
+    if (compute.consumers <= 0 && !compute.settled) {
+      if (entry.baseRequest === compute) entry.baseRequest = undefined;
+      compute.controller.abort();
+    }
   }
 
   private async loadBaseRequestAndClear(
     entry: WorkspaceEntry<TBase, TFull, TMetadata>,
-    snapshotId: string,
-  ): Promise<VersionedValue<TBase>> {
+    compute: InFlightComputeState,
+    trace?: GitReadTrace,
+  ): Promise<InFlightOutcome<TBase>> {
+    const { snapshotId } = compute;
+    addGitObservation(trace, 'base_loads');
+    entry.activeBaseLoads += 1;
+    if (trace)
+      trace.max_active_base_loads = Math.max(
+        trace.max_active_base_loads ?? 0,
+        entry.activeBaseLoads,
+      );
     try {
-      const value = await this.options.loadBase(entry.workspace);
+      const value = await measureGitRead(trace, 'base_compute_ms', () =>
+        this.options.loadBase(entry.workspace, trace, compute.controller.signal),
+      );
       const result = { snapshotId, value };
       if (this.isStableResult(entry, snapshotId)) entry.base = result;
-      return result;
+      return { ok: true, value: result };
+    } catch (error) {
+      return { ok: false, error };
     } finally {
-      if (entry.snapshotId === snapshotId) entry.baseRequest = undefined;
+      compute.settled = true;
+      entry.activeBaseLoads -= 1;
+      entry.activeComputeControllers.delete(compute.controller);
+      if (entry.baseRequest?.controller === compute.controller) entry.baseRequest = undefined;
       this.trimEntries();
     }
   }
 
-  private getFull(entry: WorkspaceEntry<TBase, TFull, TMetadata>): Promise<VersionedValue<TFull>> {
+  private acquireFull(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    trace: GitReadTrace | undefined,
+    pinned: boolean,
+  ): AcquiredCompute<TFull> {
+    if (trace) trace.full_compute_id = `${entry.snapshotId}:full`;
     if (entry.full?.snapshotId === entry.snapshotId) {
-      return Promise.resolve(entry.full);
+      addGitObservation(trace, 'full_cache_hits');
+      return { cached: entry.full };
     }
-    if (entry.fullRequest) return entry.fullRequest;
+    if (entry.fullRequest && !entry.fullRequest.controller.signal.aborted) {
+      addGitObservation(trace, 'full_inflight_joins');
+      entry.fullRequest.consumers += 1;
+      if (pinned) {
+        entry.fullRequest.pinned = true;
+        if (entry.baseRequest?.snapshotId === entry.fullRequest.snapshotId) {
+          entry.baseRequest.pinned = true;
+        }
+      }
+      return { compute: entry.fullRequest };
+    }
 
     const snapshotId = entry.snapshotId;
-    const request = this.loadFullRequestAndClear(entry, snapshotId);
-    entry.fullRequest = request;
-    return request;
+    const controller = new AbortController();
+    entry.activeComputeControllers.add(controller);
+    const compute = createInFlightCompute<TFull>({
+      snapshotId,
+      startMutationSequence: entry.mutationSequence,
+      controller,
+      pinned,
+      start: (handle) => this.loadFullRequestAndClear(entry, handle, trace),
+    });
+    entry.fullRequest = compute;
+    return { compute };
+  }
+
+  private releaseFullConsumer(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    compute: InFlightCompute<TFull>,
+  ): void {
+    compute.consumers -= 1;
+    if (compute.consumers <= 0 && !compute.settled) {
+      if (entry.fullRequest === compute) entry.fullRequest = undefined;
+      compute.controller.abort();
+    }
+  }
+
+  private async readBaseForFull(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    compute: InFlightComputeState,
+    trace: GitReadTrace | undefined,
+  ): Promise<VersionedValue<TBase>> {
+    const baseAcquired = this.acquireBase(entry, trace, compute.pinned);
+    try {
+      return await measureGitRead(trace, 'base_wait_ms', () =>
+        baseAcquired.cached
+          ? Promise.resolve(baseAcquired.cached)
+          : awaitInFlightOutcome(baseAcquired.compute, compute.controller.signal),
+      );
+    } finally {
+      if (baseAcquired.compute) this.releaseBaseConsumer(entry, baseAcquired.compute);
+    }
+  }
+
+  private assertFullBaseUsable(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    compute: InFlightComputeState,
+    baseSnapshotId: string,
+  ): void {
+    if (this.closed) throw new WorkspaceGitSnapshotManagerClosedError();
+    if (entry.disposed || !this.isCurrentEntry(entry)) {
+      throw new WorkspaceGitSnapshotReleasedError();
+    }
+    const mutated = entry.mutating || entry.mutationSequence !== compute.startMutationSequence;
+    if (mutated || (!compute.pinned && !this.isStableResult(entry, baseSnapshotId))) {
+      throw new StaleWorkspaceGitSnapshotError();
+    }
   }
 
   private async loadFullRequestAndClear(
     entry: WorkspaceEntry<TBase, TFull, TMetadata>,
-    snapshotId: string,
-  ): Promise<VersionedValue<TFull>> {
+    compute: InFlightComputeState,
+    trace?: GitReadTrace,
+  ): Promise<InFlightOutcome<TFull>> {
+    const { snapshotId } = compute;
+    addGitObservation(trace, 'full_loads');
+    entry.activeFullLoads += 1;
+    if (trace)
+      trace.max_active_full_loads = Math.max(
+        trace.max_active_full_loads ?? 0,
+        entry.activeFullLoads,
+      );
     try {
-      const base = await this.getBase(entry);
-      await this.waitForPathClassification(entry);
-      if (!this.isStableResult(entry, base.snapshotId)) {
-        throw new StaleWorkspaceGitSnapshotError();
+      const base = await this.readBaseForFull(entry, compute, trace);
+      await raceWithSignal(
+        measureGitRead(trace, 'classification_wait_ms', () =>
+          this.waitForPathClassification(entry),
+        ),
+        compute.controller.signal,
+      );
+      this.assertFullBaseUsable(entry, compute, base.snapshotId);
+      const value = await measureGitRead(trace, 'full_compute_ms', () =>
+        this.options.loadFull(entry.workspace, base.value, trace, compute.controller.signal),
+      );
+      const result = { snapshotId: base.snapshotId, value };
+      if (
+        this.isStableResult(entry, snapshotId) &&
+        (this.options.shouldCacheFull?.(value) ?? true)
+      ) {
+        entry.full = result;
       }
-      const value = await this.options.loadFull(entry.workspace, base.value);
-      const result = { snapshotId, value };
-      if (this.isStableResult(entry, snapshotId)) entry.full = result;
-      return result;
+      return { ok: true, value: result };
+    } catch (error) {
+      return { ok: false, error };
     } finally {
-      if (entry.snapshotId === snapshotId) entry.fullRequest = undefined;
+      compute.settled = true;
+      entry.activeFullLoads -= 1;
+      entry.activeComputeControllers.delete(compute.controller);
+      if (entry.fullRequest?.controller === compute.controller) entry.fullRequest = undefined;
       this.trimEntries();
     }
   }
@@ -551,13 +947,28 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
   private advanceSnapshot(
     entry: WorkspaceEntry<TBase, TFull, TMetadata>,
     kind: WorkspaceGitChangeKind,
+    reason: GitReadTrace['invalidation_reason'] = 'mutation',
   ): void {
+    const previousBase = entry.baseRequest;
+    const previousFull = entry.fullRequest;
+    entry.lastInvalidationReason = reason;
     entry.snapshotId = this.nextSnapshotId();
     entry.readGenerationSnapshotId = undefined;
     entry.base = undefined;
     entry.full = undefined;
     entry.baseRequest = undefined;
     entry.fullRequest = undefined;
+    const forceAbort = reason === 'mutation';
+    if (forceAbort) {
+      for (const controller of entry.activeComputeControllers) controller.abort();
+    } else {
+      if (previousFull && !previousFull.settled && !previousFull.pinned) {
+        previousFull.controller.abort();
+      }
+      if (previousBase && !previousBase.settled && !previousBase.pinned) {
+        previousBase.controller.abort();
+      }
+    }
     if (kind === 'repository') {
       entry.metadata = undefined;
       entry.metadataRevision += 1;
@@ -621,7 +1032,7 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
   private beginReadGeneration(entry: WorkspaceEntry<TBase, TFull, TMetadata>): void {
     if (this.canReuseCompleted(entry)) return;
     if (entry.readGenerationSnapshotId === entry.snapshotId) return;
-    this.advanceSnapshot(entry, 'repository');
+    this.advanceSnapshot(entry, 'repository', 'unhealthy-watcher');
     entry.readGenerationSnapshotId = entry.snapshotId;
   }
 
@@ -647,9 +1058,19 @@ export class WorkspaceGitSnapshotManager<TBase, TFull, TMetadata = never> {
     while (entry.pendingValidation) await entry.pendingValidation.promise;
   }
 
-  private async waitForReadBarrier(entry: WorkspaceEntry<TBase, TFull, TMetadata>): Promise<void> {
-    await entry.mutationTail;
-    await this.waitForPathClassification(entry);
+  private async waitForReadBarrier(
+    entry: WorkspaceEntry<TBase, TFull, TMetadata>,
+    trace?: GitReadTrace,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await raceWithSignal(
+      measureGitRead(trace, 'mutation_wait_ms', () => entry.mutationTail),
+      signal,
+    );
+    await raceWithSignal(
+      measureGitRead(trace, 'classification_wait_ms', () => this.waitForPathClassification(entry)),
+      signal,
+    );
   }
 
   private resolvePendingValidation(entry: WorkspaceEntry<TBase, TFull, TMetadata>): void {

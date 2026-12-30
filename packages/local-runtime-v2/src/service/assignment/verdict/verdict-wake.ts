@@ -5,6 +5,7 @@ import {
   type AssignmentVerdict,
   type SessionAssignment,
 } from '../../session-system/index.js';
+import type { BunnyInboxEvent, BunnyInboxOutcome } from '../../bunny-inbox/index.js';
 import type { AssignmentOptions } from '../contracts.js';
 import { renderVerdictNotice } from './verdict-notice.js';
 
@@ -17,6 +18,10 @@ interface VerdictWake {
   readonly key: string;
   /** The IM chat the checked task came from; the wake Turn's reply answers there. */
   readonly originChannel?: AssignmentOriginChannel;
+  /** The inbox event carrying it. */
+  readonly seq: number;
+  /** The checked task's assignment, which names where its wake goes now. */
+  readonly assignment: SessionAssignment;
 }
 
 /**
@@ -30,20 +35,12 @@ function verdictWakeOrigin(
   return channel ? { verdictWake: { channel: { ...channel } } } : undefined;
 }
 
-/** The chat a checked task answers in, as the field of its wake. */
-function wakeChannel(assignment: SessionAssignment): { originChannel?: AssignmentOriginChannel } {
-  return assignment.originChannel ? { originChannel: assignment.originChannel } : {};
-}
-
 function channelKey(wake: VerdictWake): string {
   const channel = wake.originChannel;
   return channel
     ? JSON.stringify([channel.platform, channel.clientName, channel.chatId, channel.threadId ?? ''])
     : '';
 }
-
-/** Verdict wakes per target Session, by checked task. */
-type VerdictBatch = Map<string, VerdictWake>;
 
 /** How long a stored verdict waits before it wakes its assigner. */
 const VERDICT_WAKE_DELAY_MS = 2000;
@@ -57,6 +54,8 @@ export interface VerdictWakeDeliveryOptions {
   readonly reportTarget: (assignment: SessionAssignment) => Promise<string | undefined>;
   /** Runs one wake operation on the owner's queue, so it stops with the service. */
   readonly track: (run: () => Promise<unknown>) => void;
+  /** Runs an inbox processing call on the owner's queue and answers its result. */
+  readonly serialized: <T>(run: () => Promise<T>) => Promise<T>;
   readonly isClosed: () => boolean;
   readonly onDelivered?: (sessionId: string) => void;
 }
@@ -65,16 +64,20 @@ export interface VerdictWakeDeliveryOptions {
  * Verdict wakes: a stored verdict reaches its assigner as a Turn of its own, so Bunny
  * reads the verdict, tells the user, and only then concludes the task.
  *
- * Separate from report batches: a verdict wake is not a task report and never carries a
- * report origin; a task from an IM chat carries only `verdictWake.channel`. A verdict already marked delivered in task history is never woken
- * again, so a retry after a crash cannot produce a second Turn.
+ * A stored verdict is written to Bunny's inbox as a `verdict_recorded` event; the processor
+ * registered here wakes the assigner with every waiting verdict of one chat. Separate from report
+ * batches: a verdict wake is not a task report and never carries a report origin; a task from an
+ * IM chat carries only `verdictWake.channel`. A verdict already marked delivered in task history
+ * is never woken again, so a retry after a crash cannot produce a second Turn.
  */
 export class VerdictWakeDelivery {
-  private readonly batches = new Map<string, VerdictBatch>();
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly delivering = new Set<string>();
-
-  constructor(private readonly deps: VerdictWakeDeliveryOptions) {}
+  constructor(private readonly deps: VerdictWakeDeliveryOptions) {
+    deps.options.inbox.register('verdict_recorded', {
+      batch: true,
+      process: (events) => deps.serialized(() => this.deliver(events)),
+      gaveUp: (event) => deps.serialized(() => this.writeAgain(event)),
+    });
+  }
 
   /**
    * A review verdict was stored: wake the checked task's assigner in a Turn of its own.
@@ -90,33 +93,26 @@ export class VerdictWakeDelivery {
     this.deps.track(async () => {
       const assignment = await this.deps.options.tasks.get(sessionId);
       if (!assignment) return;
-      const target = await this.deps.reportTarget(assignment);
-      if (!target) return;
-      const wake: VerdictWake = {
-        sessionId,
-        verdict,
-        key: verdictIdempotencyKey({
-          reviewTaskId: verdict.reviewTaskId,
-          revision: verdict.revision,
-        }),
-        ...wakeChannel(assignment),
-      };
-      const batch = this.batches.get(target) ?? new Map<string, VerdictWake>();
-      batch.set(sessionId, wake);
-      this.batches.set(target, batch);
-      this.deps.onDelivered?.(sessionId);
-      this.schedule(target);
+      if (await this.write(sessionId, assignment, verdict)) this.deps.onDelivered?.(sessionId);
     });
   }
 
   /**
-   * Startup recovery: a verdict stored before the last shutdown is woken again.
-   *
-   * The batches live in this process, so a restart loses every wake that had not gone out
-   * yet, and nothing else would pick them up: the backstop only retries what is already
-   * held here. Re-reading the task graph puts each stored verdict of an open task back into
-   * its assigner's batch. A verdict task history already records as delivered is dropped
-   * again by collectPending, so this never produces a second Turn.
+   * Every held wake is read again; used by the backstop and by terminal events. One waiting for
+   * its assigner to go idle keeps waiting for that Session's idle signal, except at the backstop.
+   */
+  retryAll(options: { readonly backstop?: boolean } = {}): void {
+    // The backstop (spec 4.2) also takes up the wakes that wait for their assigner to go idle.
+    if (options.backstop) this.deps.options.inbox.retryWaiting({ type: 'verdict_recorded' });
+    this.deps.options.inbox.recheckAll('verdict_recorded');
+  }
+
+  /**
+   * Startup reconciliation, run again by the five-minute backstop: a stored verdict whose event
+   * was never written gets one now, and one whose event was given up (abandoned) is written again,
+   * as the wake was retried until it went out and rebuilt at startup before (spec 3.6). A verdict
+   * task history already records as delivered is dropped when its event is processed, so this
+   * never produces a second Turn.
    */
   async recover(): Promise<void> {
     if (this.deps.isClosed() || this.deps.options.verdictGate?.() !== true) return;
@@ -125,85 +121,185 @@ export class VerdictWakeDelivery {
     })) {
       const verdict = assignment.verdict;
       if (!verdict || assignment.completion) continue;
-      const target = await this.deps.reportTarget(assignment);
-      if (!target) continue;
-      const batch = this.batches.get(target) ?? new Map<string, VerdictWake>();
-      batch.set(sessionId, {
-        sessionId,
-        verdict,
-        key: verdictIdempotencyKey({
-          reviewTaskId: verdict.reviewTaskId,
-          revision: verdict.revision,
-        }),
-        ...wakeChannel(assignment),
-      });
-      this.batches.set(target, batch);
+      await this.write(sessionId, assignment, verdict, { renew: true });
     }
-    for (const [target, batch] of this.batches) if (batch.size) this.schedule(target);
-  }
-
-  /** A Turn of `target` settled; a wake held for it may go out now. */
-  settled(target: string): void {
-    if (this.batches.get(target)?.size) this.schedule(target);
-  }
-
-  /** Every held wake is tried again; used by the backstop and by terminal events. */
-  retryAll(): void {
-    for (const [target, verdicts] of this.batches) if (verdicts.size) this.schedule(target);
-  }
-
-  close(): void {
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-  }
-
-  /** Verdict wakes wait the same beat as reports, and never interrupt a running Turn. */
-  private schedule(target: string): void {
-    if (this.deps.isClosed() || this.timers.has(target) || this.delivering.has(target)) return;
-    const timer = setTimeout(() => {
-      this.timers.delete(target);
-      this.deps.track(() => this.flush(target));
-    }, VERDICT_WAKE_DELAY_MS);
-    timer.unref?.();
-    this.timers.set(target, timer);
   }
 
   /**
-   * Sends every pending verdict wake for `target` as one Turn, then marks each delivered.
-   * A busy target is left holding them: its terminal event or settlement sends them on.
+   * A wake the inbox gave up is written again under the next generation of its key, due after the
+   * wake delay, and tried as before until it goes out, as the wake was retried every two seconds
+   * before (spec 3.6). A verdict since concluded, superseded or already woken is not written again.
    */
-  private async flush(target: string): Promise<void> {
-    const batch = this.batches.get(target);
-    if (!batch?.size || this.deps.isClosed()) return;
-    const targetSession = await this.deps.options.sessions.get(target);
-    // A busy assigner is never interrupted; its wakes wait for that Turn to end.
-    if (!targetSession || targetSession.status === 'started') return;
-    // One Turn answers one chat: wakes of tasks from other chats wait for the next Turn.
-    const all = await this.collectPending(batch);
-    const first = all[0];
-    const pending = first ? all.filter((wake) => channelKey(wake) === channelKey(first)) : [];
-    if (!pending.length) return;
-    this.delivering.add(target);
-    try {
-      if (await this.submit(target, pending)) await this.markDelivered(batch, pending);
-    } finally {
-      this.delivering.delete(target);
-      if (batch.size) this.schedule(target);
-    }
+  private async writeAgain(event: BunnyInboxEvent): Promise<void> {
+    const sessionId = event.taskSessionId;
+    if (!sessionId || this.deps.isClosed() || this.deps.options.verdictGate?.() !== true) return;
+    const wake = await this.wakeOf(sessionId, event);
+    if (!wake || (await this.alreadyWoken(wake))) return;
+    await this.write(sessionId, wake.assignment, wake.verdict, { renew: true });
   }
 
-  /** The batch's still-unwoken verdicts; one already woken leaves the batch here. */
-  private async collectPending(batch: VerdictBatch): Promise<readonly VerdictWake[]> {
+  /**
+   * Writes the wake's event; false when it was already written or has no assigner. `renew` writes
+   * again one given up before (given up, recovery, backstop).
+   */
+  private async write(
+    sessionId: string,
+    assignment: SessionAssignment,
+    verdict: AssignmentVerdict,
+    options: { readonly renew?: boolean } = {},
+  ): Promise<boolean> {
+    const target = await this.deps.reportTarget(assignment);
+    if (!target) return false;
+    const key = keyOf(verdict);
+    return (
+      this.deps.options.inbox.append(
+        {
+          type: 'verdict_recorded',
+          producer: 'worker',
+          targetSessionId: target,
+          taskSessionId: sessionId,
+          dedupeKey: `verdict_recorded:${key}`,
+          notBeforeMs: this.wakeAt(target, options.renew === true),
+          payload: { key, reviewTaskId: verdict.reviewTaskId, revision: verdict.revision },
+        },
+        options,
+      ) !== undefined
+    );
+  }
+
+  /**
+   * A wake joins the wakes collecting for its assigner and goes out with them: the delay runs
+   * from the first of them, as the in-memory batch's one timer did. With none collecting it
+   * starts a batch of its own.
+   *
+   * A wake written again after one was given up keeps its own delay from now, whatever is
+   * collecting for its assigner: it may go out with a batch that comes later, never with one
+   * already due sooner, so a given-up wake is never re-sent before its two seconds (spec 3.6).
+   */
+  private wakeAt(target: string, writtenAgain: boolean): number {
+    const at = this.deps.options.nowMs() + VERDICT_WAKE_DELAY_MS;
+    if (writtenAgain) return at;
+    const collecting = this.deps.options.inbox.collectingUntil({
+      type: 'verdict_recorded',
+      targetSessionId: target,
+    });
+    return collecting ?? at;
+  }
+
+  /**
+   * The inbox processor: every waiting verdict wake of one assigner. Wakes whose assigner's main
+   * conversation was replaced since they were written go to the current one, as reports do. A
+   * busy assigner is never interrupted; its wakes wait for that Turn to end. One Turn answers one
+   * chat: wakes of tasks from other chats wait for the next Turn.
+   */
+  private async deliver(events: readonly BunnyInboxEvent[]): Promise<BunnyInboxOutcome[]> {
+    const outcomes = new Map<number, BunnyInboxOutcome>();
+    const answer = () =>
+      events.map((event) => outcomes.get(event.seq) ?? ({ kind: 'wait' } as const));
+    const target = events[0]!.targetSessionId;
+    const all = await this.collectPending(events, outcomes);
+    const moved = await this.movedTarget(target, all);
+    if (moved)
+      return events.map(
+        (event) => outcomes.get(event.seq) ?? { kind: 'retarget', sessionId: moved },
+      );
+    const targetSession = await this.deps.options.sessions.get(target);
+    if (!targetSession || targetSession.status === 'started') return answer();
+    const first = all[0];
+    const pending = first ? all.filter((wake) => channelKey(wake) === channelKey(first)) : [];
+    const nowMs = this.deps.options.nowMs();
+    for (const wake of all)
+      if (!pending.includes(wake))
+        outcomes.set(wake.seq, { kind: 'later', atMs: nowMs + VERDICT_WAKE_DELAY_MS });
+    if (pending.length) await this.handOver(target, pending, outcomes, nowMs);
+    return answer();
+  }
+
+  /**
+   * Where the wakes belong now, when not where they were written: the assigner's current main
+   * conversation when the assigner was one, else the assigner (the rule of a report batch).
+   */
+  private async movedTarget(
+    target: string,
+    wakes: readonly VerdictWake[],
+  ): Promise<string | undefined> {
+    const wake = wakes.find((pending) => pending.assignment.assignerWasRoot) ?? wakes[0];
+    const current = wake && (await this.deps.reportTarget(wake.assignment));
+    return current && current !== target ? current : undefined;
+  }
+
+  /**
+   * One Turn for the wakes of one chat. Done as soon as the submit names that Turn: the delivery
+   * never waits for the Turn to start or end (spec 3.5).
+   */
+  private async handOver(
+    target: string,
+    pending: readonly VerdictWake[],
+    outcomes: Map<number, BunnyInboxOutcome>,
+    nowMs: number,
+  ): Promise<void> {
+    const turnId = await this.submit(target, pending);
+    if (!turnId) {
+      // Refused for now (the Session is compacting, closing, or a Turn raced in): tried again
+      // after the beat, as the wake batch was before.
+      for (const wake of pending)
+        outcomes.set(wake.seq, { kind: 'later', atMs: nowMs + VERDICT_WAKE_DELAY_MS });
+      return;
+    }
+    await this.markDelivered(pending);
+    for (const wake of pending) outcomes.set(wake.seq, { kind: 'done' });
+  }
+
+  /**
+   * The events' still-unwoken verdicts, one per task: a newer verdict of the task, one already
+   * woken, or a task gone or closed makes an event stale.
+   */
+  private async collectPending(
+    events: readonly BunnyInboxEvent[],
+    outcomes: Map<number, BunnyInboxOutcome>,
+  ): Promise<readonly VerdictWake[]> {
     const pending: VerdictWake[] = [];
-    for (const wake of batch.values()) {
-      if (await this.alreadyWoken(wake)) batch.delete(wake.sessionId);
-      else pending.push(wake);
+    const seen = new Set<string>();
+    for (const event of [...events].reverse()) {
+      const sessionId = event.taskSessionId;
+      const newest = Boolean(sessionId) && !seen.has(sessionId!);
+      if (sessionId) seen.add(sessionId);
+      const wake = newest ? await this.wakeOf(sessionId!, event) : undefined;
+      if (!wake || (await this.alreadyWoken(wake))) {
+        outcomes.set(event.seq, { kind: 'skipped', reason: 'superseded' });
+        continue;
+      }
+      pending.unshift(wake);
     }
     return pending;
   }
 
-  /** Marks each delivered verdict in task history, then drops it from the batch. */
-  private async markDelivered(batch: VerdictBatch, pending: readonly VerdictWake[]): Promise<void> {
+  /**
+   * The wake an event still stands for: its open task's current verdict, when it is the event's.
+   * A task closed since (cancelled, taken over, concluded) has nothing left to wake for, as
+   * {@link recover} reads it (spec 3.4).
+   */
+  private async wakeOf(
+    sessionId: string,
+    event: BunnyInboxEvent,
+  ): Promise<VerdictWake | undefined> {
+    if (this.deps.options.worklines.isDeletedSpaceTask?.(sessionId)) return undefined;
+    const assignment = await this.deps.options.tasks.get(sessionId);
+    const verdict = assignment?.verdict;
+    if (!verdict || assignment.completion || keyOf(verdict) !== event.payload['key'])
+      return undefined;
+    return {
+      sessionId,
+      verdict,
+      key: keyOf(verdict),
+      seq: event.seq,
+      assignment,
+      ...(assignment.originChannel ? { originChannel: assignment.originChannel } : {}),
+    };
+  }
+
+  /** Marks each delivered verdict in task history. */
+  private async markDelivered(pending: readonly VerdictWake[]): Promise<void> {
     for (const wake of pending) {
       // The delivered marker is deduped by the verdict's own idempotency key, so a
       // second flush, a retry or a restart cannot wake the assigner twice.
@@ -217,7 +313,6 @@ export class VerdictWakeDelivery {
         },
         dedupeKey: `${VERDICT_DELIVERED}:${wake.key}`,
       });
-      if (batch.get(wake.sessionId)?.key === wake.key) batch.delete(wake.sessionId);
       this.deps.onDelivered?.(wake.sessionId);
     }
   }
@@ -242,8 +337,11 @@ export class VerdictWakeDelivery {
     }
   }
 
-  /** One Turn carrying every pending verdict for this assigner. */
-  private async submit(target: string, pending: readonly VerdictWake[]): Promise<boolean> {
+  /** One Turn carrying every pending verdict of one chat; its Turn ID, none when refused. */
+  private async submit(
+    target: string,
+    pending: readonly VerdictWake[],
+  ): Promise<string | undefined> {
     const origin = verdictWakeOrigin(pending[0]?.originChannel);
     try {
       const result = await this.deps.options.conversation.ingress.submit({
@@ -256,11 +354,15 @@ export class VerdictWakeDelivery {
           ...(origin ? { origin } : {}),
         },
       });
-      if ('accepted' in result && result.accepted === false) return false;
-      return 'turnId' in result;
+      if ('accepted' in result && result.accepted === false) return undefined;
+      return 'turnId' in result ? result.turnId : undefined;
     } catch (error) {
       if (!(error instanceof ConversationTurnRejectedError)) throw error;
-      return false;
+      return undefined;
     }
   }
+}
+
+function keyOf(verdict: AssignmentVerdict): string {
+  return verdictIdempotencyKey({ reviewTaskId: verdict.reviewTaskId, revision: verdict.revision });
 }

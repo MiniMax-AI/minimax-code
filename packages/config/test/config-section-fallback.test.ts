@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { ConfigIssue } from '../src/config.js';
-import { resolveConfigFromRaw } from '../src/config.js';
+import { getConfig, getConfigPath, resetConfig, resolveConfigFromRaw } from '../src/config.js';
 import { createSectionFallback } from '../src/config-section-fallback.js';
 
 // Every top-level key read by resolveConfigFromRaw. A section parser that rejects
@@ -9,13 +12,13 @@ import { createSectionFallback } from '../src/config-section-fallback.js';
 // the section falls back to its default and the problem is reported instead.
 const SECTIONS = [
   'advisor', 'agentRuntime', 'agentStop', 'agents', 'askUser', 'asr', 'beta', 'browser', 'bunny',
+  'bunnyInboxFault', 'bunnyOutboxFault',
   'cli', 'contentReview', 'contextManagement', 'custom_provider', 'dataContribution',
   'defaultLightModel', 'defaultModel', 'defaultModelContextWindow', 'defaultModelThinking',
-  'defaultModelVariant', 'devPort', 'diagnostics', 'goal', 'logLevel', 'logRetentionDays',
+  'defaultModelVariant', 'devPort', 'diagnostics', 'genUi', 'goal', 'logLevel', 'logRetentionDays',
   'mcpToolSearch', 'memory', 'mergeRequests', 'miniAppSuggestion', 'minimaxModelContextLimits',
   'minimaxModelSource', 'minimax_api', 'nextStepBox', 'nexus', 'notifications', 'opencode',
   'permission', 'permissionMode', 'pluginAppearanceStartupFault', 'pluginRecommendation', 'plugins',
-  'promptConfig',
   'promptSuggestion', 'provider', 'quotaAutoResume', 'requestMedia', 'review', 'runawayGuard',
   'sandbox', 'sessionRotate', 'sessionTitle', 'skillEvolve', 'skills', 'skipParentDeathGuard',
   'skipWindowsHardSafetyChecks', 'sseErrorPush', 'startupRecoveryFault', 'subagent',
@@ -79,6 +82,35 @@ describe('config section fallback', () => {
     );
     expect(resolved.logLevel).toBe('debug');
     expect(resolved.configIssues.map((issue) => issue.section)).toEqual(['plugins', 'sandbox']);
+  });
+
+  it('silently ignores retired top-level keys from older config.yaml files without configIssues', () => {
+    const legacyKey = ['prompt', 'Config'].join('');
+    const resolved = resolveConfigFromRaw(
+      { [legacyKey]: { autoUpdate: true }, logLevel: 'debug' },
+      '/tmp/mavis-config-issues',
+    );
+    expect(resolved.logLevel).toBe('debug');
+    expect(resolved.configIssues).toEqual([]);
+    expect(legacyKey in resolved).toBe(false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mavis-legacy-cfg-'));
+    try {
+      vi.stubEnv('MINIMAX_DATA_DIR', tmpDir);
+      resetConfig();
+      const configPath = getConfigPath();
+      expect(configPath).toBe(path.join(tmpDir, 'config.yaml'));
+      fs.writeFileSync(configPath, `${legacyKey}:\n  autoUpdate: true\nlogLevel: debug\n`, 'utf-8');
+      resetConfig();
+      const loaded = getConfig();
+      expect(loaded.logLevel).toBe('debug');
+      expect(loaded.configIssues).toEqual([]);
+      expect(legacyKey in loaded).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      resetConfig();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

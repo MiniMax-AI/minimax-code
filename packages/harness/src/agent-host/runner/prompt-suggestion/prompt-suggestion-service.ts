@@ -198,25 +198,44 @@ function resultDetails(result: unknown): unknown {
     : undefined;
 }
 
+export interface PromptSuggestionAttemptContext {
+  readonly sessionId: string;
+  readonly turnId: string;
+}
+
 /** Owns independent requests; nothing here is awaited by the main turn. */
-interface PromptSuggestionServiceOptions {
+export interface PromptSuggestionServiceOptions {
   enabled(): boolean;
   publish(event: GlobalEventInput): void;
-  review(text: string): Promise<boolean>;
+  review(text: string, context?: PromptSuggestionAttemptContext): Promise<boolean>;
   /**
    * True when the Session already holds input that will start the next Turn
    * (a queued message, or user steering requeued at the Turn's exit). That
    * Turn supersedes the suggestion, so no request is issued for it. A failed
    * read counts as "nothing pending"; the next Turn's start still cancels.
    */
-  hasPendingInput?(sessionId: string): Promise<boolean>;
+  hasPendingInput?(sessionId: string, turnId?: string): Promise<boolean>;
   /**
    * Rollout policy source, read fresh on every admission. Its values are owned
    * by the runtime (local config today, a remote policy when one is wired), and
    * a policy update must not be able to resurrect or republish an older result:
    * results are stamped with the identity and version that produced them.
    */
-  policy(): PromptSuggestionPolicy;
+  policy(context?: PromptSuggestionAttemptContext): PromptSuggestionPolicy;
+  /**
+   * True on multi-tenant hosts (e.g. cloud harness server) where policy is
+   * evaluated per (sessionId, turnId) rather than as one process-global value.
+   */
+  readonly perTurnPolicy?: boolean;
+  /** True on hosts where output safety review is mandatory regardless of capture.contentReviewRequired. */
+  readonly alwaysReviewOutput?: boolean;
+  /** Invoked once a scheduled suggestion attempt reaches its final state and leaves `inFlight`. */
+  onSettled?(context: PromptSuggestionAttemptContext): void;
+  readonly maxConcurrent?: number;
+  readonly maxTurnKeys?: number;
+  readonly maxCachedResults?: number;
+  /** Optional wall-clock cap per suggestion generation; a timeout reports error, not user cancel. */
+  readonly requestTimeoutMs?: number;
   /**
    * Current account identity. A change invalidates the cache and aborts
    * in-flight work, so a result generated for the previous account can never be
@@ -230,66 +249,28 @@ interface PromptSuggestionServiceOptions {
 
 export function createPromptSuggestionService(options: PromptSuggestionServiceOptions) {
   const now = options.nowMs ?? (() => Date.now());
+  const maxConcurrent = options.maxConcurrent ?? PROMPT_SUGGESTION_MAX_CONCURRENT;
+  const maxTurnKeys = options.maxTurnKeys ?? PROMPT_SUGGESTION_MAX_TURN_KEYS;
+  const maxCachedResults = options.maxCachedResults ?? PROMPT_SUGGESTION_MAX_CACHED_RESULTS;
   let closed = false;
   const pending = new Map<string, { turnId: string; controller: AbortController }>();
-  /** Bounded dedupe of already-scheduled Turns so a retry cannot double-spend. */
   const scheduledTurns = new Set<string>();
-  /**
-   * Bounded record of Turns the user already cancelled. A cancel can arrive
-   * before its Turn settles, so a late schedule must still be refused.
-   */
   const cancelledTurns = new Set<string>();
-  /**
-   * Restorable results, insertion-ordered and bounded. Only a result that passed
-   * every safety and validation check is ever stored here; a capture, a prompt
-   * or any conversation history is deliberately not part of the entry.
-   */
   const results = new Map<string, PromptSuggestionResult>();
-  /** Owner identity the current cache and in-flight work belong to. */
   let ownerIdentity = options.identity.identity();
-  const detached = new WeakSet<Promise<void>>();
-  const log = (fields: Record<string, unknown>) => {
-    try {
-      options.log?.(fields);
-    } catch {
-      /* Diagnostics cannot affect either turn. */
-    }
-  };
-  const status: PublishStatus = (sessionId, turnId, value, terminal) => {
-    try {
+  const inFlight = new Set<Promise<void>>();
+  const log = (fields: Record<string, unknown>) => safeCall(() => options.log?.(fields));
+  const status: PublishStatus = (sessionId, turnId, value, terminal) =>
+    safeCall(() =>
       options.publish({
         type: 'turn.prompt_suggestion.status',
         payload: { ...terminal, sessionId, turnId, status: value },
-      });
-    } catch {
-      /* Advisory. */
-    }
-  };
-  /** Drops every retained result. Used by close and by an identity change. */
-  const clearResults = () => {
-    results.clear();
-  };
-  /**
-   * Drops one Session's result. A newer Turn supersedes the previous Turn's
-   * suggestion, so its restored result is no longer meaningful either.
-   */
-  const clearSessionResult = (sessionId: string) => {
-    for (const [key, result] of results) {
-      if (result.sessionId === sessionId) results.delete(key);
-    }
-  };
-  const storeResult = (result: PromptSuggestionResult) => {
-    clearSessionResult(result.sessionId);
-    const key = turnKey(result.sessionId, result.turnId);
-    // Re-insert so the map stays in least-recently-stored order.
-    results.delete(key);
-    results.set(key, result);
-    while (results.size > PROMPT_SUGGESTION_MAX_CACHED_RESULTS) {
-      const oldest = results.keys().next();
-      if (oldest.done) return;
-      results.delete(oldest.value);
-    }
-  };
+      }),
+    );
+  const clearResults = () => results.clear();
+  const clearSessionResult = (sessionId: string) => dropSessionResults(results, sessionId);
+  const storeResult = (result: PromptSuggestionResult) =>
+    storeSuggestionResult(results, result, maxCachedResults);
   /**
    * Detects an account change. Returning true means the caller must abandon its
    * own work: the cache was dropped and in-flight requests were aborted, so a
@@ -308,7 +289,10 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
     log({ status: 'identity_changed', promptVersion: PROMPT_SUGGESTION_VERSION });
     return true;
   };
-  const policyKey = () => JSON.stringify([options.enabled(), options.policy()]);
+  const policyKey = () =>
+    options.perTurnPolicy
+      ? JSON.stringify([options.enabled()])
+      : JSON.stringify([options.enabled(), options.policy()]);
   let currentPolicyKey = policyKey();
   const syncPolicy = () => {
     const next = policyKey();
@@ -338,7 +322,7 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
    * including a UI remount or navigation.
    */
   const cancelTurn = (sessionId: string, turnId: string): boolean => {
-    rememberTurn(cancelledTurns, turnKey(sessionId, turnId));
+    rememberTurn(cancelledTurns, turnKey(sessionId, turnId), maxTurnKeys);
     results.delete(turnKey(sessionId, turnId));
     const entry = pending.get(sessionId);
     if (!entry || entry.turnId !== turnId) return false;
@@ -349,9 +333,15 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
   return {
     cancel,
     cancelTurn,
+    whenIdle: async (): Promise<void> => {
+      while (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
+    },
     isEnabled: () => {
       syncIdentity();
       syncPolicy();
+      if (options.perTurnPolicy) return !closed && options.enabled();
       const policy = options.policy();
       return !closed && options.enabled() && !policy.killSwitch && policy.sampleRate > 0;
     },
@@ -362,31 +352,19 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
      * different account, a cancelled Turn, an expired entry, a superseded Turn,
      * or a policy that no longer admits the feature.
      */
-    read(sessionId: string, turnId: string): PromptSuggestionReadResult {
-      if (syncIdentity()) return { status: 'other_account' };
-      syncPolicy();
-      if (closed || !options.enabled()) return { status: 'disabled' };
-      const policy = options.policy();
-      if (!evaluatePromptSuggestionPolicy(policy, { sessionId }).allowed)
-        return { status: 'disabled' };
-      const key = turnKey(sessionId, turnId);
-      if (cancelledTurns.has(key)) return { status: 'cancelled' };
-      const result = results.get(key);
-      if (!result) return { status: 'absent' };
-      if (now() - result.generatedAt > PROMPT_SUGGESTION_RESULT_TTL_MS) {
-        results.delete(key);
-        log({ sessionId, turnId, status: 'expired', promptVersion: result.promptVersion });
-        return { status: 'expired' };
-      }
-      return {
-        suggestion: result.suggestion,
-        promptVersion: result.promptVersion,
-        generatedAt: result.generatedAt,
-        elapsedMs: result.elapsedMs,
-        usage: result.usage,
-        status: 'ready',
-      };
-    },
+    read: (sessionId: string, turnId: string): PromptSuggestionReadResult =>
+      readStoredSuggestion({
+        sessionId,
+        turnId,
+        syncIdentity,
+        syncPolicy,
+        isAvailable: () => !closed && options.enabled(),
+        policy: () => options.policy({ sessionId, turnId }),
+        cancelledTurns,
+        results,
+        now,
+        log,
+      }),
     close(): void {
       closed = true;
       clearResults();
@@ -398,45 +376,26 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
       capture: PromptSuggestionCapture,
       replyMessageId?: string,
     ): void {
+      const attemptContext: PromptSuggestionAttemptContext = { sessionId, turnId };
+      const settleAttempt = () => safeCall(() => options.onSettled?.(attemptContext));
       syncPolicy();
-      if (closed || !options.enabled()) return;
-      if (skipUnsupportedCapture(capture, { sessionId, turnId }, log, status)) return;
-      // Dedupe runs before any cancel: a repeated schedule for the same Turn
-      // must not cancel the request it is duplicating.
-      const key = turnKey(sessionId, turnId);
-      if (cancelledTurns.has(key) || scheduledTurns.has(key)) return;
-      // An account switch invalidates everything in flight, so refuse before any
-      // capture is retained or any request is issued.
-      if (syncIdentity()) return;
-      // Policy is evaluated before the capture is used, so a kill switch or an
-      // unsampled Session costs no request at all. The user switch cannot
-      // re-enable what the policy refused.
-      const attempt = describeAttempt(capture, replyMessageId);
-      const decision = evaluatePromptSuggestionPolicy(options.policy(), { sessionId });
-      if (!decision.allowed) {
-        log({
-          sessionId,
-          turnId,
-          status: `skipped_policy_${decision.reason}`,
-          promptVersion: PROMPT_SUGGESTION_VERSION,
-        });
-        status(sessionId, turnId, 'unavailable', {
-          ...attempt,
-          reason: decision.reason ?? 'not_sampled',
-          requested: false,
-        });
-        return;
-      }
-      if (pending.size >= PROMPT_SUGGESTION_MAX_CONCURRENT) {
-        log({ sessionId, turnId, status: 'skipped_concurrency_limit' });
-        status(sessionId, turnId, 'unavailable', {
-          ...attempt,
-          reason: 'concurrency_limit',
-          requested: false,
-        });
-        return;
-      }
-      rememberTurn(scheduledTurns, key);
+      const attempt = admitScheduleAttempt({
+        closed,
+        options,
+        capture,
+        attemptContext,
+        cancelledTurns,
+        scheduledTurns,
+        pending,
+        maxConcurrent,
+        replyMessageId,
+        syncIdentity,
+        settleAttempt,
+        log,
+        status,
+      });
+      if (!attempt) return;
+      rememberTurn(scheduledTurns, turnKey(sessionId, turnId), maxTurnKeys);
       // A newer Turn of this Session supersedes whatever is still generating.
       cancel(sessionId);
       const controller = new AbortController();
@@ -451,29 +410,188 @@ export function createPromptSuggestionService(options: PromptSuggestionServiceOp
           !controller.signal.aborted &&
           admittedPolicyKey === currentPolicyKey &&
           admittedIdentity === ownerIdentity &&
+          (!options.perTurnPolicy ||
+            evaluatePromptSuggestionPolicy(options.policy(attemptContext), { sessionId })
+              .allowed) &&
           pending.get(sessionId)?.controller === controller
         );
       };
       pending.set(sessionId, { turnId, controller });
-      detached.add(
-        runScheduledSuggestion({
-          options,
-          sessionId,
-          turnId,
-          capture,
-          attempt,
-          controller,
-          stillCurrent,
-          storeResult,
-          log,
-          status,
-          now,
-          finish: () => {
-            if (pending.get(sessionId)?.controller === controller) pending.delete(sessionId);
-          },
-        }),
-      );
+      const tracked = runScheduledSuggestion({
+        options,
+        sessionId,
+        turnId,
+        capture,
+        attempt,
+        controller,
+        stillCurrent,
+        storeResult,
+        log,
+        status,
+        now,
+        finish: () => {
+          if (pending.get(sessionId)?.controller === controller) pending.delete(sessionId);
+          inFlight.delete(tracked);
+          settleAttempt();
+        },
+      });
+      inFlight.add(tracked);
     },
+  };
+}
+
+interface ScheduleAdmissionInput {
+  readonly closed: boolean;
+  readonly options: PromptSuggestionServiceOptions;
+  readonly capture: PromptSuggestionCapture;
+  readonly attemptContext: PromptSuggestionAttemptContext;
+  readonly cancelledTurns: ReadonlySet<string>;
+  readonly scheduledTurns: ReadonlySet<string>;
+  readonly pending: ReadonlyMap<string, { turnId: string }>;
+  readonly maxConcurrent: number;
+  readonly replyMessageId: string | undefined;
+  readonly syncIdentity: () => boolean;
+  readonly settleAttempt: () => void;
+  readonly log: (fields: Record<string, unknown>) => void;
+  readonly status: PublishStatus;
+}
+
+function isScheduleRejectedBeforePolicy(input: ScheduleAdmissionInput): boolean {
+  const { sessionId, turnId } = input.attemptContext;
+  const key = turnKey(sessionId, turnId);
+  if (input.closed || !input.options.enabled()) {
+    input.settleAttempt();
+    return true;
+  }
+  if (
+    skipUnsupportedCapture(input.capture, input.attemptContext, input.log, input.status) ||
+    input.cancelledTurns.has(key)
+  ) {
+    input.settleAttempt();
+    return true;
+  }
+  if (input.scheduledTurns.has(key)) {
+    if (input.pending.get(sessionId)?.turnId !== turnId) input.settleAttempt();
+    return true;
+  }
+  if (input.syncIdentity()) {
+    input.settleAttempt();
+    return true;
+  }
+  return false;
+}
+
+function admitScheduleAttempt(
+  input: ScheduleAdmissionInput,
+): ReturnType<typeof describeAttempt> | null {
+  if (isScheduleRejectedBeforePolicy(input)) return null;
+  const { sessionId, turnId } = input.attemptContext;
+  const attempt = describeAttempt(input.capture, input.replyMessageId);
+  const decision = evaluatePromptSuggestionPolicy(input.options.policy(input.attemptContext), {
+    sessionId,
+  });
+  if (!decision.allowed) {
+    input.log({
+      sessionId,
+      turnId,
+      status: `skipped_policy_${decision.reason}`,
+      promptVersion: PROMPT_SUGGESTION_VERSION,
+    });
+    input.status(sessionId, turnId, 'unavailable', {
+      ...attempt,
+      reason: decision.reason ?? 'not_sampled',
+      requested: false,
+    });
+    input.settleAttempt();
+    return null;
+  }
+  if (input.pending.size >= input.maxConcurrent) {
+    input.log({ sessionId, turnId, status: 'skipped_concurrency_limit' });
+    input.status(sessionId, turnId, 'unavailable', {
+      ...attempt,
+      reason: 'concurrency_limit',
+      requested: false,
+    });
+    input.settleAttempt();
+    return null;
+  }
+  return attempt;
+}
+
+function dropSessionResults(results: Map<string, PromptSuggestionResult>, sessionId: string): void {
+  for (const [key, result] of results) if (result.sessionId === sessionId) results.delete(key);
+}
+
+function storeSuggestionResult(
+  results: Map<string, PromptSuggestionResult>,
+  result: PromptSuggestionResult,
+  maxCachedResults: number,
+): void {
+  if (maxCachedResults <= 0) return;
+  dropSessionResults(results, result.sessionId);
+  const key = turnKey(result.sessionId, result.turnId);
+  results.delete(key);
+  results.set(key, result);
+  while (results.size > maxCachedResults) {
+    const oldest = results.keys().next();
+    if (oldest.done) return;
+    results.delete(oldest.value);
+  }
+}
+
+async function reviewSuggestionText(
+  options: PromptSuggestionServiceOptions,
+  capture: PromptSuggestionCapture,
+  text: string,
+  ctx: PromptSuggestionAttemptContext,
+): Promise<boolean> {
+  if (!options.alwaysReviewOutput && capture.contentReviewRequired === false) return true;
+  return options.perTurnPolicy ? options.review(text, ctx) : options.review(text);
+}
+
+function safeCall(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    /* Advisory / diagnostics cannot affect either turn. */
+  }
+}
+
+function readStoredSuggestion(input: {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly syncIdentity: () => boolean;
+  readonly syncPolicy: () => void;
+  readonly isAvailable: () => boolean;
+  readonly policy: () => PromptSuggestionPolicy;
+  readonly cancelledTurns: ReadonlySet<string>;
+  readonly results: Map<string, PromptSuggestionResult>;
+  readonly now: () => number;
+  readonly log: (fields: Record<string, unknown>) => void;
+}): PromptSuggestionReadResult {
+  const { sessionId, turnId } = input;
+  if (input.syncIdentity()) return { status: 'other_account' };
+  input.syncPolicy();
+  if (!input.isAvailable()) return { status: 'disabled' };
+  if (!evaluatePromptSuggestionPolicy(input.policy(), { sessionId }).allowed) {
+    return { status: 'disabled' };
+  }
+  const key = turnKey(sessionId, turnId);
+  if (input.cancelledTurns.has(key)) return { status: 'cancelled' };
+  const result = input.results.get(key);
+  if (!result) return { status: 'absent' };
+  if (input.now() - result.generatedAt > PROMPT_SUGGESTION_RESULT_TTL_MS) {
+    input.results.delete(key);
+    input.log({ sessionId, turnId, status: 'expired', promptVersion: result.promptVersion });
+    return { status: 'expired' };
+  }
+  return {
+    suggestion: result.suggestion,
+    promptVersion: result.promptVersion,
+    generatedAt: result.generatedAt,
+    elapsedMs: result.elapsedMs,
+    usage: result.usage,
+    status: 'ready',
   };
 }
 
@@ -521,6 +639,14 @@ async function runScheduledSuggestion({
   const started = Date.now();
   /** Set right before the model request: from then on the attempt can cost quota. */
   let requested = false;
+  let timedOut = false;
+  const timeout =
+    typeof options.requestTimeoutMs === 'number' && options.requestTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, options.requestTimeoutMs)
+      : undefined;
   const disabled = setInterval(() => {
     if (!stillCurrent()) controller.abort();
   }, 250);
@@ -538,7 +664,10 @@ async function runScheduledSuggestion({
   const supersededByPendingInput = async (): Promise<boolean> => {
     let pendingInput = false;
     try {
-      pendingInput = (await options.hasPendingInput?.(sessionId)) === true;
+      pendingInput =
+        (options.perTurnPolicy
+          ? await options.hasPendingInput?.(sessionId, turnId)
+          : await options.hasPendingInput?.(sessionId)) === true;
     } catch {
       /* Unreadable queue: proceed; the next Turn's start still cancels. */
     }
@@ -600,7 +729,8 @@ async function runScheduledSuggestion({
       return;
     }
     const text = verdict;
-    if (capture.contentReviewRequired !== false && !(await options.review(text))) {
+    const safetyPassed = await reviewSuggestionText(options, capture, text, { sessionId, turnId });
+    if (!safetyPassed) {
       log({
         sessionId,
         turnId,
@@ -652,20 +782,22 @@ async function runScheduledSuggestion({
     try {
       await Promise.race([work(), aborted]);
     } catch {
-      status(sessionId, turnId, controller.signal.aborted ? 'cancelled' : 'unavailable', {
+      const userCancelled = controller.signal.aborted && !timedOut;
+      status(sessionId, turnId, userCancelled ? 'cancelled' : 'unavailable', {
         ...attempt,
-        reason: controller.signal.aborted ? 'cancelled' : 'error',
+        reason: userCancelled ? 'cancelled' : 'error',
         requested,
         ...(requested ? { elapsedMs: Date.now() - started } : {}),
       });
       log({
         sessionId,
         turnId,
-        status: controller.signal.aborted ? 'cancelled' : 'failed',
+        status: userCancelled ? 'cancelled' : 'failed',
         elapsedMs: Date.now() - started,
         promptVersion: PROMPT_SUGGESTION_VERSION,
       });
     } finally {
+      if (timeout !== undefined) clearTimeout(timeout);
       clearInterval(disabled);
       finish();
       // Release the request. Transport watchdogs listen to this signal and
@@ -788,9 +920,13 @@ function validatePromptSuggestion(
 }
 
 /** Bounded insertion-ordered LRU of (sessionId, turnId) keys; all disposable. */
-function rememberTurn(keys: Set<string>, key: string): void {
+function rememberTurn(
+  keys: Set<string>,
+  key: string,
+  maxKeys = PROMPT_SUGGESTION_MAX_TURN_KEYS,
+): void {
   keys.add(key);
-  while (keys.size > PROMPT_SUGGESTION_MAX_TURN_KEYS) {
+  while (keys.size > maxKeys) {
     const oldest = keys.values().next();
     if (oldest.done) return;
     keys.delete(oldest.value);

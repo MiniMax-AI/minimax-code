@@ -23,3 +23,28 @@ export const WebSearchToolDef = {
 } as const satisfies ToolDefinition;
 
 export type WebSearchInput = Static<typeof WebSearchToolDef.schema>;
+
+/**
+ * The search service answers some rejected requests (an empty query, for one)
+ * with `base_resp.status_code === 0` and the error in the payload itself: a
+ * numeric `code` of 400 or above and an empty `results`. A successful search
+ * carries `code === 0` and its `results`, so only an explicit error code with
+ * nothing found counts; a payload without a numeric `code` stays a normal result.
+ */
+export function readWebSearchPayloadError(
+  payload: unknown,
+): { code: number; message?: string } | undefined {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
+  const { code, results, message } = payload as {
+    code?: unknown;
+    results?: unknown;
+    message?: unknown;
+  };
+  if (typeof code !== 'number' || !Number.isFinite(code) || code < 400) return undefined;
+  if (Array.isArray(results) && results.length > 0) return undefined;
+  return { code, ...(typeof message === 'string' ? { message } : {}) };
+}
+
+export function isSearchPayloadError(payload: unknown): boolean {
+  return readWebSearchPayloadError(payload) !== undefined;
+}

@@ -1,9 +1,12 @@
+import { refusalCooldownMs } from '@mavis/agent-core/pi-turn-runner';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import {
   REVIEW_FAILURE_CAUSE,
-  REVIEW_GAVE_UP_WAY_OUT,
-  REVIEW_STOPPED,
-  REVIEW_STOPPED_WAY_OUT,
+    resolveReviewGaveUpWayOut,
+  resolveReviewStopped,
+  resolveReviewStoppedWayOut,
   reviewGaveUp,
+  reviewSteeredDeferralExhausted,
 } from '../../coordinator-text/index.js';
 import type { AssignmentReviewError, SessionAssignment } from '../../session-system/index.js';
 
@@ -24,6 +27,17 @@ export type ReviewedAssignment = SessionAssignment & {
  * assignment, so restarting the runtime does not reset it.
  */
 export const MAX_REVIEW_RETRIES = 2;
+
+export function steeredReviewErrorFor(
+  review: ReviewedAssignment['review'],
+  at: number,
+): AssignmentReviewError {
+  return {
+    reportKey: review.reportKey,
+    reason: giveUpReason(reviewSteeredDeferralExhausted(MAX_REVIEW_RETRIES), false),
+    at,
+  };
+}
 
 /** What one finished review attempt decided about the report it was checking. */
 export interface ReviewRetry {
@@ -79,7 +93,7 @@ export function reviewErrorFor(
 ): AssignmentReviewError {
   const detail = failure.error?.trim();
   const headline = failure.stopped
-    ? REVIEW_STOPPED
+    ? resolveReviewStopped()
     : reviewGaveUp(reviewFailureCause(failure.restart === true, detail), MAX_REVIEW_RETRIES);
   // The `stopped` fact travels with the error so the conclusion path can hold the same line.
   const reason = giveUpReason(headline, failure.stopped === true);
@@ -98,7 +112,8 @@ export function reviewErrorFor(
  * A review the user stopped does not owe Bunny a re-check, so it does not offer one.
  */
 export function giveUpReason(headline: string, stopped: boolean): string {
-  return `${headline}；${stopped ? REVIEW_STOPPED_WAY_OUT : REVIEW_GAVE_UP_WAY_OUT}`;
+  const sep = isBunnyEnglishLocale() ? '; ' : '；';
+  return `${headline}${sep}${stopped ? resolveReviewStoppedWayOut() : resolveReviewGaveUpWayOut()}`;
 }
 
 /** What stopped a review, in the user's words. */
@@ -106,4 +121,9 @@ function reviewFailureCause(restart: boolean, detail: string | undefined): strin
   if (restart) return REVIEW_FAILURE_CAUSE.restart;
   if (detail && /timed?\s*out|timeout|超时/i.test(detail)) return REVIEW_FAILURE_CAUSE.timeout;
   return REVIEW_FAILURE_CAUSE.failed;
+}
+
+/** The refusal cool-down a failed review names, if any (dogfood fixes spec 5.4). */
+export function reviewCooldownMs(event: ReviewEnd): number | undefined {
+  return event.type === 'session.error' ? refusalCooldownMs(event.payload.error) : undefined;
 }

@@ -15,9 +15,8 @@ import type {
 
 /**
  * Shared construction for the namespaced desktop tools added after the first
- * `sidebar.*` slice. Every one of them is `loading: 'on_demand'` and carries a
- * `namespace`, so it stays out of the per-turn tool list, is found through
- * tool_search, and runs only after the model loaded the namespace's Skill.
+ * `sidebar.*` slice. Tools use on-demand loading. A desktop namespace or an
+ * admitted plugin Host Binding supplies discovery and Skill attribution.
  *
  * Results always come from `desktopToolOk` / `desktopToolFailure` so a PTC
  * program reads `r.data` and sees `r.status === 'complete'`.
@@ -27,7 +26,17 @@ export type NamespacedToolData = Readonly<Record<string, unknown>>;
 
 export interface NamespacedToolDef {
   readonly name: string;
-  readonly namespace: string;
+  /**
+   * Builtin namespace this tool belongs to. Omitted by a tool that is not
+   * Skill-gated: without a namespace it stays out of `BUILTIN_TOOL_NAMESPACES`,
+   * so no Skill receipt, host gate or coordinator allowlist applies to it.
+   */
+  readonly namespace?: string;
+  /**
+   * Disclosure mode; defaults to `on_demand`, which every namespaced tool uses.
+   * A tool that belongs in the per-turn tool list passes `default`.
+   */
+  readonly loading?: 'default' | 'on_demand';
   readonly description: string;
   readonly schema: Parameters<typeof defineRuntimeTool>[0]['schema'];
 }
@@ -43,8 +52,8 @@ export function namespacedTool<S>(
 ): LocalRuntimeTool {
   return defineRuntimeTool({
     name: def.name,
-    namespace: def.namespace,
-    loading: 'on_demand',
+    ...(def.namespace !== undefined ? { namespace: def.namespace } : {}),
+    loading: def.loading ?? 'on_demand',
     description: def.description,
     schema: def.schema,
     execute: async (ctx: LocalRuntimeToolContext, input: S, signal): Promise<ToolResult> => {

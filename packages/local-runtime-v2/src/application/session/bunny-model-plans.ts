@@ -6,6 +6,7 @@ import { publishModelUpdated } from './lifecycle-application.js';
 import {
   bunnyPresetViews,
   bunnyPresetFields,
+  resolveBunnyMainAssistantModel,
   sessionMatchesBunnyPreset,
   modelSnapshot,
   type BunnyRemoteModelDefaults,
@@ -24,26 +25,36 @@ export function createBunnyModelPlans(options: {
       const task = (await options.activeRoot())?.bunnyModelPlan?.task;
       return task === undefined ? undefined : { task };
     },
-    changeTask: async (model) => {
+    changeTask: async (model, savePreference) => {
       const root = await options.activeRoot();
-      if (!root?.bunnyModelPlan) return false;
+      if (!root?.bunnyModelPlan) {
+        await savePreference();
+        // The settings panel reloads both models on the main session's update.
+        if (root) publishModelUpdated(options.publish, root);
+        return;
+      }
       const updated = await options.records.mutateSession(
         root.sessionId,
         { bunnyModelPlan: { task: model ?? null } },
         modelSnapshot(root),
       );
       publishModelUpdated(options.publish, updated);
-      return true;
     },
     view: async (sessionId) => {
       const config = options.config();
-      const modelPresets = bunnyPresetViews(config, options.policy());
+      const policy = options.policy();
+      const modelPresets = bunnyPresetViews(config, policy);
       const root = await options.records.requireSession(sessionId);
       const plan = root.bunnyModelPlan;
       const preset = modelPresets.find((p) => p.id === plan?.id);
       const fields = config && preset?.available && bunnyPresetFields(config, preset);
       const matches = fields && sessionMatchesBunnyPreset(root, fields);
-      return { modelPresets, modelPresetId: matches ? preset?.id : undefined };
+      const assistantModel = resolveBunnyMainAssistantModel(root, config, policy);
+      return {
+        modelPresets,
+        modelPresetId: matches ? preset?.id : undefined,
+        ...(assistantModel ? { assistantModel } : {}),
+      };
     },
     apply: async (sessionId, id) => {
       const root = await options.records.requireSession(sessionId);

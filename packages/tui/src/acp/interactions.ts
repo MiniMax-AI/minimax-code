@@ -621,7 +621,7 @@ async function handleQuestionnaire(
       try {
         response = await options.connection.client.request(
           acp.methods.client.elicitation.create,
-          questionnaireElicitation(sessionId, request),
+          questionnaireElicitation(options, sessionId, request),
           { cancellationSignal: requestSignal },
         );
       } catch {
@@ -671,6 +671,10 @@ async function handleQuestionnaire(
   }
 }
 
+function canAnswerQuestionnaireStepWithPermission(step: TuiQuestionnaireStep): boolean {
+  return (step.options?.length ?? 0) > 0 || !step.required;
+}
+
 async function answerSimpleQuestionnaireWithPermission(
   options: RunTuiAcpInteractionsOptions,
   sessionId: string,
@@ -681,29 +685,53 @@ async function answerSimpleQuestionnaireWithPermission(
 ): Promise<boolean> {
   if (
     request.steps.length === 0 ||
-    request.steps.some((step) => isMultiple(step) || !step.options?.length)
+    request.steps.some((step) => !canAnswerQuestionnaireStepWithPermission(step))
   ) {
     return false;
   }
   const singleStep = request.steps.length === 1;
+  const planContext = fallbackPlanReviewContext(options, request);
   const answers: TuiQuestionnaireReplyAnswer[] = [];
   try {
-    for (const step of request.steps) {
-      const selectedId = await promptQuestionnaireStepWithPermission(
+    for (let index = 0; index < request.steps.length; index += 1) {
+      const step = request.steps[index]!;
+      const answer = await promptQuestionnaireStepWithPermission(
         options,
         sessionId,
         request.id,
         step,
         singleStep,
+        index === 0 ? planContext : undefined,
         requestSignal,
       );
-      if (!selectedId || !isCurrent()) return false;
-      answers.push({ stepId: step.id, selectedOptionIds: [selectedId] });
+      if (!answer || !isCurrent()) return false;
+      answers.push(answer);
     }
     return await options.runtime.replyQuestionnaire(agentName, request.id, answers);
   } catch {
     return false;
   }
+}
+
+type QuestionnairePermissionAction =
+  | { readonly kind: 'option'; readonly optionId: string }
+  | { readonly kind: 'submit' }
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'cancel' };
+
+function allocateControlOptionWireId(
+  prefix: string,
+  preferredToken: string,
+  reservedTokens: ReadonlySet<string>,
+): string {
+  let token = preferredToken;
+  if (reservedTokens.has(token)) {
+    token = `__control_${preferredToken}`;
+    while (reservedTokens.has(token)) {
+      token = `_${token}`;
+    }
+  }
+  return `${prefix}${token}`;
 }
 
 async function promptQuestionnaireStepWithPermission(
@@ -712,51 +740,186 @@ async function promptQuestionnaireStepWithPermission(
   requestId: string,
   step: TuiQuestionnaireStep,
   singleStep: boolean,
+  planContext:
+    | {
+        readonly markdown: string;
+        readonly path?: string;
+      }
+    | undefined,
   requestSignal: AbortSignal,
-): Promise<string | undefined> {
+): Promise<TuiQuestionnaireReplyAnswer | undefined> {
   const stepOptions = step.options ?? [];
-  const prefix = singleStep
-    ? `questionnaire:${requestId}:`
-    : `questionnaire:${requestId}:${step.id}:`;
-  const toolCallId = singleStep ? requestId : `${requestId}:${step.id}`;
-  const cancelLabel = step.allowOther ? 'Reply in chat instead' : 'Cancel';
-  const response = await options.connection.client.request<
-    acp.RequestPermissionResponse,
-    acp.RequestPermissionRequest
-  >(
-    acp.methods.client.session.requestPermission,
-    {
-      sessionId,
-      toolCall: {
-        toolCallId,
-        title: step.question,
-        kind: 'other',
-        status: 'pending',
+  const allOptionIds = new Set(stepOptions.map((option) => option.id));
+  const multiple = isMultiple(step);
+  const selectedIds: string[] = [];
+  const contentBlocks = buildQuestionnairePermissionContent(step, planContext);
+  const locations =
+    planContext?.path && isTuiAcpAbsolutePath(planContext.path)
+      ? [{ path: planContext.path }]
+      : undefined;
+
+  for (let round = 0; round <= stepOptions.length; round += 1) {
+    const remainingOptions = multiple
+      ? stepOptions.filter((option) => !selectedIds.includes(option.id))
+      : stepOptions;
+    if (remainingOptions.length === 0) {
+      if (selectedIds.length > 0) {
+        return { stepId: step.id, selectedOptionIds: selectedIds };
+      }
+      if (round > 0 && !step.required) {
+        return { stepId: step.id, skipped: true };
+      }
+      if (step.required) {
+        return undefined;
+      }
+    }
+
+    const prefix = singleStep
+      ? round === 0
+        ? `questionnaire:${requestId}:`
+        : `questionnaire:${requestId}:${String(round)}:`
+      : round === 0
+        ? `questionnaire:${requestId}:${step.id}:`
+        : `questionnaire:${requestId}:${step.id}:${String(round)}:`;
+    const toolCallId = singleStep
+      ? round === 0
+        ? requestId
+        : `${requestId}:${String(round)}`
+      : round === 0
+        ? `${requestId}:${step.id}`
+        : `${requestId}:${step.id}:${String(round)}`;
+
+    const selectedSummary =
+      multiple && selectedIds.length > 0
+        ? ` (Selected: ${selectedIds
+            .map((id) => stepOptions.find((candidate) => candidate.id === id)?.label ?? id)
+            .join(', ')})`
+        : '';
+    const cancelLabel = step.allowOther ? 'Reply in chat instead' : 'Cancel';
+    const reservedTokens = new Set(allOptionIds);
+    const actionByWireId = new Map<string, QuestionnairePermissionAction>();
+    const permissionOptions: acp.PermissionOption[] = [];
+
+    if (multiple && selectedIds.length > 0) {
+      const submitWireId = allocateControlOptionWireId(prefix, 'done', reservedTokens);
+      reservedTokens.add(submitWireId.slice(prefix.length));
+      actionByWireId.set(submitWireId, { kind: 'submit' });
+      permissionOptions.push({
+        optionId: submitWireId,
+        name: `Submit (${String(selectedIds.length)} selected)`,
+        kind: 'allow_once',
+      });
+    }
+
+    for (const option of remainingOptions) {
+      const wireId = `${prefix}${option.id}`;
+      actionByWireId.set(wireId, { kind: 'option', optionId: option.id });
+      permissionOptions.push({
+        optionId: wireId,
+        name: option.description ? `${option.label} — ${option.description}` : option.label,
+        kind: 'allow_once',
+      });
+    }
+
+    if (selectedIds.length === 0 && !step.required) {
+      const skipWireId = allocateControlOptionWireId(prefix, 'skip', reservedTokens);
+      reservedTokens.add(skipWireId.slice(prefix.length));
+      actionByWireId.set(skipWireId, { kind: 'skip' });
+      permissionOptions.push({
+        optionId: skipWireId,
+        name: 'Skip',
+        kind: 'allow_once',
+      });
+    }
+
+    const cancelWireId = allocateControlOptionWireId(prefix, 'cancel', reservedTokens);
+    actionByWireId.set(cancelWireId, { kind: 'cancel' });
+    permissionOptions.push({
+      optionId: cancelWireId,
+      name: cancelLabel,
+      kind: 'reject_once',
+    });
+
+    const response = await options.connection.client.request<
+      acp.RequestPermissionResponse,
+      acp.RequestPermissionRequest
+    >(
+      acp.methods.client.session.requestPermission,
+      {
+        sessionId,
+        toolCall: compact({
+          toolCallId,
+          title: `${step.question}${selectedSummary}`,
+          kind: 'other' as const,
+          status: 'pending' as const,
+          content: round === 0 ? contentBlocks : undefined,
+          locations: round === 0 ? locations : undefined,
+        }),
+        options: permissionOptions,
       },
-      options: [
-        ...stepOptions.map((option) => ({
-          optionId: `${prefix}${option.id}`,
-          name: option.label,
-          kind: 'allow_once' as const,
-        })),
-        {
-          optionId: `${prefix}cancel`,
-          name: cancelLabel,
-          kind: 'reject_once' as const,
-        },
-      ],
+      { cancellationSignal: requestSignal },
+    );
+    if (response.outcome.outcome !== 'selected') return undefined;
+    const action = actionByWireId.get(response.outcome.optionId);
+    if (!action || action.kind === 'cancel') return undefined;
+    if (action.kind === 'submit') {
+      return { stepId: step.id, selectedOptionIds: selectedIds };
+    }
+    if (action.kind === 'skip') {
+      return { stepId: step.id, skipped: true };
+    }
+    if (!multiple) {
+      return { stepId: step.id, selectedOptionIds: [action.optionId] };
+    }
+    selectedIds.push(action.optionId);
+  }
+
+  return selectedIds.length > 0 ? { stepId: step.id, selectedOptionIds: selectedIds } : undefined;
+}
+
+function buildQuestionnairePermissionContent(
+  step: TuiQuestionnaireStep,
+  planContext:
+    | {
+        readonly markdown: string;
+        readonly path?: string;
+      }
+    | undefined,
+): acp.ToolCallContent[] | undefined {
+  const parts: string[] = [];
+  if (planContext) {
+    parts.push(planContext.markdown);
+  }
+  const description = step.description?.trim();
+  if (description) {
+    parts.push(description);
+  }
+  if (parts.length === 0) return undefined;
+  return [
+    {
+      type: 'content',
+      content: { type: 'text', text: parts.join('\n\n') },
     },
-    { cancellationSignal: requestSignal },
-  );
-  if (response.outcome.outcome !== 'selected') return undefined;
-  const selectedId = response.outcome.optionId.startsWith(prefix)
-    ? response.outcome.optionId.slice(prefix.length)
-    : undefined;
-  if (!selectedId || selectedId === 'cancel') return undefined;
-  return stepOptions.some((option) => option.id === selectedId) ? selectedId : undefined;
+  ];
+}
+
+function fallbackPlanReviewContext(
+  options: RunTuiAcpInteractionsOptions,
+  request: TuiQuestionnaireRequest,
+): { readonly markdown: string; readonly path?: string } | undefined {
+  if (options.clientCapabilities().plan) return undefined;
+  const planReview = request.mode === 'plan' ? request.modePayload?.planReview : undefined;
+  if (!planReview) return undefined;
+  const markdown = planReview.markdown.trim() || '_Plan preview unavailable._';
+  const path = planReview.path.trim();
+  return {
+    markdown,
+    ...(path ? { path } : {}),
+  };
 }
 
 function questionnaireElicitation(
+  options: RunTuiAcpInteractionsOptions,
   sessionId: string,
   request: TuiQuestionnaireRequest,
 ): acp.CreateElicitationRequest {
@@ -776,10 +939,12 @@ function questionnaireElicitation(
     if (step.required && !otherFieldId) required.push(step.id);
   }
   const title = request.title ?? 'MiniMax Code needs your input';
+  const planContext = fallbackPlanReviewContext(options, request);
+  const message = planContext ? `${title}\n\n${planContext.markdown}` : title;
   return {
     mode: 'form',
     sessionId,
-    message: title,
+    message,
     requestedSchema: {
       type: 'object',
       properties,

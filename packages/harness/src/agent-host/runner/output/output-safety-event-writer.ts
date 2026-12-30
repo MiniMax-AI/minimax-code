@@ -200,13 +200,11 @@ export class LocalOutputSafetyEventWriter implements PiEventWriter {
       const waitForDelivery = await this.deliveryLane.run('delivery', async () => {
         if (this.ptcLifecycleChunk(event)) return this.deliverRuntime(event);
         if (isDiscardedMessageEvent(event, this.discardedMessageIds)) return false;
+        this.recordUnreviewedPartial(event);
         this.enqueueReady(event);
         return true;
       });
-      if (waitForDelivery) {
-        await this.drain();
-        if (!this.options.signal?.aborted) this.recordUnreviewedPartial(event);
-      }
+      if (waitForDelivery) await this.drain();
       return;
     }
     const waitForDelivery = await this.deliveryLane.run('delivery', () =>

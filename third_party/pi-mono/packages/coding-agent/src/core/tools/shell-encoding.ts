@@ -2,6 +2,7 @@ import { isUtf8 } from "node:buffer";
 import { execFile, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { TextDecoder } from "node:util";
+import { resolveWindowsSystemRoot } from "../../utils/shell.ts";
 
 /**
  * Shell output encoding helpers.
@@ -70,7 +71,7 @@ const REG_QUERY_ARGS = ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Nls\
 const REG_QUERY_OPTIONS = { encoding: "latin1", timeout: 3000, windowsHide: true } as const;
 
 function regExePath(): string {
-	return join(process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows", "System32", "reg.exe");
+	return join(resolveWindowsSystemRoot() ?? "C:\\Windows", "System32", "reg.exe");
 }
 
 function encodingFromRegQuery(stdout: string): string | null {

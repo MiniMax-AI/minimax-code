@@ -68,6 +68,8 @@ export interface McpSearchHit {
   readonly skill?: string;
   /** True when `skill` must be loaded through the `skill` tool first. */
   readonly skill_required?: boolean;
+  /** PTC Turn only: structured `r.data` TypeScript declaration for trusted native tools. */
+  readonly ptc_data_type?: string;
 }
 
 /** One namespace present in an index, for the tool_search description. */
@@ -90,6 +92,8 @@ export interface ToolLoadingCatalogOptions {
    * How mcp_invoke resolves deferred tools stays the same.
    */
   readonly ptc?: boolean;
+  /** PTC Turn only: `r.data` type declarations keyed by trusted native tool name. */
+  readonly ptcDataTypes?: Readonly<Record<string, string>>;
   /**
    * On-demand tools this Turn keeps inline instead of deferring, by name.
    *

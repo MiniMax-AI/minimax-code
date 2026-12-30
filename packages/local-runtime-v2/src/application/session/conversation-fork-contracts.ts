@@ -84,6 +84,11 @@ export interface ForkBoundary {
   readonly messages: readonly DisplayMessageRecord[];
   readonly assistant: DisplayMessageRecord;
   readonly assistantIndex: number;
+  /** Inclusive Display message id/index copied into the child (may advance to a compaction row). */
+  readonly throughDisplayMessageId?: string;
+  readonly throughDisplayIndex?: number;
+  /** Target compacted generation when forking at or adsorbing a committed compaction row. */
+  readonly targetGeneration?: number;
   /** Preferred stable boundary owned by the selected canonical Assistant. */
   readonly assistantCanonicalMessageId?: string;
   /** Compatibility boundary for Display rows written before Assistant anchors existed. */
@@ -167,6 +172,7 @@ export interface ForkHistoryPort {
    */
   inspectBoundary?(input: {
     readonly sourceSessionId: string;
+    readonly targetGeneration?: number;
     readonly throughAssistantMessageId?: string;
     readonly throughMessageId?: string;
     readonly beforeUserMessageId?: UserMessageId;
@@ -175,6 +181,7 @@ export interface ForkHistoryPort {
     readonly sourceSessionId: string;
     readonly targetSessionId: string;
     readonly targetWorkspaceDir: string;
+    readonly targetGeneration?: number;
     readonly throughAssistantMessageId?: string;
     readonly throughMessageId?: string;
     readonly beforeUserMessageId?: UserMessageId;

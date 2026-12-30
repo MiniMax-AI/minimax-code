@@ -14,6 +14,7 @@
  * - 超时：状态为 timeout，或退出码 124（compute 用 `timeout` 包装命令）且已跑满命令时长。
  */
 import {
+  formatManagedBashFullOutputReceipt,
   runPiBash,
   type CoreBashAdapter,
   type CoreBashContext,
@@ -145,10 +146,15 @@ async function startOrFallback(
   } catch (error) {
     if (spawnOptions.signal?.aborted) throw abortError(spawnOptions.signal);
     if (options.canFallback?.(error) === false) {
+      const errorCode =
+        typeof (error as { code?: unknown })?.code === 'string'
+          ? (error as { code: string }).code
+          : undefined;
       return {
         result: {
           status: 'failed',
           errorMessage: error instanceof Error ? error.message : String(error),
+          ...(errorCode ? { details: { execution: { errorCode } } } : {}),
         },
       };
     }
@@ -229,7 +235,7 @@ async function foregroundResult(
   try {
     output = await readOutput(run.handle);
   } catch (error) {
-    return failedOutputReadResult(run, error);
+    return failedOutputReadResult(run, status, error);
   }
   // A PTC child gets the whole output back in memory (same exit as the exec
   // path): pi keeps only a head+tail preview and there is no output file on
@@ -262,23 +268,28 @@ async function foregroundResult(
 
 async function failedOutputReadResult(
   run: ManagedRun,
+  status: ProcessStatus,
   error: unknown,
 ): Promise<CoreBashManagedForegroundResult> {
   const reason = error instanceof Error ? error.message : String(error);
+  const timedOut = isTimedOut(run, status);
+  const exitCode = !timedOut && status.state === 'exited' ? (status.exitCode ?? null) : null;
+  const succeeded = exitCode === 0;
   const taskId = run.handle.promote
     ? await promoteQuietly(run.handle, {
         mode: 'managed_foreground',
         startedAtMs: run.startedAt,
-        settledStatus: 'failed',
+        settledStatus: succeeded ? 'succeeded' : 'failed',
         delivered: true,
       })
     : run.handle.id;
+  const exitNote = exitCode !== null ? ` (exit_code=${String(exitCode)})` : '';
   return {
     status: 'failed',
     ...(taskId ? { taskId } : {}),
     errorMessage: taskId
-      ? `The command finished but its output could not be read: ${reason}. Use task_output with task_id=${taskId} to read it.`
-      : `The command finished but its output could not be read: ${reason}.`,
+      ? `The command finished${exitNote} but its output could not be read: ${reason}. Use task_output with task_id=${taskId} to read it.`
+      : `The command finished${exitNote} but its output could not be read: ${reason}.`,
   };
 }
 
@@ -341,7 +352,7 @@ function completedResult(
   const truncation = result.details?.truncation as { truncated?: unknown } | undefined;
   const text =
     truncation?.truncated === true && taskId
-      ? `${result.text}\n\n[Full output: task_output with task_id=${taskId}; continue with next_offset (log file bytes).]`
+      ? `${result.text}\n\n${formatManagedBashFullOutputReceipt(taskId)}`
       : result.text;
   return {
     status: 'completed',

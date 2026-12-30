@@ -7,7 +7,7 @@ import type {
 import type { Component } from '../../rendering/component.js';
 import type { TuiInteractionSurface } from '../../shell/interaction-surface.js';
 import { TuiModelPicker } from '../../features/model/picker.js';
-import { contextWindowOptions, formatContextWindow } from '../../features/model/context-window.js';
+import { contextWindowOptions } from '../../features/model/context-window.js';
 import { normalizeTuiEffortOptions } from '../../features/model/effort.js';
 import { formatTuiActionFailure } from '../../../user-facing-failure.js';
 
@@ -220,8 +220,6 @@ export class TuiAdvisorFlow {
       (model, effort) => {
         if (!isCurrentPicker()) return;
         this.closePicker();
-        const contextLimit =
-          contextWindowOptions(model).length > 1 ? model.contextLimit : undefined;
         void this.pick(
           {
             enabled: true,
@@ -230,7 +228,6 @@ export class TuiAdvisorFlow {
             // A pick without an effort clears the stored one, as the desktop selector does: the
             // row may run without thinking, where Runtime would drop a kept effort anyway.
             thinking: effort?.trim() ? { effort: effort.trim() } : {},
-            ...(contextLimit !== undefined ? { contextLimit } : {}),
           },
           {
             sessionId,
@@ -394,15 +391,13 @@ function storedSelection(advisor: TuiAdvisor): TuiAdvisorSelection {
       ? { providerId: advisor.providerId, modelId: advisor.modelId }
       : {}),
     ...(advisor.thinking?.effort ? { thinking: { effort: advisor.thinking.effort } } : {}),
-    ...(advisor.contextLimit !== undefined ? { contextLimit: advisor.contextLimit } : {}),
   };
 }
 
 /**
- * The `/model` roster seen from the advisor. Rows start from the advisor's own stored effort and
- * window rather than the main model's, the advisor's model is the selected row only while it is
- * on, and the Thinking switch is fixed at the model's default because an advisor stores effort and
- * window only.
+ * The `/model` roster seen from the advisor. Rows start from the advisor's own stored effort
+ * rather than the main model's, run at the model's largest declared context window without a
+ * manual window toggle, and fix the Thinking switch at the model's default.
  */
 export function projectAdvisorRoster(
   models: readonly TuiModel[],
@@ -410,14 +405,17 @@ export function projectAdvisorRoster(
 ): TuiModel[] {
   return models.map((model) => {
     const row: TuiModel = { ...model };
+    const windows = contextWindowOptions(model);
     delete row.selected;
     delete row.variant;
     delete row.supportedVariants;
     delete row.thinking;
+    delete row.contextWindowOptions;
+    delete row.contextWindowOptionHints;
+    if (windows.length > 0) row.contextLimit = Math.max(...windows);
     fixAdvisorThinking(row);
     if (advisor?.providerId !== model.providerId || advisor.modelId !== model.modelId) return row;
     if (advisor.enabled) row.selected = true;
-    if (advisor.contextLimit !== undefined) row.contextLimit = advisor.contextLimit;
     const effort = advisor.thinking?.effort;
     // The picker starts a row at its default effort; for this row that is the stored one.
     if (effort && normalizeTuiEffortOptions(row.effortOptions).includes(effort)) {
@@ -467,9 +465,6 @@ function describeAdvisorChange(advisor: TuiAdvisor, sessionId: string | undefine
   const scope = sessionId ? ' for this session and saved as the default' : ' as the default';
   if (!advisor.enabled || !advisor.providerId || !advisor.modelId) return `Advisor off${scope}.`;
   const effort = advisor.thinking?.effort ? ` · Effort ${advisor.thinking.effort}` : '';
-  const context = advisor.contextLimit
-    ? ` · Context ${formatContextWindow(advisor.contextLimit)}`
-    : '';
   // Said on every enable: the advisor receives what the main model sees, not a summary.
-  return `Advisor on: ${advisor.providerId}/${advisor.modelId}${effort}${context}${scope}.${ADVISOR_SENDS_CONVERSATION}`;
+  return `Advisor on: ${advisor.providerId}/${advisor.modelId}${effort}${scope}.${ADVISOR_SENDS_CONVERSATION}`;
 }

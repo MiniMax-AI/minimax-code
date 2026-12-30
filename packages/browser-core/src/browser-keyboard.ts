@@ -12,6 +12,8 @@ export interface BrowserPrintableKeyDescriptor {
   modifiers: number;
 }
 
+const CONTROL_MODIFIER = 2;
+const META_MODIFIER = 4;
 const SHIFT_MODIFIER = 8;
 
 const PRINTABLE_SYMBOL_KEYS: Readonly<Record<string, Omit<BrowserPrintableKeyDescriptor, 'key'>>> =
@@ -147,4 +149,61 @@ export function browserPrintableKeyDescriptor(char: string): BrowserPrintableKey
   }
   const symbol = PRINTABLE_SYMBOL_KEYS[char];
   return symbol ? { key: char, ...symbol } : null;
+}
+
+export interface BrowserKeyPressEvents {
+  keyDown: Record<string, unknown>;
+  keyUp: Record<string, unknown>;
+}
+
+/**
+ * `Input.dispatchKeyEvent` params pressing `key` under the CDP modifier mask.
+ *
+ * Control+A or Meta+A alone means select all. It becomes the platform chord
+ * (Command on macOS, where Control+A moves to the line start in text fields,
+ * Monaco and CodeMirror; Control elsewhere) with the key code editors match on
+ * (Monaco reads keyCode 65: without it fill's select-all left Monaco's text in
+ * place) and Chrome's SelectAll command, since Chrome binds no editing command
+ * to a synthetic key event; an editor that handles the keydown cancels the
+ * command. A chorded key carries no text.
+ */
+export function browserKeyPressEvents(
+  key: string,
+  modifiers: number,
+  platform: string = process.platform,
+): BrowserKeyPressEvents {
+  const descriptor = browserKeyDescriptor(key);
+  if (
+    descriptor.code === 'KeyA' &&
+    (modifiers === CONTROL_MODIFIER || modifiers === META_MODIFIER)
+  ) {
+    const chord = {
+      key: 'a',
+      code: 'KeyA',
+      windowsVirtualKeyCode: 65,
+      modifiers: platform === 'darwin' ? META_MODIFIER : CONTROL_MODIFIER,
+    };
+    return {
+      keyDown: { type: 'keyDown', ...chord, commands: ['SelectAll'] },
+      keyUp: { type: 'keyUp', ...chord },
+    };
+  }
+  const common = {
+    key: descriptor.key,
+    code: descriptor.code,
+    modifiers,
+    ...(descriptor.windowsVirtualKeyCode === undefined
+      ? {}
+      : { windowsVirtualKeyCode: descriptor.windowsVirtualKeyCode }),
+  };
+  return {
+    keyDown: {
+      type: 'keyDown',
+      ...common,
+      ...(descriptor.text === undefined || modifiers !== 0
+        ? {}
+        : { text: descriptor.text, unmodifiedText: descriptor.text }),
+    },
+    keyUp: { type: 'keyUp', ...common },
+  };
 }

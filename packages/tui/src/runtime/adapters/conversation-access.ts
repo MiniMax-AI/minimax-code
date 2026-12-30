@@ -14,7 +14,10 @@ import type { TuiConversationPort } from '../port.js';
 import { projectTuiSessionStreamFrame, type TuiStreamEvent } from '../stream-events.js';
 
 export class TuiConversationAccess implements TuiConversationPort {
-  constructor(private readonly service: CliService) {}
+  constructor(
+    private readonly service: CliService,
+    private readonly releaseComputerUse?: (sessionId?: string, turnId?: string) => void,
+  ) {}
 
   async *sendMessage(
     req: CliSendMessageReq,
@@ -33,7 +36,10 @@ export class TuiConversationAccess implements TuiConversationPort {
       });
     }
     const source = asAsyncFrames(opened.source)[Symbol.asyncIterator]();
-    const close = () => void source.return?.(undefined);
+    const close = () => {
+      this.releaseComputerUse?.(req.id, req.turnId);
+      void source.return?.(undefined);
+    };
     signal?.addEventListener('abort', close, { once: true });
     try {
       for await (const frame of { [Symbol.asyncIterator]: () => source }) {
@@ -48,6 +54,7 @@ export class TuiConversationAccess implements TuiConversationPort {
   }
 
   async abortSession(req: AbortSessionReq): Promise<boolean> {
+    this.releaseComputerUse?.(req.id, req.turnId);
     return (await this.service.abortSession(req)).success === true;
   }
 
@@ -65,7 +72,10 @@ export class TuiConversationAccess implements TuiConversationPort {
       });
     }
     const source = asAsyncFrames(opened.source)[Symbol.asyncIterator]();
-    const close = () => void source.return?.(undefined);
+    const close = () => {
+      this.releaseComputerUse?.(req.id, fallbackTurnId);
+      void source.return?.(undefined);
+    };
     signal?.addEventListener('abort', close, { once: true });
     try {
       for await (const frame of { [Symbol.asyncIterator]: () => source }) {

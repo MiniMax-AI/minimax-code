@@ -25,6 +25,14 @@ export {
   type PiTurnRunnerOptions,
 } from './pi-turn-runner.js';
 export { composeStreamFn, withSessionIdentity } from './llm.js';
+export {
+  createRequestBodyByteLimitFetch,
+  createRequestBodyTooLargeError,
+  formatRequestBodyTooLargeMessage,
+  isFetchAdmittedRequestPayload,
+  measureRequestInitBodyUtf8Bytes,
+  withStreamSimpleBodyAdmission,
+} from './request-body-byte-admission.js';
 export { abortLLMCallWithFailure, withLLMStreamCleanup } from './llm-call-lifecycle.js';
 export type {
   LLMCallFailure,
@@ -89,6 +97,7 @@ export {
   type LLMCallUsage,
   type LLMExpectedToolIdentity,
   type LLMReplyGuardPolicy,
+  type LLMConnectivityCheckOptions,
   type LLMConnectivityVerdict,
   type LLMNetworkRecovery,
   type LLMRequestAdmission,
@@ -112,9 +121,10 @@ export {
   LLM_CALL_PREEMPTED_NOTICE,
   type LLMCallPreemption,
   type LLMCallPreemptionResult,
+  type LLMCallPreemptionSource,
 } from './llm-preemption.js';
 export type { LlmCaptureAgentEventSource, LlmCaptureRecorder } from './turn.js';
-export { createPiTurnHistogramBucketsByName, recordPiLLMCallMetrics } from './metrics.js';
+export { createPiTurnHistogramBucketsByName, recordPiLLMCallMetrics, toolErrorKind } from './metrics.js';
 export {
   TURN_REQUEST_PHASE,
   createTurnVisibleTextMark,
@@ -135,13 +145,17 @@ export type {
 } from './metrics.js';
 export {
   findDegenerateImageReason,
+  immediateSendBatchId,
   normalizeOutboundMessagesForModel,
   projectAgentMessagesForModel,
   removeOrphanToolResults,
   thinkingToPortableText,
 } from './outbound-message-normalizer.js';
 export {
+  canResolveGatewayFileUploadEndpoint,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
+  resolveGatewayFileUploadEndpoint,
+  hasExternalRequestMediaRefs,
   limitRequestImages,
   listRequestImages,
   knownMaxImagesPerRequestForBaseUrl,
@@ -150,6 +164,7 @@ export {
   resolveMaxImagesPerRequest,
 } from './request-image-limit.js';
 export type {
+  ModelExternalRequestMedia,
   ModelRequestImageLimit,
   RequestImage,
   RequestImageLimitResult,
@@ -176,6 +191,12 @@ export {
 export { toPiUserMessage } from './agent.js';
 export { agentKindField, wakeField } from './types.js';
 export { PTC_BATCH_WALL_CLOCK_MS } from './ptc-tool-executor.js';
+export {
+  capturePlainJsonSnapshot,
+  isDensePlainJsonArray,
+  matchesPlainJsonSnapshot,
+  type PlainJsonSnapshot,
+} from './assembly-fingerprint.js';
 export {
   createToolContextHistogramBucketsByName,
   measureToolArguments,

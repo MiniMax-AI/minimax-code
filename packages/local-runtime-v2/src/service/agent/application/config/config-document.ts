@@ -5,6 +5,7 @@ import type {
   AgentEffectiveConfigForNewSession,
 } from '../../contracts.js';
 import type { CanonicalAgentConfig } from '../../storage/canonical-agent-config.js';
+import type { AgentModelMode } from '../../storage/agent-model-mode.js';
 
 /**
  * Pure projection shared by Config GET and successful Config PUT. The raw
@@ -46,10 +47,12 @@ export function toConfiguredModelSelection(config: CanonicalAgentConfig): Pick<
   'effort' | 'contextWindow' | 'maxOutputTokens'
 > & {
   readonly model?: string;
+  readonly modelMode?: AgentModelMode;
 } {
   return {
     ...(config.model ? { model: config.model } : {}),
     ...(config.effort ? { effort: config.effort } : {}),
+    ...(config.modelMode ? { modelMode: config.modelMode } : {}),
     ...(config.xMavis?.contextWindow === undefined
       ? {}
       : { contextWindow: config.xMavis.contextWindow }),
@@ -67,6 +70,7 @@ export function toConfiguredDefinition(config: CanonicalAgentConfig): AgentConfi
     description: config.description,
     ...(config.model ? { model: config.model } : {}),
     ...(config.effort ? { effort: config.effort } : {}),
+    ...(config.modelMode ? { modelMode: config.modelMode } : {}),
     ...(config.tools === undefined ? {} : { tools: [...config.tools] }),
     ...(config.disallowedTools === undefined
       ? {}

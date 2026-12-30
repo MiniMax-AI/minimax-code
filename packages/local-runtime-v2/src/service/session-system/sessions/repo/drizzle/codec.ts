@@ -66,6 +66,8 @@ export interface SessionExtraData {
   readonly miniAppOrigin?: SessionMiniAppOrigin;
   /** Caller Session recorded by session_create. Absent for every other creator. */
   readonly createdBySessionId?: string;
+  /** Marks a visible conversation hidden by startup stale-empty sweep so reopen restores it. */
+  readonly staleEmptyHidden?: true;
 }
 
 export function encodeSessionRow(
@@ -225,6 +227,7 @@ export function sessionExtraDataFromRecord(record: SessionRecord): SessionExtraD
     bunnyModelPlan: record.bunnyModelPlan,
     bunnyGreeting: record.bunnyGreeting,
     createdBySessionId: record.createdBySessionId,
+    staleEmptyHidden: record.staleEmptyHidden === true ? true : undefined,
   });
 }
 
@@ -309,6 +312,7 @@ export function parseSessionExtraData(raw: string): SessionExtraData {
     toolCallMode: readToolCallMode(record.toolCallMode),
     advisor: readAdvisorSelection(record.advisor),
     createdBySessionId: readOptionalString(record, 'createdBySessionId', 'extra_data_json'),
+    staleEmptyHidden: record.staleEmptyHidden === true ? true : undefined,
   });
 }
 

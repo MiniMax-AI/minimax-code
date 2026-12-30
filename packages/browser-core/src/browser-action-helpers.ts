@@ -131,6 +131,7 @@ export function modifierBit(value: string): number {
       return 2;
     case 'meta':
     case 'command':
+    case 'cmd':
       return 4;
     case 'shift':
       return 8;

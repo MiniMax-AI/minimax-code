@@ -48,8 +48,8 @@ export const TUI_COMMAND_DESCRIPTORS = {
     name: 'compact',
     description: 'Shorten the active conversation',
   },
-  btw: {
-    name: 'btw',
+  side: {
+    name: 'side',
     description: 'Ask a side question without adding to the conversation',
   },
   export: {

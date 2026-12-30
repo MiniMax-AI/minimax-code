@@ -91,6 +91,73 @@ describe('model catalog helpers', () => {
     );
   });
 
+  it('keeps the "default" effort sentinel on managed Token Plan while stripping it from MiniMax API routes', () => {
+    const syncedCatalog = {
+      options: { authMode: 'managed-login' as const },
+      model_order: ['MiniMax-M4'],
+      models: {
+        'MiniMax-M4': {
+          name: 'M4',
+          thinking_config: { mode: 'forced_on' as const },
+          thinking: {
+            effortOptions: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+            defaultEffort: 'default',
+          },
+        },
+      },
+    };
+    const tokenPlanConfig = config({
+      minimaxModelSource: 'token_plan',
+      provider: { minimax: syncedCatalog },
+    });
+    const apiKeyRouteConfig = config({
+      minimaxModelSource: 'minimax_api_key',
+      provider: { minimax: syncedCatalog },
+    });
+    expect(modelConfigForRef(tokenPlanConfig, 'minimax', 'MiniMax-M4')?.thinking).toEqual({
+      effortOptions: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'default',
+    });
+    expect(
+      routeModelEntries(tokenPlanConfig, 'minimax', {
+        options: { authMode: 'managed-login' },
+      }).find(([id]) => id === 'MiniMax-M4')?.[1].thinking,
+    ).toEqual({
+      effortOptions: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+      defaultEffort: 'default',
+    });
+
+    const expectedApiThinking = {
+      effortOptions: ['low', 'medium', 'high', 'xhigh', 'max'],
+    };
+    expect(modelConfigForRef(tokenPlanConfig, 'minimax_api', 'MiniMax-M4')?.thinking).toEqual(
+      expectedApiThinking,
+    );
+    expect(modelConfigForRef(apiKeyRouteConfig, 'minimax', 'MiniMax-M4')?.thinking).toEqual(
+      expectedApiThinking,
+    );
+    expect(
+      routeModelEntries(
+        apiKeyRouteConfig,
+        'minimax',
+        apiKeyRouteConfig.provider.minimax ?? {},
+      ).find(([id]) => id === 'MiniMax-M4')?.[1].thinking,
+    ).toEqual(expectedApiThinking);
+
+    const apiModel = modelConfigForRef(apiKeyRouteConfig, 'minimax', 'MiniMax-M4') ?? {};
+    const apiEntry = buildModelEntry({
+      providerId: 'minimax',
+      modelId: 'MiniMax-M4',
+      model: apiModel,
+      selected: true,
+      providerSource: 'provider',
+      providerKind: 'minimax-api-key',
+      providerName: 'MiniMax',
+    });
+    expect(apiEntry.effortOptions).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+    expect(apiEntry).not.toHaveProperty('defaultEffort');
+  });
+
   it.each(['token_plan', 'minimax_api_key'] as const)(
     'lists %s models in the configured catalog order',
     (minimaxModelSource) => {
@@ -432,6 +499,43 @@ describe('model catalog capability and selection helpers', () => {
       '1000000': 'higher_usage',
     });
     expect(byok).not.toHaveProperty('contextWindowOptionHints');
+  });
+
+  it('exposes context option badges only for managed models and only for offered sizes', () => {
+    const model = {
+      limit: { context: 400_000 },
+      contextWindowOptions: [400_000, 1_000_000],
+      contextWindowOptionBadges: {
+        '400000': {
+          label: { 'zh-Hans': '推荐', en: 'Recommended' },
+          style: 'outline' as const,
+          link: 'https://example.com/guide',
+        },
+        '1000000': { label: { en: 'Higher usage' }, style: 'filled' as const },
+        // 本地配置里的档位变了时，对不上的标签不下发。
+        '512000': { label: { en: 'Stale' }, style: 'filled' as const },
+      },
+    };
+    const entry = (providerKind: 'minimax-managed' | 'minimax-api-key') =>
+      buildModelEntry({
+        providerId: 'minimax',
+        modelId: 'MiniMax-M4',
+        model,
+        selected: true,
+        providerSource: 'provider',
+        providerKind,
+        providerName: 'MiniMax',
+      });
+
+    expect(entry('minimax-managed').contextWindowOptionBadges).toEqual({
+      '400000': {
+        label: { 'zh-Hans': '推荐', en: 'Recommended' },
+        style: 'outline',
+        link: 'https://example.com/guide',
+      },
+      '1000000': { label: { en: 'Higher usage' }, style: 'filled' },
+    });
+    expect(entry('minimax-api-key')).not.toHaveProperty('contextWindowOptionBadges');
   });
 
   it('lists only enabled models and applies selection defaults', () => {

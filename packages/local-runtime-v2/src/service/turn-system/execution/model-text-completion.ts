@@ -27,6 +27,23 @@ export interface ModelCompletionProduct<
   readonly preparation: Pick<LocalAgentPreparationService, 'buildAgentConfig' | 'resolveModel'>;
 }
 
+function buildAuxiliaryPayloadTransform(
+  agentConfig: IAgentConfig | undefined,
+  resolved: Pick<
+    Awaited<ReturnType<LocalAgentPreparationService['resolveModel']>>,
+    'thinkingLevel' | 'thinkingRequestPatch' | 'managedProvider'
+  >,
+) {
+  return buildLocalTurnPayloadTransform(
+    { model: agentConfig?.model },
+    {
+      thinkingLevel: resolved.thinkingLevel,
+      thinkingRequestPatch: resolved.thinkingRequestPatch,
+      managedProvider: resolved.managedProvider,
+    },
+  );
+}
+
 /** Auxiliary text-only calls reuse the current Session's immutable model policy. */
 export function createProductionModelTextCompletion<TAgent extends AgentExecutionSnapshot>(
   product: ModelCompletionProduct<TAgent>,
@@ -54,6 +71,7 @@ export function createProductionModelTextCompletion<TAgent extends AgentExecutio
         },
         resolveModel: async (request) => {
           const resolved = await product.preparation.resolveModel(request);
+          const onPayload = buildAuxiliaryPayloadTransform(request.agentConfig, resolved);
           const resolvedStream = textCompletionStream(resolved, {
             sessionId: request.sessionId,
             turnId: request.turnId,
@@ -63,9 +81,13 @@ export function createProductionModelTextCompletion<TAgent extends AgentExecutio
             model: resolved.model,
             apiKey: resolved.apiKey,
             headers: resolved.headers,
+            ...(resolved.fetch ? { fetch: resolved.fetch } : {}),
             thinkingLevel: resolved.thinkingLevel,
             stream: (model, context, options) =>
-              resolvedStream(model, mutableTitleContext(context), options),
+              resolvedStream(model, mutableTitleContext(context), {
+                ...options,
+                onPayload,
+              }),
           };
         },
         stream: (model, context, options) =>
@@ -100,42 +122,29 @@ export function createProductionSessionTitleModel<
     },
     resolveModel: async (input) => {
       const resolved = await preparation.resolveModel(input);
-      const onPayload =
-        input.purpose === 'review'
-          ? buildLocalTurnPayloadTransform(
-              { model: input.agentConfig.model },
-              {
-                thinkingLevel: resolved.thinkingLevel,
-                thinkingRequestPatch: resolved.thinkingRequestPatch,
-                managedProvider: resolved.managedProvider,
-              },
-            )
-          : undefined;
+      const onPayload = buildAuxiliaryPayloadTransform(input.agentConfig, resolved);
+      const baseStream = resolved.streamFn ?? streamSimple;
       const resolvedStream =
         resolved.callLifecycle || input.purpose === 'review'
-          ? withLLMRetry(resolved.streamFn ?? streamSimple, {
+          ? withLLMRetry(baseStream, {
               sessionId: input.sessionId,
               turnId: input.turnId,
               scope: 'title',
               lifecycle: resolved.callLifecycle,
               ...(input.purpose === 'review' ? { policy: { maxRetries: 0 } } : {}),
             })
-          : resolved.streamFn;
+          : baseStream;
       return {
         model: resolved.model,
         apiKey: resolved.apiKey,
         headers: resolved.headers,
         ...(resolved.fetch ? { fetch: resolved.fetch } : {}),
         ...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
-        ...(resolvedStream
-          ? {
-              stream: (model, context, options) =>
-                resolvedStream(model, mutableTitleContext(context), {
-                  ...options,
-                  ...(onPayload ? { onPayload } : {}),
-                }),
-            }
-          : {}),
+        stream: (model, context, options) =>
+          resolvedStream(model, mutableTitleContext(context), {
+            ...options,
+            onPayload,
+          }),
       };
     },
     stream: (model, context, options) => streamSimple(model, mutableTitleContext(context), options),

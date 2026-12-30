@@ -74,13 +74,21 @@ function isNativeTool(tool: RuntimeTool, name: string): boolean {
 /**
  * The native task_output, the only reader of the background task store. A
  * configured or MCP namesake cannot read it. A Turn whose executable tools
- * (run_code's children on a PTC Turn) include it lets a direct Bash call move
- * to the background (executor.ts, canConsumeNativeTaskOutput); a run_code Bash
- * child never does (Agent Core gives program children
- * allowBashAutoPromotion: false).
+ * (run_code's children on a PTC Turn) include it lets both direct Bash calls
+ * and eligible run_code Bash children soft-yield to the background
+ * (executor.ts, canConsumeNativeTaskOutput).
  */
-export function isNativeTaskOutputTool(tool: RuntimeTool): boolean {
+function isNativeTaskOutputTool(tool: RuntimeTool): boolean {
   return isNativeTool(tool, 'task_output');
+}
+
+/**
+ * Single authority for whether a Turn's executable tool catalog (registered
+ * `run_code` children on a PTC Turn, or top-level tools otherwise) can read the
+ * native background task store and therefore auto-promote foreground Bash.
+ */
+export function canConsumeNativeTaskOutputInTools(tools: readonly RuntimeTool[]): boolean {
+  return tools.some(isNativeTaskOutputTool);
 }
 
 /**

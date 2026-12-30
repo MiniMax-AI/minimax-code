@@ -5,6 +5,8 @@ import type { Component } from "../tui.js";
 import { applyBackgroundToLine, visibleWidth, wrapTextWithAnsi } from "../utils.js";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
+const CJK_AUTOLINK_DELIMITER_REGEX =
+	/[\u3000-\u3003\u3008-\u301F\u3030\uFE10-\uFE19\uFE30-\uFE6B\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]/u;
 
 class StrictStrikethroughTokenizer extends Tokenizer {
 	override del(src: string): Tokens.Del | undefined {
@@ -20,6 +22,11 @@ class StrictStrikethroughTokenizer extends Tokenizer {
 			text,
 			tokens: this.lexer.inlineTokens(text),
 		};
+	}
+
+	override url(src: string): Tokens.Link | undefined {
+		const stopIndex = src.search(CJK_AUTOLINK_DELIMITER_REGEX);
+		return super.url(stopIndex === -1 ? src : src.slice(0, stopIndex));
 	}
 }
 

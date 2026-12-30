@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import type { ModelProviderApi } from '../identity.js';
 import { ModelDiscoveryClient } from './discover-models.js';
 import { providerModelsUrls } from './provider-request.js';
 
@@ -76,7 +77,7 @@ describe('ModelDiscoveryClient', () => {
 
     const calls = fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>;
     const headers = new Headers(calls[0]?.[1]?.headers);
-    expect(headers.get('http-referer')).toBe('https://agent.minimax.io/');
+    expect(headers.get('http-referer')).toBe('https://code.minimax.io/');
     expect(headers.get('x-openrouter-title')).toBe('MiniMax Code');
     expect(headers.get('x-openrouter-categories')).toBe('cli-agent');
   });
@@ -582,7 +583,9 @@ describe('ModelDiscoveryClient Messages API pagination', () => {
       ),
       new Response('not found', { status: 404 }),
     ];
-    const fetchImpl = vi.fn(async () => responses.shift() ?? new Response('unexpected', { status: 500 }));
+    const fetchImpl = vi.fn(
+      async () => responses.shift() ?? new Response('unexpected', { status: 500 }),
+    );
     const client = new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch);
 
     const result = await client.discover({
@@ -613,7 +616,9 @@ describe('ModelDiscoveryClient Messages API pagination', () => {
       ),
       new Response('upstream error', { status: 500 }),
     ];
-    const fetchImpl = vi.fn(async () => responses.shift() ?? new Response('unexpected', { status: 500 }));
+    const fetchImpl = vi.fn(
+      async () => responses.shift() ?? new Response('unexpected', { status: 500 }),
+    );
     const client = new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch);
 
     const result = await client.discover({
@@ -630,6 +635,104 @@ describe('ModelDiscoveryClient Messages API pagination', () => {
       'https://api.messages.example/v1/models',
       'https://api.messages.example/v1/models?after_id=messages-page-1',
     ]);
+  });
+});
+
+describe('ModelDiscoveryClient Messages API pagination with every entry filtered', () => {
+  const filteredFirstPage = {
+    data: [{ id: 'media-only-1', type: 'image' }],
+    has_more: true,
+    last_id: 'media-only-1',
+  };
+  const pageUrls = [
+    'https://api.messages.example/v1/models',
+    'https://api.messages.example/v1/models?after_id=media-only-1',
+  ];
+
+  function pagedClient(second: () => Promise<Response>, timeoutMs?: number) {
+    const fetchImpl = vi.fn(async (url: string) =>
+      url === pageUrls[0]
+        ? new Response(JSON.stringify(filteredFirstPage), { status: 200 })
+        : second(),
+    );
+    return {
+      fetchImpl,
+      client: new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch, timeoutMs),
+    };
+  }
+
+  function discoverMessages(client: ModelDiscoveryClient) {
+    return client.discover({
+      api: 'anthropic-messages',
+      baseUrl: 'https://api.messages.example',
+      apiKey: 'sk-msg',
+    });
+  }
+
+  it('surfaces a page 2 timeout when every page 1 entry was filtered', async () => {
+    const abortError = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    const { fetchImpl, client } = pagedClient(async () => Promise.reject(abortError), 25);
+
+    await expect(discoverMessages(client)).resolves.toEqual({
+      ok: false,
+      errorCode: 'timeout',
+      errorMessage: 'Request timed out after 25ms',
+    });
+    expect(discoveredUrls(fetchImpl)).toEqual(pageUrls);
+  });
+
+  it('surfaces a page 2 HTTP 500 when every page 1 entry was filtered', async () => {
+    const { fetchImpl, client } = pagedClient(
+      async () => new Response('upstream error', { status: 500 }),
+    );
+
+    await expect(discoverMessages(client)).resolves.toEqual({
+      ok: false,
+      errorCode: 'http_500',
+      errorMessage: 'HTTP 500',
+    });
+    expect(discoveredUrls(fetchImpl)).toEqual(pageUrls);
+  });
+
+  it('surfaces a page 2 HTTP 404 without requesting fallback URLs when every page 1 entry was filtered', async () => {
+    const { fetchImpl, client } = pagedClient(
+      async () => new Response('not found', { status: 404 }),
+    );
+
+    await expect(discoverMessages(client)).resolves.toEqual({
+      ok: false,
+      errorCode: 'http_404',
+      errorMessage: 'HTTP 404',
+    });
+    expect(discoveredUrls(fetchImpl)).toEqual(pageUrls);
+  });
+
+  it.each(['not-json', '{"data":"models"}'])(
+    'reports an invalid page 2 payload %s when every page 1 entry was filtered',
+    async (body) => {
+      const { fetchImpl, client } = pagedClient(async () => new Response(body, { status: 200 }));
+
+      await expect(discoverMessages(client)).resolves.toMatchObject({
+        ok: false,
+        errorCode: 'invalid_response',
+      });
+      expect(discoveredUrls(fetchImpl)).toEqual(pageUrls);
+    },
+  );
+
+  it('returns the page 2 models when every page 1 entry was filtered', async () => {
+    const { fetchImpl, client } = pagedClient(
+      async () =>
+        new Response(JSON.stringify({ data: [{ id: 'messages-page-2' }], has_more: false }), {
+          status: 200,
+        }),
+    );
+
+    await expect(discoverMessages(client)).resolves.toEqual({
+      ok: true,
+      models: [{ modelId: 'messages-page-2' }],
+    });
+    expect(discoveredUrls(fetchImpl)).toEqual(pageUrls);
   });
 });
 
@@ -828,6 +931,437 @@ describe('ModelDiscoveryClient OpenAI and Gemini capability parsing', () => {
         },
       ],
     });
+  });
+});
+
+describe('ModelDiscoveryClient OpenCode Go capability parsing', () => {
+  const openCodeGoModels = {
+    object: 'list',
+    data: [
+      {
+        id: 'deepseek-v4.1-flash',
+        name: 'DeepSeek V4.1 Flash',
+        limit: { context: 128_000, output: 32_000 },
+        capabilities: { reasoning: { supported: true, effort: ['low', 'high', 'max'] } },
+        modalities: {
+          input: ['text', 'image/jpeg', 'image/png', 'image/gif', 'image/webp'],
+          output: ['text'],
+        },
+      },
+      {
+        id: 'opencode-toggle-with-effort',
+        capabilities: {
+          reasoning: { supported: true, toggle: true, effort: ['low', 'medium', 'xhigh'] },
+        },
+      },
+      {
+        id: 'opencode-declares-none',
+        capabilities: { reasoning: { supported: true, effort: ['none', 'high'] } },
+      },
+      {
+        id: 'opencode-toggle-without-effort',
+        capabilities: {
+          reasoning: { supported: true, toggle: true, budget: { min: 1_024, max: 32_000 } },
+        },
+      },
+      {
+        id: 'opencode-reasoning-unsupported',
+        capabilities: { reasoning: { supported: false } },
+        supported_reasoning_levels: [{ effort: 'high' }],
+        reasoning_efforts: ['low', 'high'],
+      },
+      {
+        id: 'opencode-mime-modalities',
+        modalities: {
+          input: [
+            'text/plain; charset=utf-8',
+            'application/pdf',
+            'audio/mpeg',
+            'video/quicktime',
+            'application/json',
+            'unknown',
+          ],
+        },
+      },
+      {
+        id: 'opencode-reasoning-beats-flat-arrays',
+        capabilities: { reasoning: { supported: true, effort: ['high'] } },
+        supported_reasoning_levels: [{ effort: 'low' }],
+        reasoning_efforts: ['max'],
+      },
+      {
+        id: 'messages-capabilities-still-win',
+        capabilities: {
+          effort: { supported: true, low: { supported: true }, high: { supported: true } },
+          reasoning: { supported: true, effort: ['max'] },
+        },
+      },
+      {
+        id: 'messages-modalities-still-win',
+        capabilities: {
+          image_input: { supported: false },
+          pdf_input: { supported: true },
+          reasoning: { supported: true, effort: ['low'] },
+        },
+        modalities: { input: ['text', 'image/png', 'audio/mpeg'] },
+      },
+    ],
+  };
+
+  function openCodeGoClient() {
+    const fetchImpl = vi.fn(
+      async () => new Response(JSON.stringify(openCodeGoModels), { status: 200 }),
+    );
+    return new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch);
+  }
+
+  it('reads capabilities.reasoning.effort and MIME input modalities on openai-completions', async () => {
+    const result = await openCodeGoClient().discover({
+      api: 'openai-completions',
+      baseUrl: 'https://opencode.example/v1',
+      apiKey: 'sk-opencode',
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      models: [
+        {
+          modelId: 'deepseek-v4.1-flash',
+          displayName: 'DeepSeek V4.1 Flash',
+          contextWindow: 128_000,
+          maxOutputTokens: 32_000,
+          reasoningEfforts: ['low', 'high', 'max'],
+          input: ['text', 'image'],
+        },
+        { modelId: 'opencode-toggle-with-effort', reasoningEfforts: ['low', 'medium', 'xhigh'] },
+        { modelId: 'opencode-declares-none', reasoningEfforts: ['none', 'high'] },
+        { modelId: 'opencode-toggle-without-effort' },
+        { modelId: 'opencode-reasoning-unsupported', reasoningEfforts: [] },
+        { modelId: 'opencode-mime-modalities', input: ['text', 'pdf', 'video', 'audio'] },
+        { modelId: 'opencode-reasoning-beats-flat-arrays', reasoningEfforts: ['high'] },
+        { modelId: 'messages-capabilities-still-win', reasoningEfforts: ['low', 'high'] },
+        {
+          modelId: 'messages-modalities-still-win',
+          reasoningEfforts: ['low'],
+          input: ['text', 'pdf'],
+        },
+      ],
+    });
+  });
+
+  it('never injects off for a toggle and never invents on or off without an effort array', async () => {
+    const result = await openCodeGoClient().discover({
+      api: 'openai-completions',
+      baseUrl: 'https://opencode.example/v1',
+      apiKey: 'sk-opencode',
+    });
+    if (!result.ok) throw new Error('Expected a successful discovery');
+
+    const byModelId = new Map(result.models.map((model) => [model.modelId, model]));
+    expect(byModelId.get('opencode-toggle-with-effort')?.reasoningEfforts).toEqual([
+      'low',
+      'medium',
+      'xhigh',
+    ]);
+    expect(byModelId.get('opencode-toggle-without-effort')).not.toHaveProperty('reasoningEfforts');
+    // `supported: false` short-circuits the lower-priority reasoning fields and stays
+    // an explicit "no thinking" answer instead of an absent declaration.
+    expect(byModelId.get('opencode-reasoning-unsupported')?.reasoningEfforts).toEqual([]);
+  });
+
+  it('keeps the same OpenCode Go reasoning and modalities on anthropic-messages', async () => {
+    const result = await openCodeGoClient().discover({
+      api: 'anthropic-messages',
+      baseUrl: 'https://opencode.example',
+      apiKey: 'sk-opencode',
+    });
+    if (!result.ok) throw new Error('Expected a successful discovery');
+
+    const byModelId = new Map(result.models.map((model) => [model.modelId, model]));
+    expect(byModelId.get('deepseek-v4.1-flash')).toMatchObject({
+      reasoningEfforts: ['low', 'high', 'max'],
+      input: ['text', 'image'],
+    });
+    expect(byModelId.get('opencode-toggle-with-effort')?.reasoningEfforts).toEqual([
+      'low',
+      'medium',
+      'xhigh',
+    ]);
+    expect(byModelId.get('opencode-toggle-without-effort')).not.toHaveProperty('reasoningEfforts');
+  });
+});
+
+describe('ModelDiscoveryClient context window floor', () => {
+  it('drops discovered context windows smaller than 32000 while keeping valid output token limits', async () => {
+    const openAiClient = new ModelDiscoveryClient(
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: 'dirty-k-units',
+                  context_length: 400,
+                  max_output_tokens: 16_384,
+                },
+                {
+                  id: 'fallback-valid-field',
+                  context_window: 400,
+                  context_length: 128_000,
+                  max_output_tokens: 16_384,
+                },
+                {
+                  id: 'min-floor',
+                  context_length: 32_000,
+                  max_output_tokens: 8_192,
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      ) as unknown as typeof fetch,
+    );
+    await expect(
+      openAiClient.discover({
+        api: 'openai-completions',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-secret',
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      models: [
+        { modelId: 'dirty-k-units', maxOutputTokens: 16_384 },
+        { modelId: 'fallback-valid-field', contextWindow: 128_000, maxOutputTokens: 16_384 },
+        { modelId: 'min-floor', contextWindow: 32_000, maxOutputTokens: 8_192 },
+      ],
+    });
+
+    const geminiClient = new ModelDiscoveryClient(
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemini-tiny',
+                  inputTokenLimit: 400,
+                  outputTokenLimit: 8_192,
+                  supportedGenerationMethods: ['generateContent'],
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      ) as unknown as typeof fetch,
+    );
+    await expect(
+      geminiClient.discover({
+        api: 'google-generative-ai',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'gemini-key',
+      }),
+    ).resolves.toEqual({
+      ok: true,
+      models: [{ modelId: 'gemini-tiny', maxOutputTokens: 8_192 }],
+    });
+  });
+});
+
+describe('ModelDiscoveryClient protocol and chat-model filtering', () => {
+  const protocolTableModels = {
+    object: 'list',
+    data: [
+      {
+        id: 'muse-ember-1.1',
+        name: 'Muse Ember 1.1',
+        type: 'chat',
+        api: { responses: { base_url: 'https://opencode.example/inference/openai/v1' } },
+        modalities: { output: ['text'] },
+      },
+      {
+        id: 'deepseek-v4.1-flash',
+        type: 'chat',
+        api: { 'chat-completions': { base_url: 'https://opencode.example/inference/openai/v1' } },
+        modalities: { output: ['text'] },
+      },
+      {
+        id: 'messages-fast-5-5',
+        type: 'chat',
+        api: { messages: { base_url: 'https://opencode.example/inference/messages/v1' } },
+        modalities: { output: ['text'] },
+      },
+      {
+        id: 'gemini-4-argon',
+        type: 'chat',
+        api: {
+          'generate-content': { base_url: 'https://opencode.example/inference/google/v1beta' },
+          interactions: { base_url: 'https://opencode.example/inference/google/v1beta' },
+        },
+        modalities: { output: ['text'] },
+      },
+      {
+        id: 'minimax-m4',
+        type: 'chat',
+        api: {
+          'chat-completions': { base_url: 'https://opencode.example/inference/openai/v1' },
+          messages: { base_url: 'https://opencode.example/inference/messages/v1' },
+        },
+        modalities: { output: ['text'] },
+      },
+    ],
+  };
+
+  async function discoverIds(payload: unknown, api: ModelProviderApi): Promise<string[]> {
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }));
+    const client = new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch);
+    const result = await client.discover({
+      api,
+      baseUrl: 'https://opencode.example/v1',
+      apiKey: 'sk-opencode',
+    });
+    if (!result.ok) throw new Error(`Expected a successful discovery, got ${result.errorCode}`);
+    return result.models.map((model) => model.modelId);
+  }
+
+  it.each([
+    ['openai-completions', ['deepseek-v4.1-flash', 'minimax-m4']],
+    ['openai-responses', ['muse-ember-1.1']],
+    ['anthropic-messages', ['messages-fast-5-5', 'minimax-m4']],
+    ['google-generative-ai', ['gemini-4-argon']],
+  ] as const)(
+    'keeps only models whose declared protocol table covers %s',
+    async (api, expected) => {
+      await expect(discoverIds(protocolTableModels, api)).resolves.toEqual([...expected]);
+    },
+  );
+
+  it('matches declared protocol keys case-insensitively', async () => {
+    const payload = {
+      data: [{ id: 'mixed-case', api: { 'Chat-Completions': { base_url: 'https://x' } } }],
+    };
+
+    await expect(discoverIds(payload, 'openai-completions')).resolves.toEqual(['mixed-case']);
+  });
+
+  it('rejects a declared protocol entry that opts out or never declares support', async () => {
+    const payload = {
+      data: [
+        { id: 'responses-unsupported', api: { responses: { supported: false } } },
+        { id: 'responses-false', api: { responses: false } },
+        { id: 'responses-null', api: { responses: null } },
+        { id: 'responses-supported', api: { responses: { supported: true } } },
+        { id: 'responses-true', api: { responses: true } },
+      ],
+    };
+
+    await expect(discoverIds(payload, 'openai-responses')).resolves.toEqual([
+      'responses-supported',
+      'responses-true',
+    ]);
+  });
+
+  it('skips explicitly non-chat model types and keeps unknown or missing types', async () => {
+    const payload = {
+      data: [
+        { id: 'text-embedding-3-small', type: 'embedding' },
+        { id: 'jev-1.14', type: 'decision' },
+        { id: 'gpt-live-1', type: 'realtime' },
+        { id: 'seedance-2.5', type: 'video' },
+        { id: 'grok-voice-tts-1.0', type: 'speech' },
+        {
+          id: 'gemini-nano-banana-2.1',
+          type: 'image',
+          api: { 'generate-content': { base_url: 'https://x' } },
+          modalities: { output: ['text', 'image/png'] },
+        },
+        { id: 'gpt-transcribe', type: 'transcription', modalities: { output: ['text'] } },
+        { id: 'messages-native', type: 'model' },
+        { id: 'opencode-chat', type: 'chat' },
+        { id: 'custom-resource', type: 'foundation-model' },
+        { id: 'no-type' },
+      ],
+    };
+
+    await expect(discoverIds(payload, 'google-generative-ai')).resolves.toEqual([
+      'messages-native',
+      'opencode-chat',
+      'custom-resource',
+      'no-type',
+    ]);
+  });
+
+  it('skips models that declare no text output and keeps undeclared or text outputs', async () => {
+    const payload = {
+      data: [
+        { id: 'embedding-output', modalities: { output: ['embedding'] } },
+        { id: 'decision-output', modalities: { output: ['decision'] } },
+        { id: 'image-output', architecture: { output_modalities: ['image/png', 'image/jpeg'] } },
+        { id: 'audio-output', output_modalities: ['audio/mpeg'] },
+        { id: 'video-output', modalities: { output: ['video/mp4'] } },
+        { id: 'text-output', modalities: { output: ['text'] } },
+        { id: 'mime-text-output', output_modalities: ['text/plain; charset=utf-8'] },
+        { id: 'omni-output', modalities: { output: ['text', 'audio/pcm'] } },
+        { id: 'empty-output', modalities: { output: [] } },
+        { id: 'undeclared-output' },
+      ],
+    };
+
+    await expect(discoverIds(payload, 'openai-completions')).resolves.toEqual([
+      'text-output',
+      'mime-text-output',
+      'omni-output',
+      'empty-output',
+      'undeclared-output',
+    ]);
+  });
+
+  it('keeps every model when the gateway declares no protocol table', async () => {
+    const payload = {
+      data: [
+        { id: 'no-api' },
+        { id: 'empty-api', api: {} },
+        { id: 'string-api', api: 'openai' },
+        { id: 'other-shape-api', api: { version: 'v1', endpoints: ['/chat'] } },
+        { id: 'nested-metadata-api', api: { rate_limit: { rpm: 60 } } },
+      ],
+    };
+
+    await expect(discoverIds(payload, 'openai-completions')).resolves.toEqual([
+      'no-api',
+      'empty-api',
+      'string-api',
+      'other-shape-api',
+      'nested-metadata-api',
+    ]);
+  });
+
+  it('returns an empty model list instead of an invalid response when every entry is filtered', async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'text-embedding-3-small',
+                type: 'embedding',
+                modalities: { output: ['embedding'] },
+              },
+              { id: 'jev-1.14', type: 'decision', modalities: { output: ['decision'] } },
+              { id: 'responses-only', api: { responses: { base_url: 'https://x' } } },
+            ],
+          }),
+          { status: 200 },
+        ),
+    );
+    const client = new ModelDiscoveryClient(fetchImpl as unknown as typeof fetch);
+
+    await expect(
+      client.discover({
+        api: 'openai-completions',
+        baseUrl: 'https://opencode.example/v1',
+        apiKey: 'sk-opencode',
+      }),
+    ).resolves.toEqual({ ok: true, models: [] });
   });
 });
 

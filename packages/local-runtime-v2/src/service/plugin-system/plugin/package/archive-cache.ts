@@ -3,10 +3,10 @@ import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+import { APPEARANCE_ARCHIVE_MAX_BYTES } from '../appearance/size-limits.js';
 import { parsePluginArchive, PluginArchiveError } from './archive-format.js';
 import {
   computePluginDirectoryDigest,
-  PLUGIN_PACKAGE_V1_LIMITS,
   materializeContentAddressedDirectory,
   pluginDigestCacheKey,
   type PluginPackageDigestOptions,
@@ -43,7 +43,7 @@ export async function materializeOfficialPluginArchive(
     );
   }
   // Spec 1.7: the official path applies the same appearance budget the local reader does.
-  const parsed = parsePluginArchive(archive);
+  const parsed = parsePluginArchive(archive, { allowAppearanceSize: true });
   if (parsed.digest.contentDigest !== input.expectedContentDigest) {
     throw new PluginArchiveError(
       'CONTENT_DIGEST_MISMATCH',
@@ -52,7 +52,9 @@ export async function materializeOfficialPluginArchive(
   }
   // The extracted tree is digested again, staged and in an existing cache directory, and has to
   // pass under the limits the archive itself passed under.
-  const digestOptions: PluginPackageDigestOptions = {};
+  const digestOptions: PluginPackageDigestOptions = parsed.sizeLimits
+    ? { sizeLimits: parsed.sizeLimits }
+    : {};
 
   const materialized = await materializeContentAddressedDirectory({
     parent: input.cacheRoot,
@@ -152,7 +154,7 @@ function assertArchiveSnapshot(
   }
   // The manifest is inside the archive, so the read is bounded by the larger budget; the parser
   // then applies the limits this package gets.
-  if (before.size > PLUGIN_PACKAGE_V1_LIMITS.maxArchiveBytes) {
+  if (before.size > APPEARANCE_ARCHIVE_MAX_BYTES) {
     throw new PluginArchiveError('ARCHIVE_TOO_LARGE', 'archive exceeds the archive byte limit');
   }
 }

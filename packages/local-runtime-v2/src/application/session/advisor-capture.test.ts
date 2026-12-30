@@ -200,7 +200,7 @@ async function runTurn(
 }
 
 function transcriptOf(context: Context | undefined): string {
-  const content = context?.messages[0]?.content;
+  const content = context?.messages.at(-1)?.content;
   return Array.isArray(content)
     ? content.flatMap((part) => (part.type === 'text' ? [part.text] : [])).join('\n')
     : String(content ?? '');

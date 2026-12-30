@@ -1,4 +1,8 @@
-import { captureBrowserScreenshot, observeBrowserDownload } from './browser-action-artifacts.js';
+import {
+  captureBrowserScreenshot,
+  observeBrowserDownload,
+  screenshotTimeoutError,
+} from './browser-action-artifacts.js';
 import {
   buttonName,
   classifyBrowserNavigationEvent,
@@ -22,8 +26,8 @@ import {
   type BrowserClickProbe,
 } from './browser-click-interactability.js';
 import {
-  answeredGetLoad,
   MainFrameNavigationPending,
+  pendingGetLoad,
   pendingLoadFacts,
   pendingNavigationResult,
 } from './browser-main-frame-load.js';
@@ -65,7 +69,16 @@ const FINISHED_NETWORK_STATUS: CDPNetworkDiagnosticStatusFilter[] = [
   '5xx',
 ];
 const ACTION_SETTLE_DELAY_MS = 100;
-const CLICK_NAVIGATION_DETECTION_MS = 1_000;
+/**
+ * How long an ordinary click watches for the main-frame navigation it starts.
+ * A link or a form submit starts its navigation while the input is dispatched,
+ * so the window only covers the click's own event handlers; a navigation that
+ * starts later is still seen by the next action (the pending main-frame load).
+ * A 1 s window made every single-step click on Chrome take 1.1 s.
+ */
+const CLICK_NAVIGATION_DETECTION_MS = 100;
+/** The shortest wait an explicit click-and-wait navigation timeout may ask for. */
+const MIN_EXPLICIT_NAVIGATION_TIMEOUT_MS = 1_000;
 const NAVIGATION_READY_TIMEOUT_MS = 30_000;
 /** What a navigation keeps after its waits to settle and read the new page. */
 const NAVIGATION_RESULT_RESERVE_MS = 1_000;
@@ -436,7 +449,7 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
       }
       await delay(50, session.commandSignal);
     }
-    const pending = answeredGetLoad(session.mainFrameLoad?.pending);
+    const pending = pendingGetLoad(session.mainFrameLoad?.pending);
     if (pending) throw new MainFrameNavigationPending(pending);
     throw new Error(`ACTION_TIMEOUT: Browser navigation was not DOM-ready within ${timeoutMs}ms`);
   }
@@ -576,10 +589,10 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
       explicitNavigationTimeout === undefined
         ? (session.clickNavigationDetectionMs ?? CLICK_NAVIGATION_DETECTION_MS)
         : Math.max(
-            CLICK_NAVIGATION_DETECTION_MS,
+            MIN_EXPLICIT_NAVIGATION_TIMEOUT_MS,
             Math.min(
               MAX_NAVIGATION_READY_TIMEOUT_MS,
-              Math.floor(asNumber(explicitNavigationTimeout, CLICK_NAVIGATION_DETECTION_MS)),
+              Math.floor(asNumber(explicitNavigationTimeout, MIN_EXPLICIT_NAVIGATION_TIMEOUT_MS)),
             ),
           );
     const coordinateTarget =
@@ -627,7 +640,14 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
       target.contextX ?? target.x,
       target.contextY ?? target.y,
     );
-    const downloadEvent = observeBrowserDownload(session, { signal: session.commandSignal });
+    let endDownloadDetection: () => void = () => undefined;
+    const downloadDetectionCutoff = new Promise<void>((resolve) => {
+      endDownloadDetection = resolve;
+    });
+    const downloadEvent = observeBrowserDownload(session, {
+      signal: session.commandSignal,
+      detectionCutoff: downloadDetectionCutoff,
+    });
     const mainFrameId = await this.readMainFrameId(session);
     if (mainFrameId && session.mainFrameLoad) session.mainFrameLoad.mainFrameId = mainFrameId;
     const navigationEvent = observeMainDocumentNavigation(
@@ -654,6 +674,10 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
     }
     const navigationEventResult = await navigationEvent;
     await delay(ACTION_SETTLE_DELAY_MS, session.commandSignal);
+    // A download starts as a main-frame load that never commits. With no such
+    // load in flight once the click settled, none can begin, so the click does
+    // not wait out the download detection window (500 ms on every click).
+    if (session.mainFrameLoad && !session.mainFrameLoad.pending) endDownloadDetection();
     const download = await downloadEvent;
     // The click started a main-frame navigation that has not committed (a
     // submit whose next page is slow): renderer reads would wait for the
@@ -1142,6 +1166,19 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
           }
         }
       }
+    } else if (
+      'codeEditor' in before &&
+      before.codeEditor === true &&
+      delayMs === 0 &&
+      text.length > 0 &&
+      (await session.cdpHelper.pasteIntoCodeEditorByBackendNodeId(
+        backendNodeId,
+        text,
+        inspectionOptions,
+      ))
+    ) {
+      inputDispatched = true;
+      if (session.generation !== beforeGeneration) return unexpectedNavigation(inputDispatched);
     } else {
       inputDispatched =
         (await this.insertText(session, text, delayMs, beforeGeneration)) || inputDispatched;
@@ -1261,6 +1298,8 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
         ...(clear ? { matchesExpected } : {}),
         ...(!clear ? { containsExpected } : {}),
         ...(appended ? { appended: true } : {}),
+        // The editor's document is out of reach: only its lines up to the cursor were compared.
+        ...('cursorLinesOnly' in after ? { partialReadBack: true } : {}),
       },
       navigation: { detected: false, generation: session.generation },
     } as Record<string, unknown>;
@@ -1925,20 +1964,29 @@ export abstract class BrowserActionSupport extends BrowserActionTargetSupport {
     input: Record<string, unknown>,
   ): Promise<unknown> {
     const startedAt = Date.now();
-    if (session.captureScreenshot) {
-      if (!session.commandSignal || session.commandTimeoutMs === undefined) {
-        throw new Error('SCREENSHOT_CAPTURE_CONTEXT_UNAVAILABLE');
+    const coreCapture = (captureInput: Readonly<Record<string, unknown>>): Promise<unknown> =>
+      captureBrowserScreenshot(session, { ...captureInput }, () => this.readPageSummary(session));
+    try {
+      let captured: unknown;
+      if (session.captureScreenshot) {
+        if (!session.commandSignal || session.commandTimeoutMs === undefined) {
+          throw new Error('SCREENSHOT_CAPTURE_CONTEXT_UNAVAILABLE');
+        }
+        captured = await session.captureScreenshot(input, {
+          signal: session.commandSignal,
+          timeoutMs: session.commandTimeoutMs,
+          capture: coreCapture,
+        });
+      } else {
+        captured = await coreCapture(input);
       }
-      const captured = await session.captureScreenshot(input, {
-        signal: session.commandSignal,
-        timeoutMs: session.commandTimeoutMs,
-      });
       return withScreenshotCaptureTiming(captured, Date.now() - startedAt);
+    } catch (error) {
+      // A capture that missed its own deadline wrote nothing: never a reason to reset the page's
+      // connection. Cancellation of the action stays an interruption.
+      if (session.commandSignal?.aborted) throw error;
+      throw screenshotTimeoutError(error) ?? error;
     }
-    const captured = await captureBrowserScreenshot(session, input, () =>
-      this.readPageSummary(session),
-    );
-    return withScreenshotCaptureTiming(captured, Date.now() - startedAt);
   }
 }
 

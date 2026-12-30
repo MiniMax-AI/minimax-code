@@ -4,6 +4,7 @@ import {
   renderTaskSnapshot,
   type AssignmentService,
   type AssignmentStateView,
+  type AssignmentStatus,
 } from '../../service/assignment/index.js';
 import {
   type BunnyConversationSearch,
@@ -68,6 +69,10 @@ export function createBunnyCompactionFeatures(input: {
   readonly nowMs: () => number;
   /** Whether a conversation is Bunny's current main conversation. */
   readonly isMainConversation: (sessionId: string) => Promise<boolean>;
+  /** Already-screened background_only summaries shared with <mcode-state>. */
+  readonly cachedBackgroundDetails?: (
+    tasks: readonly AssignmentStatus[],
+  ) => ReadonlyMap<string, string | undefined> | undefined;
 }): SegmentCompactionFeaturePorts {
   return {
     ledger: workingStateLedger(input.workingState, input.nowMs, input.isMainConversation),
@@ -87,18 +92,51 @@ export function createBunnyCompactionFeatures(input: {
  */
 export function taskStateSnapshot(input: {
   readonly stateView: Pick<AssignmentStateView, 'read'>;
-  readonly worklines: Pick<BunnyWorklineService, 'list'>;
+  readonly worklines: Pick<BunnyWorklineService, 'list'> & {
+    readonly isDeletedSpace?: (spaceId: string) => boolean;
+    readonly isDeletedSpaceTask?: (sessionId: string) => boolean;
+    readonly deletedSpaceIds?: () => ReadonlySet<string>;
+    readonly deletedSpaceTaskIds?: (deletedSpaces?: ReadonlySet<string>) => ReadonlySet<string>;
+  };
   readonly nowMs: () => number;
   readonly shownTime?: ((ms: number) => number) | undefined;
+  readonly cachedBackgroundDetails?: (
+    tasks: readonly AssignmentStatus[],
+  ) => ReadonlyMap<string, string | undefined> | undefined;
 }): SegmentStatusViewPort {
   const shown = input.shownTime ?? ((ms: number) => ms);
   return {
     readSnapshot: async () => {
       const [view, spaces] = await Promise.all([input.stateView.read(), input.worklines.list()]);
       const names = new Map(spaces.map((space) => [space.id, space.name]));
+      const deletedSpaceIds = input.worklines.deletedSpaceIds;
+      const deletedSpaceTaskIds = input.worklines.deletedSpaceTaskIds;
+      const isDeletedSpace = input.worklines.isDeletedSpace;
+      const isDeletedSpaceTask = input.worklines.isDeletedSpaceTask;
       // A view never loaded has no read time of its own.
       return {
-        lines: renderTaskSnapshot(view, names),
+        lines: renderTaskSnapshot(
+          view,
+          names,
+          {
+            ...(deletedSpaceIds
+              ? { deletedSpaceIds: () => deletedSpaceIds.call(input.worklines) }
+              : {}),
+            ...(deletedSpaceTaskIds
+              ? {
+                  deletedSpaceTaskIds: (spacesSet?: ReadonlySet<string>) =>
+                    deletedSpaceTaskIds.call(input.worklines, spacesSet),
+                }
+              : {}),
+            ...(isDeletedSpace
+              ? { isDeletedSpace: (id: string) => isDeletedSpace.call(input.worklines, id) }
+              : {}),
+            ...(isDeletedSpaceTask
+              ? { isDeletedSpaceTask: (id: string) => isDeletedSpaceTask.call(input.worklines, id) }
+              : {}),
+          },
+          input.cachedBackgroundDetails?.(view.tasks),
+        ),
         cutoffAtMs: shown(view.asOfMs > 0 ? view.asOfMs : input.nowMs()),
       };
     },
@@ -249,6 +287,42 @@ async function applyLedgerDelta(service: WorkingStateService, input: LedgerDelta
   };
 }
 
+function toWorkingStateAddOperation(
+  operation: Extract<LedgerOperation, { op: 'add' }>,
+  sourceMessageId: string,
+): WorkingStateDeltaOperation {
+  return {
+    op: 'add',
+    kind: operation.kind,
+    scope: operation.scope,
+    text: operation.text,
+    ...(operation.replaces === undefined ? {} : { replaces: operation.replaces }),
+    ...(operation.supersedes === undefined ? {} : { supersedes: operation.supersedes }),
+    sourceMessageId,
+  };
+}
+
+function toWorkingStateUpdateOperation(
+  service: WorkingStateService,
+  operation: Extract<LedgerOperation, { op: 'update' }>,
+  sourceMessageId: string,
+): WorkingStateDeltaOperation {
+  const target = activeEntry(service, operation.entryId);
+  if (!target) {
+    return { op: 'close', entryId: operation.entryId, reason: 'done', sourceMessageId };
+  }
+  return {
+    op: 'add',
+    kind: target.kind,
+    scope: operation.scope ?? target.scope,
+    text: operation.text,
+    ...(target.replaces === undefined ? {} : { replaces: target.replaces }),
+    ...(target.expiresAtMs === undefined ? {} : { expiresAtMs: target.expiresAtMs }),
+    supersedes: target.id,
+    sourceMessageId,
+  };
+}
+
 /**
  * An `update` replaces an active entry with a new one of the same kind, scope,
  * rejected way and expiry; the compactor only rewords it (13.2, 13.3).
@@ -258,16 +332,7 @@ function toWorkingStateOperation(
   operation: LedgerOperation,
 ): WorkingStateDeltaOperation {
   const sourceMessageId = operation.sourceMessageId ?? '';
-  if (operation.op === 'add') {
-    return {
-      op: 'add',
-      kind: operation.kind,
-      scope: operation.scope,
-      text: operation.text,
-      ...(operation.replaces === undefined ? {} : { replaces: operation.replaces }),
-      sourceMessageId,
-    };
-  }
+  if (operation.op === 'add') return toWorkingStateAddOperation(operation, sourceMessageId);
   if (operation.op === 'close') {
     return {
       op: 'close',
@@ -277,21 +342,7 @@ function toWorkingStateOperation(
       sourceMessageId,
     };
   }
-  const target = activeEntry(service, operation.entryId);
-  if (!target) {
-    // The ledger drops a close of an entry that is not active as `target-not-active`.
-    return { op: 'close', entryId: operation.entryId, reason: 'done', sourceMessageId };
-  }
-  return {
-    op: 'add',
-    kind: target.kind,
-    scope: target.scope,
-    text: operation.text,
-    ...(target.replaces === undefined ? {} : { replaces: target.replaces }),
-    ...(target.expiresAtMs === undefined ? {} : { expiresAtMs: target.expiresAtMs }),
-    supersedes: target.id,
-    sourceMessageId,
-  };
+  return toWorkingStateUpdateOperation(service, operation, sourceMessageId);
 }
 
 function activeEntry(service: WorkingStateService, id: string): WorkingStateEntry | undefined {
@@ -315,11 +366,14 @@ export function spaceHighlights(input: {
     listSpaces: async () => {
       const [spaces, tasks] = await Promise.all([
         input.worklines.list(),
-        input.assignments.list(BUNNY_AGENT_NAME, 10_000),
+        input.assignments.list(BUNNY_AGENT_NAME, 10_000, { open: true }),
       ]);
       return spaces.map((space): SegmentSpaceHighlightView => {
         const open = tasks.filter(
-          (task) => task.worklineId === space.id && !task.assignment?.completion,
+          (task) =>
+            task.worklineId === space.id &&
+            !task.assignment?.completion &&
+            task.state !== 'stopped',
         );
         const identity = {
           ...spaceIdentity(space),
@@ -377,20 +431,36 @@ function conversationSearchIndex(search: BunnyConversationSearch): SegmentSearch
 
 /** The header that opens the current segment, for issue feedback (13.9). */
 export async function readHandoffHeader(
-  history: {
-    readSegment(sessionId: string): Promise<{
-      readonly segmentId: string | null;
-      readonly records: readonly { readonly message: unknown }[];
-    }>;
-  },
+  history: SegmentHeaderHistory,
   sessionId: string,
 ): Promise<string | undefined> {
+  return (await readSegmentHandoff(history, sessionId))?.text;
+}
+
+/** Canonical history as far as the segment header is concerned. */
+interface SegmentHeaderHistory {
+  readSegment(sessionId: string): Promise<{
+    readonly segmentId: string | null;
+    readonly records: readonly { readonly message: unknown }[];
+  }>;
+}
+
+/**
+ * The header that opens the current segment and when it was written, for the full state
+ * block that follows it (9.4); undefined when the segment opens with no header.
+ */
+export async function readSegmentHandoff(
+  history: SegmentHeaderHistory,
+  sessionId: string,
+): Promise<{ readonly text: string; readonly atMs: number } | undefined> {
   const segment = await history.readSegment(sessionId);
   if (!segment.segmentId) return undefined;
   const header = segment.records[0]?.message as
-    | { readonly role?: string; readonly summary?: unknown }
+    | { readonly role?: string; readonly summary?: unknown; readonly timestamp?: unknown }
     | undefined;
-  return header?.role === 'compactionSummary' && typeof header.summary === 'string'
-    ? header.summary
-    : undefined;
+  if (header?.role !== 'compactionSummary' || typeof header.summary !== 'string') return undefined;
+  // Without a timestamp no entry counts as unchanged since the header: only the lines it
+  // carries word for word are left out of the full block.
+  const atMs = typeof header.timestamp === 'number' ? header.timestamp : 0;
+  return { text: header.summary, atMs };
 }

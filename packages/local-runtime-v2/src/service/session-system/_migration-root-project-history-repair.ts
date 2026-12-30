@@ -206,10 +206,7 @@ function staticSkipReason(record: SessionRecord): string | undefined {
   return isPrimarySessionAgentName(record.agentName) ? 'primary-agent' : undefined;
 }
 
-function matchingAgentReason(
-  record: SessionRecord,
-  agent: RootAgentRecord,
-): string | undefined {
+function matchingAgentReason(record: SessionRecord, agent: RootAgentRecord): string | undefined {
   if (agent.agentName !== record.agentName) return 'agent-owner-mismatch';
   if (agent.rootSessionId !== record.sessionId) return 'agent-root-mismatch';
   return normalizeAbsolutePath(agent.defaultWorkspaceDir)
@@ -387,8 +384,7 @@ function writeCandidateRepair(
     { ...current.record, isDefaultWorkspace: false },
     { preservedRecordJson: current.row.recordJson, projectId: current.row.projectId },
   );
-  tx
-    .update(sessions)
+  tx.update(sessions)
     .set({
       projectWorkspaceDir: projection.projectWorkspaceDir,
       isDefaultWorkspace: projection.isDefaultWorkspace,
@@ -404,8 +400,7 @@ function writeDefinitionRepair(
   nextDefinition: Exclude<DefinitionRepair, string>,
 ): void {
   if (!nextDefinition) return;
-  tx
-    .update(sessionAgentDefinitions)
+  tx.update(sessionAgentDefinitions)
     .set({ definitionJson: nextDefinition.definitionJson })
     .where(eq(sessionAgentDefinitions.sessionId, sessionId))
     .run();
@@ -441,7 +436,11 @@ function repairDefinition(input: {
 function samePath(left: string, right: string): boolean {
   const normalizedLeft = normalizeAbsolutePath(left);
   const normalizedRight = normalizeAbsolutePath(right);
-  if (!normalizedLeft || !normalizedRight || pathFlavor(normalizedLeft) !== pathFlavor(normalizedRight)) {
+  if (
+    !normalizedLeft ||
+    !normalizedRight ||
+    pathFlavor(normalizedLeft) !== pathFlavor(normalizedRight)
+  ) {
     return false;
   }
   return pathFlavor(normalizedLeft) === pathFlavor('C:\\')

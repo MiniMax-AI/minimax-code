@@ -1,4 +1,5 @@
 import {
+  DESKTOP_METRICS_REQUEST_TIMEOUT_MS,
   MetricsClient,
   createDesktopReporter,
   type CreateDesktopReporterOptions,
@@ -31,6 +32,12 @@ export type LocalMetricLabels = MetricLabels;
 
 const SERVICE_NAME = 'local_runtime';
 const SERVER_APPLIED_PREFIX = 'local_runtime_';
+
+/** Default batch cap for local-runtime metrics clients (~60 KB JSON per request). */
+export const DESKTOP_METRICS_MAX_BATCH_SIZE = 200;
+/** Total shutdown flush budget for local-runtime metrics clients so offline quit stays responsive. */
+export const DESKTOP_METRICS_CLOSE_TIMEOUT_MS = 2_000;
+export { DESKTOP_METRICS_REQUEST_TIMEOUT_MS };
 
 /**
  * Delivery of the Desktop clients (the local runtime and the Electron main
@@ -78,6 +85,10 @@ export interface LocalRuntimeMetricsClientOptions {
    * retry queue; Desktop clients pass {@link DESKTOP_METRICS_DELIVERY}.
    */
   delivery?: MetricsDelivery;
+  /** Override per-request point cap; defaults to 200. */
+  maxBatchSize?: number;
+  /** Override close() flush budget (ms); defaults to 2,000 (0 or Infinity disables). */
+  closeTimeoutMs?: number;
   onError?: (error: unknown) => void;
   /** Override clock for deterministic testing. */
   now?: () => number;
@@ -108,11 +119,12 @@ export function createLocalRuntimeMetricsClient(
     appVersion: metricAppVersion,
     ...(options.runtimeMode ? { runtimeMode: options.runtimeMode } : {}),
   };
-
   return new MetricsClient({
     serviceName: SERVICE_NAME,
     reporter: options.reporter ?? new NoopMetricsReporter(),
     defaultLabels,
+    maxBatchSize: options.maxBatchSize ?? DESKTOP_METRICS_MAX_BATCH_SIZE,
+    closeTimeoutMs: options.closeTimeoutMs ?? DESKTOP_METRICS_CLOSE_TIMEOUT_MS,
     ...(options.histogramBucketsByName
       ? { histogramBucketsByName: options.histogramBucketsByName }
       : {}),

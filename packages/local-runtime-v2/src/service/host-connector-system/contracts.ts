@@ -110,7 +110,8 @@ export interface HostProcessConnectorGateway {
     readonly processGeneration: string;
   }): void;
   list(input: {
-    readonly providerAllowlist: readonly string[];
+    /** `'all'`: every provider the account has connected (Mini App `context.tool`). */
+    readonly providerAllowlist: readonly string[] | 'all';
     readonly caller: HostProcessConnectorCaller;
     readonly signal?: AbortSignal;
   }): Promise<ConnectorInventory>;

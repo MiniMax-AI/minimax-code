@@ -191,6 +191,21 @@ export interface ContextCompactionLifecycleMetadata {
 export type CompactionFailureReason = 'model_unavailable' | 'model_error';
 
 /**
+ * Stable code of a failed or aborted compaction attempt: the same set the
+ * `context_compaction_failed` log line reports as `error_code`. Metrics label it in lower
+ * snake_case.
+ */
+export type CompactionFailureCode =
+  | 'INVALID_HISTORY'
+  | 'INVALID_CHECKPOINT'
+  | 'CHECKPOINT_PROVIDER_FAILED'
+  | 'COMPACTION_INPUT_TOO_LARGE'
+  | 'COMPACTION_MODEL_UNAVAILABLE'
+  | 'POST_ADMISSION_FAILED'
+  | 'COMPACTION_ABORTED'
+  | 'UNKNOWN_ERROR';
+
+/**
  * Display-only failure facts for the compaction failure card: which model this compaction used
  * or wanted, and why it failed. Never model content and never persisted beyond the display
  * record — the upstream error text stays in the log.
@@ -277,6 +292,8 @@ export type ContextCompactionObservation = ContextCompactionObservationBase &
          * here rather than from the token totals a subscriber may see.
          */
         readonly modelRole?: CompactionModelRole;
+        /** Stable failure code of this attempt; absent only on an observer call without one. */
+        readonly errorCode?: CompactionFailureCode;
       }
   );
 

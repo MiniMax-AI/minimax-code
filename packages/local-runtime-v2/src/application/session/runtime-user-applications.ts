@@ -42,6 +42,8 @@ export function createRuntimeUserApplications(input: {
       pauseActiveForAbort: input.options.compatibility.sessionV2.goals.pauseActiveForAbort,
       metrics: input.options.metrics,
       queryCollapseKeys: input.queryCollapseKeys,
+    prepareForSessionStart: async () => undefined,
+    noteUserMessageAccepted: async () => undefined,
     }),
     skill: input.createSkillApplication(
       input.owners.plugin,

@@ -135,7 +135,13 @@ export async function listSpace(
   const sources = parseSources(input.sources);
   const fileExts = parseFileExts(input.file_exts);
   const favoriteOnly = input.favorite_only === true;
-  const limit = boundedInteger(input.limit, 'limit', SPACE_LIST_DEFAULT_LIMIT, 1, SPACE_MAX_PAGE_LIMIT);
+  const limit = boundedInteger(
+    input.limit,
+    'limit',
+    SPACE_LIST_DEFAULT_LIMIT,
+    1,
+    SPACE_MAX_PAGE_LIMIT,
+  );
   const offset = boundedInteger(input.offset, 'offset', 0, 0);
   let dirPath: string | null;
   let parent: { parentId?: string; parentPath?: string };
@@ -205,7 +211,13 @@ export async function searchSpace(
 ): Promise<{ items: SpaceNode[]; has_more: boolean }> {
   const keyword = input.keyword.trim();
   if (!keyword) throw new SpaceError('INVALID_ARGS', 'keyword must not be empty.');
-  const limit = boundedInteger(input.limit, 'limit', SPACE_SEARCH_DEFAULT_LIMIT, 1, SPACE_MAX_PAGE_LIMIT);
+  const limit = boundedInteger(
+    input.limit,
+    'limit',
+    SPACE_SEARCH_DEFAULT_LIMIT,
+    1,
+    SPACE_MAX_PAGE_LIMIT,
+  );
   const nodeType = parseNodeType(input.type);
   const result = await ctx.drive.searchFiles(
     {
@@ -329,7 +341,11 @@ export async function downloadSpace(
   await assertWritable(ctx, destination, overwrite);
   const url = await ctx.drive.getDownloadUrl(resolved.node.node_id, ctx.signal);
   const saved = await saveObject(ctx, url, destination, resolved.node.node_id);
-  return { node: formatNode(resolved.node, resolved.path), saved_to: destination, sha256: saved.sha256 };
+  return {
+    node: formatNode(resolved.node, resolved.path),
+    saved_to: destination,
+    sha256: saved.sha256,
+  };
 }
 
 async function downloadFolder(
@@ -389,7 +405,7 @@ async function downloadFolder(
     assertWritable(ctx, file.destination, overwrite),
   );
   // In order, so parents exist before their children.
-  for (const directory of directories) await ctx.localFiles.mkdirp(directory);
+  for (const directory of directories) await ctx.localFiles.mkdirp(directory, ctx.signal);
   await mapWithConcurrency(files, DOWNLOAD_CONCURRENCY, async (file) => {
     const url = await ctx.drive.getDownloadUrl(file.node.node_id, ctx.signal);
     await saveObject(ctx, url, file.destination, file.node.node_id);
@@ -417,7 +433,9 @@ async function saveObject(
     fetchImpl: ctx.fetchImpl,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
   });
-  await bestEffort(() => ctx.hooks?.downloaded?.({ nodeId, sha256: result.sha256, localPath: destination }));
+  await bestEffort(() =>
+    ctx.hooks?.downloaded?.({ nodeId, sha256: result.sha256, localPath: destination }),
+  );
   return result;
 }
 
@@ -477,7 +495,11 @@ export async function uploadSpace(
   },
 ): Promise<SpaceUploadOutput> {
   if (input.node_id !== undefined) {
-    if (input.to_folder !== undefined || input.name !== undefined || input.on_conflict !== undefined) {
+    if (
+      input.to_folder !== undefined ||
+      input.name !== undefined ||
+      input.on_conflict !== undefined
+    ) {
       throw new SpaceError(
         'INVALID_ARGS',
         'node_id overwrites an existing file; it cannot be combined with to_folder, name or on_conflict.',
@@ -593,7 +615,10 @@ async function overwriteFile(
   const current = await getNodeById(ctx.drive, nodeId, ctx.signal);
   const node = current.node;
   if (isFolderNode(node)) {
-    throw new SpaceError('INVALID_ARGS', `${node.name} is a folder; only files can be overwritten.`);
+    throw new SpaceError(
+      'INVALID_ARGS',
+      `${node.name} is a folder; only files can be overwritten.`,
+    );
   }
   if (isDeployedWebsiteNode(node)) {
     throw new SpaceError(
@@ -718,7 +743,10 @@ async function readLocal(ctx: SpaceOperationContext, input: string): Promise<Loc
   const absolutePath = await ctx.resolveLocalPath(requireLocalPath(input));
   const file = await ctx.localFiles.probe(absolutePath);
   if (file.size === 0) {
-    throw new SpaceError('INVALID_ARGS', `${absolutePath} is empty; Space does not accept empty files.`);
+    throw new SpaceError(
+      'INVALID_ARGS',
+      `${absolutePath} is empty; Space does not accept empty files.`,
+    );
   }
   return { absolutePath, ...file };
 }
@@ -814,10 +842,17 @@ export async function renameSpace(
   await ctx.drive.renameNode(source.node.node_id, newName, ctx.signal);
   const fallbackPath =
     source.path === null ? null : libraryPath([...pathSegments(source.path).slice(0, -1), newName]);
-  return updatedNode(ctx, { node: { ...source.node, name: newName }, path: source.path }, fallbackPath);
+  return updatedNode(
+    ctx,
+    { node: { ...source.node, name: newName }, path: source.path },
+    fallbackPath,
+  );
 }
 
-async function resolveWritable(ctx: SpaceOperationContext, target: SpaceTarget): Promise<ResolvedNode> {
+async function resolveWritable(
+  ctx: SpaceOperationContext,
+  target: SpaceTarget,
+): Promise<ResolvedNode> {
   const resolved = await resolveTarget(ctx.drive, target, ctx.signal);
   if (isLegacyNodeId(resolved.node.node_id)) throw legacyItemError(resolved.node.node_id);
   return resolved;
@@ -866,7 +901,10 @@ export async function deleteSpace(
 }
 
 /** Step one: dry run only. Never sends a delete without dry_run. */
-async function previewDelete(ctx: SpaceOperationContext, target: SpaceTarget): Promise<Record<string, unknown>> {
+async function previewDelete(
+  ctx: SpaceOperationContext,
+  target: SpaceTarget,
+): Promise<Record<string, unknown>> {
   const resolved = await resolveWritable(ctx, target);
   const node = resolved.node;
   assertNotWebsite(node);
@@ -1015,7 +1053,13 @@ async function confirmBatchDelete(
       'confirm_token is unknown, expired or already used; call space_delete without confirm_token for a new preview.',
     );
   }
-  if (!sameIds(record.items.map((item) => item.node_id), nodeIds)) throw confirmMismatch();
+  if (
+    !sameIds(
+      record.items.map((item) => item.node_id),
+      nodeIds,
+    )
+  )
+    throw confirmMismatch();
   // Deleting by node_id deletes exactly what was previewed, so the second dry run is what
   // catches a selection that grew or gained a published website since the preview.
   const preview = await ctx.drive.batchDelete({ node_ids: nodeIds, dry_run: true }, ctx.signal);
@@ -1303,7 +1347,8 @@ function boundedInteger(
 ): number {
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value < minimum || value > maximum) {
-    const range = maximum === Number.MAX_SAFE_INTEGER ? `>= ${minimum}` : `from ${minimum} to ${maximum}`;
+    const range =
+      maximum === Number.MAX_SAFE_INTEGER ? `>= ${minimum}` : `from ${minimum} to ${maximum}`;
     throw new SpaceError('INVALID_ARGS', `${name} must be an integer ${range}.`);
   }
   return value;

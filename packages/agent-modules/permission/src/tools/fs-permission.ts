@@ -823,21 +823,33 @@ function resolveExistingPath(
   }
 }
 
+function isWithinRuntimeRoot(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
 /**
  * Runtime state is private; only designated agent assets get implicit read access.
  * Mini App agent workspaces live in the active agent's `agents/<agentName>/miniapps`.
+ *
+ * Every non-whitelisted path at or below `dataDir` / `~/.minimax` (including
+ * `config.yaml`, `mcp.json`, `hooks.json`, `v2/**`, `logs/**`, credential stores,
+ * and bare-root scans) requires manual user confirmation (`classifierApprovable: false`).
  */
 function isProtectedRuntimeRead(
   filePath: string,
   context: PathCheckContext,
-  recursive: boolean,
   scope: RuntimeReadScope,
 ): boolean {
+  const resolvedPath = path.resolve(filePath);
   const canonicalPath = resolveExistingPath(filePath);
   for (const { resolvedRoot, canonicalRoot } of scope.roots()) {
-    if (recursive && isPathWithin(canonicalRoot, canonicalPath)) return true;
-    if (!isPathWithin(filePath, resolvedRoot) && !isPathWithin(canonicalPath, canonicalRoot))
+    if (
+      !isWithinRuntimeRoot(resolvedRoot, resolvedPath) &&
+      !isWithinRuntimeRoot(canonicalRoot, canonicalPath)
+    ) {
       continue;
+    }
     // Do not resolve the asset subdirectory itself: a skills/ symlink pointing
     // at credentials must not turn its destination into a trusted asset root.
     const readableAsset =
@@ -1014,7 +1026,6 @@ function isPathWithin(target: string, root: string, pathApi: BoundaryPathApi = p
  * Check if a path is in the internal whitelist (always writable by the system).
  *
  * Whitelisted:
- * - `${dataDir}/permission.json`
  * - MEMORY.md / memory/ directory
  * - plans/ directory
  * - automem paths
@@ -1027,10 +1038,6 @@ export function isInternalWhitelistedPath(filePath: string, context: PathCheckCo
   if (!dataDir) return false;
 
   const normalizedDataDir = path.resolve(dataDir);
-
-  if (resolved === path.join(normalizedDataDir, 'permission.json')) {
-    return true;
-  }
 
   // MEMORY.md at any level within data dir. Separator-aware: a sibling
   // profile such as `~/.minimax-dev/.../MEMORY.md` is not inside `~/.minimax`.
@@ -1057,10 +1064,6 @@ export function isInternalWhitelistedPath(filePath: string, context: PathCheckCo
     }
 
     if (resolved === path.join(agentDir, 'MEMORY.md')) {
-      return true;
-    }
-
-    if (resolved === path.join(agentDir, 'permission.json')) {
       return true;
     }
   }
@@ -1288,9 +1291,7 @@ export function isPathAllowed(
   const runtimeReadScope = createRuntimeReadScope(context);
   if (
     READ_ONLY_TOOLS.has(toolName) &&
-    identities.some((identity) =>
-      isProtectedRuntimeRead(identity, context, toolName === 'grep', runtimeReadScope),
-    )
+    identities.some((identity) => isProtectedRuntimeRead(identity, context, runtimeReadScope))
   ) {
     return {
       allowed: false,

@@ -1,10 +1,16 @@
+import { DEFAULT_MAX_IMAGES_PER_REQUEST } from '@mavis/agent-core/pi-turn-runner';
 import {
   multimodalDemotionTextNotes,
   selectMultimodalAttachments,
   type MultimodalAttachmentCapabilities,
 } from '@mavis/agent-tools/multimodal-attachments';
-import type { PtcRetainedFact, ToolResultContent } from '@mavis/agent-core/tools';
+import type {
+  PtcRetainedFact,
+  PtcToolExecutionOutcome,
+  ToolResultContent,
+} from '@mavis/agent-core/tools';
 
+import type { LocalRuntimeTurnToolContext } from '../../execution/contracts.js';
 import type { PtcMediaDelivery } from '../../execution/ptc/contracts.js';
 
 interface Candidate {
@@ -20,12 +26,144 @@ export interface PtcOuterMediaProjection {
   readonly notes: readonly string[];
 }
 
-/** Applies the same provider capability limits used for native user attachments. */
+const SUPERSEDABLE_CUA_MEDIA_TOOLS: ReadonlySet<string> = new Set([
+  'computer_app_state',
+  'computer_desktop_state',
+  'computer_batch',
+]);
+
+function lastBatchActionRecord(
+  record: Record<string, unknown>,
+  toolName: string,
+): Record<string, unknown> {
+  if (toolName !== 'computer_batch' || !Array.isArray(record.actions)) return record;
+  const lastAction = [...record.actions]
+    .reverse()
+    .find(
+      (item) => item && typeof item === 'object' && (item as { tool?: unknown }).tool !== 'wait',
+    );
+  return lastAction && typeof lastAction === 'object'
+    ? { ...record, ...(lastAction as Record<string, unknown>) }
+    : record;
+}
+
+function cuaTargetFromArgs(toolName: string, args: unknown): string | undefined {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  const effective = lastBatchActionRecord(args as Record<string, unknown>, toolName);
+  if (effective.scope === 'desktop') return 'cua:desktop';
+  if (typeof effective.window_ref === 'string' && effective.window_ref.trim()) {
+    return `cua:ref:${effective.window_ref.trim()}`;
+  }
+  return typeof effective.pid === 'number' ? `cua:pid:${effective.pid}` : undefined;
+}
+
+function cuaTargetFromResultText(result: unknown): string | undefined {
+  const text = (result as { readonly text?: unknown } | undefined)?.text;
+  if (typeof text !== 'string') return undefined;
+  const match = /\bwindow_id=(\d+)\b/u.exec(text);
+  if (match) return `cua:window:${match[1]}`;
+  return /^desktop screenshot\b/mu.test(text) ? 'cua:desktop' : undefined;
+}
+
+/** Identifies the exact window or desktop surface a CUA observation media block belongs to. */
+export function resolveCuaMediaTargetKey(
+  toolName: string,
+  args: unknown,
+  outcome: PtcToolExecutionOutcome,
+): string | undefined {
+  if (!SUPERSEDABLE_CUA_MEDIA_TOOLS.has(toolName)) return undefined;
+  if (toolName === 'computer_desktop_state') return 'cua:desktop';
+  const windowId = outcome.programmatic?.data?.windowId;
+  if (typeof windowId === 'number' && windowId > 0) return `cua:window:${windowId}`;
+  return cuaTargetFromResultText(outcome.result) ?? cuaTargetFromArgs(toolName, args);
+}
+
+/**
+ * Drops intermediate CUA observation screenshots for the SAME target surface
+ * (per exact window or primary desktop) within one run_code execution so
+ * repeated observations of one window keep only its latest frame while
+ * side-by-side candidate window comparisons retain each distinct window's frame.
+ */
+function deduplicateIntermediateCuaScreenshots(
+  media: readonly PtcMediaDelivery[],
+  cuaTargetKeys: ReadonlyMap<string, string> | undefined,
+): readonly PtcMediaDelivery[] {
+  if (!cuaTargetKeys || cuaTargetKeys.size === 0 || media.length <= 1) return media;
+  const latestIndexByTarget = new Map<string, number>();
+  for (let index = 0; index < media.length; index += 1) {
+    const targetKey = cuaTargetKeys.get(media[index]!.childToolCallId);
+    if (targetKey) latestIndexByTarget.set(targetKey, index);
+  }
+  if (latestIndexByTarget.size === 0) return media;
+  return media.filter((delivery, index) => {
+    const targetKey = cuaTargetKeys.get(delivery.childToolCallId);
+    return !targetKey || latestIndexByTarget.get(targetKey) === index;
+  });
+}
+
+export interface PtcMediaProjectionCapabilities extends MultimodalAttachmentCapabilities {
+  readonly max_images_per_request?: unknown;
+  /** True when the active transport externalizes inline media into short file references. */
+  readonly externalizesRequestMedia?: boolean;
+}
+
+/** Extracts PTC media capabilities from the Turn tool context and active resolved model facts. */
+export function resolvePtcContextMediaCapabilities(
+  context: Pick<
+    LocalRuntimeTurnToolContext,
+    'parentAgentConfig' | 'maxImagesPerRequest' | 'externalizesRequestMedia'
+  >,
+): PtcMediaProjectionCapabilities | undefined {
+  const model = context.parentAgentConfig.model;
+  if (!model || typeof model !== 'object' || Array.isArray(model)) return undefined;
+  const capabilities = Reflect.get(model, 'capabilities');
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
+    return undefined;
+  }
+  const typed = capabilities as PtcMediaProjectionCapabilities;
+  return {
+    ...typed,
+    ...(typed.max_images_per_request === undefined && context.maxImagesPerRequest !== undefined
+      ? { max_images_per_request: context.maxImagesPerRequest }
+      : {}),
+    ...(context.externalizesRequestMedia === true ? { externalizesRequestMedia: true } : {}),
+  };
+}
+
+function toPtcSelectionCapabilities(
+  capabilities: PtcMediaProjectionCapabilities | undefined,
+): MultimodalAttachmentCapabilities | undefined {
+  if (!capabilities) return undefined;
+  const rawLimit = capabilities.max_images_per_request;
+  let parsed = Number.NaN;
+  if (typeof rawLimit === 'number') {
+    parsed = rawLimit;
+  } else if (typeof rawLimit === 'string' && rawLimit.trim()) {
+    parsed = Number(rawLimit);
+  }
+  const requestCeiling =
+    Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_IMAGES_PER_REQUEST;
+  return {
+    ...capabilities,
+    max_attachments_count: requestCeiling,
+    ...(capabilities.externalizesRequestMedia === true
+      ? { max_request_body_bytes: undefined }
+      : {}),
+  };
+}
+
+/**
+ * Applies provider modality and byte limits to PTC child media while using the
+ * request-level image ceiling (`max_images_per_request`) rather than the
+ * single-message user attachment limit (`max_attachments_count`).
+ */
 export function projectPtcOuterMedia(
   media: readonly PtcMediaDelivery[],
-  capabilities: MultimodalAttachmentCapabilities | undefined,
+  capabilities: PtcMediaProjectionCapabilities | undefined,
+  cuaTargetKeys?: ReadonlyMap<string, string>,
 ): PtcOuterMediaProjection {
-  const candidates = media.flatMap((delivery, index) => {
+  const effectiveMedia = deduplicateIntermediateCuaScreenshots(media, cuaTargetKeys);
+  const candidates = effectiveMedia.flatMap((delivery, index) => {
     const content = delivery.content;
     if (
       (content.type !== 'image' && content.type !== 'video') ||
@@ -43,7 +181,10 @@ export function projectPtcOuterMedia(
       } satisfies Candidate,
     ];
   });
-  const selected = selectMultimodalAttachments(candidates, capabilities);
+  const selected = selectMultimodalAttachments(
+    candidates,
+    toPtcSelectionCapabilities(capabilities),
+  );
   const statusByChild = new Map<
     string,
     {

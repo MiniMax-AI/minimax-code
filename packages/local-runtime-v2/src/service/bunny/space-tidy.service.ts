@@ -1,17 +1,23 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isBunnyEnglishLocale } from '@mavis/shared/bunny-task-report';
 import { Type } from '@sinclair/typebox';
 import {
   createConsolidationWorkdirTools,
   type MemoryAgentToolDefinition,
 } from '../memory-system/index.js';
+import { settleInBackground } from '../../infra/async/settle.js';
 import {
+  ALL_SPACE_CONTEXT_LOCKED_SECTIONS,
   SPACE_CONTEXT_LOCKED_SECTIONS,
+  SPACE_CONTEXT_LOCKED_SECTIONS_EN,
   SPACE_CONTEXT_SUMMARY_SOFT_LIMIT,
+  measureSpaceContextLockedSections,
   parseSpaceContext,
   spaceContextLockedSection,
   spaceContextNeedsTidy,
+  spaceContextPastHighWater,
   spaceContextSections,
   validateSpaceContextSummary,
 } from '../session-system/index.js';
@@ -62,6 +68,8 @@ const BACKOFF_MAX_MS = 3600_000;
 const MIN_PASS_INTERVAL_MS = 20 * 3600_000;
 /** One pass tidies at most this many spaces, longest first, so a backlog never runs all night. */
 const SPACES_PER_RUN = 3;
+/** Per-space cooldown when a high-water pass leaves a summary unchanged, bounding repeated writes. */
+const HIGH_WATER_LEFT_COOLDOWN_MS = 60 * 60_000;
 /** The work directory's file the model rewrites; the rest it only reads. */
 const SUMMARY_FILE = 'context.md';
 
@@ -89,6 +97,9 @@ export class BunnySpaceTidyService {
   private failures = 0;
   private lastPassMs = 0;
   private running = false;
+  private readonly inFlightHighWater = new Set<string>();
+  private readonly queuedHighWater = new Set<string>();
+  private readonly highWaterCooldownUntil = new Map<string, number>();
   /**
    * Spaces whose tidied summary the write review refused, by the revision it was refused at
    * (in memory, per process). The same summary would give the model the same input, so the
@@ -108,7 +119,65 @@ export class BunnySpaceTidyService {
   }
   /** Cancels a model run in progress; later runs return at once. */
   stop(): void {
+    this.queuedHighWater.clear();
     this.abort.abort();
+  }
+  /** Schedules a non-blocking immediate tidy pass for a single space at >= 24,000 chars. */
+  scheduleHighWaterTidy(spaceId: string): void {
+    settleInBackground(this.tidySpaceIfHighWater(spaceId));
+  }
+  /**
+   * Tidies one space that reached the 24,000-char high-water mark, bypassing the 20h daily gate
+   * while preserving single-flight concurrency, backoff, the <20% managed quota circuit breaker,
+   * and optimistic revision checks.
+   */
+  async tidySpaceIfHighWater(
+    spaceId: string,
+  ): Promise<{ status: 'ok' | 'skipped'; tidied: number; reason?: string }> {
+    const preSkip = this.highWaterPreSkipReason(spaceId);
+    if (preSkip) {
+      if (preSkip === 'high-water-cooldown' && !this.running) this.drainQueuedHighWater();
+      return { status: 'skipped', tidied: 0, reason: preSkip };
+    }
+    const target = this.highWaterTarget(spaceId);
+    if (!target) {
+      if (!this.running) this.drainQueuedHighWater();
+      return { status: 'skipped', tidied: 0, reason: 'nothing-to-tidy' };
+    }
+    this.running = true;
+    this.inFlightHighWater.add(spaceId);
+    try {
+      const outcome = await this.tidy(target);
+      this.recordHighWaterOutcome(spaceId, outcome);
+      return { status: 'ok', tidied: outcome === 'published' ? 1 : 0 };
+    } catch (error) {
+      this.options.warn(error);
+      this.backOff();
+      return { status: 'skipped', tidied: 0, reason: 'failed' };
+    } finally {
+      this.running = false;
+      this.inFlightHighWater.delete(spaceId);
+      this.drainQueuedHighWater();
+    }
+  }
+  private highWaterPreSkipReason(spaceId: string): string | undefined {
+    if (this.abort.signal.aborted) return 'stopped';
+    if (this.running || this.inFlightHighWater.has(spaceId)) {
+      this.queuedHighWater.add(spaceId);
+      return 'already-running';
+    }
+    if (this.retryAtMs > this.nowMs()) return 'model-backoff';
+    if ((this.highWaterCooldownUntil.get(spaceId) ?? 0) > this.nowMs())
+      return 'high-water-cooldown';
+    return undefined;
+  }
+  private recordHighWaterOutcome(spaceId: string, outcome: TidyOutcome): void {
+    if (outcome === 'published') {
+      this.highWaterCooldownUntil.delete(spaceId);
+    } else if (outcome === 'left') {
+      this.highWaterCooldownUntil.set(spaceId, this.nowMs() + HIGH_WATER_LEFT_COOLDOWN_MS);
+      this.queuedHighWater.delete(spaceId);
+    }
   }
   /** Tidies the spaces past the soft limit, longest first. Never throws: failure warns. */
   async run(): Promise<{ status: 'ok' | 'skipped'; tidied: number; reason?: string }> {
@@ -138,7 +207,21 @@ export class BunnySpaceTidyService {
       return { status: 'skipped', tidied: 0, reason: 'failed' };
     } finally {
       this.running = false;
+      this.drainQueuedHighWater();
     }
+  }
+  private drainQueuedHighWater(): void {
+    if (this.abort.signal.aborted || this.queuedHighWater.size === 0) return;
+    const nextId = this.queuedHighWater.values().next().value;
+    if (nextId === undefined) return;
+    this.queuedHighWater.delete(nextId);
+    settleInBackground(this.tidySpaceIfHighWater(nextId));
+  }
+  private highWaterTarget(spaceId: string): SpaceTidyTarget | undefined {
+    const space = this.options.spaces.list().find((item) => item.id === spaceId);
+    if (!space || !spaceContextPastHighWater(space.summary)) return undefined;
+    if (this.reviewRefused.get(space.id) === space.revision) return undefined;
+    return lockedLength(space.summary) < SPACE_CONTEXT_SUMMARY_SOFT_LIMIT ? space : undefined;
   }
   private passedToday(): boolean {
     if (!this.lastPassMs) return false;
@@ -176,7 +259,9 @@ export class BunnySpaceTidyService {
       });
       if (this.abort.signal.aborted) return 'stopped';
       if (result.status !== 'ok') {
-        this.backOff(result.retryAtMs);
+        if (result.reason !== 'quota-below-20-percent' && result.reason !== 'bunny-disabled') {
+          this.backOff(result.retryAtMs);
+        }
         return 'stopped';
       }
       this.failures = 0;
@@ -227,7 +312,7 @@ function accepted(target: SpaceTidyTarget, summary: string): boolean {
   } catch {
     return false;
   }
-  return SPACE_CONTEXT_LOCKED_SECTIONS.every(
+  return ALL_SPACE_CONTEXT_LOCKED_SECTIONS.every(
     (heading) =>
       spaceContextLockedSection(summary, heading) ===
       spaceContextLockedSection(target.summary, heading),
@@ -235,14 +320,28 @@ function accepted(target: SpaceTidyTarget, summary: string): boolean {
 }
 
 function lockedLength(summary: string): number {
-  return SPACE_CONTEXT_LOCKED_SECTIONS.reduce(
-    (total, heading) => total + spaceContextLockedSection(summary, heading).length,
-    0,
-  );
+  return measureSpaceContextLockedSections(summary).totalLength;
 }
 
 /** What the model is told about this space and what it may do. */
 function briefing(target: SpaceTidyTarget): string {
+  if (isBunnyEnglishLocale()) {
+    const sections = spaceContextSections(target.summary).map(
+      (section) => section.heading || '(opening)',
+    );
+    const presentLocked = ALL_SPACE_CONTEXT_LOCKED_SECTIONS.filter((heading) =>
+      sections.includes(heading),
+    );
+    const lockedToName =
+      presentLocked.length > 0 ? presentLocked : SPACE_CONTEXT_LOCKED_SECTIONS_EN;
+    return [
+      `Item: ${target.name}`,
+      `Current summary: ${target.summary.length} characters, soft limit ${SPACE_CONTEXT_SUMMARY_SOFT_LIMIT}.`,
+      `Sections: ${sections.join(', ')}`,
+      `Only modify ${SUMMARY_FILE}; the tidied result must be shorter than now and at most ${SPACE_CONTEXT_SUMMARY_SOFT_LIMIT} characters.`,
+      `Keep verbatim: ${lockedToName.map((heading) => `"${heading}"`).join(', ')}.`,
+    ].join('\n');
+  }
   const sections = spaceContextSections(target.summary).map(
     (section) => section.heading || '(开头)',
   );

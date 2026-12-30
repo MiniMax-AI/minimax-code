@@ -1,6 +1,6 @@
 import type { InitializeWorkspaceGitServiceOptions } from './contracts.js';
 import { WorkspaceHtmlPreviewService } from './html-preview.service.js';
-import { WorkspaceGitService } from './workspace-git.service.js';
+import { WorkspaceGitService } from './orchestration/workspace-git.service.js';
 
 function initializeWorkspaceHtmlPreviewService(): WorkspaceHtmlPreviewService {
   return new WorkspaceHtmlPreviewService();

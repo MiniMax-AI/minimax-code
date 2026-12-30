@@ -7,8 +7,10 @@ import {
   type MiniAppBusyReason,
   type MiniAppFailureReasonCode,
   type MiniAppInitResult,
+  type MiniAppInspectResult,
   type MiniAppLifecycle,
   type MiniAppListResult,
+  type MiniAppOpenActionContext,
   type MiniAppOpenResult,
   type MiniAppPublishActionContext,
   type MiniAppRuntimeErrorDetail,
@@ -20,6 +22,7 @@ import {
   MiniAppError,
   miniAppBusyReason,
   readMiniAppRuntimeErrorDetail,
+  type MiniAppMemoryCoordinator,
   type MiniAppSupervisor,
 } from '../../service/miniapp/index.js';
 import {
@@ -57,6 +60,11 @@ interface MiniAppActionDiagnostics {
 interface SessionMiniAppLifecycleOptions {
   readonly surface?: MiniAppPresenter;
   readonly diagnostics?: MiniAppActionDiagnostics;
+  /**
+   * Read by `inspect` only. Agent lifecycle actions never record attention, and their starts are
+   * admitted as `agent`, so they never put another Mini App to sleep.
+   */
+  readonly memory?: Pick<MiniAppMemoryCoordinator, 'view'>;
 }
 
 /** Host-owned adapter from Agent actions to the accepted Plugin/Supervisor projection. */
@@ -67,17 +75,49 @@ export function createSessionMiniAppLifecycle(
   options: SessionMiniAppLifecycleOptions = {},
 ): MiniAppLifecycle | undefined {
   if (!supervisor) return undefined;
-  const { surface, diagnostics } = options;
+  const { surface, diagnostics, memory } = options;
   const definition = async (pluginId: string): Promise<AvailableMiniAppDefinition> => {
     const miniApp = (await plugins.listAvailableMiniApps()).find(
       (candidate) => candidate.pluginId === pluginId,
     );
-    if (!miniApp) throw lifecycleError('NOT_FOUND');
-    return miniApp;
+    if (miniApp) return miniApp;
+    // An installed package the engines gate withheld is not "not found": say why.
+    if ((await plugins.withheldMiniAppReason(pluginId)) === 'host_too_old') {
+      throw lifecycleError('PREPARATION_FAILED', 'MINIAPP_HOST_TOO_OLD');
+    }
+    throw lifecycleError('NOT_FOUND');
   };
   const inspectDefinition = (miniApp: AvailableMiniAppDefinition): MiniAppTargetResult => ({
     miniApp: summary(miniApp, statusByPlugin(supervisor.inspect()).get(miniApp.pluginId)),
   });
+  const inspectRuntime = (miniApp: AvailableMiniAppDefinition): MiniAppInspectResult => {
+    const status = supervisor
+      .inspect(miniApp.pluginId)
+      .find(({ pluginId }) => pluginId === miniApp.pluginId);
+    const entry = memory?.view().entries.find(({ pluginId }) => pluginId === miniApp.pluginId);
+    return {
+      miniApp: summary(
+        miniApp,
+        status ? { ...status, failureCode: status.diagnostics?.failure?.code } : undefined,
+      ),
+      diagnostics: status?.diagnostics ?? {
+        scope: 'host',
+        retention: 'runtime-memory',
+        logs: { entries: [], truncated: false, omittedCount: 0 },
+      },
+      ...(entry
+        ? {
+            memory: {
+              ...(entry.lastAttendedAtMs !== undefined
+                ? { lastAttendedAtMs: entry.lastAttendedAtMs }
+                : {}),
+              ...(entry.protection ? { protection: entry.protection } : {}),
+              ...(entry.lastSleep ? { lastSleep: entry.lastSleep } : {}),
+            },
+          }
+        : {}),
+    };
+  };
   const publishFromSession = async (
     context: MiniAppPublishActionContext,
   ): Promise<MiniAppTargetResult> => {
@@ -142,11 +182,9 @@ export function createSessionMiniAppLifecycle(
       };
     },
     init: initializeFromSessionWorkspace,
-    inspect: async (context: MiniAppTargetActionContext) => ({
-      ...(await inspectDefinition(await definition(context.pluginId))),
-      diagnostics: { scope: 'host' as const, retention: 'runtime-memory' as const, logs: { entries: [], truncated: false, omittedCount: 0 } },
-    }),
-    open: async (context: MiniAppTargetActionContext): Promise<MiniAppOpenResult> => {
+    inspect: async (context: MiniAppTargetActionContext) =>
+      inspectRuntime(await definition(context.pluginId)),
+    open: async (context: MiniAppOpenActionContext): Promise<MiniAppOpenResult> => {
       if (!surface) throw lifecycleError('OPEN_UNAVAILABLE');
       const miniApp = await definition(context.pluginId);
       try {
@@ -161,6 +199,8 @@ export function createSessionMiniAppLifecycle(
         await surface.open({
           sessionId: context.sessionId,
           pluginId: context.pluginId,
+          ...(context.path !== undefined ? { path: context.path } : {}),
+          ...(context.turnId ? { turnId: context.turnId } : {}),
           ...(context.signal ? { signal: context.signal } : {}),
         });
         return { miniApp: runningSummary(miniApp), opened: true };
@@ -261,7 +301,7 @@ function mapRuntimeStatus(
   phase: MiniAppStatus['phase'] | undefined,
 ): MiniAppSummary['runtime']['status'] {
   if (phase === 'active') return 'running';
-  if (phase === 'starting' || phase === 'preparing') return 'starting';
+  if (phase === 'preparing') return 'starting';
   if (phase === 'failed' || phase === 'quarantined') return 'failed';
   return 'stopped';
 }
@@ -448,6 +488,16 @@ const PREPARATION_REASON_BY_HOST_CODE: Readonly<Record<string, MiniAppFailureRea
   MINIAPP_SURFACE_INVALID: 'MINIAPP_SURFACE_INVALID',
   MINIAPP_MCP_ENDPOINTS_INVALID: 'MINIAPP_MCP_ENDPOINTS_INVALID',
   MINIAPP_HOST_CONNECTOR_ACCESS_INVALID: 'MINIAPP_CONNECTOR_ACCESS_INVALID',
+  MINIAPP_AGENT_ACCESS_INVALID: 'MINIAPP_AGENT_ACCESS_INVALID',
+  MINIAPP_PERMISSIONS_INVALID: 'MINIAPP_PERMISSIONS_INVALID',
+  MINIAPP_AGENT_CONCURRENCY_INVALID: 'MINIAPP_AGENT_CONCURRENCY_INVALID',
+  MINIAPP_HOST_ACCESS_INVALID: 'MINIAPP_HOST_ACCESS_INVALID',
+  MINIAPP_DEVICE_ACCESS_INVALID: 'MINIAPP_DEVICE_ACCESS_INVALID',
+  MINIAPP_FILE_HANDLERS_INVALID: 'MINIAPP_FILE_HANDLERS_INVALID',
+  MINIAPP_MANIFEST_FIELD_UNSUPPORTED: 'MINIAPP_MANIFEST_FIELD_UNSUPPORTED',
+  MINIAPP_ENGINES_INVALID: 'MINIAPP_ENGINES_INVALID',
+  MINIAPP_TOOL_ACCESS_INVALID: 'MINIAPP_TOOL_ACCESS_INVALID',
+  MINIAPP_HOST_TOO_OLD: 'MINIAPP_HOST_TOO_OLD',
   WORKSPACE_INSTALL_FAILED: 'WORKSPACE_INSTALL_FAILED',
   CANDIDATE_CHANGED: 'WORKSPACE_CHANGED',
   RUNNER_START_FAILED: 'RUNTIME_START_FAILED',

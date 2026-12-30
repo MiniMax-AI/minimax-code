@@ -2,33 +2,34 @@ import type { PhotonImageType } from "./photon.ts";
 
 type Photon = typeof import("@silvia-odwyer/photon-node");
 
-function readOrientationFromTiff(bytes: Uint8Array, tiffStart: number): number {
-	if (tiffStart + 8 > bytes.length) return 1;
+interface TiffRange {
+	start: number;
+	end: number;
+}
 
-	const byteOrder = (bytes[tiffStart] << 8) | bytes[tiffStart + 1];
+function readOrientationFromTiff(bytes: Uint8Array, tiffStart: number, tiffEnd: number = bytes.byteLength): number {
+	const end = Math.min(bytes.byteLength, tiffEnd);
+	if (tiffStart < 0 || tiffStart + 8 > end) return 1;
+
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const byteOrder = view.getUint16(tiffStart, false);
+	if (byteOrder !== 0x4949 && byteOrder !== 0x4d4d) return 1;
 	const le = byteOrder === 0x4949;
 
-	const read16 = (pos: number): number => {
-		if (le) return bytes[pos] | (bytes[pos + 1] << 8);
-		return (bytes[pos] << 8) | bytes[pos + 1];
-	};
+	if (view.getUint16(tiffStart + 2, le) !== 0x002a) return 1;
 
-	const read32 = (pos: number): number => {
-		if (le) return bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (bytes[pos + 3] << 24);
-		return ((bytes[pos] << 24) | (bytes[pos + 1] << 16) | (bytes[pos + 2] << 8) | bytes[pos + 3]) >>> 0;
-	};
-
-	const ifdOffset = read32(tiffStart + 4);
+	const ifdOffset = view.getUint32(tiffStart + 4, le);
+	if (ifdOffset < 8) return 1;
 	const ifdStart = tiffStart + ifdOffset;
-	if (ifdStart + 2 > bytes.length) return 1;
+	if (ifdStart + 2 > end) return 1;
 
-	const entryCount = read16(ifdStart);
+	const entryCount = view.getUint16(ifdStart, le);
 	for (let i = 0; i < entryCount; i++) {
 		const entryPos = ifdStart + 2 + i * 12;
-		if (entryPos + 12 > bytes.length) return 1;
+		if (entryPos + 12 > end) return 1;
 
-		if (read16(entryPos) === 0x0112) {
-			const value = read16(entryPos + 8);
+		if (view.getUint16(entryPos, le) === 0x0112) {
+			const value = view.getUint16(entryPos + 8, le);
 			return value >= 1 && value <= 8 ? value : 1;
 		}
 	}
@@ -36,52 +37,69 @@ function readOrientationFromTiff(bytes: Uint8Array, tiffStart: number): number {
 	return 1;
 }
 
-function findJpegTiffOffset(bytes: Uint8Array): number {
+function findJpegTiffRange(bytes: Uint8Array): TiffRange | null {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	let offset = 2;
-	while (offset < bytes.length - 1) {
-		if (bytes[offset] !== 0xff) return -1;
+	while (offset + 4 <= bytes.byteLength) {
+		if (bytes[offset] !== 0xff) return null;
 		const marker = bytes[offset + 1];
 		if (marker === 0xff) {
 			offset++;
 			continue;
 		}
-
-		if (marker === 0xe1) {
-			if (offset + 4 >= bytes.length) return -1;
-			const segmentStart = offset + 4;
-			if (segmentStart + 6 > bytes.length) return -1;
-			if (!hasExifHeader(bytes, segmentStart)) return -1;
-			return segmentStart + 6;
+		if (marker === 0x00 || marker === 0xda || marker === 0xd9) return null;
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+			offset += 2;
+			continue;
 		}
 
-		if (offset + 4 > bytes.length) return -1;
-		const length = (bytes[offset + 2] << 8) | bytes[offset + 3];
-		offset += 2 + length;
+		const length = view.getUint16(offset + 2, false);
+		if (length < 2) return null;
+		const segmentEnd = offset + 2 + length;
+		if (segmentEnd > bytes.byteLength) return null;
+
+		if (marker === 0xe1) {
+			const segmentStart = offset + 4;
+			if (segmentStart + 6 <= segmentEnd && hasExifHeader(bytes, segmentStart)) {
+				return { start: segmentStart + 6, end: segmentEnd };
+			}
+		}
+
+		offset = segmentEnd;
 	}
 
-	return -1;
+	return null;
 }
 
-function findWebpTiffOffset(bytes: Uint8Array): number {
-	let offset = 12;
-	while (offset + 8 <= bytes.length) {
-		const chunkId = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-		const chunkSize =
-			bytes[offset + 4] | (bytes[offset + 5] << 8) | (bytes[offset + 6] << 16) | (bytes[offset + 7] << 24);
-		const dataStart = offset + 8;
+function findWebpTiffRange(bytes: Uint8Array): TiffRange | null {
+	if (bytes.byteLength < 12) return null;
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const riffSize = view.getUint32(4, true);
+	const end = Math.min(bytes.byteLength, 8 + riffSize);
 
-		if (chunkId === "EXIF") {
-			if (dataStart + chunkSize > bytes.length) return -1;
+	let offset = 12;
+	while (offset + 8 <= end) {
+		const chunkSize = view.getUint32(offset + 4, true);
+		const dataStart = offset + 8;
+		const chunkEnd = dataStart + chunkSize;
+		if (chunkEnd > end) return null;
+
+		if (
+			bytes[offset] === 0x45 &&
+			bytes[offset + 1] === 0x58 &&
+			bytes[offset + 2] === 0x49 &&
+			bytes[offset + 3] === 0x46
+		) {
 			// Some WebP files have "Exif\0\0" prefix before the TIFF header
 			const tiffStart = chunkSize >= 6 && hasExifHeader(bytes, dataStart) ? dataStart + 6 : dataStart;
-			return tiffStart;
+			return { start: tiffStart, end: chunkEnd };
 		}
 
 		// RIFF chunks are padded to even size
-		offset = dataStart + chunkSize + (chunkSize % 2);
+		offset = chunkEnd + (chunkSize & 1);
 	}
 
-	return -1;
+	return null;
 }
 
 function hasExifHeader(bytes: Uint8Array, offset: number): boolean {
@@ -95,16 +113,16 @@ function hasExifHeader(bytes: Uint8Array, offset: number): boolean {
 	);
 }
 
-function getExifOrientation(bytes: Uint8Array): number {
-	let tiffOffset = -1;
+export function getExifOrientation(bytes: Uint8Array): number {
+	let tiffRange: TiffRange | null = null;
 
 	// JPEG: starts with FF D8
-	if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
-		tiffOffset = findJpegTiffOffset(bytes);
+	if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+		tiffRange = findJpegTiffRange(bytes);
 	}
 	// WebP: starts with RIFF....WEBP
 	else if (
-		bytes.length >= 12 &&
+		bytes.byteLength >= 12 &&
 		bytes[0] === 0x52 &&
 		bytes[1] === 0x49 &&
 		bytes[2] === 0x46 &&
@@ -114,11 +132,11 @@ function getExifOrientation(bytes: Uint8Array): number {
 		bytes[10] === 0x42 &&
 		bytes[11] === 0x50
 	) {
-		tiffOffset = findWebpTiffOffset(bytes);
+		tiffRange = findWebpTiffRange(bytes);
 	}
 
-	if (tiffOffset === -1) return 1;
-	return readOrientationFromTiff(bytes, tiffOffset);
+	if (!tiffRange) return 1;
+	return readOrientationFromTiff(bytes, tiffRange.start, tiffRange.end);
 }
 
 type DstIndexFn = (x: number, y: number, w: number, h: number) => number;

@@ -93,6 +93,10 @@ export interface FrozenPluginAgentSource {
    * official Plugin subagents existed (always LOCAL) keep decoding.
    */
   readonly origin?: FrozenPluginAgentOrigin;
+  /** Presentation snapshot frozen at session creation; absent on older records. */
+  readonly displayName?: string;
+  readonly iconUrl?: string;
+  readonly darkIconUrl?: string;
 }
 
 export type FrozenPluginAgentOrigin = 'official' | 'local';
@@ -437,6 +441,9 @@ function decodePluginSource(value: unknown): FrozenPluginAgentSource {
   ) {
     throw new Error('Frozen Session Agent Plugin source is invalid.');
   }
+  const displayName = optionalNonEmptyString(value.displayName, 'pluginSource.displayName');
+  const iconUrl = optionalNonEmptyString(value.iconUrl, 'pluginSource.iconUrl');
+  const darkIconUrl = optionalNonEmptyString(value.darkIconUrl, 'pluginSource.darkIconUrl');
   return {
     kind: 'plugin',
     pluginName: requiredNonEmptyString(value.pluginName, 'pluginSource.pluginName'),
@@ -445,6 +452,9 @@ function decodePluginSource(value: unknown): FrozenPluginAgentSource {
     scopedName: requiredNonEmptyString(value.scopedName, 'pluginSource.scopedName'),
     packageDigest: requiredNonEmptyString(value.packageDigest, 'pluginSource.packageDigest'),
     ...(value.origin === undefined ? {} : { origin: value.origin as FrozenPluginAgentOrigin }),
+    ...(displayName === undefined ? {} : { displayName }),
+    ...(iconUrl === undefined ? {} : { iconUrl }),
+    ...(darkIconUrl === undefined ? {} : { darkIconUrl }),
   };
 }
 

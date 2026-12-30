@@ -16,6 +16,7 @@ import {
 } from './filesystem.js';
 import { PluginReaderError, readerFail } from './reader-errors.js';
 import { readCompatiblePluginAgents } from './agent/compatible.js';
+import { compatibleModulesDiagnostics } from './hook/extension.js';
 import { readPluginHooks } from './hook/reader.js';
 import type {
   PluginMcpServer,
@@ -29,15 +30,18 @@ const CODEX_MANIFEST_PATH = '.codex-plugin/plugin.json';
 
 export async function readCompatiblePluginPackage(
   packageRoot: string,
-  options: { readonly kind?: 'CLAUDE_CODE' | 'CODEX' } = {},
+  options: {
+    readonly kind?: 'CLAUDE_CODE' | 'CODEX';
+    /** Manifest supplied by a marketplace entry for a directory without its own manifest. */
+    readonly declaredManifest?: Readonly<Record<string, unknown>>;
+  } = {},
 ): Promise<ReadPluginPackage> {
   const root = await canonicalizePluginRoot(packageRoot, { rejectSymlink: true });
   const kind = options.kind ?? 'CLAUDE_CODE';
   const manifestRelativePath = kind === 'CODEX' ? CODEX_MANIFEST_PATH : CLAUDE_MANIFEST_PATH;
-  const { path: manifestPath, value: manifest } = await readPluginJsonObject(
-    root,
-    manifestRelativePath,
-  );
+  const { path: manifestPath, value: manifest } = options.declaredManifest
+    ? { path: root.path, value: options.declaredManifest }
+    : await readPluginJsonObject(root, manifestRelativePath);
   const name = stringValue(manifest.name);
   if (!name) readerFail('MANIFEST_SCHEMA_INVALID', 'Compatible Plugin name is required');
   const skills = await readCompatibleSkills(root, manifest.skills);
@@ -51,7 +55,7 @@ export async function readCompatiblePluginPackage(
     defaultPath: 'hooks/hooks.json',
     manifestPath: manifestRelativePath,
   });
-  const modulesDiagnostics: PluginReaderDiagnostic[] = [];
+  const modulesDiagnostics = compatibleModulesDiagnostics(kind, hookResult.modules);
   const agentResult =
     kind !== 'CODEX'
       ? await readCompatiblePluginAgents(root, {

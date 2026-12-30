@@ -18,27 +18,28 @@ import type {
   TurnOutputContract,
   RequiredAgentEventProjector,
 } from '@mavis/harness';
-import { QueueServiceError } from '../session-system/index.js';
 import type {
   AgentTurnTerminal,
   CanonicalHistoryEnvelope,
-  SessionHistorySnapshot,
-  SessionHistorySnapshotReader,
   CommittedQueueCapability,
+  PtcCrashRecoveryTerminalFact,
   QueueClaimAcceptanceLookup,
   QueueCommittedFact,
   QueueDispatchCapability,
   QueueDispatchClaim,
   QueueItem,
-  PtcCrashRecoveryTerminalFact,
+  QueueServiceError,
   SessionHistoryMutationCapability,
-  SessionSystemCanonicalHistoryProvider,
+  SessionHistorySnapshot,
+  SessionHistorySnapshotReader,
   SessionMaintenanceGuard,
+  SessionSystemCanonicalHistoryProvider,
   TurnAdmissionPriority,
   TurnAdmissionPriorityFence,
   UserMessageId,
 } from '../session-system/index.js';
 import type {
+  FindTurnClientRequestBindingsInput,
   QueueIngressIdentity,
   TurnAdmissionPolicy,
   TurnAdmissionRejectionReason,
@@ -58,7 +59,10 @@ import type {
   UndeliveredSideMessageRecord,
   UndeliveredSideMessageRecorder,
 } from './execution/steering/side-message/contracts.js';
-import type { TurnSteeringObserver } from './execution/turn-controller/contracts.js';
+import type {
+  TurnProcessLifecycle,
+  TurnSteeringObserver,
+} from './execution/turn-controller/contracts.js';
 import type { CoordinatorTurnExtension } from './lifecycle/coordinator-extension.js';
 
 export type {
@@ -180,6 +184,8 @@ export interface TurnFailureProjection {
     readonly abortInitiator?: string;
     /** The failed Turn's origin, when the caller still has its request. */
     readonly provenance?: { readonly source: string };
+    /** Suppresses global `session.abort` / `session.error` during pre-delivery rollback until revocation fails. */
+    readonly skipGlobalTerminalEvent?: boolean;
   }): Promise<void>;
 }
 
@@ -387,6 +393,8 @@ export type SubmitTurnResult =
          * item still waiting, including one at the head blocked by a cap.
          */
         readonly dispatched?: boolean;
+        /** True when `clientRequestId` replayed an item already in the Queue. */
+        readonly replayed?: boolean;
       };
     }
   | Exclude<ActivateTurnResult, { readonly accepted: true }>;
@@ -399,10 +407,7 @@ export interface InspectTurnContinuationResult {
 
 export interface ContinueTurnInput {
   readonly sessionId: string;
-  /**
-   * Server-owned Turn identity for a continuation bound to durable work, such
-   * as a task child Session resumed as an appended round of its owner.
-   */
+  /** Server-owned Turn identity for a continuation bound to durable work (e.g. task child round). */
   readonly requestedTurnId?: string;
   readonly remoteControl?: boolean;
   readonly unattended?: boolean;
@@ -420,6 +425,7 @@ export interface ConversationEditAdmissionInput {
   readonly content: string;
   readonly attachments: readonly AgentHostInputAttachment[];
   readonly displayAttachments?: readonly Readonly<Record<string, unknown>>[];
+  readonly remoteControl?: boolean;
 }
 
 export type ConversationEditAdmissionResult = SubmitTurnResult & {
@@ -492,6 +498,7 @@ export type SteerSessionResult =
         | TurnAdmissionRejectionReason
         | 'active-model-override-unsupported'
         | 'computer-use-requires-new-turn'
+        | 'plan-mode-requires-new-turn'
         | 'delivery-closed';
     };
 
@@ -534,6 +541,8 @@ export interface HistoryForkInput {
   readonly targetWorkspaceDir: string;
   /** Frozen inclusive complete-prefix boundary used by side conversations. */
   readonly throughMessageId?: string;
+  /** Target compacted generation when forking at a committed compaction boundary. */
+  readonly targetGeneration?: number;
   /** Preferred inclusive canonical Assistant boundary, plus the results of its own tool calls. */
   readonly throughAssistantMessageId?: string;
   /** Compatibility boundary for legacy Display rows without an Assistant identity. */
@@ -556,7 +565,11 @@ export interface HistoryForkInput {
 /** Boundary fields that decide which canonical prefix a Fork would copy. */
 export type HistoryForkBoundaryInput = Pick<
   HistoryForkInput,
-  'sourceSessionId' | 'throughMessageId' | 'throughAssistantMessageId' | 'beforeUserMessageId'
+  | 'sourceSessionId'
+  | 'targetGeneration'
+  | 'throughMessageId'
+  | 'throughAssistantMessageId'
+  | 'beforeUserMessageId'
 >;
 
 export interface HistoryForkBoundaryInspection {
@@ -798,12 +811,10 @@ export interface TurnSystemSessionCapabilities {
  * composition. TurnSystem deliberately holds no background-task knowledge.
  */
 export interface UserStopCascadePort {
-  /**
-   * Runs synchronously before the abort and must not block. Its delivery window
-   * becomes effective before this returns; Session scope resolution happens in
-   * the returned run so the controller still aborts the Turn at arrival.
-   */
+  /** Runs synchronously before abort; delivery window opens immediately. */
   begin(sessionId: string): UserStopCascadeRun | undefined;
+  /** True when a finished turn still owns active background work eligible for stop cascade. */
+  hasActiveBackgroundWork?(sessionId: string, turnId: string): Promise<boolean>;
 }
 
 /**
@@ -850,13 +861,25 @@ export interface InitializeTurnSystemOptions {
   readonly onActiveTurnCountChanged?: (count: number) => void;
   readonly db: AppDb;
   readonly steeringObserver?: TurnSteeringObserver;
+  /** 不消费插话的执行方在当前轮结束后再从队列读取消息。 */
+  readonly supportsSteering?: (sessionId: string) => boolean;
   /**
    * Host-injected user-stop cascade. Absent in embeddings/tests, which then keep
    * exactly today's behaviour: a stop aborts the Turn and nothing else.
    */
   readonly userStop?: UserStopCascadePort;
-  /** Sessions the context reset reason resets (context reset spec 1.1); absent: it compacts. */
-  readonly contextReset?: { eligible(sessionId: string): Promise<boolean> };
+  /**
+   * Sessions the context reset reason resets (context reset spec 1.1); absent: it compacts.
+   * `ended` hears each reset that held a Session end and release it, completed or failed.
+   */
+  readonly contextReset?: {
+    eligible(sessionId: string): Promise<boolean>;
+    ended?(reset: {
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly compactionId?: string;
+    }): void;
+  };
   readonly logger?: {
     info(fields: Record<string, unknown>, message: string): void;
     warn(fields: Record<string, unknown>, message: string): void;
@@ -876,8 +899,15 @@ export interface InitializeTurnSystemOptions {
     readonly input: AgentHostUserInput;
     readonly sessionId: string;
     readonly turnId: string;
+    readonly turnSequence?: number;
     /** `provenance.source` of the request (`api` for the local user's own message). */
     readonly source: string;
+    readonly sourceContext?: Readonly<Record<string, unknown>>;
+    /**
+     * The messages a merged batch turn runs, each with its own provenance; `input` joins their
+     * texts, so only this tells who wrote which.
+     */
+    readonly immediateSendBatch?: AgentHostExecutionRequest['immediateSendBatch'];
     readonly signal: AbortSignal;
   }) => Promise<void | (() => void)>;
   /**
@@ -1112,11 +1142,7 @@ export interface TurnSystemOwner {
           readonly turnId: string;
           readonly busyReason: 'turn' | 'compaction';
           readonly locallyOwned: boolean;
-          /**
-           * Present only when another live Runtime sharing this dataDir owns the
-           * Turn. Clients project it as read-only `running`; this Runtime cannot
-           * steer or abort it.
-           */
+          /** Present only when another live Runtime sharing this dataDir owns the Turn. */
           readonly ownedByOtherRuntime?: true;
         }
       | undefined
@@ -1138,48 +1164,36 @@ export interface TurnSystemOwner {
           readonly turnId: string;
           readonly acceptedAtMs: number;
           readonly completedAtMs?: number;
+          readonly safetyWithdrawal?: import('@mavis/harness').TurnSafetyWithdrawal;
         }
       | undefined
     >;
+    /** Durable safety withdrawal classification recorded for a settled Turn, if any. */
+    turnSafetyWithdrawal?(
+      sessionId: string,
+      turnId: string,
+    ): Promise<import('@mavis/harness').TurnSafetyWithdrawal | undefined>;
+    /** Durable admission `source` recorded in `turn_ingress` (survives message row retraction). */
+    turnIngressSource?(
+      sessionId: string,
+      turnId: string,
+    ): Promise<{ readonly source?: string } | undefined>;
+    /** Durable `continuedFromTurnId` persisted when a `turn-continuation` Turn was admitted. */
+    continuedFromTurnId?(sessionId: string, turnId: string): Promise<string | undefined>;
   };
   /** Process shutdown admission gate; transport owners may request a safe drain. */
-  readonly processLifecycle: {
-    beginDrain(): RuntimeProcessDrain;
-    tryBeginDrainIfIdle(): RuntimeIdleDrainAttempt;
-  };
+  readonly processLifecycle: TurnProcessLifecycle;
   readonly maintenance: SessionMaintenanceGuard;
   readonly receipts: {
     findReceipt(turnId: string): Promise<TurnIngressReceipt | undefined>;
-    /** Read-only lookup of the Turn each durable client request receipt is bound to. */
-    findClientRequestBindings(input: {
-      readonly sessionId: string;
-      readonly clientRequestIds: readonly string[];
-      readonly clientRequestIdPrefix?: string;
-    }): Promise<readonly TurnClientRequestBinding[]>;
+    findClientRequestBindings(
+      input: FindTurnClientRequestBindingsInput,
+    ): Promise<readonly TurnClientRequestBinding[]>;
   };
   readonly trustedEditSubmission: {
     submit(input: ConversationEditAdmissionInput): Promise<ConversationEditAdmissionResult>;
   };
-  /** Reconciles Turn and Queue claim state and resumes pending deletions; dispatches nothing new. */
   ready(): Promise<void>;
-  /**
-   * Startup recovery step: dispatches queued Task children left by the last
-   * process. Runs after readiness; a still-blocked queue keeps the existing retry.
-   */
   recoverQueuedSubagents(signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
-
-export interface RuntimeProcessDrain {
-  readonly activeTurnCount: number;
-  readonly pendingAdmissionCount: number;
-  readonly idle: Promise<void>;
-}
-
-export type RuntimeIdleDrainAttempt =
-  | { readonly acquired: true; readonly drain: RuntimeProcessDrain }
-  | {
-      readonly acquired: false;
-      readonly activeTurnCount: number;
-      readonly pendingAdmissionCount: number;
-    };

@@ -10,6 +10,7 @@ import {
   getRuntimeRegion,
   readExplicitBetaFeatureFromFile,
   resolveEffectivePtc,
+  resolveTuiTelemetryPolicy,
 } from '@mavis/config';
 import {
   AuthSessionChangedError,
@@ -56,7 +57,8 @@ import {
   writeRejectedCliAccountIdentity,
   writeVerifiedCliAccountIdentity,
 } from '../auth/identity-storage.js';
-import { resolveMcodeDataEnvironment } from '../auth/environment.js';
+import { resolveMcodeBuildIdentity, resolveMcodeDataEnvironment } from '../auth/environment.js';
+import { BUNNY_TUI_AGENT_NAME } from '../product-context.js';
 import { uploadTuiFeedbackDiagnostics } from './feedback/diagnostic-upload.js';
 import { TuiFeedbackService } from './feedback/service.js';
 import {
@@ -103,6 +105,7 @@ export interface CreateTuiRuntimeOptions {
   ptcDefaultOn?: boolean;
   observability?: TuiObservability;
   diagnosticUploadsEnabled?: boolean;
+  backgroundNetworkEnabled?: boolean;
   permissionMode?: NonNullable<LocalRuntimeConfig['permissionMode']>;
   /**
    * Where a permission mode change applies. `profile` (default) persists it to
@@ -148,6 +151,7 @@ export interface CreateTuiRuntimeDependencies {
   ) => Promise<LocalRuntimeAuthContext | undefined>;
   syncRuntimeAuthProjection?: typeof syncCliRuntimeAuthProjection;
   getDataEnvironment?: typeof resolveMcodeDataEnvironment;
+  resolveBuildIdentity?: typeof resolveMcodeBuildIdentity;
   fetchImpl?: typeof fetch;
   sharedAuthCore?: Pick<
     MCodeOAuthCore,
@@ -174,6 +178,12 @@ export async function createTuiRuntime(
   assertNestedRuntimeAllowed();
   const getSourceConfig = dependencies.getConfig ?? getDefaultLocalRuntimeConfig;
   const configPath = options.configPath ?? join(options.dataDir, 'config.yaml');
+  const telemetryPolicy = resolveTuiTelemetryPolicy(configPath);
+  const diagnosticUploadsEnabled =
+    options.diagnosticUploadsEnabled ?? telemetryPolicy.diagnosticUploadsEnabled;
+  const backgroundNetworkEnabled =
+    options.backgroundNetworkEnabled ?? telemetryPolicy.backgroundNetworkEnabled;
+  const buildIdentity = (dependencies.resolveBuildIdentity ?? resolveMcodeBuildIdentity)();
   const browserUseToolingEnabled = readBrowserUseToolingEnabled(
     configPath,
     dependencies.readExplicitBetaFeature ?? readExplicitBetaFeatureFromFile,
@@ -464,7 +474,7 @@ export async function createTuiRuntime(
     dataDir: options.dataDir,
     defaultWorkspaceDir: options.workspaceDir,
     appVersion: options.version,
-    ...(options.diagnosticUploadsEnabled === false ? { diagnosticUploadsEnabled: false } : {}),
+    ...(diagnosticUploadsEnabled === false ? { diagnosticUploadsEnabled: false } : {}),
     ...(options.promptMode ? { promptMode: options.promptMode } : {}),
     ...(options.systemPromptOverrides
       ? { systemPromptOverrides: options.systemPromptOverrides }
@@ -473,6 +483,7 @@ export async function createTuiRuntime(
       const config = getConfig();
       return {
         ...config,
+        ...(backgroundNetworkEnabled === false ? { offline: true } : {}),
         dataDir: options.dataDir,
         ...(processPermissionMode ? { permissionMode: processPermissionMode } : {}),
         // Short-lived protocol and automation surfaces (ACP, exec, inspection) must not trigger
@@ -481,6 +492,9 @@ export async function createTuiRuntime(
         options.surface === 'headless' ||
         options.surface === 'inspection'
           ? { smartCleanup: { ...config.smartCleanup, enabled: false } }
+          : {}),
+        ...(options.defaultAgentName === BUNNY_TUI_AGENT_NAME
+          ? { bunny: { ...(config as { bunny?: Record<string, unknown> }).bunny, enabled: true } }
           : {}),
         beta: {
           ...config.beta,
@@ -572,6 +586,7 @@ export async function createTuiRuntime(
     promptSuggestionSurface: options.surface === 'tui',
     promptSuggestionUngated: options.surface === 'tui',
     partialStreamRecoverySurface: options.surface === 'tui',
+    mergeRequestSurface: options.surface === 'tui',
   };
   const startupStartedAt = performance.now();
   if (ownsObservability) {
@@ -590,6 +605,7 @@ export async function createTuiRuntime(
       createEmbeddedRuntimeHost(
         {
           ...hostOptions,
+          buildIdentity,
           ...(browserProvider ? { browserAdapter: browserProvider } : {}),
           productCapabilities: { mcodeTools: effectiveMcodeTools },
         },

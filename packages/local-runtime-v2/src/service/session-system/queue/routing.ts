@@ -30,11 +30,17 @@ export function queueRoutingProvenance(item: QueueItem): QueueRoutingProvenance 
   };
 }
 
-/** Remote Control rides along for the Turn; the fingerprint reads only its own keys. */
+/** Remote Control and unattended marks ride along for the Turn; the fingerprint reads only its own keys. */
 function routingContext(item: QueueItem): Readonly<Record<string, unknown>> | undefined {
   const context = executionContext(item);
-  if (item.message.remoteControl !== true) return context;
-  return { ...(context ?? {}), remoteControl: true };
+  const remoteControl = item.message.remoteControl === true;
+  const unattended = item.message.unattended === true;
+  if (!remoteControl && !unattended) return context;
+  return {
+    ...(context ?? {}),
+    ...(remoteControl ? { remoteControl: true } : {}),
+    ...(unattended ? { unattended: true } : {}),
+  };
 }
 
 function executionContext(item: QueueItem): Readonly<Record<string, unknown>> | undefined {
